@@ -1,0 +1,6 @@
+{
+  "$schema": "https://biomejs.dev/schemas/2.3.5/schema.json",
+  "formatter": { "enabled": true, "indentStyle": "space", "indentWidth": 2, "lineEnding": "lf" },
+  "linter": { "enabled": true, "rules": { "recommended": false, "correctness": { "noUnusedVariables": "error", "noUnusedImports": "error" }, "style": { "useConst": "error" } } }
+}
+

@@ -1,0 +1,12 @@
+node_modules/
+dist-electron/
+dist-renderer/
+dist-browser/
+dist/
+release/
+.tsbuildinfo
+.runtime/
+*.log
+screenshots/
+pi/
+vault/

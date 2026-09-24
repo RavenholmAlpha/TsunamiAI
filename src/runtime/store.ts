@@ -1,0 +1,1313 @@
+import crypto from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+import Database from "better-sqlite3";
+import type {
+  AppSnapshot,
+  Goal,
+  Language,
+  McpServerSummary,
+  Message,
+  PermissionMode,
+  Project,
+  ProviderConfig,
+  RunEvent,
+  RunSummary,
+  RuntimeStats,
+  Session,
+  SkillSummary,
+  ThemeMode,
+  ToolState,
+} from "../shared/contracts.js";
+
+type SqlDatabase = InstanceType<typeof Database>;
+
+interface StoredEvent {
+  event_id: string;
+  sequence: number;
+  timestamp: string;
+  project_id: string | null;
+  session_id: string | null;
+  run_id: string | null;
+  agent_id: string | null;
+  type: string;
+  schema_version: number;
+  payload_json: string;
+}
+
+export interface ApprovalRecord {
+  id: string;
+  projectId?: string;
+  sessionId: string;
+  runId: string;
+  tool: string;
+  args: Record<string, unknown>;
+  risk: string;
+  status: "pending" | "approved" | "denied" | "interrupted";
+  allowed?: boolean;
+  createdAt: string;
+  resolvedAt?: string;
+}
+
+export interface RecoveredRun {
+  runId: string;
+  status: "interrupted" | "unknown";
+}
+
+export class RuntimeStore {
+  readonly db: SqlDatabase;
+  readonly dataDir: string;
+
+  constructor(dataDir: string) {
+    this.dataDir = path.resolve(dataDir);
+    fs.mkdirSync(this.dataDir, { recursive: true });
+    this.db = new Database(path.join(this.dataDir, "tsunami.db"));
+    this.db.pragma("journal_mode = WAL");
+    this.db.pragma("busy_timeout = 5000");
+    this.db.pragma("foreign_keys = ON");
+    this.migrate();
+  }
+
+  close(): void {
+    if (this.db.open) this.db.close();
+  }
+
+  private migrate(): void {
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS schema_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS projects (
+        id TEXT PRIMARY KEY, name TEXT NOT NULL, root_path TEXT NOT NULL UNIQUE,
+        permission_mode TEXT NOT NULL DEFAULT 'auto', created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS sessions (
+        id TEXT PRIMARY KEY, project_id TEXT NOT NULL, title TEXT NOT NULL,
+        mode TEXT NOT NULL DEFAULT 'execute', status TEXT NOT NULL DEFAULT 'idle',
+        created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+        FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE
+      );
+      CREATE INDEX IF NOT EXISTS idx_sessions_project ON sessions(project_id, updated_at DESC);
+      CREATE TABLE IF NOT EXISTS messages (
+        id TEXT PRIMARY KEY, session_id TEXT NOT NULL, role TEXT NOT NULL, text TEXT NOT NULL,
+        tool_name TEXT, tool_state TEXT, created_at TEXT NOT NULL,
+        FOREIGN KEY (session_id) REFERENCES sessions(id) ON DELETE CASCADE
+      );
+      CREATE INDEX IF NOT EXISTS idx_messages_session ON messages(session_id, created_at);
+      CREATE TABLE IF NOT EXISTS providers (
+        id TEXT PRIMARY KEY, name TEXT NOT NULL, protocol TEXT NOT NULL, base_url TEXT NOT NULL,
+        model_id TEXT NOT NULL, credential_ref TEXT, capabilities_json TEXT NOT NULL,
+        enabled INTEGER NOT NULL DEFAULT 1, updated_at TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS runs (
+        id TEXT PRIMARY KEY, session_id TEXT NOT NULL, status TEXT NOT NULL, provider TEXT,
+        model TEXT, started_at TEXT NOT NULL, ended_at TEXT, tokens INTEGER, duration_ms INTEGER,
+        FOREIGN KEY (session_id) REFERENCES sessions(id) ON DELETE CASCADE
+      );
+      CREATE INDEX IF NOT EXISTS idx_runs_session ON runs(session_id, started_at DESC);
+      CREATE TABLE IF NOT EXISTS goals (
+        id TEXT PRIMARY KEY, project_id TEXT NOT NULL, objective TEXT NOT NULL,
+        acceptance_json TEXT NOT NULL, status TEXT NOT NULL, budget_json TEXT NOT NULL,
+        progress TEXT NOT NULL DEFAULT '', evidence_json TEXT NOT NULL, blockers_json TEXT NOT NULL,
+        continuation_count INTEGER NOT NULL DEFAULT 0, updated_at TEXT NOT NULL,
+        FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE
+      );
+      CREATE TABLE IF NOT EXISTS app_events (
+        event_id TEXT PRIMARY KEY, sequence INTEGER NOT NULL UNIQUE, timestamp TEXT NOT NULL,
+        project_id TEXT, session_id TEXT, run_id TEXT, agent_id TEXT, type TEXT NOT NULL,
+        schema_version INTEGER NOT NULL, payload_json TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_events_sequence ON app_events(sequence);
+      CREATE TABLE IF NOT EXISTS schedules (
+        id TEXT PRIMARY KEY, project_id TEXT NOT NULL, name TEXT NOT NULL, rrule TEXT NOT NULL,
+        timezone TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 1, next_run_at TEXT,
+        last_run_key TEXT, missed_policy TEXT NOT NULL DEFAULT 'skip', template_json TEXT NOT NULL,
+        FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE
+      );
+      CREATE TABLE IF NOT EXISTS skills (
+        id TEXT PRIMARY KEY, name TEXT NOT NULL, description TEXT NOT NULL, scope TEXT NOT NULL,
+        path TEXT NOT NULL UNIQUE, enabled INTEGER NOT NULL DEFAULT 1, source TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS mcp_servers (
+        id TEXT PRIMARY KEY, name TEXT NOT NULL, transport TEXT NOT NULL, config_json TEXT NOT NULL,
+        enabled INTEGER NOT NULL DEFAULT 1, connected INTEGER NOT NULL DEFAULT 0,
+        tools INTEGER NOT NULL DEFAULT 0, resources INTEGER NOT NULL DEFAULT 0, prompts INTEGER NOT NULL DEFAULT 0
+      );
+      CREATE TABLE IF NOT EXISTS worktrees (
+        id TEXT PRIMARY KEY, project_id TEXT NOT NULL, path TEXT NOT NULL UNIQUE,
+        branch TEXT, base_revision TEXT, status TEXT NOT NULL DEFAULT 'active', created_at TEXT NOT NULL,
+        FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE
+      );
+      CREATE TABLE IF NOT EXISTS attachments (
+        id TEXT PRIMARY KEY, project_id TEXT, session_id TEXT, name TEXT NOT NULL,
+        mime_type TEXT, path TEXT NOT NULL, content_hash TEXT NOT NULL, size_bytes INTEGER NOT NULL,
+        created_at TEXT NOT NULL,
+        FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE SET NULL,
+        FOREIGN KEY (session_id) REFERENCES sessions(id) ON DELETE SET NULL
+      );
+      CREATE TABLE IF NOT EXISTS plugins (
+        id TEXT PRIMARY KEY, name TEXT NOT NULL, version TEXT NOT NULL, path TEXT NOT NULL UNIQUE,
+        enabled INTEGER NOT NULL DEFAULT 1, manifest_json TEXT NOT NULL, installed_at TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS approvals (
+        id TEXT PRIMARY KEY, project_id TEXT, session_id TEXT NOT NULL, run_id TEXT NOT NULL,
+        tool TEXT NOT NULL, args_json TEXT NOT NULL, risk TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'pending', allowed INTEGER, created_at TEXT NOT NULL,
+        resolved_at TEXT
+      );
+      CREATE INDEX IF NOT EXISTS idx_approvals_status ON approvals(status, created_at);
+      CREATE INDEX IF NOT EXISTS idx_approvals_run ON approvals(run_id);
+    `);
+    if (
+      !this.db.prepare("SELECT 1 FROM settings WHERE key = 'language'").get()
+    ) {
+      const insert = this.db.prepare(
+        "INSERT OR IGNORE INTO settings(key, value) VALUES (?, ?)",
+      );
+      insert.run("language", "zh-CN");
+      insert.run("theme", "system");
+      insert.run("permissionMode", "auto");
+    }
+    this.db
+      .prepare(
+        "INSERT OR IGNORE INTO schema_meta(key, value) VALUES ('version', '1')",
+      )
+      .run();
+  }
+
+  getSettings(): AppSnapshot["settings"] {
+    const values = new Map(
+      (
+        this.db.prepare("SELECT key, value FROM settings").all() as Array<{
+          key: string;
+          value: string;
+        }>
+      ).map((row) => [row.key, row.value]),
+    );
+    const lastProject = values.get("lastProjectId");
+    return {
+      language: (values.get("language") as Language | undefined) ?? "zh-CN",
+      theme: (values.get("theme") as ThemeMode | undefined) ?? "system",
+      permissionMode:
+        (values.get("permissionMode") as PermissionMode | undefined) ?? "auto",
+      ...(lastProject ? { lastProjectId: lastProject } : {}),
+    };
+  }
+
+  setSetting(key: string, value: string): void {
+    this.db
+      .prepare(
+        "INSERT INTO settings(key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+      )
+      .run(key, value);
+  }
+
+  listProjects(): Project[] {
+    const rows = this.db
+      .prepare("SELECT * FROM projects ORDER BY updated_at DESC")
+      .all() as Array<Record<string, unknown>>;
+    return rows.map((r) => this.toProject(r));
+  }
+
+  createProject(input: {
+    rootPath: string;
+    name?: string;
+    permissionMode?: PermissionMode;
+  }): Project {
+    const rootPath = path.resolve(input.rootPath);
+    if (!fs.existsSync(rootPath) || !fs.statSync(rootPath).isDirectory())
+      throw new Error(`Project path is not a directory: ${rootPath}`);
+    const existing = this.db
+      .prepare("SELECT * FROM projects WHERE root_path = ?")
+      .get(rootPath) as Record<string, unknown> | undefined;
+    if (existing) return this.toProject(existing);
+    const now = new Date().toISOString();
+    const project: Project = {
+      id: `proj_${crypto.randomUUID()}`,
+      name: input.name?.trim() || path.basename(rootPath),
+      rootPath,
+      createdAt: now,
+      updatedAt: now,
+      permissionMode: input.permissionMode ?? "auto",
+    };
+    this.db
+      .prepare(
+        "INSERT INTO projects(id,name,root_path,permission_mode,created_at,updated_at) VALUES (@id,@name,@rootPath,@permissionMode,@createdAt,@updatedAt)",
+      )
+      .run({
+        ...project,
+        rootPath: project.rootPath,
+        permissionMode: project.permissionMode,
+        createdAt: project.createdAt,
+        updatedAt: project.updatedAt,
+      });
+    this.setSetting("lastProjectId", project.id);
+    this.emit({
+      type: "project.created",
+      projectId: project.id,
+      payload: { name: project.name, rootPath },
+    });
+    return project;
+  }
+
+  listSessions(projectId?: string): Session[] {
+    const rows = (
+      projectId
+        ? this.db
+            .prepare(
+              "SELECT * FROM sessions WHERE project_id = ? ORDER BY updated_at DESC",
+            )
+            .all(projectId)
+        : this.db
+            .prepare("SELECT * FROM sessions ORDER BY updated_at DESC")
+            .all()
+    ) as Array<Record<string, unknown>>;
+    return rows.map((r) => this.toSession(r));
+  }
+
+  createSession(
+    projectId: string,
+    title = "New session",
+    mode: Session["mode"] = "execute",
+  ): Session {
+    if (!this.db.prepare("SELECT 1 FROM projects WHERE id = ?").get(projectId))
+      throw new Error("Project not found");
+    const now = new Date().toISOString();
+    const session: Session = {
+      id: `sess_${crypto.randomUUID()}`,
+      projectId,
+      title,
+      mode,
+      status: "idle",
+      createdAt: now,
+      updatedAt: now,
+    };
+    this.db
+      .prepare(
+        "INSERT INTO sessions(id,project_id,title,mode,status,created_at,updated_at) VALUES (@id,@projectId,@title,@mode,@status,@createdAt,@updatedAt)",
+      )
+      .run(session);
+    this.emit({
+      type: "session.created",
+      projectId,
+      sessionId: session.id,
+      payload: { title, mode },
+    });
+    return session;
+  }
+
+  getSession(sessionId: string): Session | undefined {
+    const row = this.db
+      .prepare("SELECT * FROM sessions WHERE id = ?")
+      .get(sessionId) as Record<string, unknown> | undefined;
+    return row ? this.toSession(row) : undefined;
+  }
+
+  setSessionStatus(sessionId: string, status: Session["status"]): void {
+    const now = new Date().toISOString();
+    this.db
+      .prepare("UPDATE sessions SET status = ?, updated_at = ? WHERE id = ?")
+      .run(status, now, sessionId);
+  }
+
+  addMessage(
+    sessionId: string,
+    role: Message["role"],
+    text: string,
+    toolName?: string,
+    toolState?: ToolState,
+  ): Message {
+    const message: Message = {
+      id: `msg_${crypto.randomUUID()}`,
+      sessionId,
+      role,
+      text,
+      ...(toolName ? { toolName } : {}),
+      ...(toolState ? { toolState } : {}),
+      createdAt: new Date().toISOString(),
+    };
+    this.db
+      .prepare(
+        "INSERT INTO messages(id,session_id,role,text,tool_name,tool_state,created_at) VALUES (@id,@sessionId,@role,@text,@toolName,@toolState,@createdAt)",
+      )
+      .run({
+        ...message,
+        toolName: toolName ?? null,
+        toolState: toolState ?? null,
+      });
+    this.db
+      .prepare("UPDATE sessions SET updated_at = ? WHERE id = ?")
+      .run(message.createdAt, sessionId);
+    return message;
+  }
+
+  listMessages(sessionId?: string): Message[] {
+    const rows = (
+      sessionId
+        ? this.db
+            .prepare(
+              "SELECT * FROM messages WHERE session_id = ? ORDER BY created_at",
+            )
+            .all(sessionId)
+        : this.db
+            .prepare(
+              "SELECT * FROM messages ORDER BY created_at DESC LIMIT 500",
+            )
+            .all()
+    ) as Array<Record<string, unknown>>;
+    return rows.map((r) => ({
+      id: String(r.id),
+      sessionId: String(r.session_id),
+      role: r.role as Message["role"],
+      text: String(r.text),
+      ...(r.tool_name ? { toolName: String(r.tool_name) } : {}),
+      ...(r.tool_state ? { toolState: r.tool_state as ToolState } : {}),
+      createdAt: String(r.created_at),
+    }));
+  }
+
+  listProviders(): ProviderConfig[] {
+    const rows = this.db
+      .prepare("SELECT * FROM providers ORDER BY updated_at DESC")
+      .all() as Array<Record<string, unknown>>;
+    return rows.map((r) => ({
+      id: String(r.id),
+      name: String(r.name),
+      protocol: r.protocol as ProviderConfig["protocol"],
+      baseUrl: String(r.base_url),
+      modelId: String(r.model_id),
+      ...(r.credential_ref ? { credentialRef: String(r.credential_ref) } : {}),
+      hasCredential: Boolean(r.credential_ref),
+      capabilities: JSON.parse(
+        String(r.capabilities_json),
+      ) as ProviderConfig["capabilities"],
+      enabled: Boolean(r.enabled),
+      updatedAt: String(r.updated_at),
+    }));
+  }
+
+  saveProvider(
+    provider: Omit<ProviderConfig, "hasCredential" | "updatedAt"> & {
+      credentialRef?: string;
+    },
+  ): ProviderConfig {
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        "INSERT INTO providers(id,name,protocol,base_url,model_id,credential_ref,capabilities_json,enabled,updated_at) VALUES (@id,@name,@protocol,@baseUrl,@modelId,@credentialRef,@capabilities,@enabled,@updatedAt) ON CONFLICT(id) DO UPDATE SET name=excluded.name,protocol=excluded.protocol,base_url=excluded.base_url,model_id=excluded.model_id,credential_ref=excluded.credential_ref,capabilities_json=excluded.capabilities_json,enabled=excluded.enabled,updated_at=excluded.updated_at",
+      )
+      .run({
+        id: provider.id,
+        name: provider.name,
+        protocol: provider.protocol,
+        baseUrl: provider.baseUrl,
+        modelId: provider.modelId,
+        credentialRef: provider.credentialRef ?? null,
+        capabilities: JSON.stringify(provider.capabilities),
+        enabled: provider.enabled ? 1 : 0,
+        updatedAt: now,
+      });
+    this.emit({
+      type: "provider.updated",
+      payload: {
+        id: provider.id,
+        protocol: provider.protocol,
+        modelId: provider.modelId,
+      },
+    });
+    return this.listProviders().find((item) => item.id === provider.id)!;
+  }
+
+  createRun(sessionId: string, provider?: string, model?: string): RunSummary {
+    const run: RunSummary = {
+      id: `run_${crypto.randomUUID()}`,
+      sessionId,
+      status: "queued",
+      ...(provider ? { provider } : {}),
+      ...(model ? { model } : {}),
+      startedAt: new Date().toISOString(),
+    };
+    this.db
+      .prepare(
+        "INSERT INTO runs(id,session_id,status,provider,model,started_at) VALUES (@id,@sessionId,@status,@provider,@model,@startedAt)",
+      )
+      .run({ ...run, provider: provider ?? null, model: model ?? null });
+    this.setSessionStatus(sessionId, "running");
+    return run;
+  }
+
+  updateRun(
+    runId: string,
+    status: RunSummary["status"],
+    stats?: { tokens?: number; durationMs?: number },
+  ): void {
+    const endedAt = [
+      "succeeded",
+      "failed",
+      "cancelled",
+      "interrupted",
+      "unknown",
+    ].includes(status)
+      ? new Date().toISOString()
+      : null;
+    this.db
+      .prepare(
+        "UPDATE runs SET status = ?, ended_at = COALESCE(?, ended_at), tokens = COALESCE(?, tokens), duration_ms = COALESCE(?, duration_ms) WHERE id = ?",
+      )
+      .run(
+        status,
+        endedAt,
+        stats?.tokens ?? null,
+        stats?.durationMs ?? null,
+        runId,
+      );
+    const row = this.db
+      .prepare("SELECT session_id FROM runs WHERE id = ?")
+      .get(runId) as { session_id: string } | undefined;
+    if (row && endedAt)
+      this.setSessionStatus(
+        row.session_id,
+        status === "succeeded"
+          ? "completed"
+          : status === "cancelled"
+            ? "cancelled"
+            : "failed",
+      );
+  }
+
+  /**
+   * Recover runs left in a non-terminal state by a crashed Host. A run whose
+   * latest durable event shows an active tool execution is deliberately marked
+   * unknown: the external side effect may have happened and must not be
+   * replayed automatically. Runs that had not entered a tool execution are
+   * safe to describe as interrupted.
+   */
+  recoverStaleRunsDetailed(): RecoveredRun[] {
+    const rows = this.db
+      .prepare(
+        "SELECT id, session_id FROM runs WHERE status IN ('queued','running','waiting') ORDER BY started_at",
+      )
+      .all() as Array<{ id: string; session_id: string }>;
+    const lookupLatest = this.db.prepare(
+      "SELECT type FROM app_events WHERE run_id = ? ORDER BY sequence DESC LIMIT 1",
+    );
+    const update = this.db.prepare(
+      "UPDATE runs SET status = ?, ended_at = ? WHERE id = ? AND status IN ('queued','running','waiting')",
+    );
+    const now = new Date().toISOString();
+    const recovered: RecoveredRun[] = [];
+    const activeToolTypes = new Set([
+      "tool.running",
+      "tool.output",
+      "pi.tool_execution_start",
+      "pi.tool_execution_update",
+    ]);
+    const transaction = this.db.transaction(() => {
+      for (const row of rows) {
+        const latest = lookupLatest.get(row.id) as
+          | { type?: string }
+          | undefined;
+        const status = activeToolTypes.has(latest?.type ?? "")
+          ? "unknown"
+          : "interrupted";
+        const result = update.run(status, now, row.id);
+        if (result.changes > 0) {
+          this.setSessionStatus(row.session_id, "failed");
+          recovered.push({ runId: row.id, status });
+        }
+      }
+    });
+    transaction();
+    this.recoverPendingApprovals(recovered.map((run) => run.runId));
+    return recovered;
+  }
+
+  /** Backwards-compatible recovery API used by older integrations. */
+  recoverStaleRuns(): string[] {
+    return this.recoverStaleRunsDetailed().map((run) => run.runId);
+  }
+
+  private recoverPendingApprovals(runIds: string[]): void {
+    if (!runIds.length) return;
+    const placeholders = runIds.map(() => "?").join(",");
+    this.db
+      .prepare(
+        `UPDATE approvals SET status = 'interrupted', resolved_at = ?
+         WHERE status = 'pending' AND run_id IN (${placeholders})`,
+      )
+      .run(new Date().toISOString(), ...runIds);
+  }
+
+  createApproval(input: {
+    projectId?: string;
+    sessionId: string;
+    runId: string;
+    tool: string;
+    args: Record<string, unknown>;
+    risk: string;
+  }): ApprovalRecord {
+    const row = {
+      id: `approval_${crypto.randomUUID()}`,
+      projectId: input.projectId ?? null,
+      sessionId: input.sessionId,
+      runId: input.runId,
+      tool: input.tool,
+      args: JSON.stringify(input.args),
+      risk: input.risk,
+      status: "pending",
+      allowed: null,
+      createdAt: new Date().toISOString(),
+      resolvedAt: null,
+    };
+    this.db
+      .prepare(
+        `INSERT INTO approvals
+         (id,project_id,session_id,run_id,tool,args_json,risk,status,allowed,created_at,resolved_at)
+         VALUES (@id,@projectId,@sessionId,@runId,@tool,@args,@risk,@status,@allowed,@createdAt,@resolvedAt)`,
+      )
+      .run(row);
+    return this.getApproval(row.id)!;
+  }
+
+  getApproval(id: string): ApprovalRecord | undefined {
+    const row = this.db
+      .prepare("SELECT * FROM approvals WHERE id = ?")
+      .get(id) as Record<string, unknown> | undefined;
+    return row ? this.toApproval(row) : undefined;
+  }
+
+  listPendingApprovals(): ApprovalRecord[] {
+    const rows = this.db
+      .prepare(
+        "SELECT * FROM approvals WHERE status = 'pending' ORDER BY created_at",
+      )
+      .all() as Array<Record<string, unknown>>;
+    return rows.map((row) => this.toApproval(row));
+  }
+
+  resolveApproval(id: string, allowed: boolean): boolean {
+    const result = this.db
+      .prepare(
+        `UPDATE approvals SET status = ?, allowed = ?, resolved_at = ?
+         WHERE id = ? AND status = 'pending'`,
+      )
+      .run(
+        allowed ? "approved" : "denied",
+        allowed ? 1 : 0,
+        new Date().toISOString(),
+        id,
+      );
+    return result.changes > 0;
+  }
+
+  listRuns(): RunSummary[] {
+    const rows = this.db
+      .prepare("SELECT * FROM runs ORDER BY started_at DESC LIMIT 100")
+      .all() as Array<Record<string, unknown>>;
+    return rows.map((r) => ({
+      id: String(r.id),
+      sessionId: String(r.session_id),
+      status: r.status as RunSummary["status"],
+      ...(r.provider ? { provider: String(r.provider) } : {}),
+      ...(r.model ? { model: String(r.model) } : {}),
+      startedAt: String(r.started_at),
+      ...(r.ended_at ? { endedAt: String(r.ended_at) } : {}),
+      ...(r.tokens !== null ? { tokens: Number(r.tokens) } : {}),
+      ...(r.duration_ms !== null ? { durationMs: Number(r.duration_ms) } : {}),
+    }));
+  }
+
+  createGoal(
+    projectId: string,
+    objective: string,
+    acceptanceCriteria: string[] = [],
+  ): Goal {
+    const goal: Goal = {
+      id: `goal_${crypto.randomUUID()}`,
+      projectId,
+      objective,
+      acceptanceCriteria,
+      status: "draft",
+      budget: { steps: 20, tokens: 100000, timeMs: 3600000, concurrency: 2 },
+      progress: "",
+      evidence: [],
+      blockers: [],
+      continuationCount: 0,
+      updatedAt: new Date().toISOString(),
+    };
+    this.db
+      .prepare(
+        "INSERT INTO goals(id,project_id,objective,acceptance_json,status,budget_json,progress,evidence_json,blockers_json,continuation_count,updated_at) VALUES (@id,@projectId,@objective,@acceptance,@status,@budget,@progress,@evidence,@blockers,@continuation,@updatedAt)",
+      )
+      .run({
+        id: goal.id,
+        projectId,
+        objective,
+        acceptance: JSON.stringify(acceptanceCriteria),
+        status: goal.status,
+        budget: JSON.stringify(goal.budget),
+        progress: "",
+        evidence: "[]",
+        blockers: "[]",
+        continuation: 0,
+        updatedAt: goal.updatedAt,
+      });
+    this.emit({
+      type: "goal.created",
+      projectId,
+      payload: { goalId: goal.id, objective },
+    });
+    return goal;
+  }
+
+  listGoals(): Goal[] {
+    const rows = this.db
+      .prepare("SELECT * FROM goals ORDER BY updated_at DESC")
+      .all() as Array<Record<string, unknown>>;
+    return rows.map((r) => ({
+      id: String(r.id),
+      projectId: String(r.project_id),
+      objective: String(r.objective),
+      acceptanceCriteria: JSON.parse(String(r.acceptance_json)) as string[],
+      status: r.status as Goal["status"],
+      budget: JSON.parse(String(r.budget_json)) as Goal["budget"],
+      progress: String(r.progress),
+      evidence: JSON.parse(String(r.evidence_json)) as string[],
+      blockers: JSON.parse(String(r.blockers_json)) as string[],
+      continuationCount: Number(r.continuation_count),
+      updatedAt: String(r.updated_at),
+    }));
+  }
+
+  updateGoal(
+    id: string,
+    patch: Partial<
+      Pick<
+        Goal,
+        "status" | "progress" | "evidence" | "blockers" | "continuationCount"
+      >
+    >,
+  ): Goal {
+    const current = this.listGoals().find((g) => g.id === id);
+    if (!current) throw new Error("Goal not found");
+    const next = { ...current, ...patch, updatedAt: new Date().toISOString() };
+    this.db
+      .prepare(
+        "UPDATE goals SET status=@status,progress=@progress,evidence_json=@evidence,blockers_json=@blockers,continuation_count=@continuation,updated_at=@updatedAt WHERE id=@id",
+      )
+      .run({
+        id,
+        status: next.status,
+        progress: next.progress,
+        evidence: JSON.stringify(next.evidence),
+        blockers: JSON.stringify(next.blockers),
+        continuation: next.continuationCount,
+        updatedAt: next.updatedAt,
+      });
+    this.emit({
+      type: "goal.updated",
+      projectId: current.projectId,
+      payload: { goalId: id, status: next.status, progress: next.progress },
+    });
+    return next;
+  }
+
+  listSkills(): SkillSummary[] {
+    const rows = this.db
+      .prepare("SELECT * FROM skills ORDER BY name")
+      .all() as Array<Record<string, unknown>>;
+    return rows.map((r) => ({
+      id: String(r.id),
+      name: String(r.name),
+      description: String(r.description),
+      scope: r.scope as SkillSummary["scope"],
+      path: String(r.path),
+      enabled: Boolean(r.enabled),
+      source: String(r.source),
+    }));
+  }
+
+  upsertSkill(skill: SkillSummary): void {
+    this.db
+      .prepare(
+        "INSERT INTO skills(id,name,description,scope,path,enabled,source) VALUES (@id,@name,@description,@scope,@path,@enabled,@source) ON CONFLICT(id) DO UPDATE SET name=excluded.name,description=excluded.description,scope=excluded.scope,path=excluded.path,enabled=excluded.enabled,source=excluded.source",
+      )
+      .run({ ...skill, enabled: skill.enabled ? 1 : 0 });
+  }
+
+  toggleSkill(id: string, enabled: boolean): void {
+    this.db
+      .prepare("UPDATE skills SET enabled = ? WHERE id = ?")
+      .run(enabled ? 1 : 0, id);
+  }
+
+  listMcpServers(): McpServerSummary[] {
+    const rows = this.db
+      .prepare("SELECT * FROM mcp_servers ORDER BY name")
+      .all() as Array<Record<string, unknown>>;
+    return rows.map((r) => ({
+      id: String(r.id),
+      name: String(r.name),
+      transport: r.transport as McpServerSummary["transport"],
+      enabled: Boolean(r.enabled),
+      connected: Boolean(r.connected),
+      tools: Number(r.tools),
+      resources: Number(r.resources),
+      prompts: Number(r.prompts),
+    }));
+  }
+
+  upsertMcpServer(server: McpServerSummary): void {
+    this.db
+      .prepare(
+        "INSERT INTO mcp_servers(id,name,transport,config_json,enabled,connected,tools,resources,prompts) VALUES (@id,@name,@transport,'{}',@enabled,@connected,@tools,@resources,@prompts) ON CONFLICT(id) DO UPDATE SET name=excluded.name,transport=excluded.transport,enabled=excluded.enabled,connected=excluded.connected,tools=excluded.tools,resources=excluded.resources,prompts=excluded.prompts",
+      )
+      .run({
+        ...server,
+        enabled: server.enabled ? 1 : 0,
+        connected: server.connected ? 1 : 0,
+      });
+  }
+
+  setMcpConnection(id: string, connected: boolean): void {
+    this.db
+      .prepare("UPDATE mcp_servers SET connected = ? WHERE id = ?")
+      .run(connected ? 1 : 0, id);
+  }
+
+  recordWorktree(
+    projectId: string,
+    input: { path: string; branch?: string; baseRevision?: string },
+  ): {
+    id: string;
+    projectId: string;
+    path: string;
+    branch?: string;
+    baseRevision?: string;
+    status: string;
+    createdAt: string;
+  } {
+    const row = {
+      id: `wt_${crypto.randomUUID()}`,
+      projectId,
+      path: input.path,
+      branch: input.branch ?? null,
+      baseRevision: input.baseRevision ?? null,
+      status: "active",
+      createdAt: new Date().toISOString(),
+    };
+    this.db
+      .prepare(
+        "INSERT INTO worktrees(id,project_id,path,branch,base_revision,status,created_at) VALUES (@id,@projectId,@path,@branch,@baseRevision,@status,@createdAt)",
+      )
+      .run(row);
+    return {
+      id: row.id,
+      projectId,
+      path: row.path,
+      ...(input.branch ? { branch: input.branch } : {}),
+      ...(input.baseRevision ? { baseRevision: input.baseRevision } : {}),
+      status: row.status,
+      createdAt: row.createdAt,
+    };
+  }
+
+  listWorktrees(projectId?: string): Array<{
+    id: string;
+    projectId: string;
+    path: string;
+    branch?: string;
+    baseRevision?: string;
+    status: string;
+    createdAt: string;
+  }> {
+    const rows = (
+      projectId
+        ? this.db
+            .prepare(
+              "SELECT * FROM worktrees WHERE project_id = ? ORDER BY created_at DESC",
+            )
+            .all(projectId)
+        : this.db
+            .prepare("SELECT * FROM worktrees ORDER BY created_at DESC")
+            .all()
+    ) as Array<Record<string, unknown>>;
+    return rows.map((row) => ({
+      id: String(row.id),
+      projectId: String(row.project_id),
+      path: String(row.path),
+      ...(row.branch ? { branch: String(row.branch) } : {}),
+      ...(row.base_revision ? { baseRevision: String(row.base_revision) } : {}),
+      status: String(row.status),
+      createdAt: String(row.created_at),
+    }));
+  }
+
+  setWorktreeStatus(id: string, status: string): void {
+    this.db
+      .prepare("UPDATE worktrees SET status = ? WHERE id = ?")
+      .run(status, id);
+  }
+
+  recordAttachment(input: {
+    projectId?: string;
+    sessionId?: string;
+    name: string;
+    mimeType?: string;
+    path: string;
+    contentHash: string;
+    sizeBytes: number;
+  }): {
+    id: string;
+    projectId?: string;
+    sessionId?: string;
+    name: string;
+    mimeType?: string;
+    path: string;
+    contentHash: string;
+    sizeBytes: number;
+    createdAt: string;
+  } {
+    const row = {
+      id: `att_${crypto.randomUUID()}`,
+      projectId: input.projectId ?? null,
+      sessionId: input.sessionId ?? null,
+      name: input.name,
+      mimeType: input.mimeType ?? null,
+      path: input.path,
+      contentHash: input.contentHash,
+      sizeBytes: input.sizeBytes,
+      createdAt: new Date().toISOString(),
+    };
+    this.db
+      .prepare(
+        "INSERT INTO attachments(id,project_id,session_id,name,mime_type,path,content_hash,size_bytes,created_at) VALUES (@id,@projectId,@sessionId,@name,@mimeType,@path,@contentHash,@sizeBytes,@createdAt)",
+      )
+      .run(row);
+    return {
+      id: row.id,
+      ...(input.projectId ? { projectId: input.projectId } : {}),
+      ...(input.sessionId ? { sessionId: input.sessionId } : {}),
+      name: row.name,
+      ...(input.mimeType ? { mimeType: input.mimeType } : {}),
+      path: row.path,
+      contentHash: row.contentHash,
+      sizeBytes: row.sizeBytes,
+      createdAt: row.createdAt,
+    };
+  }
+
+  listAttachments(
+    projectId?: string,
+    sessionId?: string,
+  ): Array<{
+    id: string;
+    projectId?: string;
+    sessionId?: string;
+    name: string;
+    mimeType?: string;
+    path: string;
+    contentHash: string;
+    sizeBytes: number;
+    createdAt: string;
+  }> {
+    const rows = (
+      sessionId
+        ? this.db
+            .prepare(
+              "SELECT * FROM attachments WHERE session_id = ? ORDER BY created_at DESC",
+            )
+            .all(sessionId)
+        : projectId
+          ? this.db
+              .prepare(
+                "SELECT * FROM attachments WHERE project_id = ? ORDER BY created_at DESC",
+              )
+              .all(projectId)
+          : this.db
+              .prepare("SELECT * FROM attachments ORDER BY created_at DESC")
+              .all()
+    ) as Array<Record<string, unknown>>;
+    return rows.map((row) => ({
+      id: String(row.id),
+      ...(row.project_id ? { projectId: String(row.project_id) } : {}),
+      ...(row.session_id ? { sessionId: String(row.session_id) } : {}),
+      name: String(row.name),
+      ...(row.mime_type ? { mimeType: String(row.mime_type) } : {}),
+      path: String(row.path),
+      contentHash: String(row.content_hash),
+      sizeBytes: Number(row.size_bytes),
+      createdAt: String(row.created_at),
+    }));
+  }
+
+  upsertPlugin(plugin: {
+    id: string;
+    name: string;
+    version: string;
+    path: string;
+    enabled: boolean;
+    manifest: Record<string, unknown>;
+  }): void {
+    this.db
+      .prepare(
+        "INSERT INTO plugins(id,name,version,path,enabled,manifest_json,installed_at) VALUES (@id,@name,@version,@path,@enabled,@manifest,@installedAt) ON CONFLICT(id) DO UPDATE SET name=excluded.name,version=excluded.version,path=excluded.path,enabled=excluded.enabled,manifest_json=excluded.manifest_json",
+      )
+      .run({
+        id: plugin.id,
+        name: plugin.name,
+        version: plugin.version,
+        path: plugin.path,
+        enabled: plugin.enabled ? 1 : 0,
+        manifest: JSON.stringify(plugin.manifest),
+        installedAt: new Date().toISOString(),
+      });
+  }
+
+  listPlugins(): Array<{
+    id: string;
+    name: string;
+    version: string;
+    path: string;
+    enabled: boolean;
+    manifest: Record<string, unknown>;
+  }> {
+    const rows = this.db
+      .prepare("SELECT * FROM plugins ORDER BY name")
+      .all() as Array<Record<string, unknown>>;
+    return rows.map((row) => ({
+      id: String(row.id),
+      name: String(row.name),
+      version: String(row.version),
+      path: String(row.path),
+      enabled: Boolean(row.enabled),
+      manifest: JSON.parse(String(row.manifest_json)) as Record<
+        string,
+        unknown
+      >,
+    }));
+  }
+
+  setPluginEnabled(id: string, enabled: boolean): void {
+    this.db
+      .prepare("UPDATE plugins SET enabled = ? WHERE id = ?")
+      .run(enabled ? 1 : 0, id);
+  }
+
+  createSchedule(input: {
+    projectId: string;
+    name: string;
+    intervalMs: number;
+    template: string;
+    missedPolicy?: "skip" | "catch-up-once";
+  }): {
+    id: string;
+    projectId: string;
+    name: string;
+    intervalMs: number;
+    template: string;
+    enabled: boolean;
+    nextRunAt: string;
+    missedPolicy: string;
+  } {
+    if (
+      !this.db
+        .prepare("SELECT 1 FROM projects WHERE id = ?")
+        .get(input.projectId)
+    )
+      throw new Error("Project not found");
+    const id = `sched_${crypto.randomUUID()}`;
+    const next = new Date(Date.now() + Math.max(1_000, input.intervalMs));
+    this.db
+      .prepare(
+        "INSERT INTO schedules(id,project_id,name,rrule,timezone,enabled,next_run_at,missed_policy,template_json) VALUES (@id,@projectId,@name,@rrule,@timezone,1,@next,@missed,@template)",
+      )
+      .run({
+        id,
+        projectId: input.projectId,
+        name: input.name,
+        rrule: `@every ${Math.max(1_000, input.intervalMs)}`,
+        timezone: Intl.DateTimeFormat().resolvedOptions().timeZone,
+        next: next.toISOString(),
+        missed: input.missedPolicy ?? "skip",
+        template: JSON.stringify({ prompt: input.template }),
+      });
+    return {
+      id,
+      projectId: input.projectId,
+      name: input.name,
+      intervalMs: Math.max(1_000, input.intervalMs),
+      template: input.template,
+      enabled: true,
+      nextRunAt: next.toISOString(),
+      missedPolicy: input.missedPolicy ?? "skip",
+    };
+  }
+
+  listSchedules(): Array<{
+    id: string;
+    projectId: string;
+    name: string;
+    intervalMs: number;
+    template: string;
+    enabled: boolean;
+    nextRunAt?: string;
+    missedPolicy: string;
+  }> {
+    const rows = this.db
+      .prepare("SELECT * FROM schedules ORDER BY name")
+      .all() as Array<Record<string, unknown>>;
+    return rows.map((row) => ({
+      id: String(row.id),
+      projectId: String(row.project_id),
+      name: String(row.name),
+      intervalMs: Number(String(row.rrule).replace("@every ", "")) || 60_000,
+      template: JSON.parse(String(row.template_json)).prompt as string,
+      enabled: Boolean(row.enabled),
+      ...(row.next_run_at ? { nextRunAt: String(row.next_run_at) } : {}),
+      missedPolicy: String(row.missed_policy),
+    }));
+  }
+
+  dueSchedules(now = new Date()): Array<{
+    id: string;
+    projectId: string;
+    intervalMs: number;
+    template: string;
+    nextRunAt: string;
+    missedPolicy: string;
+  }> {
+    return this.listSchedules()
+      .filter(
+        (schedule) =>
+          schedule.enabled &&
+          schedule.nextRunAt &&
+          Date.parse(schedule.nextRunAt) <= now.getTime(),
+      )
+      .map((schedule) => ({
+        id: schedule.id,
+        projectId: schedule.projectId,
+        intervalMs: schedule.intervalMs,
+        template: schedule.template,
+        nextRunAt: schedule.nextRunAt!,
+        missedPolicy: schedule.missedPolicy,
+      }));
+  }
+
+  claimScheduleRun(
+    id: string,
+    expectedNextRunAt: string,
+    now = new Date(),
+  ): boolean {
+    const next = this.db
+      .prepare(
+        "SELECT next_run_at, rrule, missed_policy FROM schedules WHERE id = ? AND enabled = 1",
+      )
+      .get(id) as
+      | {
+          next_run_at?: string;
+          rrule?: string;
+          missed_policy?: string;
+        }
+      | undefined;
+    if (!next || next.next_run_at !== expectedNextRunAt) return false;
+    const interval =
+      Number((next.rrule ?? "").replace("@every ", "")) || 60_000;
+    const expectedTime = Date.parse(expectedNextRunAt);
+    if (!Number.isFinite(expectedTime)) return false;
+    const elapsed = Math.max(0, now.getTime() - expectedTime);
+    const missedIntervals = Math.floor(elapsed / interval);
+    const missedPolicy = next.missed_policy ?? "skip";
+    const shouldSkip = missedIntervals > 0 && missedPolicy === "skip";
+    const nextTime = expectedTime + (missedIntervals + 1) * interval;
+    const result = this.db
+      .prepare(
+        "UPDATE schedules SET next_run_at = ?, last_run_key = ? WHERE id = ? AND next_run_at = ?",
+      )
+      .run(
+        new Date(nextTime).toISOString(),
+        `${id}:${shouldSkip ? "skipped:" : ""}${expectedNextRunAt}`,
+        id,
+        expectedNextRunAt,
+      );
+    // The compare-and-swap predicate above is the single-run lease. A second
+    // Host that observed the same due row must report that it lost the claim.
+    return result.changes > 0 && !shouldSkip;
+  }
+
+  emit(input: {
+    type: string;
+    projectId?: string;
+    sessionId?: string;
+    runId?: string;
+    agentId?: string;
+    payload: Record<string, unknown>;
+  }): RunEvent {
+    const sequenceRow = this.db
+      .prepare("SELECT COALESCE(MAX(sequence),0)+1 AS sequence FROM app_events")
+      .get() as { sequence: number };
+    const event: RunEvent = {
+      eventId: `evt_${crypto.randomUUID()}`,
+      sequence: sequenceRow.sequence,
+      timestamp: new Date().toISOString(),
+      ...(input.projectId ? { projectId: input.projectId } : {}),
+      ...(input.sessionId ? { sessionId: input.sessionId } : {}),
+      ...(input.runId ? { runId: input.runId } : {}),
+      ...(input.agentId ? { agentId: input.agentId } : {}),
+      type: input.type,
+      schemaVersion: 1,
+      payload: input.payload,
+    };
+    this.db
+      .prepare(
+        "INSERT INTO app_events(event_id,sequence,timestamp,project_id,session_id,run_id,agent_id,type,schema_version,payload_json) VALUES (@eventId,@sequence,@timestamp,@projectId,@sessionId,@runId,@agentId,@type,@schemaVersion,@payload)",
+      )
+      .run({
+        ...event,
+        projectId: event.projectId ?? null,
+        sessionId: event.sessionId ?? null,
+        runId: event.runId ?? null,
+        agentId: event.agentId ?? null,
+        payload: JSON.stringify(event.payload),
+      });
+    return event;
+  }
+
+  listEvents(afterSequence = 0, limit = 500): RunEvent[] {
+    const rows = this.db
+      .prepare(
+        "SELECT * FROM app_events WHERE sequence > ? ORDER BY sequence LIMIT ?",
+      )
+      .all(afterSequence, limit) as StoredEvent[];
+    return rows.map((r) => ({
+      eventId: r.event_id,
+      sequence: r.sequence,
+      timestamp: r.timestamp,
+      ...(r.project_id ? { projectId: r.project_id } : {}),
+      ...(r.session_id ? { sessionId: r.session_id } : {}),
+      ...(r.run_id ? { runId: r.run_id } : {}),
+      ...(r.agent_id ? { agentId: r.agent_id } : {}),
+      type: r.type,
+      schemaVersion: 1,
+      payload: JSON.parse(r.payload_json) as Record<string, unknown>,
+    }));
+  }
+
+  runtimeStats(projectId?: string): RuntimeStats {
+    const scope = projectId ? " WHERE s.project_id = ?" : "";
+    const bind = projectId ? [projectId] : [];
+    const runs = this.db
+      .prepare(
+        `SELECT r.status, COALESCE(r.tokens,0) AS tokens, COALESCE(r.duration_ms,0) AS duration_ms
+         FROM runs r JOIN sessions s ON s.id = r.session_id${scope}`,
+      )
+      .all(...bind) as Array<{
+      status: string;
+      tokens: number;
+      duration_ms: number;
+    }>;
+    const eventScope = projectId ? "project_id = ? AND " : "";
+    const toolEvents = this.db
+      .prepare(
+        `SELECT COUNT(*) AS count FROM app_events WHERE ${eventScope}type LIKE 'tool.%'`,
+      )
+      .get(...bind) as { count: number };
+    const approvals = this.db
+      .prepare(
+        `SELECT COUNT(*) AS count FROM approvals${projectId ? " WHERE project_id = ?" : ""}`,
+      )
+      .get(...bind) as { count: number };
+    return {
+      runs: runs.length,
+      succeeded: runs.filter((run) => run.status === "succeeded").length,
+      failed: runs.filter((run) => run.status === "failed").length,
+      interrupted: runs.filter((run) => run.status === "interrupted").length,
+      cancelled: runs.filter((run) => run.status === "cancelled").length,
+      tokens: runs.reduce((total, run) => total + Number(run.tokens || 0), 0),
+      durationMs: runs.reduce(
+        (total, run) => total + Number(run.duration_ms || 0),
+        0,
+      ),
+      toolEvents: Number(toolEvents.count),
+      approvals: Number(approvals.count),
+    };
+  }
+
+  snapshot(
+    host: AppSnapshot["host"],
+    afterSequence?: number,
+    eventLimit = 500,
+  ): AppSnapshot {
+    const sequence = (
+      this.db
+        .prepare("SELECT COALESCE(MAX(sequence),0) AS sequence FROM app_events")
+        .get() as { sequence: number }
+    ).sequence;
+    return {
+      host,
+      projects: this.listProjects(),
+      sessions: this.listSessions(),
+      messages: this.listMessages(),
+      providers: this.listProviders(),
+      runs: this.listRuns(),
+      goals: this.listGoals(),
+      schedules: this.listSchedules(),
+      memories: [],
+      skills: this.listSkills(),
+      mcpServers: this.listMcpServers(),
+      plugins: this.listPlugins(),
+      events:
+        afterSequence === undefined
+          ? this.listEvents(Math.max(0, Number(sequence) - 200))
+          : this.listEvents(
+              Math.max(0, afterSequence),
+              Math.max(1, eventLimit),
+            ),
+      settings: this.getSettings(),
+    };
+  }
+
+  private toProject(row: Record<string, unknown>): Project {
+    return {
+      id: String(row.id),
+      name: String(row.name),
+      rootPath: String(row.root_path),
+      createdAt: String(row.created_at),
+      updatedAt: String(row.updated_at),
+      permissionMode: row.permission_mode as PermissionMode,
+    };
+  }
+
+  private toApproval(row: Record<string, unknown>): ApprovalRecord {
+    const projectId = row.project_id ? String(row.project_id) : undefined;
+    const resolvedAt = row.resolved_at ? String(row.resolved_at) : undefined;
+    const allowed =
+      row.allowed === null || row.allowed === undefined
+        ? undefined
+        : Boolean(row.allowed);
+    return {
+      id: String(row.id),
+      ...(projectId ? { projectId } : {}),
+      sessionId: String(row.session_id),
+      runId: String(row.run_id),
+      tool: String(row.tool),
+      args: JSON.parse(String(row.args_json)) as Record<string, unknown>,
+      risk: String(row.risk),
+      status: row.status as ApprovalRecord["status"],
+      ...(allowed === undefined ? {} : { allowed }),
+      createdAt: String(row.created_at),
+      ...(resolvedAt ? { resolvedAt } : {}),
+    };
+  }
+
+  private toSession(row: Record<string, unknown>): Session {
+    return {
+      id: String(row.id),
+      projectId: String(row.project_id),
+      title: String(row.title),
+      mode: row.mode as Session["mode"],
+      status: row.status as Session["status"],
+      createdAt: String(row.created_at),
+      updatedAt: String(row.updated_at),
+    };
+  }
+}

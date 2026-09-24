@@ -1,0 +1,366 @@
+{
+  "name": "tsunami",
+  "version": "0.1.0",
+  "description": "TSUNAMI Windows-first coding agent harness",
+  "private": true,
+  "type": "module",
+  "main": "dist-electron/desktop/main.js",
+  "scripts": {
+    "dev": "concurrently -k \"vite --host 127.0.0.1\" \"tsc -p tsconfig.electron.json --watch\" \"wait-on http://127.0.0.1:5173 dist-electron/desktop/main.js && electron .\"",
+    "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.electron.json --noEmit",
+    "lint": "biome check src tests --error-on-warnings",
+    "test": "vitest run --config vitest.config.ts",
+    "build:renderer": "vite build",
+    "build:preload": "esbuild src/desktop/preload.ts --bundle --platform=node --format=cjs --external:electron --outfile=dist-electron/desktop/preload.cjs",
+    "build:vault": "npm --prefix vault run build",
+    "build:vault-bundle": "esbuild src/runtime/vault-bundle-entry.ts --bundle --platform=node --format=cjs --external:better-sqlite3 --outfile=dist-electron/vault-bundle.cjs",
+    "build:electron": "tsc -p tsconfig.electron.json && npm run build:preload && npm run build:vault && npm run build:vault-bundle",
+    "build:browser": "node scripts/stage-browser.mjs",
+    "build": "npm run typecheck && npm run build:renderer && npm run build:electron && npm run build:browser",
+    "package": "npm run build && electron-builder --win nsis",
+    "start": "electron .",
+    "rebuild:electron": "electron-rebuild -f -w better-sqlite3 -v 38.3.0",
+    "rebuild:node": "npm rebuild better-sqlite3",
+    "verify:host": "tsx tests/host-smoke.ts",
+    "verify:providers": "tsx tests/provider-fixture.ts",
+    "verify:protocols": "tsx tests/protocol-fixtures.ts",
+    "verify:workflow": "tsx tests/workflow-fixtures.ts",
+    "verify:pi": "tsx tests/pi-fixture.ts",
+    "verify:vault": "tsx tests/vault-bundle.ts",
+    "verify:packaged-host": "tsx tests/packaged-host.ts",
+    "verify:mcp": "tsx tests/mcp-fixture.ts",
+    "verify:fixture": "tsx tests/fixture-vertical.ts"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "1.29.0",
+    "better-sqlite3": "^12.9.0",
+    "electron-log": "5.4.3",
+    "playwright": "1.52.0",
+    "react": "19.1.1",
+    "react-dom": "19.1.1",
+    "uuid": "14.0.0",
+    "zod": "4.3.6"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "2.3.5",
+    "@types/better-sqlite3": "7.6.13",
+    "@types/node": "24.10.1",
+    "@types/react": "19.1.10",
+    "@types/react-dom": "19.1.7",
+    "@vitejs/plugin-react": "5.0.4",
+    "concurrently": "9.2.1",
+    "electron": "38.3.0",
+    "electron-builder": "26.0.12",
+    "eslint": "9.36.0",
+    "tsx": "4.21.0",
+    "typescript": "5.9.3",
+    "vite": "7.1.7",
+    "vitest": "3.2.4",
+    "wait-on": "8.0.4"
+  },
+  "build": {
+    "appId": "com.tsunami.agent",
+    "productName": "TSUNAMI",
+    "artifactName": "TSUNAMI-${version}-${arch}.${ext}",
+    "npmRebuild": false,
+    "asar": true,
+    "files": [
+      "dist-renderer/**/*",
+      "dist-electron/**/*",
+      "package.json",
+      "node_modules/better-sqlite3/**/*",
+      "node_modules/electron-log/**/*",
+      "node_modules/@modelcontextprotocol/sdk/**/*",
+      "node_modules/playwright/**/*",
+      "node_modules/playwright-core/**/*",
+      "node_modules/zod/**/*",
+      "node_modules/uuid/**/*"
+    ],
+    "extraResources": [
+      {
+        "from": "pi/packages/coding-agent/dist",
+        "to": "upstream/pi-coding-agent"
+      },
+      {
+        "from": "pi/packages/coding-agent/dist/modes",
+        "to": "upstream/pi-coding-agent/dist/modes"
+      },
+      {
+        "from": "pi/packages/coding-agent/dist/core",
+        "to": "upstream/pi-coding-agent/dist/core"
+      },
+      {
+        "from": "pi/packages/ai/dist",
+        "to": "upstream/pi-ai"
+      },
+      {
+        "from": "vault/dist",
+        "to": "upstream/vault"
+      },
+      {
+        "from": "pi/node_modules/@earendil-works",
+        "to": "upstream/node_modules/@earendil-works"
+      },
+      {
+        "from": "pi/node_modules/@anthropic-ai",
+        "to": "upstream/node_modules/@anthropic-ai"
+      },
+      {
+        "from": "pi/node_modules/@aws-sdk",
+        "to": "upstream/node_modules/@aws-sdk"
+      },
+      {
+        "from": "pi/node_modules/@smithy",
+        "to": "upstream/node_modules/@smithy"
+      },
+      {
+        "from": "pi/node_modules/openai",
+        "to": "upstream/node_modules/openai"
+      },
+      {
+        "from": "pi/node_modules/undici",
+        "to": "upstream/node_modules/undici"
+      },
+      {
+        "from": "pi/node_modules/chalk",
+        "to": "upstream/node_modules/chalk"
+      },
+      {
+        "from": "pi/node_modules/cross-spawn",
+        "to": "upstream/node_modules/cross-spawn"
+      },
+      {
+        "from": "pi/node_modules/diff",
+        "to": "upstream/node_modules/diff"
+      },
+      {
+        "from": "pi/node_modules/grok-mermaid",
+        "to": "upstream/node_modules/grok-mermaid"
+      },
+      {
+        "from": "pi/node_modules/highlight.js",
+        "to": "upstream/node_modules/highlight.js"
+      },
+      {
+        "from": "pi/node_modules/hosted-git-info",
+        "to": "upstream/node_modules/hosted-git-info"
+      },
+      {
+        "from": "pi/node_modules/ignore",
+        "to": "upstream/node_modules/ignore"
+      },
+      {
+        "from": "pi/node_modules/jiti",
+        "to": "upstream/node_modules/jiti"
+      },
+      {
+        "from": "pi/node_modules/minimatch",
+        "to": "upstream/node_modules/minimatch"
+      },
+      {
+        "from": "pi/node_modules/proper-lockfile",
+        "to": "upstream/node_modules/proper-lockfile"
+      },
+      {
+        "from": "pi/node_modules/semver",
+        "to": "upstream/node_modules/semver"
+      },
+      {
+        "from": "pi/node_modules/typebox",
+        "to": "upstream/node_modules/typebox"
+      },
+      {
+        "from": "pi/node_modules/yaml",
+        "to": "upstream/node_modules/yaml"
+      },
+      {
+        "from": "pi/node_modules/partial-json",
+        "to": "upstream/node_modules/partial-json"
+      },
+      {
+        "from": "pi/node_modules/http-proxy-agent",
+        "to": "upstream/node_modules/http-proxy-agent"
+      },
+      {
+        "from": "pi/node_modules/https-proxy-agent",
+        "to": "upstream/node_modules/https-proxy-agent"
+      },
+      {
+        "from": "pi/node_modules/marked",
+        "to": "upstream/node_modules/marked"
+      },
+      {
+        "from": "pi/node_modules/get-east-asian-width",
+        "to": "upstream/node_modules/get-east-asian-width"
+      },
+      {
+        "from": "pi/node_modules/@google/genai",
+        "to": "upstream/node_modules/@google/genai"
+      },
+      {
+        "from": "pi/node_modules/@silvia-odwyer",
+        "to": "upstream/node_modules/@silvia-odwyer"
+      },
+      {
+        "from": "pi/node_modules/google-auth-library",
+        "to": "upstream/node_modules/google-auth-library"
+      },
+      {
+        "from": "pi/node_modules/p-retry",
+        "to": "upstream/node_modules/p-retry"
+      },
+      {
+        "from": "pi/node_modules/protobufjs",
+        "to": "upstream/node_modules/protobufjs"
+      },
+      {
+        "from": "pi/node_modules/ws",
+        "to": "upstream/node_modules/ws"
+      },
+      {
+        "from": "pi/node_modules/@protobufjs",
+        "to": "upstream/node_modules/@protobufjs"
+      },
+      {
+        "from": "pi/node_modules/google-logging-utils",
+        "to": "upstream/node_modules/google-logging-utils"
+      },
+      {
+        "from": "pi/node_modules/gaxios",
+        "to": "upstream/node_modules/gaxios"
+      },
+      {
+        "from": "pi/node_modules/gcp-metadata",
+        "to": "upstream/node_modules/gcp-metadata"
+      },
+      {
+        "from": "pi/node_modules/jws",
+        "to": "upstream/node_modules/jws"
+      },
+      {
+        "from": "pi/node_modules/jwa",
+        "to": "upstream/node_modules/jwa"
+      },
+      {
+        "from": "pi/node_modules/ecdsa-sig-formatter",
+        "to": "upstream/node_modules/ecdsa-sig-formatter"
+      },
+      {
+        "from": "pi/node_modules/retry",
+        "to": "upstream/node_modules/retry"
+      },
+      {
+        "from": "pi/node_modules/long",
+        "to": "upstream/node_modules/long"
+      },
+      {
+        "from": "pi/node_modules/tslib",
+        "to": "upstream/node_modules/tslib"
+      },
+      {
+        "from": "pi/node_modules/agent-base",
+        "to": "upstream/node_modules/agent-base"
+      },
+      {
+        "from": "pi/node_modules/lru-cache",
+        "to": "upstream/node_modules/lru-cache"
+      },
+      {
+        "from": "pi/node_modules/fast-deep-equal",
+        "to": "upstream/node_modules/fast-deep-equal"
+      },
+      {
+        "from": "pi/node_modules/which",
+        "to": "upstream/node_modules/which"
+      },
+      {
+        "from": "pi/node_modules/isexe",
+        "to": "upstream/node_modules/isexe"
+      },
+      {
+        "from": "pi/node_modules/path-key",
+        "to": "upstream/node_modules/path-key"
+      },
+      {
+        "from": "pi/node_modules/shebang-command",
+        "to": "upstream/node_modules/shebang-command"
+      },
+      {
+        "from": "pi/node_modules/shebang-regex",
+        "to": "upstream/node_modules/shebang-regex"
+      },
+      {
+        "from": "pi/node_modules/extend",
+        "to": "upstream/node_modules/extend"
+      },
+      {
+        "from": "pi/node_modules/node-fetch",
+        "to": "upstream/node_modules/node-fetch"
+      },
+      {
+        "from": "pi/node_modules/json-bigint",
+        "to": "upstream/node_modules/json-bigint"
+      },
+      {
+        "from": "pi/node_modules/@cto.af/wtf8",
+        "to": "upstream/node_modules/@cto.af/wtf8"
+      },
+      {
+        "from": "pi/node_modules/asn1",
+        "to": "upstream/node_modules/asn1"
+      },
+      {
+        "from": "pi/node_modules/bcrypt-pbkdf",
+        "to": "upstream/node_modules/bcrypt-pbkdf"
+      },
+      {
+        "from": "pi/node_modules/buffer-equal-constant-time",
+        "to": "upstream/node_modules/buffer-equal-constant-time"
+      },
+      {
+        "from": "pi/node_modules/safe-buffer",
+        "to": "upstream/node_modules/safe-buffer"
+      },
+      {
+        "from": "pi/node_modules/brace-expansion",
+        "to": "upstream/node_modules/brace-expansion"
+      },
+      {
+        "from": "pi/node_modules/balanced-match",
+        "to": "upstream/node_modules/balanced-match"
+      },
+      {
+        "from": "pi/node_modules/signal-exit",
+        "to": "upstream/node_modules/signal-exit"
+      },
+      {
+        "from": "pi/node_modules/graceful-fs",
+        "to": "upstream/node_modules/graceful-fs"
+      },
+      {
+        "from": "dist-browser/chromium_headless_shell",
+        "to": "upstream/playwright/chromium_headless_shell"
+      }
+    ],
+    "win": {
+      "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        }
+      ],
+      "artifactName": "TSUNAMI-${version}-Windows-${arch}.${ext}",
+      "signAndEditExecutable": false
+    },
+    "nsis": {
+      "oneClick": false,
+      "perMachine": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "deleteAppDataOnUninstall": false
+    }
+  }
+}

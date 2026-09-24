@@ -1,0 +1,15 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "module": "NodeNext",
+    "moduleResolution": "NodeNext",
+    "outDir": "dist-electron",
+    "noEmit": false,
+    "allowImportingTsExtensions": false,
+    "sourceMap": true,
+    "esModuleInterop": true,
+    "allowJs": false,
+    "types": ["node", "electron"]
+  },
+  "include": ["src/desktop/**/*.ts", "src/runtime/**/*.ts", "src/shared/**/*.ts"]
+}
