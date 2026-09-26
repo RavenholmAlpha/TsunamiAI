@@ -26,14 +26,14 @@ import {
   DEFAULT_APPEARANCE_CONFIG,
 } from "./AppearanceSettings";
 import { ArtifactPanel } from "./ArtifactPanel";
-import { BrowserPanel } from "./BrowserPanel";
-import { GoalPanel } from "./GoalPanel";
+import { BrowserPanel, type BrowserPanelCopy } from "./BrowserPanel";
+import { GoalPanel, type GoalPanelCopy } from "./GoalPanel";
 import { parseGitStatus } from "./gitUtils";
 import { MarkdownMessage } from "./MarkdownMessage";
-import { McpSettings } from "./McpSettings";
-import { MemoryPanel } from "./MemoryPanel";
+import { McpSettings, type McpSettingsCopy } from "./McpSettings";
+import { MemoryPanel, type MemoryPanelCopy } from "./MemoryPanel";
 import { ModelManagement } from "./ModelManagement";
-import { SchedulePanel } from "./SchedulePanel";
+import { SchedulePanel, type SchedulePanelCopy } from "./SchedulePanel";
 import { DiffViewer, SourceControlView } from "./SourceControlView";
 import {
   completeSlashInput,
@@ -452,6 +452,200 @@ const copy = {
 } as const;
 
 export type Copy = { [K in keyof (typeof copy)["zh-CN"]]: string };
+
+export interface LocalizedPanelCopy {
+  mcp: McpSettingsCopy;
+  goals: GoalPanelCopy;
+  memory: MemoryPanelCopy;
+  browser: BrowserPanelCopy;
+  schedule: SchedulePanelCopy;
+}
+
+export const localizedPanelCopy: Record<Language, LocalizedPanelCopy> = {
+  "zh-CN": {
+    mcp: {
+      ariaLabel: "MCP 设置",
+      title: "服务",
+      serverName: "MCP 服务名称",
+      transport: "MCP 传输协议",
+      commandOrUrl: "MCP 命令或 URL",
+      command: "命令",
+      endpointPlaceholder: "https://…/mcp",
+      add: "添加",
+      empty: "尚未配置 MCP 服务。",
+      connected: "已连接",
+      disconnected: "未连接",
+      tools: "个工具",
+      enable: "启用",
+      disable: "停用",
+      connect: "连接",
+      disconnect: "断开",
+      remove: "移除",
+    },
+    goals: {
+      ariaLabel: "目标生命周期",
+      title: "持久目标",
+      empty: "还没有目标。可从 Composer 创建。",
+      noProgress: "暂无进度记录",
+      evidence: "证据",
+      cancel: "取消",
+      addEvidence: "添加证据",
+      runId: "运行 ID",
+      attachRun: "关联运行",
+      progress: "进度",
+      recordProgress: "记录进度",
+      complete: "完成",
+      runs: "运行记录",
+      multiAgent: "多代理",
+      launchTasks: "启动并行任务",
+      launchHint: "每行一个任务。结果和失败信息由后台返回。",
+      tasksPlaceholder: "检查测试\n审查实现",
+      launching: "启动中…",
+      launchAgents: "启动代理",
+    },
+    memory: {
+      ariaLabel: "记忆",
+      title: "持久记忆",
+      search: "搜索",
+      searchPlaceholder: "搜索记忆",
+      keyPlaceholder: "键",
+      contentPlaceholder: "记录一条记忆",
+      remember: "记住",
+      empty: "尚未加载记忆条目。",
+      save: "保存当前内容",
+      forget: "忘记",
+      unsupported: "记忆条目仅包含元数据；后台不提供条目内容操作。",
+    },
+    browser: {
+      ariaLabel: "浏览器",
+      title: "浏览器会话",
+      close: "关闭",
+      url: "浏览器 URL",
+      open: "打开",
+      selector: "浏览器选择器",
+      text: "浏览器文本",
+      fillText: "填充文本",
+      snapshot: "快照",
+      navigate: "导航",
+      click: "点击",
+      fill: "填充",
+      content: "内容",
+      unsupported: "后台不开放任意浏览器脚本，仅支持类型化操作。",
+    },
+    schedule: {
+      ariaLabel: "定时任务",
+      title: "自动化",
+      empty: "暂无定时运行。",
+      local: "本地",
+      every: "每",
+      minutes: "分钟",
+      enabled: "已启用",
+      disabled: "已停用",
+      next: "下次",
+      runNow: "立即运行",
+      edit: "编辑",
+      enable: "启用",
+      disable: "停用",
+      delete: "删除",
+      deleteConfirm: (name) => `删除 ${name}？`,
+      scheduleName: "任务名称",
+      template: "模板",
+    },
+  },
+  "en-US": {
+    mcp: {
+      ariaLabel: "MCP settings",
+      title: "Servers",
+      serverName: "MCP server name",
+      transport: "MCP transport",
+      commandOrUrl: "MCP command or URL",
+      command: "Command",
+      endpointPlaceholder: "https://…/mcp",
+      add: "Add",
+      empty: "No MCP servers configured.",
+      connected: "connected",
+      disconnected: "disconnected",
+      tools: "tools",
+      enable: "Enable",
+      disable: "Disable",
+      connect: "Connect",
+      disconnect: "Disconnect",
+      remove: "Remove",
+    },
+    goals: {
+      ariaLabel: "Goal lifecycle",
+      title: "Persistent goals",
+      empty: "No goals yet. Create one from the composer.",
+      noProgress: "No progress recorded",
+      evidence: "Evidence",
+      cancel: "Cancel",
+      addEvidence: "Add evidence",
+      runId: "Run ID",
+      attachRun: "Attach run",
+      progress: "Progress",
+      recordProgress: "Record progress",
+      complete: "Complete",
+      runs: "Runs",
+      multiAgent: "MULTI-AGENT",
+      launchTasks: "Launch parallel tasks",
+      launchHint:
+        "One task per line. Results and failures are returned by the Host.",
+      tasksPlaceholder: "Inspect tests\nReview implementation",
+      launching: "Launching…",
+      launchAgents: "Launch agents",
+    },
+    memory: {
+      ariaLabel: "Memory",
+      title: "Persistent memory",
+      search: "Search",
+      searchPlaceholder: "Search memory",
+      keyPlaceholder: "Key",
+      contentPlaceholder: "Remember something",
+      remember: "Remember",
+      empty: "No memory entries loaded.",
+      save: "Save current",
+      forget: "Forget",
+      unsupported:
+        "Memory artifacts are metadata only; the Host does not expose artifact content operations.",
+    },
+    browser: {
+      ariaLabel: "Browser",
+      title: "Browser session",
+      close: "Close",
+      url: "Browser URL",
+      open: "Open",
+      selector: "Browser selector",
+      text: "Browser text",
+      fillText: "Fill text",
+      snapshot: "Snapshot",
+      navigate: "Navigate",
+      click: "Click",
+      fill: "Fill",
+      content: "Content",
+      unsupported:
+        "Arbitrary browser script execution is not exposed by the Host; this panel supports typed actions only.",
+    },
+    schedule: {
+      ariaLabel: "Scheduler",
+      title: "Automations",
+      empty: "No scheduled runs.",
+      local: "local",
+      every: "every",
+      minutes: "min",
+      enabled: "enabled",
+      disabled: "disabled",
+      next: "Next",
+      runNow: "Run now",
+      edit: "Edit",
+      enable: "Enable",
+      disable: "Disable",
+      delete: "Delete",
+      deleteConfirm: (name) => `Delete ${name}?`,
+      scheduleName: "Schedule name",
+      template: "Template",
+    },
+  },
+};
 
 /** Shared ref for the first ChatGPT account; extra accounts get their own. */
 export const DEFAULT_CODEX_CREDENTIAL_REF = "oauth:openai-codex";
@@ -3941,6 +4135,7 @@ function AuxiliaryView({
           </p>
         </div>
         <McpSettings
+          copy={localizedPanelCopy[language].mcp}
           servers={snapshot?.mcpServers ?? []}
           onRequest={(method, params) => window.tsunami.request(method, params)}
           onChanged={onRefresh}
@@ -3952,6 +4147,7 @@ function AuxiliaryView({
     return (
       <div className="aux-view">
         <GoalPanel
+          copy={localizedPanelCopy[language].goals}
           goals={snapshot?.goals ?? []}
           projectId={projectId}
           onRequest={onGoalRequest}
@@ -3971,6 +4167,7 @@ function AuxiliaryView({
     return (
       <div className="aux-view">
         <MemoryPanel
+          copy={localizedPanelCopy[language].memory}
           projectId={projectId}
           sessionId={session?.id}
           entries={snapshot?.memories}
@@ -3983,6 +4180,7 @@ function AuxiliaryView({
     return (
       <div className="aux-view">
         <BrowserPanel
+          copy={localizedPanelCopy[language].browser}
           onRequest={(method, params) => window.tsunami.request(method, params)}
         />
       </div>
@@ -4051,6 +4249,7 @@ function AuxiliaryView({
       )}
       {view === "automations" ? (
         <SchedulePanel
+          copy={localizedPanelCopy[language].schedule}
           schedules={snapshot?.schedules ?? []}
           onRun={onRunSchedule}
           onRequest={(method, params) => window.tsunami.request(method, params)}
