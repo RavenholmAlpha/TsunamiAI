@@ -10,6 +10,7 @@ import type {
   ProviderConfig,
   ProviderProtocol,
   RunEvent,
+  RunSummary,
   RuntimeStats,
   Session,
   ThemeMode,
@@ -2105,6 +2106,25 @@ export default function App() {
               </button>
             </div>
           </header>
+          {(currentRun || approval) && (
+            <RunStatusBar
+              run={currentRun}
+              approval={approval}
+              t={t}
+              onOpenRuns={() => {
+                if (view !== "workspace") setView("workspace");
+                setRightPanel("runs");
+              }}
+              onAbort={
+                currentRun
+                  ? () =>
+                      void window.tsunami.request("abortRun", {
+                        runId: currentRun.id,
+                      })
+                  : undefined
+              }
+            />
+          )}
           {error && (
             <div className="error-banner">
               <span>!</span>
@@ -2713,6 +2733,60 @@ function MessageRow({
 }
 
 /* ─── EventRow ─── */
+function RunStatusBar({
+  run,
+  approval,
+  t,
+  onOpenRuns,
+  onAbort,
+}: {
+  run?: RunSummary;
+  approval?: RunEvent;
+  t: Copy;
+  onOpenRuns: () => void;
+  onAbort?: () => void;
+}) {
+  const waiting = run?.status === "waiting" || Boolean(approval);
+  const status = waiting
+    ? t.waiting
+    : run?.status === "queued"
+      ? t.running
+      : t.running;
+  return (
+    <div
+      className={`run-status-bar ${waiting ? "waiting" : "running"}`}
+      role="status"
+    >
+      <span className="run-status-indicator" aria-hidden="true" />
+      <strong>{status}</strong>
+      {run?.model && <span className="run-status-meta">{run.model}</span>}
+      {run?.tokens !== undefined && (
+        <span className="run-status-meta">
+          {run.tokens.toLocaleString()} tokens
+        </span>
+      )}
+      {approval && (
+        <span className="run-status-detail">
+          {String(approval.payload.tool ?? t.approval)}
+        </span>
+      )}
+      <span className="run-status-spacer" />
+      <button type="button" className="run-status-action" onClick={onOpenRuns}>
+        {t.runDetails}
+      </button>
+      {onAbort && !waiting && (
+        <button
+          type="button"
+          className="run-status-action danger"
+          onClick={onAbort}
+        >
+          {t.stopped}
+        </button>
+      )}
+    </div>
+  );
+}
+
 function EventRow({ event, t }: { event: RunEvent; t: Copy }) {
   const smoothEventLabels: Record<string, string> = {
     "context.smooth.triggered": t.contextSmoothTriggered,

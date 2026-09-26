@@ -2605,6 +2605,71 @@ select:focus-visible {
     transition-duration: 0.001ms !important;
   }
 }
+
+/* Persistent run orientation keeps execution state visible without changing the shell language. */
+.run-status-bar {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-height: 34px;
+  padding: 0 var(--space-4);
+  border-bottom: 1px solid var(--border);
+  background: var(--surface-raised);
+  color: var(--text);
+  font-size: var(--font-size-caption);
+}
+.run-status-bar.waiting {
+  background: color-mix(
+    in srgb,
+    var(--status-waiting) 9%,
+    var(--surface-raised)
+  );
+}
+.run-status-indicator {
+  width: 7px;
+  height: 7px;
+  flex: 0 0 auto;
+  border-radius: 50%;
+  background: var(--status-running);
+}
+.run-status-bar.waiting .run-status-indicator {
+  background: var(--status-waiting);
+}
+.run-status-meta,
+.run-status-detail {
+  color: var(--muted);
+}
+.run-status-detail {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.run-status-spacer {
+  flex: 1;
+}
+.run-status-action {
+  min-height: 26px;
+  padding: 0 var(--space-2);
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm);
+  color: var(--muted);
+}
+.run-status-action:hover {
+  border-color: var(--border);
+  background: var(--surface);
+  color: var(--text);
+}
+.run-status-action.danger {
+  color: var(--danger);
+}
+@media (max-width: 800px) {
+  .run-status-meta {
+    display: none;
+  }
+  .run-status-bar {
+    padding-inline: var(--space-3);
+  }
+}
 .approval-banner {
   display: flex;
   align-items: center;
