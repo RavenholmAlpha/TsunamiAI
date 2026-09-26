@@ -7,6 +7,7 @@ export interface UpdateManifest {
   url: string;
   sha256: string;
   notes?: string;
+  signature?: string;
 }
 
 export type UpdatePhase =
@@ -17,7 +18,7 @@ export type UpdatePhase =
   | "failed";
 
 export interface UpdateState {
-  phase: UpdatePhase;
+  phase: UpdatePhase | "rollback-required";
   currentVersion: string;
   targetVersion?: string;
   manifestUrl?: string;
@@ -25,6 +26,8 @@ export interface UpdateState {
   backupPath?: string;
   error?: string;
   updatedAt: string;
+  migrationStatus?: "pending" | "succeeded" | "failed";
+  rollbackRequired?: boolean;
 }
 
 const STATE_FILE = "update-state.json";
@@ -34,6 +37,7 @@ export class UpdateManager {
   constructor(
     private readonly dataDir: string,
     private readonly currentVersion = "0.1.0",
+    private readonly options: { manifestPublicKey?: string } = {},
   ) {}
 
   async state(): Promise<UpdateState> {
@@ -176,6 +180,17 @@ export class UpdateManager {
     await fs.rm(this.dataDir, { recursive: true, force: true });
   }
 
+  async recordMigrationFailure(error: string): Promise<UpdateState> {
+    return this.writeState({
+      ...(await this.state()),
+      phase: "rollback-required",
+      migrationStatus: "failed",
+      rollbackRequired: true,
+      error,
+      updatedAt: new Date().toISOString(),
+    });
+  }
+
   private async readManifest(url: string): Promise<UpdateManifest> {
     const raw = (await readUrl(url)).toString("utf8");
     const value = JSON.parse(raw) as Partial<UpdateManifest>;
@@ -187,6 +202,18 @@ export class UpdateManager {
       !/^([0-9a-f]{64})$/i.test(value.sha256)
     )
       throw new Error("Update manifest is invalid");
+    if (this.options.manifestPublicKey) {
+      if (!value.signature)
+        throw new Error("Update manifest signature is missing");
+      const { signature, ...unsigned } = value;
+      const valid = crypto.verify(
+        null,
+        Buffer.from(JSON.stringify(unsigned)),
+        this.options.manifestPublicKey,
+        Buffer.from(signature, "base64"),
+      );
+      if (!valid) throw new Error("Update manifest signature is invalid");
+    }
     return value as UpdateManifest;
   }
 
