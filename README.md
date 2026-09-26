@@ -4,7 +4,7 @@ TSUNAMI 是 Windows 优先的桌面 Coding Agent Harness。Electron UI 连接独
 
 ## 安装与首次配置
 
-运行 `dist/TSUNAMI-0.1.0-Windows-x64.exe`。此本地构建未签名。安装后打开 TSUNAMI，选择“添加项目”，再进入“设置 → 配置模型”填写协议、Base URL、模型 ID 和 API Key。OpenAI Chat Completions、OpenAI Responses、Anthropic Messages 为三条不同协议路径。ChatGPT/Codex 订阅使用独立的登录入口；未完成真实账号授权前，界面不会显示已登录。
+运行 `dist/TSUNAMI-0.1.0-Windows-x64.exe`。此本地构建未签名。安装后打开 TSUNAMI，选择“添加项目”，再进入“设置 → 配置模型”添加模型连接。OpenAI Chat Completions、OpenAI Responses、Anthropic Messages 使用 API Key 或兼容端点。若使用 ChatGPT 订阅，选择“ChatGPT / Codex OAuth”，保留官方 Base URL 和预填的 Codex 模型，点击“ChatGPT 登录”或“设备码登录”；授权成功后连接会自动保存并选中。登录状态可在同一弹窗查看，也可重新登录或注销。OAuth 凭据由 Host 加密保存，运行前自动刷新；ChatGPT 订阅凭据仅用于 Codex 路径，不用于 OpenAI API 计费端点。
 
 选择 Plan、Execute 或 Goal 后输入任务。Execute 会通过 Pi 调用真实工具，运行事件和文件差异可以在会话与 Changes 面板查看。权限有人工审批、自动审批、完全权限和 YOLO 四档。该策略是应用内的审批规则，不是操作系统沙箱。升级权限前应确认项目和工具来源。
 
@@ -24,10 +24,17 @@ Vault 由 Host 嵌入管理任务、运行与成果。会话记忆可按项目�
 npm run typecheck
 npm run lint
 npm test
+npm run verify:node
+npm run verify:electron
 npm run verify:pi
 npm run verify:mcp
 npx tsx tests/pi-protocol-fixtures.ts
 ```
+
+`verify:node` rebuilds `better-sqlite3` for the active Node ABI before running
+the Node test and Pi/Vault fixtures. `verify:electron` rebuilds for Electron,
+compiles the Electron host, and runs the packaged-host check. Run them
+separately when switching between Node and Electron builds.
 
 Windows NSIS 构建顺序：
 

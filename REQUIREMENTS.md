@@ -193,6 +193,12 @@ This table supersedes older status rows when evidence is newer. `verified` means
 
 ### Remaining blockers
 
+Verification is reproducible through `npm run verify:node` (Node ABI rebuild,
+tests, Pi and Vault fixtures) and `npm run verify:electron` (Electron ABI
+rebuild, host compilation, and packaged-host smoke). These commands must be
+run independently because the native module ABI differs between Node and
+Electron.
+
 - Live OpenAI/Anthropic/ChatGPT calls and remote MCP OAuth require user credentials or authorization.
 - Code signing, update publication, and release hosting require external certificates/services.
 - Manual IME composition, a broader Windows DPI matrix, scheduler sleep/clock-jump/restart tests, and fine-grained plugin permission UI still need product evidence.

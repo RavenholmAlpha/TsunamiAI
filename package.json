@@ -30,11 +30,14 @@
     "verify:packaged-host": "tsx tests/packaged-host.ts",
     "verify:mcp": "tsx tests/mcp-fixture.ts",
     "verify:fixture": "tsx tests/fixture-vertical.ts"
+    ,"verify:node": "node scripts/verify-node.mjs"
+    ,"verify:electron": "node scripts/verify-electron.mjs"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "1.29.0",
     "better-sqlite3": "^12.9.0",
     "electron-log": "5.4.3",
+    "marked": "^18.0.14",
     "playwright": "1.52.0",
     "react": "19.1.1",
     "react-dom": "19.1.1",
