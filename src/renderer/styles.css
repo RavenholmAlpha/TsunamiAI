@@ -6493,36 +6493,394 @@ select:focus-visible {
   --surface-raised: var(--surface-2);
   --focus-ring: var(--accent);
 }
-.ui-focus-ring:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 2px; }
-.ui-button { display: inline-flex; align-items: center; justify-content: center; min-height: 30px; gap: var(--space-2); border: 1px solid var(--border); border-radius: var(--radius-sm); padding: 0 var(--space-3); font-weight: 600; transition: background-color .15s ease, border-color .15s ease, color .15s ease; }
-.ui-button-sm { min-height: 26px; padding-inline: var(--space-2); font-size: var(--font-size-caption); }
-.ui-button-md { font-size: var(--font-size-body); }
-.ui-button-primary { background: var(--accent); border-color: var(--accent); color: #fff; }
-.ui-button-primary:hover { background: var(--accent-strong); border-color: var(--accent-strong); }
-.ui-button-secondary { background: var(--surface-raised); color: var(--text); }
-.ui-button-secondary:hover, .ui-button-ghost:hover { background: var(--surface-elevated); border-color: var(--accent); }
-.ui-button-ghost { border-color: transparent; color: var(--muted); }
-.ui-button-danger { background: var(--danger); border-color: var(--danger); color: #fff; }
-.ui-icon-button { display: inline-flex; align-items: center; justify-content: center; border: 1px solid transparent; border-radius: var(--radius-sm); color: var(--muted); background: transparent; }
-.ui-icon-button-sm { width: 26px; height: 26px; }
-.ui-icon-button-md { width: 30px; height: 30px; }
-.ui-icon-button:hover { color: var(--text); background: var(--surface-raised); border-color: var(--border); }
-.ui-panel-header { display: flex; align-items: center; justify-content: space-between; gap: var(--space-3); }
-.ui-panel-header-copy { min-width: 0; }
-.ui-panel-header h2 { margin: 0; font-size: var(--font-size-title); line-height: 1.3; }
-.ui-panel-header p { margin: var(--space-1) 0 0; color: var(--muted); font-size: var(--font-size-caption); }
-.ui-panel-header-action { flex: 0 0 auto; }
-.ui-list-row { display: flex; align-items: center; gap: var(--space-3); min-height: 42px; padding: var(--space-2) var(--space-3); border: 1px solid var(--border); border-radius: var(--radius-md); background: var(--surface-raised); }
-.ui-list-row-leading, .ui-list-row-trailing { flex: 0 0 auto; }
-.ui-list-row-copy { display: flex; flex: 1; min-width: 0; flex-direction: column; gap: 2px; }
-.ui-list-row-copy strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.ui-list-row-copy small { color: var(--muted); font-size: var(--font-size-caption); }
-.ui-status-badge { display: inline-flex; align-items: center; gap: var(--space-1); border-radius: 999px; padding: 2px var(--space-2); background: color-mix(in srgb, currentColor 12%, transparent); color: var(--status-idle); font-size: var(--font-size-caption); font-weight: 600; }
-.ui-status-dot { width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
-.ui-status-running { color: var(--status-running); } .ui-status-waiting { color: var(--status-waiting); } .ui-status-success { color: var(--status-success); } .ui-status-error { color: var(--status-error); } .ui-status-disconnected { color: var(--status-disconnected); } .ui-status-paused { color: var(--status-waiting); }
-.ui-empty-state { display: flex; align-items: center; justify-content: space-between; gap: var(--space-4); padding: var(--space-4); border: 1px dashed var(--border); border-radius: var(--radius-md); background: var(--surface-raised); }
-.ui-empty-state h3 { margin: 0; font-size: var(--font-size-body); } .ui-empty-state p { margin: var(--space-1) 0 0; color: var(--muted); font-size: var(--font-size-caption); }
-.ui-dialog-backdrop { position: fixed; inset: 0; z-index: 1200; display: grid; place-items: center; padding: var(--space-4); background: rgba(0, 0, 0, .32); }
-.ui-dialog { width: min(420px, 100%); padding: var(--space-5); border: 1px solid var(--border); border-radius: var(--radius-lg); background: var(--surface-elevated); box-shadow: var(--shadow); }
-.ui-dialog h2 { margin: 0; font-size: var(--font-size-title); } .ui-dialog p { margin: var(--space-2) 0 0; color: var(--muted); } .ui-dialog-actions { display: flex; justify-content: flex-end; gap: var(--space-2); margin-top: var(--space-5); }
-@media (prefers-reduced-motion: reduce) { .ui-button { transition: none; } }
+.ui-focus-ring:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+.ui-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 30px;
+  gap: var(--space-2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: 0 var(--space-3);
+  font-weight: 600;
+  transition:
+    background-color 0.15s ease,
+    border-color 0.15s ease,
+    color 0.15s ease;
+}
+.ui-button-sm {
+  min-height: 26px;
+  padding-inline: var(--space-2);
+  font-size: var(--font-size-caption);
+}
+.ui-button-md {
+  font-size: var(--font-size-body);
+}
+.ui-button-primary {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #fff;
+}
+.ui-button-primary:hover {
+  background: var(--accent-strong);
+  border-color: var(--accent-strong);
+}
+.ui-button-secondary {
+  background: var(--surface-raised);
+  color: var(--text);
+}
+.ui-button-secondary:hover,
+.ui-button-ghost:hover {
+  background: var(--surface-elevated);
+  border-color: var(--accent);
+}
+.ui-button-ghost {
+  border-color: transparent;
+  color: var(--muted);
+}
+.ui-button-danger {
+  background: var(--danger);
+  border-color: var(--danger);
+  color: #fff;
+}
+.ui-icon-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm);
+  color: var(--muted);
+  background: transparent;
+}
+.ui-icon-button-sm {
+  width: 26px;
+  height: 26px;
+}
+.ui-icon-button-md {
+  width: 30px;
+  height: 30px;
+}
+.ui-icon-button:hover {
+  color: var(--text);
+  background: var(--surface-raised);
+  border-color: var(--border);
+}
+.ui-panel-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+}
+.ui-panel-header-copy {
+  min-width: 0;
+}
+.ui-panel-header h2 {
+  margin: 0;
+  font-size: var(--font-size-title);
+  line-height: 1.3;
+}
+.ui-panel-header p {
+  margin: var(--space-1) 0 0;
+  color: var(--muted);
+  font-size: var(--font-size-caption);
+}
+.ui-panel-header-action {
+  flex: 0 0 auto;
+}
+.ui-list-row {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  min-height: 42px;
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--surface-raised);
+}
+.ui-list-row-leading,
+.ui-list-row-trailing {
+  flex: 0 0 auto;
+}
+.ui-list-row-copy {
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  flex-direction: column;
+  gap: 2px;
+}
+.ui-list-row-copy strong {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ui-list-row-copy small {
+  color: var(--muted);
+  font-size: var(--font-size-caption);
+}
+.ui-status-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  border-radius: 999px;
+  padding: 2px var(--space-2);
+  background: color-mix(in srgb, currentColor 12%, transparent);
+  color: var(--status-idle);
+  font-size: var(--font-size-caption);
+  font-weight: 600;
+}
+.ui-status-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+}
+.ui-status-running {
+  color: var(--status-running);
+}
+.ui-status-waiting {
+  color: var(--status-waiting);
+}
+.ui-status-success {
+  color: var(--status-success);
+}
+.ui-status-error {
+  color: var(--status-error);
+}
+.ui-status-disconnected {
+  color: var(--status-disconnected);
+}
+.ui-status-paused {
+  color: var(--status-waiting);
+}
+.ui-empty-state {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-4);
+  padding: var(--space-4);
+  border: 1px dashed var(--border);
+  border-radius: var(--radius-md);
+  background: var(--surface-raised);
+}
+.ui-empty-state h3 {
+  margin: 0;
+  font-size: var(--font-size-body);
+}
+.ui-empty-state p {
+  margin: var(--space-1) 0 0;
+  color: var(--muted);
+  font-size: var(--font-size-caption);
+}
+.ui-dialog-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 1200;
+  display: grid;
+  place-items: center;
+  padding: var(--space-4);
+  background: rgba(0, 0, 0, 0.32);
+}
+.ui-dialog {
+  width: min(420px, 100%);
+  padding: var(--space-5);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  background: var(--surface-elevated);
+  box-shadow: var(--shadow);
+}
+.ui-dialog h2 {
+  margin: 0;
+  font-size: var(--font-size-title);
+}
+.ui-dialog p {
+  margin: var(--space-2) 0 0;
+  color: var(--muted);
+}
+.ui-dialog-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: var(--space-2);
+  margin-top: var(--space-5);
+}
+@media (prefers-reduced-motion: reduce) {
+  .ui-button {
+    transition: none;
+  }
+}
+
+/* Responsive and keyboard-accessible UI maturity pass. Keep the existing
+   palette, compact density, and component structure while giving each
+   workspace region a predictable minimum at narrow widths. */
+@media (min-width: 801px) {
+  .tool-button,
+  .quiet-button,
+  .sc-nav-btn,
+  .nav-list button,
+  .nav-settings {
+    min-height: 36px;
+  }
+
+  .tool-button,
+  .quiet-button,
+  .sc-nav-btn {
+    padding-block: 8px;
+  }
+}
+
+/* The inspector yields width before the conversation does. */
+@media (max-width: 1280px) {
+  .context-panel {
+    width: clamp(300px, 30vw, 340px);
+    min-width: 280px;
+  }
+
+  .composer-wrap {
+    width: min(860px, calc(100% - 44px));
+  }
+}
+
+/* Keep the three workspace columns inside the viewport as the sidebar and
+   inspector are both visible. The inline sidebar size from the resizer is
+   capped here so saved large widths cannot create horizontal clipping. */
+@media (max-width: 1024px) {
+  .sidebar {
+    width: min(260px, 28vw) !important;
+    min-width: min(260px, 28vw) !important;
+    max-width: min(260px, 28vw) !important;
+  }
+
+  .context-panel {
+    width: min(300px, 34vw);
+    min-width: 248px;
+  }
+
+  .topbar {
+    padding-inline: 18px;
+  }
+
+  .conversation-header,
+  .conversation-scroll {
+    padding-inline: 18px;
+  }
+
+  .composer-wrap {
+    width: calc(100% - 28px);
+  }
+
+  .composer-toolbar {
+    gap: 5px;
+  }
+
+  .toolbar-left {
+    gap: 3px;
+  }
+}
+
+/* At tablet and phone widths the optional panels become overlays. The
+   existing sidebar-collapsed class still controls whether the sidebar is
+   mounted, so no component state or markup changes are required. */
+@media (max-width: 800px) {
+  .workspace-body {
+    position: relative;
+  }
+
+  .sidebar {
+    position: absolute;
+    inset: 0 auto 0 0;
+    z-index: 110;
+    width: min(300px, 86vw) !important;
+    min-width: min(300px, 86vw) !important;
+    max-width: min(300px, 86vw) !important;
+    box-shadow: var(--shadow);
+  }
+
+  .context-panel {
+    position: absolute;
+    inset: 0 0 0 auto;
+    z-index: 100;
+    width: min(360px, 92vw);
+    min-width: min(260px, 92vw);
+    max-width: 92vw;
+    box-shadow: var(--shadow);
+  }
+
+  .topbar {
+    height: 52px;
+    padding-inline: 12px;
+  }
+
+  .conversation-header,
+  .conversation-scroll {
+    padding-inline: 12px;
+  }
+
+  .conversation-header-modes {
+    max-width: 100%;
+  }
+
+  .composer-wrap {
+    width: calc(100% - 20px);
+    padding-bottom: 10px;
+  }
+
+  .composer-row {
+    flex-direction: column;
+  }
+
+  .composer-toolbar {
+    align-items: stretch;
+    flex-direction: column;
+  }
+
+  .toolbar-left {
+    width: 100%;
+  }
+
+  .toolbar-left select,
+  .model-select-composer {
+    max-width: none;
+    flex: 1 1 120px;
+  }
+
+  .send-button,
+  .primary-button {
+    min-height: 36px;
+    justify-content: center;
+  }
+
+  .panel-head button,
+  .modal-head button,
+  .ui-icon-button-md,
+  .ui-icon-button-sm {
+    min-width: 36px;
+    min-height: 36px;
+  }
+}
+
+/* Product and shared panels contain controls rendered outside the native
+   button/input baseline rules above; keep their focus treatment explicit. */
+.product-panel
+:is(button, input, select, textarea, [role="button"]):focus-visible,
+.ui-panel :is(button, input, select, textarea, [role="button"]):focus-visible,
+.ui-dialog :is(button, input, select, textarea, [role="button"]):focus-visible {
+  outline: 2px solid var(--focus-ring, var(--accent));
+  outline-offset: 2px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .product-panel *,
+  .ui-panel *,
+  .ui-dialog *,
+  .sidebar *,
+  .context-panel *,
+  .composer * {
+    animation-duration: 0.001ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.001ms !important;
+    scroll-behavior: auto !important;
+  }
+}
