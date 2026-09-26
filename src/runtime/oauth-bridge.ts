@@ -9,7 +9,8 @@ const CODEX_AUTH_BASE_URL = "https://auth.openai.com";
 const CODEX_AUTHORIZE_URL = `${CODEX_AUTH_BASE_URL}/oauth/authorize`;
 const CODEX_REDIRECT_URI = "http://localhost:1455/auth/callback";
 const CODEX_SCOPE = "openid profile email offline_access";
-const DEFAULT_CREDENTIAL_REF = "oauth:openai-codex";
+export const CODEX_CREDENTIAL_REF = "oauth:openai-codex";
+export const CODEX_BASE_URL = "https://chatgpt.com/backend-api";
 const DEFAULT_MIN_VALIDITY_MS = 5 * 60 * 1000;
 
 export interface OAuthCredential {
@@ -176,6 +177,10 @@ export function detectPiOAuthLoader(
           reason: `Pi OAuth loader not found at explicit path: ${candidates[0]}`,
         };
   }
+  const resourcesPath = (process as NodeJS.Process & { resourcesPath?: string })
+    .resourcesPath;
+  if (resourcesPath)
+    add(join(resourcesPath, "upstream", "pi-ai", "auth", "oauth", "load.js"));
   const roots = [
     resolve(piRoot),
     resolve(process.cwd(), "pi"),
@@ -185,10 +190,6 @@ export function detectPiOAuthLoader(
     add(join(root, "packages", "ai", "dist", "auth", "oauth", "load.js"));
     add(join(root, "dist", "auth", "oauth", "load.js"));
   }
-  const resourcesPath = (process as NodeJS.Process & { resourcesPath?: string })
-    .resourcesPath;
-  if (resourcesPath)
-    add(join(resourcesPath, "upstream", "pi-ai", "auth", "oauth", "load.js"));
   const loaderPath = candidates.find((candidate) => existsSync(candidate));
   return loaderPath
     ? { available: true, loaderPath }
@@ -250,11 +251,13 @@ export class CodexOAuthBridge {
   private readonly availability: OAuthLoaderAvailability;
   private loadedAuth: PiOAuthAuth | undefined;
   private loadingAuth: Promise<PiOAuthAuth> | undefined;
+  private refreshInFlight: Promise<CodexAuthResult> | undefined;
+  private activeLogin: AbortController | undefined;
 
   constructor(options: CodexOAuthBridgeOptions) {
     this.options = options;
     this.secretStore = options.secretStore;
-    this.credentialRef = options.credentialRef ?? DEFAULT_CREDENTIAL_REF;
+    this.credentialRef = options.credentialRef ?? CODEX_CREDENTIAL_REF;
     this.availability = detectPiOAuthLoader(options.piRoot, options.loaderPath);
   }
 
@@ -297,13 +300,46 @@ export class CodexOAuthBridge {
   async login(options: CodexLoginOptions = {}): Promise<CodexAuthResult> {
     const unavailable = await this.requireAvailable("login");
     if (unavailable) return unavailable;
+    if (this.activeLogin)
+      return {
+        ok: false,
+        status: await this.status(),
+        error: "ChatGPT login is already in progress",
+      };
+    const controller = new AbortController();
+    this.activeLogin = controller;
+    const onAbort = () => controller.abort();
+    options.signal?.addEventListener("abort", onAbort, { once: true });
+    if (options.signal?.aborted) controller.abort();
     this.emit({ type: "login_started" });
     try {
       const auth = await this.loadAuth();
+      controller.signal.throwIfAborted();
       const credential = await auth.login({
-        signal: options.signal ?? new AbortController().signal,
+        signal: controller.signal,
         prompt: async (prompt) => {
           if (prompt.type === "select" && options.method) return options.method;
+          if (prompt.type === "manual_code" && options.method === "browser") {
+            // Pi races this prompt with the loopback callback. Keep the prompt
+            // pending until Pi cancels it after the browser callback arrives.
+            return new Promise<string>((_resolve, reject) => {
+              const onAbort = () => {
+                prompt.signal?.removeEventListener("abort", onAbort);
+                controller.signal.removeEventListener("abort", onAbort);
+                reject(new Error("Browser authorization cancelled"));
+              };
+              if (prompt.signal?.aborted || controller.signal.aborted)
+                onAbort();
+              else {
+                prompt.signal?.addEventListener("abort", onAbort, {
+                  once: true,
+                });
+                controller.signal.addEventListener("abort", onAbort, {
+                  once: true,
+                });
+              }
+            });
+          }
           if (!options.prompt)
             throw new Error(
               "ChatGPT login requires an interactive prompt callback",
@@ -311,6 +347,7 @@ export class CodexOAuthBridge {
           return options.prompt(prompt);
         },
         notify: (event) => {
+          if (controller.signal.aborted) return;
           this.emit(event);
           if (event.type === "auth_url" && options.openUrl) {
             try {
@@ -349,19 +386,33 @@ export class CodexOAuthBridge {
       this.emit({ type: "error", operation: "login", reason });
       return {
         ok: false,
-        status: {
-          provider: "openai-codex",
-          available: true,
-          authorized: false,
-          state: "unauthorized",
-          reason,
-        },
+        status: await this.status(),
         error: reason,
       };
+    } finally {
+      options.signal?.removeEventListener("abort", onAbort);
+      if (this.activeLogin === controller) this.activeLogin = undefined;
     }
   }
 
+  cancelLogin(): { ok: true; cancelled: boolean } {
+    const cancelled = Boolean(this.activeLogin);
+    this.activeLogin?.abort();
+    return { ok: true, cancelled };
+  }
+
   async refresh(signal?: AbortSignal): Promise<CodexAuthResult> {
+    if (this.refreshInFlight) return this.refreshInFlight;
+    const work = this.performRefresh(signal);
+    this.refreshInFlight = work;
+    try {
+      return await work;
+    } finally {
+      if (this.refreshInFlight === work) this.refreshInFlight = undefined;
+    }
+  }
+
+  private async performRefresh(signal?: AbortSignal): Promise<CodexAuthResult> {
     const unavailable = await this.requireAvailable("refresh");
     if (unavailable) return unavailable;
     const credential = await this.readCredential();
@@ -373,6 +424,11 @@ export class CodexOAuthBridge {
         credential,
         signal ?? new AbortController().signal,
       );
+      const current = await this.readCredential();
+      if (!current || current.refresh !== credential.refresh)
+        return this.unauthorized(
+          "ChatGPT authorization changed during refresh",
+        );
       await this.secretStore.set(this.credentialRef, JSON.stringify(refreshed));
       this.emit({
         type: "refreshed",
@@ -424,6 +480,35 @@ export class CodexOAuthBridge {
     if (!result.ok) return undefined;
     const credential = await this.readCredential();
     return credential?.access;
+  }
+
+  async credential(signal?: AbortSignal): Promise<OAuthCredential> {
+    const result = await this.ensureFresh(DEFAULT_MIN_VALIDITY_MS, signal);
+    if (!result.ok)
+      throw new Error(result.error ?? "ChatGPT login is required");
+    const credential = await this.readCredential();
+    if (!credential) throw new Error("ChatGPT login is required");
+    return credential;
+  }
+
+  async syncCredential(
+    updated: unknown,
+    previousRefresh: string,
+  ): Promise<void> {
+    if (!isOAuthCredential(updated)) return;
+    const current = await this.readCredential();
+    if (!current || current.refresh !== previousRefresh) return;
+    if (
+      updated.refresh === current.refresh &&
+      updated.access === current.access
+    )
+      return;
+    await this.secretStore.set(this.credentialRef, JSON.stringify(updated));
+    this.emit({
+      type: "refreshed",
+      expiresAt: updated.expires,
+      ...(updated.accountId ? { accountId: updated.accountId } : {}),
+    });
   }
 
   async logout(): Promise<CodexAuthResult> {

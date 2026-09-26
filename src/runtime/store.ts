@@ -26,6 +26,7 @@ import {
   DEFAULT_CONTEXT_MODE,
   isContextMode,
 } from "../shared/contracts.js";
+import { computeNextOccurrence, parseSchedule } from "./scheduler-service.js";
 
 type SqlDatabase = InstanceType<typeof Database>;
 
@@ -1200,14 +1201,18 @@ export class RuntimeStore {
   createSchedule(input: {
     projectId: string;
     name: string;
-    intervalMs: number;
+    intervalMs?: number;
+    expression?: string;
+    timezone?: string;
     template: string;
-    missedPolicy?: "skip" | "catch-up-once";
+    missedPolicy?: "skip" | "catch-up-once" | "once";
   }): {
     id: string;
     projectId: string;
     name: string;
     intervalMs: number;
+    expression: string;
+    timezone: string;
     template: string;
     enabled: boolean;
     nextRunAt: string;
@@ -1220,7 +1225,14 @@ export class RuntimeStore {
     )
       throw new Error("Project not found");
     const id = `sched_${crypto.randomUUID()}`;
-    const next = new Date(Date.now() + Math.max(1_000, input.intervalMs));
+    const expression =
+      input.expression?.trim() ||
+      `every ${Math.max(1_000, input.intervalMs ?? 60_000)}ms`;
+    const schedule = parseSchedule(expression);
+    const timezone =
+      input.timezone ?? Intl.DateTimeFormat().resolvedOptions().timeZone;
+    const next = computeNextOccurrence(schedule, new Date(), timezone);
+    const intervalMs = schedule.kind === "interval" ? schedule.intervalMs : 0;
     this.db
       .prepare(
         "INSERT INTO schedules(id,project_id,name,rrule,timezone,enabled,next_run_at,missed_policy,template_json) VALUES (@id,@projectId,@name,@rrule,@timezone,1,@next,@missed,@template)",
@@ -1229,8 +1241,8 @@ export class RuntimeStore {
         id,
         projectId: input.projectId,
         name: input.name,
-        rrule: `@every ${Math.max(1_000, input.intervalMs)}`,
-        timezone: Intl.DateTimeFormat().resolvedOptions().timeZone,
+        rrule: expression,
+        timezone,
         next: next.toISOString(),
         missed: input.missedPolicy ?? "skip",
         template: JSON.stringify({ prompt: input.template }),
@@ -1239,7 +1251,9 @@ export class RuntimeStore {
       id,
       projectId: input.projectId,
       name: input.name,
-      intervalMs: Math.max(1_000, input.intervalMs),
+      intervalMs,
+      expression,
+      timezone,
       template: input.template,
       enabled: true,
       nextRunAt: next.toISOString(),
@@ -1252,6 +1266,8 @@ export class RuntimeStore {
     projectId: string;
     name: string;
     intervalMs: number;
+    expression: string;
+    timezone: string;
     template: string;
     enabled: boolean;
     nextRunAt?: string;
@@ -1264,7 +1280,9 @@ export class RuntimeStore {
       id: String(row.id),
       projectId: String(row.project_id),
       name: String(row.name),
-      intervalMs: Number(String(row.rrule).replace("@every ", "")) || 60_000,
+      intervalMs: scheduleInterval(String(row.rrule)),
+      expression: normalizeScheduleExpression(String(row.rrule)),
+      timezone: String(row.timezone || "UTC"),
       template: JSON.parse(String(row.template_json)).prompt as string,
       enabled: Boolean(row.enabled),
       ...(row.next_run_at ? { nextRunAt: String(row.next_run_at) } : {}),
@@ -1276,6 +1294,8 @@ export class RuntimeStore {
     id: string;
     projectId: string;
     intervalMs: number;
+    expression: string;
+    timezone: string;
     template: string;
     nextRunAt: string;
     missedPolicy: string;
@@ -1291,6 +1311,8 @@ export class RuntimeStore {
         id: schedule.id,
         projectId: schedule.projectId,
         intervalMs: schedule.intervalMs,
+        expression: schedule.expression,
+        timezone: schedule.timezone,
         template: schedule.template,
         nextRunAt: schedule.nextRunAt!,
         missedPolicy: schedule.missedPolicy,
@@ -1304,31 +1326,34 @@ export class RuntimeStore {
   ): boolean {
     const next = this.db
       .prepare(
-        "SELECT next_run_at, rrule, missed_policy FROM schedules WHERE id = ? AND enabled = 1",
+        "SELECT next_run_at, rrule, timezone, missed_policy FROM schedules WHERE id = ? AND enabled = 1",
       )
       .get(id) as
       | {
           next_run_at?: string;
           rrule?: string;
+          timezone?: string;
           missed_policy?: string;
         }
       | undefined;
     if (!next || next.next_run_at !== expectedNextRunAt) return false;
-    const interval =
-      Number((next.rrule ?? "").replace("@every ", "")) || 60_000;
     const expectedTime = Date.parse(expectedNextRunAt);
     if (!Number.isFinite(expectedTime)) return false;
-    const elapsed = Math.max(0, now.getTime() - expectedTime);
-    const missedIntervals = Math.floor(elapsed / interval);
+    const expression = normalizeScheduleExpression(next.rrule ?? "every 60s");
+    const schedule = parseSchedule(expression);
+    const nextOccurrence = computeNextOccurrence(
+      schedule,
+      new Date(expectedTime),
+      next.timezone ?? "UTC",
+    );
     const missedPolicy = next.missed_policy ?? "skip";
-    const shouldSkip = missedIntervals > 0 && missedPolicy === "skip";
-    const nextTime = expectedTime + (missedIntervals + 1) * interval;
+    const shouldSkip = now.getTime() > expectedTime && missedPolicy === "skip";
     const result = this.db
       .prepare(
         "UPDATE schedules SET next_run_at = ?, last_run_key = ? WHERE id = ? AND next_run_at = ?",
       )
       .run(
-        new Date(nextTime).toISOString(),
+        nextOccurrence.toISOString(),
         `${id}:${shouldSkip ? "skipped:" : ""}${expectedNextRunAt}`,
         id,
         expectedNextRunAt,
@@ -1336,6 +1361,62 @@ export class RuntimeStore {
     // The compare-and-swap predicate above is the single-run lease. A second
     // Host that observed the same due row must report that it lost the claim.
     return result.changes > 0 && !shouldSkip;
+  }
+
+  updateSchedule(
+    id: string,
+    patch: {
+      name?: string;
+      expression?: string;
+      timezone?: string;
+      template?: string;
+      missedPolicy?: "skip" | "catch-up-once" | "once";
+      enabled?: boolean;
+    },
+  ): ReturnType<RuntimeStore["listSchedules"]>[number] {
+    const current = this.listSchedules().find((schedule) => schedule.id === id);
+    if (!current) throw new Error("Schedule not found");
+    const expression = patch.expression?.trim() || current.expression;
+    const timezone = patch.timezone || current.timezone;
+    const parsed = parseSchedule(expression);
+    const nextRunAt =
+      patch.expression || patch.timezone
+        ? computeNextOccurrence(parsed, new Date(), timezone).toISOString()
+        : current.nextRunAt;
+    this.db
+      .prepare(
+        "UPDATE schedules SET name=?,rrule=?,timezone=?,enabled=?,next_run_at=?,missed_policy=?,template_json=? WHERE id=?",
+      )
+      .run(
+        patch.name ?? current.name,
+        expression,
+        timezone,
+        patch.enabled === undefined
+          ? current.enabled
+            ? 1
+            : 0
+          : patch.enabled
+            ? 1
+            : 0,
+        nextRunAt ?? null,
+        patch.missedPolicy ?? current.missedPolicy,
+        JSON.stringify({ prompt: patch.template ?? current.template }),
+        id,
+      );
+    return this.listSchedules().find((schedule) => schedule.id === id)!;
+  }
+
+  setScheduleEnabled(
+    id: string,
+    enabled: boolean,
+  ): ReturnType<RuntimeStore["listSchedules"]>[number] {
+    return this.updateSchedule(id, { enabled });
+  }
+
+  deleteSchedule(id: string): boolean {
+    return (
+      this.db.prepare("DELETE FROM schedules WHERE id = ?").run(id).changes > 0
+    );
   }
 
   emit(input: {
@@ -1531,5 +1612,22 @@ export class RuntimeStore {
       createdAt: String(row.created_at),
       updatedAt: String(row.updated_at),
     };
+  }
+}
+
+function normalizeScheduleExpression(value: string): string {
+  const trimmed = value.trim();
+  if (trimmed.startsWith("@every "))
+    return `every ${Number(trimmed.slice("@every ".length)) || 60_000}ms`;
+  return trimmed || "every 60s";
+}
+
+function scheduleInterval(value: string): number {
+  const expression = normalizeScheduleExpression(value);
+  try {
+    const parsed = parseSchedule(expression);
+    return parsed.kind === "interval" ? parsed.intervalMs : 0;
+  } catch {
+    return 0;
   }
 }

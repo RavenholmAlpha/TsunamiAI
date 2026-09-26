@@ -26,10 +26,12 @@ import {
   DEFAULT_APPEARANCE_CONFIG,
 } from "./AppearanceSettings";
 import { ArtifactPanel } from "./ArtifactPanel";
+import { BrowserPanel } from "./BrowserPanel";
 import { GoalPanel } from "./GoalPanel";
 import { parseGitStatus } from "./gitUtils";
 import { MarkdownMessage } from "./MarkdownMessage";
 import { McpSettings } from "./McpSettings";
+import { MemoryPanel } from "./MemoryPanel";
 import { ModelManagement } from "./ModelManagement";
 import { SchedulePanel } from "./SchedulePanel";
 import { DiffViewer, SourceControlView } from "./SourceControlView";
@@ -443,6 +445,7 @@ type View =
   | "automations"
   | "goals"
   | "memory"
+  | "browser"
   | "stats"
   | "plugins"
   | "settings";
@@ -1910,6 +1913,7 @@ export default function App() {
               onSetActiveProvider={selectProvider}
               activeProviderId={activeProviderId}
               projectId={project?.id}
+              session={session}
               onInstallPlugin={installPlugin}
               onTogglePlugin={togglePlugin}
               /* skills */
@@ -3376,6 +3380,7 @@ function AuxiliaryView({
   onSetActiveProvider,
   activeProviderId,
   projectId,
+  session,
   onInstallPlugin,
   onTogglePlugin,
   onShowSkillInstall,
@@ -3409,6 +3414,7 @@ function AuxiliaryView({
   onSetActiveProvider: (id: string) => void;
   activeProviderId?: string;
   projectId?: string;
+  session?: Session;
   onInstallPlugin: () => Promise<void>;
   onTogglePlugin: (id: string, enabled: boolean) => Promise<void>;
   onShowSkillInstall: () => void;
@@ -3640,6 +3646,8 @@ function AuxiliaryView({
                   Goals
                   <small>{snapshot?.goals.length || 0}</small>
                 </button>
+                <button onClick={() => onNavigate("memory")}>Memory</button>
+                <button onClick={() => onNavigate("browser")}>Browser</button>
                 <button onClick={() => onNavigate("stats")}>{t.stats}</button>
                 <button onClick={() => onNavigate("plugins")}>
                   {t.plugins}
@@ -3778,7 +3786,28 @@ function AuxiliaryView({
       </div>
     );
 
-  /* ─ Generic views: automations, memory, plugins ─ */
+  if (view === "memory")
+    return (
+      <div className="aux-view">
+        <MemoryPanel
+          projectId={projectId}
+          sessionId={session?.id}
+          entries={snapshot?.memories}
+          onRequest={(method, params) => window.tsunami.request(method, params)}
+        />
+      </div>
+    );
+
+  if (view === "browser")
+    return (
+      <div className="aux-view">
+        <BrowserPanel
+          onRequest={(method, params) => window.tsunami.request(method, params)}
+        />
+      </div>
+    );
+
+  /* ─ Generic views: automations and plugins ─ */
   const title =
     view === "automations"
       ? t.automations
@@ -3788,11 +3817,9 @@ function AuxiliaryView({
   const items =
     view === "automations"
       ? snapshot?.schedules
-      : view === "memory"
-        ? snapshot?.memories
-        : view === "plugins"
-          ? snapshot?.plugins
-          : [];
+      : view === "plugins"
+        ? snapshot?.plugins
+        : [];
   async function createSchedule(): Promise<void> {
     if (!projectId || !scheduleInput.trim()) return;
     setScheduleBusy(true);
@@ -3813,13 +3840,7 @@ function AuxiliaryView({
       <div className="aux-head">
         <span className="eyebrow">WORKSPACE</span>
         <h1>{title}</h1>
-        <p>
-          {view === "memory"
-            ? t.memoryHint
-            : view === "plugins"
-              ? t.connectHint
-              : t.connectHint}
-        </p>
+        <p>{view === "plugins" ? t.connectHint : t.connectHint}</p>
       </div>
       {view === "automations" && projectId && (
         <div className="automation-compose">
@@ -3904,13 +3925,7 @@ function AuxiliaryView({
           ) : (
             <div className="empty-card">
               <span>◌</span>
-              <p>
-                {view === "plugins"
-                  ? t.installPlugin
-                  : view === "memory"
-                    ? t.memoryHint
-                    : t.connectHint}
-              </p>
+              <p>{view === "plugins" ? t.installPlugin : t.connectHint}</p>
             </div>
           )}
         </div>

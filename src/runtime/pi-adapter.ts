@@ -1,10 +1,19 @@
 import { type ChildProcessWithoutNullStreams, spawn } from "node:child_process";
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { StringDecoder } from "node:string_decoder";
+import { pathToFileURL } from "node:url";
 import type { PermissionMode, ProviderProtocol } from "../shared/contracts.js";
+import {
+  buildSmoothProjectionExtension,
+  SMOOTH_PROJECTION_EXTENSION_FILE,
+  type SmoothProjectionModule,
+  type SmoothProjectionOptions,
+  type SmoothProjectionVerdict,
+  validateSmoothProjectionOptions,
+} from "./smooth-projection.js";
 
 /** A JSON object received from Pi's JSONL RPC stream. */
 export type PiJsonRecord = Record<string, unknown>;
@@ -46,6 +55,8 @@ export interface PiAdapterOptions {
   nodePath?: string;
   /** Explicit temporary agent directory. It is removed only when owned by this adapter. */
   agentDir?: string;
+  /** Persist JSONL sessions independently of the temporary agent/auth directory. */
+  sessionDir?: string;
   /** Keep an adapter-owned temporary agent directory after dispose for session inspection. */
   keepAgentDir?: boolean;
   /** Disable Pi's project trust prompt for headless startup. Defaults to true. */
@@ -68,6 +79,14 @@ export interface PiAdapterOptions {
   systemPrompt?: string;
   /** Skill directories that Pi should load into its system prompt. */
   skillPaths?: string[];
+  /**
+   * Request-time context projection owned by TSUNAMI's smooth context mode.
+   * When set, the adapter loads a generated Pi extension into the prepared
+   * agent dir, keeps Pi's own automatic compaction disabled, and lets the
+   * extension decide per request whether a projected context may be sent.
+   * The state file is produced outside this adapter layer.
+   */
+  smoothProjection?: SmoothProjectionOptions;
 }
 
 export interface PiAvailability {
@@ -122,6 +141,13 @@ export interface PiRunOptions {
   message: string;
   images?: unknown[];
   timeoutMs?: number;
+  /**
+   * Maximum time with no Pi event before the run is failed closed. This is an
+   * idle budget, not a total runtime cap, so a legitimately long task keeps
+   * running as long as it reports progress. Paused while Pi waits for a human
+   * approval, which is an unbounded wait by design.
+   */
+  idleTimeoutMs?: number;
   onEvent?: (event: PiAdapterEvent) => void;
 }
 
@@ -148,6 +174,10 @@ interface ActiveRun {
   settled: Promise<PiAdapterEvent | PiProcessExitEvent>;
   resolveSettled: (event: PiAdapterEvent | PiProcessExitEvent) => void;
   aborted: boolean;
+  /** Timestamp of the last Pi event, used by the idle watchdog. */
+  lastActivity: number;
+  /** Outstanding human approval prompts; the watchdog pauses while non-zero. */
+  awaitingApproval: number;
 }
 
 interface PiProcessExitEvent {
@@ -161,6 +191,17 @@ interface PreparedAgentDir {
 }
 
 const DEFAULT_COMMAND_TIMEOUT_MS = 30_000;
+/**
+ * Idle budget for a single Pi turn. Pi can keep its process alive without ever
+ * emitting agent_settled; without this the host awaited that event forever,
+ * which left the run stuck in "running" and blocked every later message in the
+ * session until the host restarted.
+ */
+const DEFAULT_RUN_IDLE_TIMEOUT_MS = 10 * 60_000;
+/** Upper bound on how often the watchdog re-checks the idle budget. */
+const IDLE_WATCHDOG_TICK_MS = 5_000;
+/** Floor for the watchdog tick, so a small budget cannot busy-poll. */
+const IDLE_WATCHDOG_MIN_TICK_MS = 250;
 const API_KEY_ENV = "TSUNAMI_PI_API_KEY";
 const DEFAULT_PERMISSION_MODE: PermissionMode = "yolo";
 
@@ -248,6 +289,8 @@ export class PiAdapter {
   private disposed = false;
   private abortRequested = false;
   private preparedAgentDir: PreparedAgentDir | undefined;
+  private autoCompactionDisabled = false;
+  private smoothProjectionModule: Promise<SmoothProjectionModule> | undefined;
   private stderr = "";
 
   constructor(options: PiAdapterOptions) {
@@ -271,6 +314,24 @@ export class PiAdapter {
 
   get stderrOutput(): string {
     return this.stderr;
+  }
+
+  async readOAuthCredential(): Promise<PiJsonRecord | undefined> {
+    if (
+      !this.preparedAgentDir ||
+      this.options.model.protocol !== "openai-codex"
+    )
+      return undefined;
+    try {
+      const content: unknown = JSON.parse(
+        await readFile(join(this.preparedAgentDir.path, "auth.json"), "utf8"),
+      );
+      if (!isRecord(content)) return undefined;
+      const credential = content["openai-codex"];
+      return isRecord(credential) ? credential : undefined;
+    } catch {
+      return undefined;
+    }
   }
 
   async run(options: PiRunOptions): Promise<PiRunResult> {
@@ -306,6 +367,17 @@ export class PiAdapter {
       };
     }
 
+    try {
+      await this.disableAutoCompactionForSmoothProjection();
+      // Fail closed before the prompt: Pi swallows extension refusals, so the
+      // projection is proven usable here or the run does not start.
+      await this.gateSmoothProjection(options);
+    } catch (error) {
+      return this.failedRun(
+        error instanceof Error ? error.message : String(error),
+      );
+    }
+
     const run = this.createActiveRun(options.onEvent);
     try {
       const response = await this.sendCommand(
@@ -326,14 +398,27 @@ export class PiAdapter {
         return this.finishRun(run, false, false, error);
       }
 
-      const settled = await Promise.race([
-        run.settled,
-        this.processExit ??
-          Promise.resolve<PiProcessExitEvent>({
-            type: "process_exit",
-            error: "Pi exited",
-          }),
-      ]);
+      // Fail closed when Pi goes silent: awaiting run.settled alone hung the
+      // host forever whenever Pi kept its process alive without emitting
+      // agent_settled.
+      const watchdog = this.startIdleWatchdog(
+        run,
+        options.idleTimeoutMs ?? DEFAULT_RUN_IDLE_TIMEOUT_MS,
+      );
+      let settled: PiAdapterEvent | PiProcessExitEvent;
+      try {
+        settled = await Promise.race([
+          run.settled,
+          watchdog.expired,
+          this.processExit ??
+            Promise.resolve<PiProcessExitEvent>({
+              type: "process_exit",
+              error: "Pi exited",
+            }),
+        ]);
+      } finally {
+        watchdog.cancel();
+      }
       if (isProcessExitEvent(settled)) {
         return this.finishRun(run, true, false, settled.error);
       }
@@ -421,7 +506,8 @@ export class PiAdapter {
         this.availability.reason ?? "Pi RPC entry is unavailable",
       );
     const prepared = await this.prepareAgentDir();
-    const sessionDir = join(prepared.path, "sessions");
+    const sessionDir =
+      this.options.sessionDir ?? join(prepared.path, "sessions");
     await mkdir(sessionDir, { recursive: true });
 
     const env: NodeJS.ProcessEnv = {
@@ -461,6 +547,12 @@ export class PiAdapter {
       if (skillPath.trim()) args.push("--skill", skillPath);
     }
     args.push("--extension", join(prepared.path, "tsunami-permissions.mjs"));
+    if (this.smoothProjectionConfig()) {
+      args.push(
+        "--extension",
+        join(prepared.path, SMOOTH_PROJECTION_EXTENSION_FILE),
+      );
+    }
 
     const child = spawn(nodePath, args, {
       cwd: this.options.projectRoot,
@@ -469,6 +561,8 @@ export class PiAdapter {
       windowsHide: true,
     });
     this.process = child;
+    // A restarted process has Pi's default compaction settings again.
+    this.autoCompactionDisabled = false;
     this.processExit = new Promise<PiProcessExitEvent>((resolveExit) => {
       this.resolveProcessExit = resolveExit;
     });
@@ -527,7 +621,7 @@ export class PiAdapter {
           null,
           2,
         )}\n`,
-        "utf8",
+        { encoding: "utf8", mode: 0o600 },
       );
     }
     await writeFile(
@@ -540,11 +634,164 @@ export class PiAdapter {
       }),
       "utf8",
     );
+    const smoothProjection = this.smoothProjectionConfig();
+    if (smoothProjection) {
+      await writeFile(
+        join(directory, SMOOTH_PROJECTION_EXTENSION_FILE),
+        buildSmoothProjectionExtension(smoothProjection),
+        "utf8",
+      );
+    }
     this.preparedAgentDir = {
       path: directory,
       owned: configured === undefined,
     };
     return this.preparedAgentDir;
+  }
+
+  /**
+   * Resolve the smooth projection option for this adapter. An unusable option
+   * fails the run instead of quietly falling back to Pi's own context handling,
+   * which would change how the context window is managed without saying so.
+   */
+  private smoothProjectionConfig(): SmoothProjectionOptions | undefined {
+    if (!this.options.smoothProjection) return undefined;
+    const validated = validateSmoothProjectionOptions(
+      this.options.smoothProjection,
+    );
+    if (!validated.ok) throw new Error(validated.reason);
+    return validated.value;
+  }
+
+  /**
+   * Smooth projection replaces Pi's own compaction, so Pi must not compact the
+   * transcript behind the extension's back. The RPC is sent once per Pi
+   * process, before its first prompt, and the run is refused when Pi cannot
+   * confirm the setting.
+   */
+  private async disableAutoCompactionForSmoothProjection(): Promise<void> {
+    if (!this.smoothProjectionConfig()) return;
+    if (this.autoCompactionDisabled) return;
+    const response = await this.sendCommand({
+      type: "set_auto_compaction",
+      enabled: false,
+    });
+    if (response.success !== true)
+      throw new Error(
+        "Pi did not confirm set_auto_compaction(false); smooth projection requires Pi's own automatic compaction to stay disabled",
+      );
+    this.autoCompactionDisabled = true;
+  }
+
+  /**
+   * Preflight the smooth projection before the prompt is sent.
+   *
+   * The generated extension evaluates the same rules, but Pi swallows
+   * extension results: a refused projection simply leaves Pi on its own
+   * transcript, which in a smooth session means an unsummarized and unbounded
+   * request. The evaluation therefore runs here too, against Pi's own
+   * transcript, and anything other than a usable projection fails the run
+   * closed instead of silently degrading.
+   */
+  private async gateSmoothProjection(options: PiRunOptions): Promise<void> {
+    const config = this.smoothProjectionConfig();
+    if (!config) return;
+    const verdict = await this.evaluateSmoothProjectionVerdict(options);
+    if (verdict.status === "projected") {
+      if (verdict.keptTurns > config.windowTurns)
+        throw new Error(
+          `smooth context refused: ${verdict.keptTurns} unsummarized turns exceed windowTurns=${config.windowTurns}` +
+            (verdict.pending
+              ? ` (pending transition epoch ${String(verdict.pendingEpoch)})`
+              : "") +
+            "; summarize more history or raise the ceiling",
+        );
+      return;
+    }
+    if (verdict.status === "refused")
+      throw new Error(
+        `smooth context refused: ${verdict.reason}` +
+          (verdict.pendingExpired
+            ? " (a pending transition had already expired, so the frozen prefix is back in the request)"
+            : ""),
+      );
+    // Nothing is projected, so Pi's own transcript would be sent: it has to fit.
+    if (verdict.estimatedTokens > verdict.budgetTokens)
+      throw new Error(
+        `smooth context refused: ${verdict.status} with an estimated ${verdict.estimatedTokens} tokens against an input budget of ${verdict.budgetTokens}; Pi's own context does not fit` +
+          (verdict.pendingExpired
+            ? " (a pending transition had already expired)"
+            : ""),
+      );
+  }
+
+  /**
+   * Evaluate the smooth projection for the prompt that is about to be sent.
+   *
+   * Public because a host may want to know before starting a turn whether the
+   * foreground can switch to the provisional window a running round froze, or
+   * whether a round has to land first. Returns undefined when smooth projection
+   * is not configured or no Pi process is live: without a transcript there is
+   * nothing to evaluate.
+   */
+  async preflightSmoothProjection(
+    options: PiRunOptions,
+  ): Promise<SmoothProjectionVerdict | undefined> {
+    if (!this.smoothProjectionConfig()) return undefined;
+    if (!this.process || this.process.exitCode !== null) return undefined;
+    return this.evaluateSmoothProjectionVerdict(options);
+  }
+
+  private async evaluateSmoothProjectionVerdict(
+    options: PiRunOptions,
+  ): Promise<SmoothProjectionVerdict> {
+    const extension = await this.loadSmoothProjectionModule();
+    const evaluate = extension.evaluateSmoothProjection;
+    if (typeof evaluate !== "function")
+      throw new Error(
+        "the smooth projection extension does not expose evaluateSmoothProjection",
+      );
+    const transcript = await this.fetchPiTranscript();
+    return evaluate([
+      ...transcript,
+      {
+        role: "user",
+        content:
+          options.images && options.images.length > 0
+            ? [{ type: "text", text: options.message }, ...options.images]
+            : options.message,
+        timestamp: Date.now(),
+      },
+    ]);
+  }
+
+  /** Import the generated extension once and reuse it for every preflight. */
+  private async loadSmoothProjectionModule(): Promise<SmoothProjectionModule> {
+    if (!this.smoothProjectionModule) {
+      const directory = this.preparedAgentDir?.path;
+      if (!directory)
+        throw new Error(
+          "the smooth projection extension has no prepared agent dir",
+        );
+      this.smoothProjectionModule = import(
+        pathToFileURL(join(directory, SMOOTH_PROJECTION_EXTENSION_FILE)).href
+      ) as Promise<SmoothProjectionModule>;
+    }
+    return this.smoothProjectionModule;
+  }
+
+  private async fetchPiTranscript(): Promise<unknown[]> {
+    const response = await this.sendCommand({ type: "get_messages" });
+    const data = response.data;
+    if (
+      response.success !== true ||
+      !isRecord(data) ||
+      !Array.isArray(data.messages)
+    )
+      throw new Error(
+        "Pi did not return its transcript for the smooth projection preflight",
+      );
+    return data.messages;
   }
 
   private modelsJson(): PiJsonRecord {
@@ -606,9 +853,57 @@ export class PiAdapter {
       settled,
       resolveSettled,
       aborted: false,
+      lastActivity: Date.now(),
+      awaitingApproval: 0,
     };
     this.activeRun = run;
     return run;
+  }
+
+  /**
+   * Resolve once the run has produced no event for idleTimeoutMs. The clock is
+   * suspended while Pi waits on a human approval, so an operator thinking it
+   * over never trips the budget.
+   */
+  private startIdleWatchdog(
+    run: ActiveRun,
+    idleTimeoutMs: number,
+  ): { expired: Promise<PiProcessExitEvent>; cancel: () => void } {
+    if (!Number.isFinite(idleTimeoutMs) || idleTimeoutMs <= 0)
+      return {
+        expired: new Promise<PiProcessExitEvent>(() => {}),
+        cancel: () => {},
+      };
+    // Scale the tick to the budget: a coarse fixed interval overshoots a short
+    // budget by whole multiples of itself, which makes the deadline imprecise.
+    const tick = Math.max(
+      IDLE_WATCHDOG_MIN_TICK_MS,
+      Math.min(IDLE_WATCHDOG_TICK_MS, Math.floor(idleTimeoutMs / 4)),
+    );
+    let timer: ReturnType<typeof setInterval> | undefined;
+    const expired = new Promise<PiProcessExitEvent>((resolvePromise) => {
+      timer = setInterval(() => {
+        if (run.awaitingApproval > 0) {
+          run.lastActivity = Date.now();
+          return;
+        }
+        if (Date.now() - run.lastActivity < idleTimeoutMs) return;
+        resolvePromise({
+          type: "process_exit",
+          error: `Pi produced no activity for ${Math.round(
+            idleTimeoutMs / 1000,
+          )}s and never reported agent_settled`,
+        });
+      }, tick);
+      timer.unref?.();
+    });
+    return {
+      expired,
+      cancel: () => {
+        if (timer) clearInterval(timer);
+        timer = undefined;
+      },
+    };
   }
 
   private finishRun(
@@ -720,7 +1015,12 @@ export class PiAdapter {
       return;
     }
     const event = normalizeEvent(parsed);
-    if (this.activeRun) this.activeRun.events.push(event);
+    if (this.activeRun) {
+      this.activeRun.events.push(event);
+      // Any event is progress: the idle budget only elapses when Pi goes
+      // completely silent.
+      this.activeRun.lastActivity = Date.now();
+    }
     this.options.onEvent?.(event);
     this.activeRun?.onEvent?.(event);
     if (event.type === "agent_settled") this.activeRun?.resolveSettled(event);
@@ -764,10 +1064,22 @@ export class PiAdapter {
       // Older extensions can send plain text confirmation messages.
     }
     if (this.options.onPermissionRequest) {
+      // Waiting on a human is unbounded by design, so it must not count
+      // against the idle budget.
+      const waitingRun = this.activeRun;
+      if (waitingRun) waitingRun.awaitingApproval += 1;
       try {
         confirmed = await this.options.onPermissionRequest(permission);
       } catch {
         confirmed = false;
+      } finally {
+        if (waitingRun) {
+          waitingRun.awaitingApproval = Math.max(
+            0,
+            waitingRun.awaitingApproval - 1,
+          );
+          waitingRun.lastActivity = Date.now();
+        }
       }
     }
     this.writeRpc({

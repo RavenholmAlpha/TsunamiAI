@@ -281,6 +281,8 @@ export interface ScheduleSummary {
   projectId: string;
   name: string;
   intervalMs: number;
+  expression?: string;
+  timezone?: string;
   template: string;
   enabled: boolean;
   nextRunAt?: string;
@@ -454,6 +456,9 @@ export type HostMethod =
   | "mcpCallTool"
   | "runSchedule"
   | "createSchedule"
+  | "updateSchedule"
+  | "toggleSchedule"
+  | "deleteSchedule"
   | "listSchedules"
   | "setSetting"
   | "providerQuota"
@@ -490,6 +495,8 @@ export type HostMethod =
   | "runMultiAgent"
   | "hostStatus"
   | "runtimeStats"
+  | "exportDiagnostics"
+  | "appendDiagnosticLog"
   | "updateStatus"
   | "checkUpdate"
   | "downloadUpdate"

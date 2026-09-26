@@ -10,3 +10,8 @@ release/
 screenshots/
 pi/
 vault/
+.tmp-profile/
+cockpit-tools/
+artifacts/
+output/
+vault/

@@ -8,12 +8,18 @@ import type {
   Session,
 } from "../shared/contracts.js";
 import {
+  CODEX_CREDENTIAL_REF,
+  CodexOAuthBridge,
+  type OAuthCredential,
+} from "./oauth-bridge.js";
+import {
   PiAdapter,
   type PiAdapterEvent,
   type PiToolExecutionEvent,
 } from "./pi-adapter.js";
 import type { SecretStore } from "./secrets.js";
 import type { SkillsManager } from "./skills.js";
+import type { SmoothContextController } from "./smooth-context.js";
 import type { RuntimeStore } from "./store.js";
 import type { VaultAdapter } from "./vault-adapter.js";
 
@@ -33,6 +39,7 @@ export class AgentEngine {
     string,
     ReturnType<typeof setTimeout>
   >();
+  private readonly oauth: CodexOAuthBridge;
   private readonly approval: (
     input: ApprovalRequest & { runId: string; sessionId: string },
   ) => Promise<boolean>;
@@ -47,8 +54,11 @@ export class AgentEngine {
     ) => Promise<boolean>,
     private readonly emit: AgentEventSink,
     private readonly dataDir = ".runtime",
+    oauth?: CodexOAuthBridge,
+    private readonly smooth?: SmoothContextController,
   ) {
     this.approval = approval;
+    this.oauth = oauth ?? new CodexOAuthBridge({ secretStore: secrets });
   }
 
   start(
@@ -56,6 +66,7 @@ export class AgentEngine {
     prompt: string,
     mode: AgentMode,
     permissionMode: PermissionMode,
+    providerId?: string,
   ): RunSummary {
     const session = this.store.getSession(sessionId);
     if (!session) throw new Error("Session not found");
@@ -63,9 +74,14 @@ export class AgentEngine {
       .listProjects()
       .find((candidate) => candidate.id === session.projectId);
     if (!project) throw new Error("Project not found");
-    const provider = this.store
-      .listProviders()
-      .find((candidate) => candidate.enabled);
+    const providers = this.store.listProviders();
+    const provider = providerId
+      ? providers.find(
+          (candidate) => candidate.id === providerId && candidate.enabled,
+        )
+      : providers.find((candidate) => candidate.enabled);
+    if (providerId && !provider)
+      throw new Error("Selected model provider is unavailable");
     const run = this.store.createRun(
       sessionId,
       provider?.id,
@@ -199,6 +215,43 @@ export class AgentEngine {
     ]
       .filter(Boolean)
       .join("\n\n");
+    if (session.contextMode === "smooth") {
+      if (!this.smooth || !provider.contextWindow)
+        throw new Error(
+          "SmoothContext controller or model context window is missing",
+        );
+      const status = await this.smooth.prepareForTurn();
+      if (
+        status.lastSkip &&
+        status.lastSkip.reason === "session-file-unreadable"
+      )
+        throw new Error(
+          `SmoothContext refused session recovery: ${status.lastSkip.detail}`,
+        );
+      // A failed background round stops the controller from scheduling new
+      // rounds, but it is not a reason to refuse the turn: the previous
+      // checkpoint and any live provisional window are both still valid, and the
+      // adapter's own preflight is what fails the run closed when the request
+      // genuinely does not fit. Refusing here is what made a single summarizer
+      // failure block every later message in the session until the user reset
+      // Smooth mode by hand.
+      if (status.degraded)
+        this.fire({
+          type: "context.smooth.degraded",
+          projectId,
+          sessionId: session.id,
+          runId: run.id,
+          payload: {
+            reason: status.failure?.reason ?? "unknown",
+            detail: status.failure?.detail ?? "background summary failed",
+            pending: status.pending,
+            pendingUntil: status.pendingUntil,
+            summaryChars: status.summaryChars,
+            cutoffTimestamp: status.cutoffTimestamp,
+            continuing: true,
+          },
+        });
+    }
     const piResult = await this.runWithPi(
       provider,
       session,
@@ -220,8 +273,14 @@ export class AgentEngine {
       this.cancelledRuns.delete(run.id);
       return;
     }
-    const finalText =
-      piResult.text.trim() || "The agent completed the requested work.";
+    // A settled run with no assistant text is not a success. Substituting a
+    // reassuring sentence here is what made a broken turn look completed while
+    // the run stayed recorded as succeeded.
+    const finalText = piResult.text.trim();
+    if (!finalText)
+      throw new Error(
+        "Pi settled without producing a final assistant message; the turn produced no output",
+      );
     const tokens = piResult.tokens;
     this.store.addMessage(session.id, "assistant", finalText);
     const durationMs = Date.now() - Date.parse(run.startedAt);
@@ -229,6 +288,7 @@ export class AgentEngine {
     this.store.setSessionStatus(session.id, "completed");
     this.vault.appendResult(session.id, finalText);
     this.vault.endSession(session.id, "completed");
+    if (session.contextMode === "smooth") await this.smooth?.onTurnSettled();
     this.fire({
       type: "assistant.final",
       projectId,
@@ -259,31 +319,24 @@ export class AgentEngine {
     runId: string,
     skillPaths: string[],
   ): Promise<{ text: string; tokens: number; cancelled: boolean }> {
-    const rawCredential = provider.credentialRef
-      ? await this.secrets.get(provider.credentialRef)
-      : undefined;
+    const rawCredential =
+      provider.protocol !== "openai-codex" && provider.credentialRef
+        ? await this.secrets.get(provider.credentialRef)
+        : undefined;
     let apiKey: string | undefined;
-    let oauthCredential: Record<string, unknown> | undefined;
+    let oauthCredential: OAuthCredential | undefined;
     if (provider.protocol === "openai-codex") {
-      if (rawCredential) {
-        try {
-          const parsed: unknown = JSON.parse(rawCredential);
-          if (
-            parsed &&
-            typeof parsed === "object" &&
-            !Array.isArray(parsed) &&
-            (parsed as Record<string, unknown>).type === "oauth"
-          ) {
-            oauthCredential = parsed as Record<string, unknown>;
-          }
-        } catch {
-          // The OAuth credential is deliberately opaque to TSUNAMI; Pi will report auth failure.
-        }
-      }
-      if (!oauthCredential)
-        throw new Error(
-          "ChatGPT/Codex is not authorized. Complete ChatGPT login before starting this run.",
-        );
+      const bridge =
+        provider.credentialRef &&
+        provider.credentialRef !== CODEX_CREDENTIAL_REF
+          ? new CodexOAuthBridge({
+              secretStore: this.secrets,
+              credentialRef: provider.credentialRef,
+            })
+          : this.oauth;
+      oauthCredential = await bridge.credential(
+        this.controllers.get(runId)?.signal,
+      );
     } else {
       apiKey = rawCredential;
     }
@@ -293,13 +346,28 @@ export class AgentEngine {
         protocol: provider.protocol,
         baseUrl: provider.baseUrl,
         modelId: provider.modelId,
+        ...(provider.contextWindow
+          ? { contextWindow: provider.contextWindow }
+          : {}),
         apiKey,
         ...(oauthCredential ? { oauthCredential } : {}),
         providerName: provider.name,
         reasoning: provider.capabilities.reasoning,
       },
-      agentDir: path.join(this.dataDir, "pi", session.id),
+      sessionDir: path.join(this.dataDir, "pi", session.id, "sessions"),
       sessionId: session.id,
+      ...(session.contextMode === "smooth" &&
+      this.smooth &&
+      provider.contextWindow
+        ? {
+            smoothProjection: {
+              stateFile: this.smooth.getStatus().stateFile,
+              contextWindow: provider.contextWindow,
+              outputReserve: 8192,
+              windowTurns: Math.max(5, this.smooth.getStatus().keepTurns + 32),
+            },
+          }
+        : {}),
       approveProject: true,
       persistSession: true,
       permissionMode,
@@ -338,6 +406,10 @@ export class AgentEngine {
       const result = await adapter.run({
         message: prompt,
         timeoutMs: 15 * 60_000,
+        // Idle budget, not a total runtime cap: a long task keeps running
+        // while it reports progress, but a silent Pi fails closed instead of
+        // hanging the session forever.
+        idleTimeoutMs: 10 * 60_000,
         onEvent: (event) =>
           this.mapPiEvent(event, projectId, session.id, runId),
       });
@@ -359,8 +431,16 @@ export class AgentEngine {
         cancelled: false,
       };
     } finally {
-      await adapter.dispose();
-      this.adapters.delete(runId);
+      try {
+        if (oauthCredential) {
+          const updated = await adapter.readOAuthCredential();
+          if (updated)
+            await this.oauth.syncCredential(updated, oauthCredential.refresh);
+        }
+      } finally {
+        await adapter.dispose();
+        this.adapters.delete(runId);
+      }
     }
   }
 
@@ -507,16 +587,19 @@ export class AgentEngine {
   }
 }
 
-function extractPiTokens(events: readonly PiAdapterEvent[]): number {
-  for (const event of [...events].reverse()) {
+export function extractPiTokens(events: readonly PiAdapterEvent[]): number {
+  const messageTotals: number[] = [];
+  let lastUsage = 0;
+  for (const event of events) {
     const candidates: unknown[] = [];
     if (event.type === "message_update" && "usage" in event)
       candidates.push(event.usage);
     candidates.push(event.raw.usage);
     if (isRecord(event.raw.message)) candidates.push(event.raw.message.usage);
+    let total = 0;
     for (const candidate of candidates) {
       if (!isRecord(candidate)) continue;
-      const total = Number(
+      const value = Number(
         candidate.totalTokens ??
           candidate.total_tokens ??
           (isRecord(candidate.input)
@@ -526,10 +609,22 @@ function extractPiTokens(events: readonly PiAdapterEvent[]): number {
               ? Number(candidate.output.totalTokens ?? 0)
               : 0),
       );
-      if (Number.isFinite(total) && total > 0) return total;
+      if (Number.isFinite(value) && value > 0) {
+        total = value;
+        break;
+      }
+    }
+    if (total > 0) {
+      lastUsage = total;
+      const eventType = isRecord(event.raw.assistantMessageEvent)
+        ? event.raw.assistantMessageEvent.type
+        : event.raw.type;
+      if (eventType === "message_end") messageTotals.push(total);
     }
   }
-  return 0;
+  if (messageTotals.length > 0)
+    return messageTotals.reduce((sum, value) => sum + value, 0);
+  return lastUsage;
 }
 
 function piContentText(value: unknown): string {

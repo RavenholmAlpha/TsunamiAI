@@ -6,6 +6,7 @@ import type {
 } from "../shared/contracts.js";
 import { AgentEngine } from "./agent-engine.js";
 import { GitService } from "./git.js";
+import type { CodexOAuthBridge } from "./oauth-bridge.js";
 import type { SecretStore } from "./secrets.js";
 import { SkillsManager } from "./skills.js";
 import type { RuntimeStore } from "./store.js";
@@ -66,6 +67,7 @@ export class MultiAgentCoordinator {
     private readonly dataDir: string,
     private readonly emit: (event: CoordinatorEvent) => void,
     options: CoordinatorOptions = {},
+    private readonly oauth?: CodexOAuthBridge,
   ) {
     this.options = {
       maxConcurrency: Math.max(
@@ -279,6 +281,7 @@ export class MultiAgentCoordinator {
         async () => true,
         (event) => this.emit(event),
         this.dataDir,
+        this.oauth,
       );
       const run = engine.start(
         session.id,

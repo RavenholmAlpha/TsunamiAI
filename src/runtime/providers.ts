@@ -1,4 +1,11 @@
-import type { ProviderConfig } from "../shared/contracts.js";
+import { readFile } from "node:fs/promises";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import type {
+  AvailableModel,
+  ProviderConfig,
+  ProviderProtocol,
+} from "../shared/contracts.js";
 import type { SecretStore } from "./secrets.js";
 
 export interface ChatMessage {
@@ -41,6 +48,63 @@ export type ProviderEvent =
 export class ProviderRegistry {
   constructor(private readonly secrets: SecretStore) {}
 
+  async listModels(
+    protocol: ProviderProtocol,
+    baseUrl: string,
+    credential?: string,
+  ): Promise<AvailableModel[]> {
+    if (protocol === "openai-codex") return bundledCodexModels();
+    const anthropic = protocol === "anthropic";
+    const endpoint = joinEndpoint(
+      baseUrl,
+      anthropic ? "/v1/models" : "/models",
+    );
+    const models = new Map<string, AvailableModel>();
+    let afterId: string | undefined;
+    for (let page = 0; page < 20; page += 1) {
+      const url = new URL(endpoint);
+      if (afterId) url.searchParams.set("after_id", afterId);
+      const response = await fetch(url, {
+        headers: anthropic
+          ? {
+              "anthropic-version": "2023-06-01",
+              ...(credential ? { "x-api-key": credential } : {}),
+            }
+          : credential
+            ? { authorization: `Bearer ${credential}` }
+            : {},
+        signal: AbortSignal.timeout(15_000),
+      });
+      if (!response.ok)
+        throw new Error(
+          `Could not fetch models (${response.status}): ${(await response.text()).slice(0, 300)}`,
+        );
+      const payload = (await response.json()) as {
+        data?: Array<{ id?: unknown; name?: unknown; display_name?: unknown }>;
+        has_more?: boolean;
+        last_id?: string;
+      };
+      if (!Array.isArray(payload.data))
+        throw new Error("Provider returned an invalid model list");
+      for (const item of payload.data) {
+        if (typeof item?.id !== "string" || !item.id.trim()) continue;
+        const name = anthropic ? item.display_name : item.name;
+        models.set(item.id, {
+          id: item.id,
+          ...(typeof name === "string" && name !== item.id ? { name } : {}),
+        });
+      }
+      if (!anthropic || !payload.has_more) break;
+      if (page === 19) throw new Error("Provider model list exceeds 20 pages");
+      if (!payload.last_id || payload.last_id === afterId)
+        throw new Error("Provider returned an invalid model page cursor");
+      afterId = payload.last_id;
+    }
+    return [...models.values()].sort((left, right) =>
+      left.id.localeCompare(right.id),
+    );
+  }
+
   async complete(
     config: ProviderConfig,
     messages: ChatMessage[],
@@ -73,10 +137,7 @@ export class ProviderRegistry {
             signal,
             onEvent,
           );
-        if (
-          config.protocol === "openai-responses" ||
-          config.protocol === "openai-codex"
-        )
+        if (config.protocol === "openai-responses")
           return await this.openAiResponses(
             config,
             credential,
@@ -516,6 +577,56 @@ export class ProviderRegistry {
     }
     return { text, toolCalls: calls, usage };
   }
+}
+
+async function bundledCodexModels(): Promise<AvailableModel[]> {
+  const resourcesPath = (process as NodeJS.Process & { resourcesPath?: string })
+    .resourcesPath;
+  const candidates = [
+    ...(resourcesPath
+      ? [
+          join(
+            resourcesPath,
+            "upstream",
+            "pi-ai",
+            "providers",
+            "data",
+            "openai-codex.json",
+          ),
+        ]
+      : []),
+    resolve(
+      dirname(fileURLToPath(import.meta.url)),
+      "../../pi/packages/ai/dist/providers/data/openai-codex.json",
+    ),
+    resolve(
+      process.cwd(),
+      "pi/packages/ai/dist/providers/data/openai-codex.json",
+    ),
+  ];
+  for (const path of candidates) {
+    try {
+      const catalog = JSON.parse(await readFile(path, "utf8")) as {
+        "openai-codex-responses"?: Record<
+          string,
+          { id?: string; name?: string }
+        >;
+      };
+      const models = Object.values(catalog["openai-codex-responses"] ?? {})
+        .filter(
+          (item): item is { id: string; name?: string } =>
+            typeof item.id === "string",
+        )
+        .map((item) => ({
+          id: item.id,
+          ...(item.name ? { name: item.name } : {}),
+        }));
+      if (models.length) return models.sort((a, b) => a.id.localeCompare(b.id));
+    } catch {
+      // Try the next installed Pi location.
+    }
+  }
+  throw new Error("Bundled Codex model catalog is unavailable");
 }
 
 class RetryableProviderError extends Error {

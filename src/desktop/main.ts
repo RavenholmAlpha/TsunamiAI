@@ -10,11 +10,14 @@ import {
   shell,
   Tray,
 } from "electron";
-import { RuntimeHost } from "../runtime/host.js";
+import { RuntimeHost, readHostInfo } from "../runtime/host.js";
 import type { HostMethod } from "../shared/contracts.js";
 import { HostClient, waitForHost } from "./host-client.js";
 
 const currentDir = path.dirname(fileURLToPath(import.meta.url));
+if (!app.isPackaged) {
+  app.name = "tsunami-dev";
+}
 const isHostProcess = process.argv.includes("--host");
 const dataDirArg = process.argv
   .find((arg) => arg.startsWith("--data-dir="))
@@ -77,6 +80,16 @@ if (isHostProcess) {
           if (!mainWindow) createWindow();
           else mainWindow.show();
         });
+        app.on("before-quit", () => {
+          isQuitting = true;
+          if (!app.isPackaged && hostProcess && !hostProcess.killed) {
+            try {
+              hostProcess.kill();
+            } catch {
+              /* ignore */
+            }
+          }
+        });
       })
       .catch((error) => {
         console.error("[Main] Error during startup:", error);
@@ -97,6 +110,7 @@ function createWindow(): void {
     minHeight: 680,
     title: "TSUNAMI",
     backgroundColor: "#FAFAF8",
+    frame: false,
     show: true,
     webPreferences: {
       preload: path.join(currentDir, "preload.cjs"),
@@ -105,6 +119,12 @@ function createWindow(): void {
       sandbox: true,
       spellcheck: true,
     },
+  });
+  mainWindow.on("maximize", () => {
+    mainWindow?.webContents.send("tsunami:window-maximized-change", true);
+  });
+  mainWindow.on("unmaximize", () => {
+    mainWindow?.webContents.send("tsunami:window-maximized-change", false);
   });
   mainWindow.once("ready-to-show", () => {
     console.log("[Main] Window ready-to-show");
@@ -127,6 +147,11 @@ function createWindow(): void {
   );
   mainWindow.on("close", (event) => {
     if (!isQuitting) {
+      if (!app.isPackaged) {
+        isQuitting = true;
+        app.quit();
+        return;
+      }
       event.preventDefault();
       mainWindow?.hide();
     }
@@ -176,22 +201,39 @@ function createTray(): void {
 }
 
 async function ensureHost(dataDir: string): Promise<void> {
-  try {
-    await waitForHost(dataDir, 300);
-    return;
-  } catch {
-    /* spawn below */
+  if (!app.isPackaged) {
+    try {
+      const info = await readHostInfo(dataDir);
+      if (info?.pid && info.pid !== process.pid) {
+        try {
+          process.kill(info.pid);
+        } catch {
+          /* already dead */
+        }
+      }
+    } catch {
+      /* ignore */
+    }
+  } else {
+    try {
+      await waitForHost(dataDir, 300);
+      return;
+    } catch {
+      /* spawn below */
+    }
   }
   const args = app.isPackaged
     ? ["--host", `--data-dir=${dataDir}`]
     : [app.getAppPath(), "--host", `--data-dir=${dataDir}`];
   hostProcess = spawn(process.execPath, args, {
-    detached: true,
+    detached: app.isPackaged,
     stdio: "ignore",
     windowsHide: true,
     env: { ...process.env, TSUNAMI_HOST: "1" },
   });
-  hostProcess.unref();
+  if (app.isPackaged) {
+    hostProcess.unref();
+  }
   await waitForHost(dataDir, 20_000);
 }
 
@@ -226,7 +268,29 @@ function registerIpc(): void {
   });
   ipcMain.handle("tsunami:close-window", async (event) => {
     assertTrustedRenderer(event.sender);
-    mainWindow?.hide();
+    if (!app.isPackaged) {
+      isQuitting = true;
+      app.quit();
+    } else {
+      mainWindow?.hide();
+    }
+  });
+  ipcMain.handle("tsunami:window-minimize", async (event) => {
+    assertTrustedRenderer(event.sender);
+    mainWindow?.minimize();
+  });
+  ipcMain.handle("tsunami:window-maximize", async (event) => {
+    assertTrustedRenderer(event.sender);
+    if (!mainWindow) return;
+    if (mainWindow.isMaximized()) {
+      mainWindow.unmaximize();
+    } else {
+      mainWindow.maximize();
+    }
+  });
+  ipcMain.handle("tsunami:window-is-maximized", async (event) => {
+    assertTrustedRenderer(event.sender);
+    return mainWindow?.isMaximized() ?? false;
   });
   ipcMain.handle("tsunami:quit-ui", async (event) => {
     assertTrustedRenderer(event.sender);

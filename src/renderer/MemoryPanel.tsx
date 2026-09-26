@@ -1,5 +1,5 @@
 import { useState } from "react";
-import type { MemoryEntry, MemoryUpdate } from "../runtime/memory.js";
+import type { MemoryUpdate } from "../runtime/memory.js";
 
 export type MemoryRequest = (
   method: "rememberMemory" | "searchMemory" | "updateMemory" | "forgetMemory",
@@ -9,8 +9,16 @@ export type MemoryRequest = (
 export interface MemoryPanelProps {
   projectId?: string;
   sessionId?: string;
-  entries?: MemoryEntry[];
+  entries?: MemoryPanelEntry[];
   onRequest: MemoryRequest;
+}
+
+export interface MemoryPanelEntry {
+  id: string;
+  key: string;
+  content: string;
+  status?: string;
+  confidence?: number;
 }
 
 export function buildMemorySearchParams(
@@ -28,8 +36,8 @@ export function memoryUnsupportedMessage(): string {
   return "Memory artifacts are metadata only; the Host does not expose artifact content operations.";
 }
 
-function asEntries(value: unknown): MemoryEntry[] {
-  return Array.isArray(value) ? (value as MemoryEntry[]) : [];
+function asEntries(value: unknown): MemoryPanelEntry[] {
+  return Array.isArray(value) ? (value as MemoryPanelEntry[]) : [];
 }
 
 export function MemoryPanel({
@@ -38,7 +46,7 @@ export function MemoryPanel({
   entries: initialEntries = [],
   onRequest,
 }: MemoryPanelProps) {
-  const [entries, setEntries] = useState<MemoryEntry[]>(initialEntries);
+  const [entries, setEntries] = useState<MemoryPanelEntry[]>(initialEntries);
   const [query, setQuery] = useState("");
   const [key, setKey] = useState("");
   const [content, setContent] = useState("");
@@ -76,21 +84,21 @@ export function MemoryPanel({
         ...(sessionId ? { sessionId } : {}),
       });
       if (value && typeof value === "object") {
-        setEntries((current) => [value as MemoryEntry, ...current]);
+        setEntries((current) => [value as MemoryPanelEntry, ...current]);
       }
       setKey("");
       setContent("");
     });
   };
 
-  const update = (entry: MemoryEntry) =>
+  const update = (entry: MemoryPanelEntry) =>
     run(async () => {
       const patch: MemoryUpdate = { content: entry.content };
       const value = await onRequest("updateMemory", { id: entry.id, ...patch });
       if (value && typeof value === "object") {
         setEntries((current) =>
           current.map((item) =>
-            item.id === entry.id ? (value as MemoryEntry) : item,
+            item.id === entry.id ? (value as MemoryPanelEntry) : item,
           ),
         );
       }
