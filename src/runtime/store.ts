@@ -884,7 +884,10 @@ export class RuntimeStore {
   updateGoalRun(
     runId: string,
     patch: Partial<
-      Pick<GoalRunSummary, "status" | "tokens" | "durationMs" | "progress" | "evidence">
+      Pick<
+        GoalRunSummary,
+        "status" | "tokens" | "durationMs" | "progress" | "evidence"
+      >
     >,
   ): GoalRunSummary {
     const current = this.getGoalRun(runId);

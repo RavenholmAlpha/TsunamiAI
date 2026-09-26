@@ -15,7 +15,8 @@ type GoalRun = {
 class FakeGoalStore {
   private readonly goals = new Map<string, Goal>();
   private readonly runs = new Map<string, GoalRun>();
-  readonly events: Array<{ type: string; payload: Record<string, unknown> }> = [];
+  readonly events: Array<{ type: string; payload: Record<string, unknown> }> =
+    [];
 
   constructor() {
     this.goals.set("goal_1", {
@@ -50,7 +51,12 @@ class FakeGoalStore {
 
   updateGoal(
     id: string,
-    patch: Partial<Pick<Goal, "status" | "progress" | "evidence" | "blockers" | "continuationCount">>,
+    patch: Partial<
+      Pick<
+        Goal,
+        "status" | "progress" | "evidence" | "blockers" | "continuationCount"
+      >
+    >,
   ) {
     const goal = this.goals.get(id);
     if (!goal) throw new Error("Goal not found");

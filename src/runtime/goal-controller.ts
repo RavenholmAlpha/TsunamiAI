@@ -154,7 +154,9 @@ export class GoalController {
   attachRun(goalId: string, runId: string): GoalRunSummary {
     const goal = this.require(goalId);
     if (goal.status !== "active")
-      throw new Error(`Goal must be active to attach a run (currently ${goal.status})`);
+      throw new Error(
+        `Goal must be active to attach a run (currently ${goal.status})`,
+      );
     const activeRuns = this.store
       .listGoalRuns(goalId)
       .filter((run) => run.status === "active");
@@ -179,7 +181,9 @@ export class GoalController {
     if (!attached || attached.goalId !== goalId)
       throw new Error("Goal run is not attached to this goal");
     if (goal.status !== "active")
-      throw new Error(`Goal must be active to record a run (currently ${goal.status})`);
+      throw new Error(
+        `Goal must be active to record a run (currently ${goal.status})`,
+      );
     const run = this.store.updateGoalRun(runId, {
       status: progress.status,
       tokens: Math.max(0, Math.floor(progress.tokens)),
@@ -189,9 +193,15 @@ export class GoalController {
     });
     const allRuns = this.store.listGoalRuns(goalId);
     const totalTokens = allRuns.reduce((sum, item) => sum + item.tokens, 0);
-    const totalDuration = allRuns.reduce((sum, item) => sum + item.durationMs, 0);
+    const totalDuration = allRuns.reduce(
+      (sum, item) => sum + item.durationMs,
+      0,
+    );
     const evidence = [...new Set([...goal.evidence, ...progress.evidence])];
-    if (totalTokens > goal.budget.tokens || totalDuration > goal.budget.timeMs) {
+    if (
+      totalTokens > goal.budget.tokens ||
+      totalDuration > goal.budget.timeMs
+    ) {
       return this.store.updateGoal(goalId, {
         status: "budget_exceeded",
         progress: progress.progress,
