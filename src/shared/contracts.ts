@@ -8,6 +8,59 @@ export type Language = "zh-CN" | "en-US";
 export type ThemeMode = "light" | "dark" | "system";
 export type PermissionMode = "ask" | "auto" | "full" | "yolo";
 export type AgentMode = "plan" | "execute" | "goal";
+/**
+ * Context handling strategy. This is a per-session choice and is unrelated to
+ * AgentMode: AgentMode decides what the agent may do, ContextMode decides how
+ * the context window is maintained.
+ */
+export type ContextMode = "native" | "smooth";
+export const CONTEXT_MODES: readonly ContextMode[] = ["native", "smooth"];
+/**
+ * Context strategies available for execution. Native remains the default; Smooth
+ * uses TSUNAMI's own bounded, asynchronous compaction and Pi request projection.
+ */
+export const RUNNABLE_CONTEXT_MODES: readonly ContextMode[] = [
+  "native",
+  "smooth",
+];
+export const DEFAULT_CONTEXT_MODE: ContextMode = "native";
+export function isContextMode(value: unknown): value is ContextMode {
+  return (
+    typeof value === "string" &&
+    (CONTEXT_MODES as readonly string[]).includes(value)
+  );
+}
+export function isRunnableContextMode(value: unknown): value is ContextMode {
+  return (
+    typeof value === "string" &&
+    (RUNNABLE_CONTEXT_MODES as readonly string[]).includes(value)
+  );
+}
+export interface ContextUsageCategories {
+  system: number;
+  user: number;
+  tool: number;
+  assistant: number;
+  summary: number;
+  /** Subset of verbatim dialogue, never added to total twice. */
+  slidingWindow: number;
+}
+export interface ContextUsage {
+  sessionId: string;
+  mode: ContextMode;
+  /**
+   * Phase published by the smooth state file. Only "global" and "transition"
+   * exist (SMOOTH_PROJECTION_PHASES); stitching is not a published phase,
+   * because the summary merge and the state-file replacement are one atomic
+   * publish with no observable state in between.
+   */
+  phase?: "global" | "transition";
+  contextWindow: number | null;
+  estimated: boolean;
+  categories: ContextUsageCategories;
+  total: number;
+  source: string;
+}
 export type ProviderProtocol =
   | "openai-chat"
   | "openai-responses"
@@ -27,7 +80,10 @@ export interface Session {
   id: string;
   projectId: string;
   title: string;
+  /** Agent behaviour mode (plan / execute / goal). */
   mode: AgentMode;
+  /** Context handling mode, fixed when the session is created. */
+  contextMode: ContextMode;
   status: "idle" | "running" | "waiting" | "completed" | "failed" | "cancelled";
   createdAt: string;
   updatedAt: string;
@@ -58,6 +114,8 @@ export interface ProviderConfig {
   protocol: ProviderProtocol;
   baseUrl: string;
   modelId: string;
+  /** Effective model context window, when explicitly configured or known. */
+  contextWindow?: number;
   credentialRef?: string;
   hasCredential: boolean;
   capabilities: {
@@ -68,6 +126,114 @@ export interface ProviderConfig {
   };
   enabled: boolean;
   updatedAt: string;
+}
+
+export interface AvailableModel {
+  id: string;
+  name?: string;
+}
+
+export interface CodexModelProviderUsageDetail {
+  key: string;
+  label: string;
+  value: string;
+}
+
+export interface CodexModelProviderUsageSummary {
+  mode?: "new_api" | "sub2api" | "deepseek" | "token_plan" | string | null;
+  isValid?: boolean | null;
+  status?: string | null;
+  planName?: string | null;
+  remaining?: number | null;
+  balance?: number | null;
+  unit?: string | null;
+  quotaUnlimited?: boolean | null;
+  quotaLimit?: number | null;
+  quotaUsed?: number | null;
+  quotaRemaining?: number | null;
+  todayRequests?: number | null;
+  todayTotalTokens?: number | null;
+  todayCost?: number | null;
+  totalRequests?: number | null;
+  totalTotalTokens?: number | null;
+  totalCost?: number | null;
+  modelStatsCount?: number;
+  latencyMs?: number;
+  details?: CodexModelProviderUsageDetail[];
+}
+
+export interface NewApiQuotaSnapshot {
+  granted: number | null;
+  available: number | null;
+  expiresAt: number | null;
+}
+
+export interface ProviderQuotaInfo {
+  providerId?: string;
+  protocol: ProviderProtocol;
+  isOAuth: boolean;
+  apiKeyMasked?: string;
+  apiKey?: string;
+  usageSummary?: CodexModelProviderUsageSummary;
+  newApiSnapshot?: NewApiQuotaSnapshot;
+  quota?: {
+    used: number;
+    total: number;
+    currency: string;
+    percentage: number;
+    formattedUsed: string;
+    formattedTotal: string;
+    source: "upstream" | "estimated" | "unlimited";
+    raw?: Record<string, unknown>;
+  };
+  oauth?: {
+    email?: string;
+    accountId?: string;
+    userId?: string;
+    planType?: string;
+    teamName?: string;
+    status: number;
+    statusCode?: string;
+    statusMessage?: string;
+    weekly?: {
+      /**
+       * ChatGPT's wham/usage endpoint reports rate-limit windows only. Every
+       * usage figure below is optional and absent when upstream did not
+       * report it, so the UI shows "-" instead of a fabricated number.
+       */
+      requests?: number;
+      tokensFormatted?: string;
+      estimatedAmountA?: string;
+      estimatedAmountB?: string;
+      percentage?: number;
+      resetCountdown: string;
+    };
+    subscription?: {
+      validDays: number;
+      expiryDate: string;
+      isExpired: boolean;
+      daysText?: string;
+      tone?: "active" | "warning" | "expired" | "missing";
+    };
+    rateLimitResetCredits?: {
+      availableCount?: number;
+    };
+    primaryWindow?: {
+      usedPercent?: number;
+      limitWindowSeconds?: number;
+      resetAfterSeconds?: number;
+      resetAt?: number;
+    };
+    secondaryWindow?: {
+      usedPercent?: number;
+      limitWindowSeconds?: number;
+      resetAfterSeconds?: number;
+      resetAt?: number;
+    };
+    loginType?: string;
+  };
+  updatedAt: string;
+  error?: string;
 }
 
 export interface Goal {
@@ -96,6 +262,18 @@ export interface Goal {
   blockers: string[];
   continuationCount: number;
   updatedAt: string;
+}
+
+export interface GoalRunSummary {
+  goalId: string;
+  runId: string;
+  status: "active" | "succeeded" | "failed" | "cancelled";
+  tokens: number;
+  durationMs: number;
+  progress: string;
+  evidence: string[];
+  startedAt: string;
+  endedAt?: string;
 }
 
 export interface ScheduleSummary {
@@ -178,6 +356,7 @@ export interface AppSnapshot {
     language: Language;
     theme: ThemeMode;
     lastProjectId?: string;
+    lastProviderId?: string;
     permissionMode: PermissionMode;
   };
 }
@@ -225,18 +404,36 @@ export interface PluginSummary {
 }
 
 export type HostMethod =
+  | "sessionContext"
+  | "resetSmoothContext"
   | "snapshot"
   | "createProject"
   | "createSession"
+  | "setSessionContextMode"
   | "sendMessage"
   | "abortRun"
   | "approve"
   | "saveProvider"
+  | "listModels"
   | "testProvider"
   | "createGoal"
   | "updateGoal"
   | "gitStatus"
   | "gitDiff"
+  | "gitLog"
+  | "gitCommit"
+  | "gitDiscard"
+  | "gitDiscardAll"
+  | "gitInit"
+  | "gitStage"
+  | "gitStageAll"
+  | "gitUnstage"
+  | "gitUnstageAll"
+  | "gitPull"
+  | "gitPush"
+  | "gitBranches"
+  | "gitCheckout"
+  | "gitCreateBranch"
   | "gitCheckpoint"
   | "gitRevertCheckpoint"
   | "createWorktree"
@@ -257,8 +454,10 @@ export type HostMethod =
   | "createSchedule"
   | "listSchedules"
   | "setSetting"
+  | "providerQuota"
   | "oauthStatus"
   | "oauthLogin"
+  | "oauthCancel"
   | "oauthRefresh"
   | "oauthLogout"
   | "attachFile"
@@ -283,6 +482,9 @@ export type HostMethod =
   | "cancelGoal"
   | "goalEvidence"
   | "completeGoal"
+  | "attachGoalRun"
+  | "recordGoalRunProgress"
+  | "listGoalRuns"
   | "runMultiAgent"
   | "hostStatus"
   | "runtimeStats"
@@ -292,6 +494,12 @@ export type HostMethod =
   | "backupData"
   | "prepareUpdate"
   | "clearUpdate";
+
+export interface GitBranch {
+  name: string;
+  current: boolean;
+  isRemote: boolean;
+}
 
 export interface IpcApi {
   request(
@@ -304,6 +512,10 @@ export interface IpcApi {
   openExternal(url: string): Promise<void>;
   closeWindow(): Promise<void>;
   quitUi(): Promise<void>;
+  minimizeWindow?(): Promise<void>;
+  maximizeWindow?(): Promise<void>;
+  isWindowMaximized?(): Promise<boolean>;
+  onWindowStateChange?(listener: (isMaximized: boolean) => void): () => void;
 }
 
 declare global {

@@ -1,5 +1,13 @@
-import type { Goal } from "../shared/contracts.js";
+import type { Goal, GoalRunSummary } from "../shared/contracts.js";
 import type { RuntimeStore } from "./store.js";
+
+export interface GoalRunProgress {
+  progress: string;
+  evidence: string[];
+  tokens: number;
+  durationMs: number;
+  status: GoalRunSummary["status"];
+}
 
 export class GoalController {
   private readonly noProgressByGoal = new Map<string, number>();
@@ -138,6 +146,76 @@ export class GoalController {
         noProgressCount,
         progress,
         continuationCount: nextCount,
+      },
+    });
+    return next;
+  }
+
+  attachRun(goalId: string, runId: string): GoalRunSummary {
+    const goal = this.require(goalId);
+    if (goal.status !== "active")
+      throw new Error(`Goal must be active to attach a run (currently ${goal.status})`);
+    const activeRuns = this.store
+      .listGoalRuns(goalId)
+      .filter((run) => run.status === "active");
+    if (activeRuns.length >= goal.budget.concurrency)
+      throw new Error("Goal concurrency budget exceeded");
+    const run = this.store.attachGoalRun(goalId, runId);
+    this.store.emit({
+      type: "goal.run.attached",
+      projectId: goal.projectId,
+      payload: { goalId, runId },
+    });
+    return run;
+  }
+
+  recordRunProgress(
+    goalId: string,
+    runId: string,
+    progress: GoalRunProgress,
+  ): Goal {
+    const goal = this.require(goalId);
+    const attached = this.store.getGoalRun(runId);
+    if (!attached || attached.goalId !== goalId)
+      throw new Error("Goal run is not attached to this goal");
+    if (goal.status !== "active")
+      throw new Error(`Goal must be active to record a run (currently ${goal.status})`);
+    const run = this.store.updateGoalRun(runId, {
+      status: progress.status,
+      tokens: Math.max(0, Math.floor(progress.tokens)),
+      durationMs: Math.max(0, Math.floor(progress.durationMs)),
+      progress: progress.progress,
+      evidence: [...new Set(progress.evidence)],
+    });
+    const allRuns = this.store.listGoalRuns(goalId);
+    const totalTokens = allRuns.reduce((sum, item) => sum + item.tokens, 0);
+    const totalDuration = allRuns.reduce((sum, item) => sum + item.durationMs, 0);
+    const evidence = [...new Set([...goal.evidence, ...progress.evidence])];
+    if (totalTokens > goal.budget.tokens || totalDuration > goal.budget.timeMs) {
+      return this.store.updateGoal(goalId, {
+        status: "budget_exceeded",
+        progress: progress.progress,
+        evidence,
+        blockers: [
+          ...new Set([
+            ...goal.blockers,
+            totalTokens > goal.budget.tokens
+              ? "Goal token budget exceeded"
+              : "Goal time budget exceeded",
+          ]),
+        ],
+      });
+    }
+    const next = this.tick(goalId, progress.progress, progress.evidence);
+    this.store.emit({
+      type: "goal.run.progress",
+      projectId: goal.projectId,
+      payload: {
+        goalId,
+        runId,
+        tokens: run.tokens,
+        durationMs: run.durationMs,
+        status: run.status,
       },
     });
     return next;

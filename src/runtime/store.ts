@@ -4,7 +4,9 @@ import path from "node:path";
 import Database from "better-sqlite3";
 import type {
   AppSnapshot,
+  ContextMode,
   Goal,
+  GoalRunSummary,
   Language,
   McpServerSummary,
   Message,
@@ -18,6 +20,11 @@ import type {
   SkillSummary,
   ThemeMode,
   ToolState,
+} from "../shared/contracts.js";
+import {
+  CONTEXT_MODES,
+  DEFAULT_CONTEXT_MODE,
+  isContextMode,
 } from "../shared/contracts.js";
 
 type SqlDatabase = InstanceType<typeof Database>;
@@ -82,6 +89,7 @@ export class RuntimeStore {
       CREATE TABLE IF NOT EXISTS sessions (
         id TEXT PRIMARY KEY, project_id TEXT NOT NULL, title TEXT NOT NULL,
         mode TEXT NOT NULL DEFAULT 'execute', status TEXT NOT NULL DEFAULT 'idle',
+        context_mode TEXT NOT NULL DEFAULT 'native',
         created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
         FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE
       );
@@ -94,7 +102,7 @@ export class RuntimeStore {
       CREATE INDEX IF NOT EXISTS idx_messages_session ON messages(session_id, created_at);
       CREATE TABLE IF NOT EXISTS providers (
         id TEXT PRIMARY KEY, name TEXT NOT NULL, protocol TEXT NOT NULL, base_url TEXT NOT NULL,
-        model_id TEXT NOT NULL, credential_ref TEXT, capabilities_json TEXT NOT NULL,
+        model_id TEXT NOT NULL, credential_ref TEXT, context_window INTEGER, capabilities_json TEXT NOT NULL,
         enabled INTEGER NOT NULL DEFAULT 1, updated_at TEXT NOT NULL
       );
       CREATE TABLE IF NOT EXISTS runs (
@@ -110,6 +118,14 @@ export class RuntimeStore {
         continuation_count INTEGER NOT NULL DEFAULT 0, updated_at TEXT NOT NULL,
         FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE
       );
+      CREATE TABLE IF NOT EXISTS goal_runs (
+        run_id TEXT PRIMARY KEY, goal_id TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'active',
+        tokens INTEGER NOT NULL DEFAULT 0, duration_ms INTEGER NOT NULL DEFAULT 0,
+        progress TEXT NOT NULL DEFAULT '', evidence_json TEXT NOT NULL DEFAULT '[]',
+        started_at TEXT NOT NULL, ended_at TEXT,
+        FOREIGN KEY (goal_id) REFERENCES goals(id) ON DELETE CASCADE
+      );
+      CREATE INDEX IF NOT EXISTS idx_goal_runs_goal ON goal_runs(goal_id, started_at);
       CREATE TABLE IF NOT EXISTS app_events (
         event_id TEXT PRIMARY KEY, sequence INTEGER NOT NULL UNIQUE, timestamp TEXT NOT NULL,
         project_id TEXT, session_id TEXT, run_id TEXT, agent_id TEXT, type TEXT NOT NULL,
@@ -157,6 +173,25 @@ export class RuntimeStore {
       CREATE INDEX IF NOT EXISTS idx_approvals_status ON approvals(status, created_at);
       CREATE INDEX IF NOT EXISTS idx_approvals_run ON approvals(run_id);
     `);
+    // Databases created before per-session context modes keep working: the
+    // column is added in place and every legacy row reads back as 'native'.
+    const sessionColumns = this.db
+      .prepare("PRAGMA table_info(sessions)")
+      .all() as Array<{ name?: string }>;
+    if (!sessionColumns.some((column) => column.name === "context_mode"))
+      this.db.exec(
+        "ALTER TABLE sessions ADD COLUMN context_mode TEXT NOT NULL DEFAULT 'native'",
+      );
+    this.db
+      .prepare(
+        "UPDATE sessions SET context_mode = ? WHERE context_mode IS NULL OR context_mode NOT IN (?, ?)",
+      )
+      .run(DEFAULT_CONTEXT_MODE, ...CONTEXT_MODES);
+    const providerColumns = this.db
+      .prepare("PRAGMA table_info(providers)")
+      .all() as Array<{ name?: string }>;
+    if (!providerColumns.some((column) => column.name === "context_window"))
+      this.db.exec("ALTER TABLE providers ADD COLUMN context_window INTEGER");
     if (
       !this.db.prepare("SELECT 1 FROM settings WHERE key = 'language'").get()
     ) {
@@ -184,12 +219,14 @@ export class RuntimeStore {
       ).map((row) => [row.key, row.value]),
     );
     const lastProject = values.get("lastProjectId");
+    const lastProvider = values.get("lastProviderId");
     return {
       language: (values.get("language") as Language | undefined) ?? "zh-CN",
       theme: (values.get("theme") as ThemeMode | undefined) ?? "system",
       permissionMode:
         (values.get("permissionMode") as PermissionMode | undefined) ?? "auto",
       ...(lastProject ? { lastProjectId: lastProject } : {}),
+      ...(lastProvider ? { lastProviderId: lastProvider } : {}),
     };
   }
 
@@ -268,29 +305,35 @@ export class RuntimeStore {
     projectId: string,
     title = "New session",
     mode: Session["mode"] = "execute",
+    contextMode: ContextMode = DEFAULT_CONTEXT_MODE,
   ): Session {
     if (!this.db.prepare("SELECT 1 FROM projects WHERE id = ?").get(projectId))
       throw new Error("Project not found");
+    if (!isContextMode(contextMode))
+      throw new Error(
+        `Unsupported context mode: ${String(contextMode)} (expected ${CONTEXT_MODES.join(" | ")})`,
+      );
     const now = new Date().toISOString();
     const session: Session = {
       id: `sess_${crypto.randomUUID()}`,
       projectId,
       title,
       mode,
+      contextMode,
       status: "idle",
       createdAt: now,
       updatedAt: now,
     };
     this.db
       .prepare(
-        "INSERT INTO sessions(id,project_id,title,mode,status,created_at,updated_at) VALUES (@id,@projectId,@title,@mode,@status,@createdAt,@updatedAt)",
+        "INSERT INTO sessions(id,project_id,title,mode,context_mode,status,created_at,updated_at) VALUES (@id,@projectId,@title,@mode,@contextMode,@status,@createdAt,@updatedAt)",
       )
       .run(session);
     this.emit({
       type: "session.created",
       projectId,
       sessionId: session.id,
-      payload: { title, mode },
+      payload: { title, mode, contextMode },
     });
     return session;
   }
@@ -300,6 +343,39 @@ export class RuntimeStore {
       .prepare("SELECT * FROM sessions WHERE id = ?")
       .get(sessionId) as Record<string, unknown> | undefined;
     return row ? this.toSession(row) : undefined;
+  }
+
+  setSessionContextMode(sessionId: string, contextMode: ContextMode): Session {
+    if (!isContextMode(contextMode)) {
+      throw new Error(`Unsupported context mode: ${String(contextMode)}`);
+    }
+    const session = this.getSession(sessionId);
+    if (!session) throw new Error("Session not found");
+    const msgCount = (
+      this.db
+        .prepare("SELECT COUNT(*) as count FROM messages WHERE session_id = ?")
+        .get(sessionId) as { count: number }
+    ).count;
+    if (msgCount > 0) {
+      throw new Error(
+        "Cannot change context mode of a session with existing messages",
+      );
+    }
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        "UPDATE sessions SET context_mode = ?, updated_at = ? WHERE id = ?",
+      )
+      .run(contextMode, now, sessionId);
+    session.contextMode = contextMode;
+    session.updatedAt = now;
+    this.emit({
+      type: "session.updated",
+      projectId: session.projectId,
+      sessionId: session.id,
+      payload: { contextMode },
+    });
+    return session;
   }
 
   setSessionStatus(sessionId: string, status: Session["status"]): void {
@@ -337,7 +413,55 @@ export class RuntimeStore {
     this.db
       .prepare("UPDATE sessions SET updated_at = ? WHERE id = ?")
       .run(message.createdAt, sessionId);
+
+    if (role === "user") {
+      const session = this.getSession(sessionId);
+      if (
+        session &&
+        (!session.title ||
+          session.title === "New session" ||
+          session.title === "新会话")
+      ) {
+        const firstLine = text.trim().split("\n")[0]?.trim() || "";
+        const summary = firstLine.slice(0, 30);
+        if (summary) {
+          this.db
+            .prepare(
+              "UPDATE sessions SET title = ?, updated_at = ? WHERE id = ?",
+            )
+            .run(summary, message.createdAt, sessionId);
+          this.emit({
+            type: "session.created",
+            projectId: session.projectId,
+            sessionId,
+            payload: {
+              ...session,
+              title: summary,
+              updatedAt: message.createdAt,
+            },
+          });
+        }
+      }
+    }
+
     return message;
+  }
+
+  updateSessionTitle(sessionId: string, title: string): Session {
+    const session = this.getSession(sessionId);
+    if (!session) throw new Error("Session not found");
+    const now = new Date().toISOString();
+    this.db
+      .prepare("UPDATE sessions SET title = ?, updated_at = ? WHERE id = ?")
+      .run(title, now, sessionId);
+    const updated = { ...session, title, updatedAt: now };
+    this.emit({
+      type: "session.created",
+      projectId: session.projectId,
+      sessionId,
+      payload: updated,
+    });
+    return updated;
   }
 
   listMessages(sessionId?: string): Message[] {
@@ -375,6 +499,9 @@ export class RuntimeStore {
       protocol: r.protocol as ProviderConfig["protocol"],
       baseUrl: String(r.base_url),
       modelId: String(r.model_id),
+      ...(Number.isSafeInteger(r.context_window) && Number(r.context_window) > 0
+        ? { contextWindow: Number(r.context_window) }
+        : {}),
       ...(r.credential_ref ? { credentialRef: String(r.credential_ref) } : {}),
       hasCredential: Boolean(r.credential_ref),
       capabilities: JSON.parse(
@@ -390,10 +517,16 @@ export class RuntimeStore {
       credentialRef?: string;
     },
   ): ProviderConfig {
+    if (
+      provider.contextWindow !== undefined &&
+      (!Number.isSafeInteger(provider.contextWindow) ||
+        provider.contextWindow < 1024)
+    )
+      throw new Error("Invalid context window");
     const now = new Date().toISOString();
     this.db
       .prepare(
-        "INSERT INTO providers(id,name,protocol,base_url,model_id,credential_ref,capabilities_json,enabled,updated_at) VALUES (@id,@name,@protocol,@baseUrl,@modelId,@credentialRef,@capabilities,@enabled,@updatedAt) ON CONFLICT(id) DO UPDATE SET name=excluded.name,protocol=excluded.protocol,base_url=excluded.base_url,model_id=excluded.model_id,credential_ref=excluded.credential_ref,capabilities_json=excluded.capabilities_json,enabled=excluded.enabled,updated_at=excluded.updated_at",
+        "INSERT INTO providers(id,name,protocol,base_url,model_id,credential_ref,context_window,capabilities_json,enabled,updated_at) VALUES (@id,@name,@protocol,@baseUrl,@modelId,@credentialRef,@contextWindow,@capabilities,@enabled,@updatedAt) ON CONFLICT(id) DO UPDATE SET name=excluded.name,protocol=excluded.protocol,base_url=excluded.base_url,model_id=excluded.model_id,credential_ref=excluded.credential_ref,context_window=excluded.context_window,capabilities_json=excluded.capabilities_json,enabled=excluded.enabled,updated_at=excluded.updated_at",
       )
       .run({
         id: provider.id,
@@ -402,6 +535,7 @@ export class RuntimeStore {
         baseUrl: provider.baseUrl,
         modelId: provider.modelId,
         credentialRef: provider.credentialRef ?? null,
+        contextWindow: provider.contextWindow ?? null,
         capabilities: JSON.stringify(provider.capabilities),
         enabled: provider.enabled ? 1 : 0,
         updatedAt: now,
@@ -415,6 +549,16 @@ export class RuntimeStore {
       },
     });
     return this.listProviders().find((item) => item.id === provider.id)!;
+  }
+
+  deleteProvider(id: string): void {
+    this.db.prepare("DELETE FROM providers WHERE id = ?").run(id);
+    this.db
+      .prepare(
+        "DELETE FROM settings WHERE key = 'lastProviderId' AND value = ?",
+      )
+      .run(id);
+    this.emit({ type: "provider.updated", payload: { id, deleted: true } });
   }
 
   createRun(sessionId: string, provider?: string, model?: string): RunSummary {
@@ -709,6 +853,63 @@ export class RuntimeStore {
       payload: { goalId: id, status: next.status, progress: next.progress },
     });
     return next;
+  }
+
+  attachGoalRun(goalId: string, runId: string): GoalRunSummary {
+    const goal = this.listGoals().find((candidate) => candidate.id === goalId);
+    if (!goal) throw new Error("Goal not found");
+    const startedAt = new Date().toISOString();
+    this.db
+      .prepare(
+        "INSERT INTO goal_runs(run_id,goal_id,status,tokens,duration_ms,progress,evidence_json,started_at,ended_at) VALUES (?,?,?,?,?,?,?,?,NULL)",
+      )
+      .run(runId, goalId, "active", 0, 0, "", "[]", startedAt);
+    return this.getGoalRun(runId)!;
+  }
+
+  getGoalRun(runId: string): GoalRunSummary | undefined {
+    const row = this.db
+      .prepare("SELECT * FROM goal_runs WHERE run_id = ?")
+      .get(runId) as Record<string, unknown> | undefined;
+    return row ? this.toGoalRun(row) : undefined;
+  }
+
+  listGoalRuns(goalId: string): GoalRunSummary[] {
+    const rows = this.db
+      .prepare("SELECT * FROM goal_runs WHERE goal_id = ? ORDER BY started_at")
+      .all(goalId) as Array<Record<string, unknown>>;
+    return rows.map((row) => this.toGoalRun(row));
+  }
+
+  updateGoalRun(
+    runId: string,
+    patch: Partial<
+      Pick<GoalRunSummary, "status" | "tokens" | "durationMs" | "progress" | "evidence">
+    >,
+  ): GoalRunSummary {
+    const current = this.getGoalRun(runId);
+    if (!current) throw new Error("Goal run not found");
+    const next = {
+      ...current,
+      ...patch,
+      ...(patch.status && patch.status !== "active"
+        ? { endedAt: current.endedAt ?? new Date().toISOString() }
+        : {}),
+    };
+    this.db
+      .prepare(
+        "UPDATE goal_runs SET status=@status,tokens=@tokens,duration_ms=@durationMs,progress=@progress,evidence_json=@evidence,ended_at=@endedAt WHERE run_id=@runId",
+      )
+      .run({
+        runId,
+        status: next.status,
+        tokens: next.tokens,
+        durationMs: next.durationMs,
+        progress: next.progress,
+        evidence: JSON.stringify(next.evidence),
+        endedAt: next.endedAt ?? null,
+      });
+    return this.getGoalRun(runId)!;
   }
 
   listSkills(): SkillSummary[] {
@@ -1299,12 +1500,30 @@ export class RuntimeStore {
     };
   }
 
+  private toGoalRun(row: Record<string, unknown>): GoalRunSummary {
+    const endedAt = row.ended_at ? String(row.ended_at) : undefined;
+    return {
+      goalId: String(row.goal_id),
+      runId: String(row.run_id),
+      status: row.status as GoalRunSummary["status"],
+      tokens: Number(row.tokens),
+      durationMs: Number(row.duration_ms),
+      progress: String(row.progress),
+      evidence: JSON.parse(String(row.evidence_json)) as string[],
+      startedAt: String(row.started_at),
+      ...(endedAt ? { endedAt } : {}),
+    };
+  }
+
   private toSession(row: Record<string, unknown>): Session {
     return {
       id: String(row.id),
       projectId: String(row.project_id),
       title: String(row.title),
       mode: row.mode as Session["mode"],
+      contextMode: isContextMode(row.context_mode)
+        ? row.context_mode
+        : DEFAULT_CONTEXT_MODE,
       status: row.status as Session["status"],
       createdAt: String(row.created_at),
       updatedAt: String(row.updated_at),
