@@ -202,3 +202,14 @@ Electron.
 - Live OpenAI/Anthropic/ChatGPT calls and remote MCP OAuth require user credentials or authorization.
 - Code signing, update publication, and release hosting require external certificates/services.
 - Manual IME composition, a broader Windows DPI matrix, scheduler sleep/clock-jump/restart tests, and fine-grained plugin permission UI still need product evidence.
+
+## 2026-09-26 parallel harness completion
+
+- MCP now has a single Host/UI command schema for add, update, remove, toggle, connect, and disconnect; persisted redacted configuration reconnects on Host startup; MCP tools/resources/prompts are exposed through a cancellable Pi-compatible tool bridge.
+- Goals now have durable run records, evidence/progress tracking, step/token/time/concurrency budget checks, Host lifecycle methods, and automatic binding for goal-mode runs.
+- Scheduling now supports interval/cron expressions, IANA timezones, bounded misfire handling, retry primitives, stable run keys, and Host/store create/update/toggle/delete operations.
+- Plugins now validate declared capabilities/config schema and execute in cancellable worker isolation with timeout cleanup.
+- Renderer now exposes MCP, Goal, Scheduler, Memory, Browser, Attachment, Plugin, Multi-Agent, and diagnostics-oriented product surfaces; unsupported operations are labeled instead of reporting fake success.
+- Diagnostics export is recursively redacted and logs rotate within a bounded retention policy. Update manifests support Ed25519 signature verification and explicit rollback-required migration state.
+- Verification: Node ABI suite passed with 41 test files / 187 tests; Electron ABI suite passed with the same 187 tests; `npm run typecheck`, full Biome, renderer build, `npm run verify:node`, `npm run verify:electron`, `npm run build`, and NSIS packaging passed. OAuth browser-flow tests are skipped only in Electron because Electron exposes a read-only `process.resourcesPath`; they pass under Node.
+- Current installer: `dist/TSUNAMI-0.1.0-Windows-x64.exe`, 205,256,233 bytes, SHA-256 `8B4B7E2096317B8F891490B3F79BEF8EB4EAA293BA3285899EC278FBD7BA8E76`. The artifact remains unsigned and live external OAuth/publishing services remain external-blocked.
