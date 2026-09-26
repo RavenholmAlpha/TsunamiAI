@@ -66,6 +66,18 @@ const copy = {
     welcome: "把想法变成可验证的代码",
     welcomeBody:
       "连接一个模型，选择项目，然后让 TSUNAMI 读取、修改和验证真实文件。",
+    setupTitle: "三步开始工作",
+    setupBody: "连接模型、选择项目，然后描述你的第一个任务。",
+    setupProvider: "连接模型",
+    setupProviderBody: "让 TSUNAMI 可以读取、修改并验证真实文件。",
+    setupProject: "选择项目",
+    setupProjectBody: "打开一个 Git 仓库或本地文件夹。",
+    setupFirstTask: "描述第一个任务",
+    setupFirstTaskBody: "项目就绪后，在下方 Composer 中写下目标。",
+    setupComplete: "已完成",
+    setupReadyHint: "准备好后，从下方输入框开始。",
+    composerAdvanced: "高级选项",
+    composerAdvancedHint: "附件、权限和模型",
     addProject: "添加项目",
     openProject: "打开项目",
     noProject: "还没有项目",
@@ -252,6 +264,21 @@ const copy = {
     welcome: "Turn intent into verifiable code",
     welcomeBody:
       "Connect a model, choose a project, and let TSUNAMI read, change, and verify real files.",
+    setupTitle: "Three steps to start",
+    setupBody:
+      "Connect a model, choose a project, then describe your first task.",
+    setupProvider: "Connect a model",
+    setupProviderBody:
+      "Give TSUNAMI access to read, change, and verify real files.",
+    setupProject: "Choose a project",
+    setupProjectBody: "Open a Git repository or a local folder.",
+    setupFirstTask: "Describe your first task",
+    setupFirstTaskBody:
+      "When the project is ready, write the goal in the Composer below.",
+    setupComplete: "Complete",
+    setupReadyHint: "When you are ready, start from the input below.",
+    composerAdvanced: "Advanced options",
+    composerAdvancedHint: "Attachments, permissions, and model",
     addProject: "Add project",
     openProject: "Open project",
     noProject: "No projects yet",
@@ -474,6 +501,39 @@ function getSessionDisplayTitle(
     }
   }
   return targetSession.title || defaultTitle;
+}
+
+export type OnboardingStepId = "provider" | "project" | "first-task";
+export type OnboardingStepStatus = "complete" | "current" | "next";
+
+export function getOnboardingStepStates(
+  hasProvider: boolean,
+): { id: OnboardingStepId; status: OnboardingStepStatus }[] {
+  return [
+    { id: "provider", status: hasProvider ? "complete" : "current" },
+    { id: "project", status: hasProvider ? "current" : "next" },
+    { id: "first-task", status: "next" },
+  ];
+}
+
+export function getComposerControlGroups(showAdvanced: boolean): {
+  primary: string[];
+  advanced: string[];
+} {
+  return {
+    primary: ["prompt", "send"],
+    advanced: showAdvanced
+      ? ["attach", "files", "mode", "permission", "model"]
+      : [],
+  };
+}
+
+export function isComposerSendDisabled(
+  input: string,
+  disabled: boolean,
+  isAgentRunning: boolean,
+): boolean {
+  return disabled || isAgentRunning || !input.trim();
 }
 
 export default function App() {
@@ -2301,21 +2361,107 @@ function Welcome({
   onProvider: () => void;
   hasProvider: boolean;
 }) {
+  const steps = getOnboardingStepStates(hasProvider);
+  const stepCopy: Record<OnboardingStepId, { title: string; body: string }> = {
+    provider: { title: t.setupProvider, body: t.setupProviderBody },
+    project: { title: t.setupProject, body: t.setupProjectBody },
+    "first-task": { title: t.setupFirstTask, body: t.setupFirstTaskBody },
+  };
+
   return (
     <div className="welcome">
       <div className="welcome-symbol">T</div>
-      <h1>{t.welcome}</h1>
-      <p>{t.welcomeBody}</p>
-      <div className="welcome-actions">
-        <button className="primary-button" onClick={onAdd}>
-          ＋ {t.addProject}
-        </button>
-        {!hasProvider && (
-          <button className="secondary-button" onClick={onProvider}>
-            {t.configure}
-          </button>
-        )}
-      </div>
+      <h1 style={{ fontSize: "clamp(22px, 3vw, 30px)", marginBottom: 8 }}>
+        {t.setupTitle}
+      </h1>
+      <p>{t.setupBody}</p>
+      <ol
+        aria-label={t.setupTitle}
+        style={{
+          display: "grid",
+          gap: 8,
+          width: "min(560px, 100%)",
+          margin: "24px 0 0",
+          padding: 0,
+          listStyle: "none",
+          textAlign: "left",
+        }}
+      >
+        {steps.map((step, index) => {
+          const content = stepCopy[step.id];
+          const isComplete = step.status === "complete";
+          const isCurrent = step.status === "current";
+          return (
+            <li
+              key={step.id}
+              data-setup-step={step.id}
+              data-setup-status={step.status}
+              style={{
+                display: "flex",
+                alignItems: "flex-start",
+                gap: 10,
+                padding: "10px 12px",
+                border: "1px solid var(--line)",
+                borderRadius: 9,
+                background: isCurrent ? "var(--surface)" : "transparent",
+              }}
+            >
+              <span
+                aria-hidden="true"
+                style={{
+                  display: "grid",
+                  placeItems: "center",
+                  width: 22,
+                  height: 22,
+                  flexShrink: 0,
+                  borderRadius: "50%",
+                  background: isComplete
+                    ? "var(--accent)"
+                    : isCurrent
+                      ? "var(--accent-soft)"
+                      : "var(--surface-2)",
+                  color: isComplete ? "#fff" : "var(--accent-strong)",
+                  fontSize: 11,
+                  fontWeight: 700,
+                }}
+              >
+                {isComplete ? "✓" : index + 1}
+              </span>
+              <span style={{ display: "grid", gap: 3, minWidth: 0 }}>
+                <strong style={{ fontSize: 12 }}>{content.title}</strong>
+                <small style={{ color: "var(--muted)", lineHeight: 1.45 }}>
+                  {content.body}
+                </small>
+                {step.id === "provider" && !hasProvider && (
+                  <button
+                    type="button"
+                    className="secondary-button"
+                    style={{ justifySelf: "start", marginTop: 4 }}
+                    onClick={onProvider}
+                  >
+                    {t.configure}
+                  </button>
+                )}
+                {step.id === "project" && (
+                  <button
+                    type="button"
+                    className="primary-button"
+                    style={{ justifySelf: "start", marginTop: 4 }}
+                    onClick={onAdd}
+                  >
+                    ＋ {t.addProject}
+                  </button>
+                )}
+                {step.id === "first-task" && (
+                  <small style={{ color: "var(--soft)", marginTop: 2 }}>
+                    {t.setupReadyHint}
+                  </small>
+                )}
+              </span>
+            </li>
+          );
+        })}
+      </ol>
       <div className="welcome-note">
         <span className="host-dot ready" />
         {t.connectHint}
@@ -2476,6 +2622,8 @@ function Composer({
   const [slashIndex, setSlashIndex] = useState(0);
   /** Set when a command is picked, so the menu does not immediately reopen. */
   const [slashDismissed, setSlashDismissed] = useState(false);
+  const [showAdvanced, setShowAdvanced] = useState(false);
+  const controlGroups = getComposerControlGroups(showAdvanced);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
 
   const slashQuery = parseSlashQuery(input);
@@ -2643,7 +2791,8 @@ function Composer({
                 !event.nativeEvent.isComposing
               ) {
                 event.preventDefault();
-                if (isAgentRunning || disabled || !input.trim()) return;
+                if (isComposerSendDisabled(input, disabled, !!isAgentRunning))
+                  return;
                 void (mode === "goal" ? onGoal() : send());
               }
             }}
@@ -2659,59 +2808,23 @@ function Composer({
           <div className="composer-toolbar">
             <div className="toolbar-left">
               <button
-                className="tool-button"
+                className="tool-button composer-advanced-toggle"
                 type="button"
-                onClick={() => void onAttach()}
+                aria-expanded={showAdvanced}
+                aria-controls="composer-advanced-controls"
+                onClick={() => setShowAdvanced((current) => !current)}
               >
-                ＋ {t.attach}
+                {t.composerAdvanced} {showAdvanced ? "⌃" : "⌄"}
               </button>
-              <button className="tool-button">@ {t.files}</button>
-              <span className="toolbar-separator" />
-              <select
-                value={mode}
-                onChange={(event) => setMode(event.target.value as AgentMode)}
-                aria-label="Mode"
-              >
-                <option value="plan">{t.plan}</option>
-                <option value="execute">{t.execute}</option>
-                <option value="goal">{t.goal}</option>
-              </select>
-              <select
-                value={permission}
-                onChange={(event) =>
-                  setPermission(event.target.value as PermissionMode)
-                }
-                aria-label="Permission"
-              >
-                <option value="ask">{t.ask}</option>
-                <option value="auto">{t.auto}</option>
-                <option value="full">{t.full}</option>
-                <option value="yolo">{t.yolo}</option>
-              </select>
-              {providers.length > 0 && (
-                <>
-                  <span className="toolbar-separator" />
-                  <select
-                    className="model-select-composer"
-                    value={activeProviderId ?? ""}
-                    onChange={(e) => onProviderChange(e.target.value)}
-                    aria-label={t.selectModel}
-                  >
-                    {providers
-                      .filter((p) => p.enabled)
-                      .map((p) => (
-                        <option key={p.id} value={p.id}>
-                          {p.name} · {p.modelId}
-                        </option>
-                      ))}
-                  </select>
-                </>
-              )}
             </div>
             <button
               className={`send-button ${isAgentRunning ? "running-lock" : ""}`}
               onClick={() => void (mode === "goal" ? onGoal() : send())}
-              disabled={disabled || Boolean(isAgentRunning) || !input.trim()}
+              disabled={isComposerSendDisabled(
+                input,
+                disabled,
+                !!isAgentRunning,
+              )}
               title={isAgentRunning ? t.running : undefined}
             >
               {isAgentRunning ? (
@@ -2727,6 +2840,74 @@ function Composer({
               )}
             </button>
           </div>
+          {controlGroups.advanced.length > 0 && (
+            <div
+              id="composer-advanced-controls"
+              className="composer-toolbar composer-advanced-row"
+              role="group"
+              aria-label={t.composerAdvanced}
+            >
+              <div className="toolbar-left">
+                <button
+                  className="tool-button"
+                  type="button"
+                  onClick={() => void onAttach()}
+                >
+                  ＋ {t.attach}
+                </button>
+                <button className="tool-button" type="button">
+                  @ {t.files}
+                </button>
+                <span className="toolbar-separator" />
+                <select
+                  value={mode}
+                  onChange={(event) => setMode(event.target.value as AgentMode)}
+                  aria-label="Mode"
+                >
+                  <option value="plan">{t.plan}</option>
+                  <option value="execute">{t.execute}</option>
+                  <option value="goal">{t.goal}</option>
+                </select>
+                <select
+                  value={permission}
+                  onChange={(event) =>
+                    setPermission(event.target.value as PermissionMode)
+                  }
+                  aria-label="Permission"
+                >
+                  <option value="ask">{t.ask}</option>
+                  <option value="auto">{t.auto}</option>
+                  <option value="full">{t.full}</option>
+                  <option value="yolo">{t.yolo}</option>
+                </select>
+                {providers.length > 0 && (
+                  <>
+                    <span className="toolbar-separator" />
+                    <select
+                      className="model-select-composer"
+                      value={activeProviderId ?? ""}
+                      onChange={(e) => onProviderChange(e.target.value)}
+                      aria-label={t.selectModel}
+                    >
+                      {providers
+                        .filter((p) => p.enabled)
+                        .map((p) => (
+                          <option key={p.id} value={p.id}>
+                            {p.name} · {p.modelId}
+                          </option>
+                        ))}
+                    </select>
+                  </>
+                )}
+              </div>
+              <span
+                className="composer-advanced-hint"
+                style={{ color: "var(--soft)", fontSize: 10 }}
+              >
+                {t.composerAdvancedHint}
+              </span>
+            </div>
+          )}
         </div>
         <ContextStripTrigger
           report={contextReport}
