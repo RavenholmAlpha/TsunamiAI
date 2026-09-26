@@ -450,6 +450,8 @@ export type HostMethod =
   | "skillDiagnostics"
   | "toggleSkill"
   | "configureMcp"
+  | "mcpTools"
+  | "mcpCallTool"
   | "runSchedule"
   | "createSchedule"
   | "listSchedules"

@@ -39,7 +39,17 @@ export interface McpServerConfig {
   };
   connectTimeoutMs?: number;
   requestTimeoutMs?: number;
+  /** SecretStore reference used to restore bearer credentials after restart. */
+  credentialRef?: string;
 }
+
+export type McpConfigCommand =
+  | { action: "add"; config: McpServerConfig }
+  | { action: "update"; id: string; config: Partial<McpServerConfig> }
+  | { action: "remove"; id: string }
+  | { action: "toggle"; id: string; enabled: boolean }
+  | { action: "connect"; id: string; config?: Partial<McpServerConfig> }
+  | { action: "disconnect"; id: string };
 
 export interface McpToolSummary {
   serverId: string;
@@ -84,6 +94,7 @@ export interface McpManagerOptions {
   onEvent?: (event: McpEvent) => void;
   authProviders?: Map<string, OAuthClientProvider>;
   clientCapabilities?: ClientOptions["capabilities"];
+  resolveCredential?: (ref: string) => Promise<string | undefined>;
 }
 
 interface Connection {
@@ -108,6 +119,9 @@ export class McpManager {
   private readonly authProviders: Map<string, OAuthClientProvider>;
   private readonly onEvent?: (event: McpEvent) => void;
   private readonly clientCapabilities: ClientOptions["capabilities"];
+  private readonly resolveCredential?: (
+    ref: string,
+  ) => Promise<string | undefined>;
 
   constructor(
     private readonly store: RuntimeStore,
@@ -116,6 +130,7 @@ export class McpManager {
     this.authProviders = options.authProviders ?? new Map();
     this.onEvent = options.onEvent;
     this.clientCapabilities = options.clientCapabilities ?? {};
+    this.resolveCredential = options.resolveCredential;
   }
 
   setAuthProvider(id: string, provider: OAuthClientProvider): void {
@@ -126,6 +141,7 @@ export class McpManager {
   }
 
   async connect(config: McpServerConfig): Promise<McpServerSummary> {
+    config = await this.materializeConfig(config);
     validateConfig(config);
     await this.disconnect(config.id);
     const connection: Connection = {
@@ -135,6 +151,8 @@ export class McpManager {
       reconnectAttempt: 0,
     };
     this.connections.set(config.id, connection);
+    this.store.upsertMcpServer(this.summaryForConfig(config));
+    this.persistConfig(config);
     try {
       return await this.connectConnection(connection);
     } catch (error) {
@@ -172,6 +190,90 @@ export class McpManager {
     await Promise.all(
       [...this.connections.keys()].map((id) => this.disconnect(id)),
     );
+  }
+
+  /** Apply a UI command and keep the persisted config separate from secrets. */
+  async configure(command: McpConfigCommand): Promise<unknown> {
+    if (command.action === "add") {
+      const config = {
+        ...command.config,
+        enabled: command.config.enabled !== false,
+      };
+      validateConfig(config);
+      this.store.upsertMcpServer(this.summaryForConfig(config));
+      this.persistConfig(config);
+      if (config.enabled === false) return this.summaryForConfig(config);
+      return this.connect(config);
+    }
+    const current = this.readPersistedConfig(command.id);
+    if (command.action === "remove") {
+      await this.disconnect(command.id);
+      this.store.db
+        .prepare("DELETE FROM mcp_servers WHERE id = ?")
+        .run(command.id);
+      return { id: command.id, removed: true };
+    }
+    if (!current && command.action !== "connect")
+      throw new Error("MCP server is not configured: " + command.id);
+    if (command.action === "disconnect") {
+      await this.disconnect(command.id);
+      return (
+        this.getSummary(command.id) ?? { id: command.id, connected: false }
+      );
+    }
+    if (command.action === "toggle") {
+      const config = {
+        ...(current as McpServerConfig),
+        enabled: command.enabled,
+      };
+      this.persistConfig(config);
+      this.store.db
+        .prepare("UPDATE mcp_servers SET enabled = ? WHERE id = ?")
+        .run(command.enabled ? 1 : 0, command.id);
+      if (!command.enabled) {
+        await this.disconnect(command.id);
+        return this.getSummary(command.id) ?? this.summaryForConfig(config);
+      }
+      return this.connect(config);
+    }
+    if (command.action === "update") {
+      const config = {
+        ...(current as McpServerConfig),
+        ...command.config,
+        id: command.id,
+      } as McpServerConfig;
+      validateConfig(config);
+      this.persistConfig(config);
+      if (config.enabled === false) {
+        await this.disconnect(command.id);
+        return this.getSummary(command.id) ?? this.summaryForConfig(config);
+      }
+      return this.connect(config);
+    }
+    const config = {
+      ...(current ?? {}),
+      ...(command.config ?? {}),
+      id: command.id,
+      enabled: true,
+    } as McpServerConfig;
+    validateConfig(config);
+    return this.connect(config);
+  }
+
+  /** Reconnect enabled records after a host restart. */
+  async reconnectPersisted(): Promise<void> {
+    for (const config of this.listPersistedConfigs()) {
+      if (config.enabled === false) continue;
+      try {
+        await this.connect(config);
+      } catch (error) {
+        this.emit({
+          type: "error",
+          serverId: config.id,
+          error: errorMessage(error),
+        });
+      }
+    }
   }
   getSummary(id: string): McpServerSummary | undefined {
     return this.store.listMcpServers().find((server) => server.id === id);
@@ -577,6 +679,83 @@ export class McpManager {
     if (!connection || connection.stopped)
       throw new Error("MCP server is not configured: " + id);
     return connection;
+  }
+
+  private summaryForConfig(config: McpServerConfig): McpServerSummary {
+    const previous = this.getSummary(config.id);
+    return {
+      id: config.id,
+      name: config.name,
+      transport: config.transport,
+      enabled: config.enabled !== false,
+      connected: false,
+      tools: previous?.tools ?? 0,
+      resources: previous?.resources ?? 0,
+      prompts: previous?.prompts ?? 0,
+    };
+  }
+
+  private persistConfig(config: McpServerConfig): void {
+    this.store.db
+      .prepare("UPDATE mcp_servers SET config_json = ? WHERE id = ?")
+      .run(JSON.stringify(redactConfig(config)), config.id);
+  }
+
+  private readPersistedConfig(id: string): McpServerConfig | undefined {
+    const row = this.store.db
+      .prepare("SELECT config_json, enabled FROM mcp_servers WHERE id = ?")
+      .get(id) as { config_json?: string; enabled?: number } | undefined;
+    if (!row?.config_json) return undefined;
+    try {
+      const config = JSON.parse(row.config_json) as McpServerConfig;
+      return { ...config, id, enabled: Boolean(row.enabled) };
+    } catch {
+      throw new Error("Persisted MCP config is invalid: " + id);
+    }
+  }
+
+  private listPersistedConfigs(): McpServerConfig[] {
+    const rows = this.store.db
+      .prepare("SELECT id, config_json, enabled FROM mcp_servers ORDER BY name")
+      .all() as Array<{ id: string; config_json?: string; enabled?: number }>;
+    return rows.flatMap((row) => {
+      if (!row.config_json) return [];
+      try {
+        return [
+          {
+            ...(JSON.parse(row.config_json) as McpServerConfig),
+            id: row.id,
+            enabled: Boolean(row.enabled),
+          },
+        ];
+      } catch {
+        return [];
+      }
+    });
+  }
+
+  private async materializeConfig(
+    config: McpServerConfig,
+  ): Promise<McpServerConfig> {
+    if (!config.bearerToken && config.credentialRef && this.resolveCredential) {
+      const bearerToken = await this.resolveCredential(config.credentialRef);
+      if (bearerToken) {
+        const headers = config.headers
+          ? Object.fromEntries(
+              Object.entries(config.headers).filter(
+                ([key, value]) =>
+                  !(/^authorization$/i.test(key) && value === "[redacted]"),
+              ),
+            )
+          : undefined;
+        return {
+          ...config,
+          bearerToken,
+          ...(headers ? { headers } : {}),
+        };
+      }
+    }
+    return config;
   }
   private requireClient(id: string): Client {
     const connection = this.connection(id);

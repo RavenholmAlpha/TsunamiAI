@@ -15,7 +15,12 @@ import { AttachmentService } from "./attachments.js";
 import { type BrowserActionInput, BrowserManager } from "./browser.js";
 import { GitService } from "./git.js";
 import { GoalController } from "./goal-controller.js";
-import { McpManager, type McpServerConfig } from "./mcp.js";
+import {
+  McpManager,
+  type McpConfigCommand,
+  type McpServerConfig,
+} from "./mcp.js";
+import { McpToolBridge } from "./mcp-tool-bridge.js";
 import { type AgentTaskSpec, MultiAgentCoordinator } from "./multi-agent.js";
 import { CodexOAuthBridge } from "./oauth-bridge.js";
 import { PluginManager } from "./plugins.js";
@@ -76,6 +81,8 @@ const HOST_METHODS = [
   "skillDiagnostics",
   "toggleSkill",
   "configureMcp",
+  "mcpTools",
+  "mcpCallTool",
   "runSchedule",
   "createSchedule",
   "listSchedules",
@@ -130,6 +137,7 @@ export class RuntimeHost {
   readonly vault: VaultAdapter;
   readonly skills: SkillsManager;
   readonly mcp: McpManager;
+  private readonly mcpTools: McpToolBridge;
   private readonly providers: ProviderRegistry;
   private readonly gitService = new GitService();
   private readonly oauth: CodexOAuthBridge;
@@ -160,12 +168,14 @@ export class RuntimeHost {
     this.vault = new VaultAdapter(dataDir);
     this.skills = new SkillsManager(this.store, dataDir);
     this.mcp = new McpManager(this.store, {
+      resolveCredential: (ref) => this.secrets.get(ref),
       onEvent: (event) =>
         this.emit({
           type: `mcp.${event.type}`,
           payload: event as unknown as Record<string, unknown>,
         }),
     });
+    this.mcpTools = new McpToolBridge(this.mcp);
     this.providers = new ProviderRegistry(this.secrets);
     this.attachments = new AttachmentService(this.store, dataDir);
     this.plugins = new PluginManager(this.store, dataDir);
@@ -251,6 +261,7 @@ export class RuntimeHost {
         },
       });
     await this.skills.discover();
+    await this.mcp.reconnectPersisted();
     this.scheduler = setInterval(() => {
       void this.runSchedules();
     }, this.schedulerIntervalMs);
@@ -510,6 +521,12 @@ export class RuntimeHost {
       return this.store.listSkills();
     }
     if (method === "configureMcp") return this.configureMcp(params);
+    if (method === "mcpTools") return this.mcpTools.listTools();
+    if (method === "mcpCallTool")
+      return this.mcpTools.callTool(
+        stringParam(params, "name"),
+        isRecord(params.arguments) ? params.arguments : {},
+      );
     if (method === "runSchedule")
       return this.runSchedule(stringParam(params, "scheduleId"));
     if (method === "createSchedule")
@@ -876,8 +893,40 @@ export class RuntimeHost {
   private async configureMcp(
     params: Record<string, unknown>,
   ): Promise<unknown> {
-    const config = params as unknown as McpServerConfig;
-    return this.mcp.connect(config);
+    const action = params.action;
+    if (typeof action === "string") {
+      let command: McpConfigCommand;
+      if (action === "add" && !isRecord(params.config)) {
+        const { action: _action, ...raw } = params;
+        const transport = String(raw.transport);
+        const name = String(raw.name);
+        const id =
+          typeof raw.id === "string" && raw.id.trim()
+            ? raw.id
+            : mcpIdFromName(name);
+        const config = {
+          ...raw,
+          id,
+          ...(transport !== "stdio" && !raw.url && typeof raw.command === "string"
+            ? { url: raw.command }
+            : {}),
+        } as McpServerConfig;
+        command = { action: "add", config };
+      } else {
+        command = params as unknown as McpConfigCommand;
+      }
+      if (command.action === "add" || command.action === "update") {
+        const config = command.config as McpServerConfig;
+        if (config.credentialRef && config.bearerToken)
+          await this.secrets.set(config.credentialRef, config.bearerToken);
+      }
+      return this.mcp.configure(command);
+    }
+    // Preserve the original raw-config command for older clients.
+    return this.mcp.configure({
+      action: "add",
+      config: params as unknown as McpServerConfig,
+    });
   }
 
   private async runSchedule(scheduleId: string): Promise<unknown> {
@@ -1165,6 +1214,16 @@ function optionalString(
   return typeof value === "string" && value ? value : undefined;
 }
 
+function mcpIdFromName(name: string): string {
+  const slug = name
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9._-]+/g, "-")
+    .replace(/^[^a-z0-9]+|[^a-z0-9]+$/g, "")
+    .slice(0, 120);
+  return slug || "mcp-server";
+}
+
 function optionalInteger(
   params: Record<string, unknown>,
   key: string,
@@ -1187,6 +1246,18 @@ function validateParams(
     const value = params[key];
     if (typeof value !== "string" || !value.trim())
       throw new Error(`Invalid parameter: ${key} must be a non-empty string`);
+  };
+  const requireStringFrom = (
+    source: Record<string, unknown>,
+    key: string,
+  ): void => {
+    const value = source[key];
+    if (typeof value !== "string" || !value.trim())
+      throw new Error(`Invalid parameter: config.${key} must be a non-empty string`);
+  };
+  const requireTransportFrom = (source: Record<string, unknown>): void => {
+    if (!( ["stdio", "streamable-http", "sse"] as unknown[]).includes(source.transport))
+      throw new Error("Invalid parameter: config.transport");
   };
   const optionalEnum = (key: string, values: readonly string[]): void => {
     if (
@@ -1337,6 +1408,47 @@ function validateParams(
       requireString("id");
       if (typeof params.enabled !== "boolean")
         throw new Error("Invalid parameter: enabled must be boolean");
+      return;
+    case "configureMcp": {
+      const actions = ["add", "update", "remove", "toggle", "connect", "disconnect"];
+      if (params.action === undefined) {
+        // Legacy callers submit a raw server config.
+        requireString("id");
+        requireString("name");
+        optionalEnum("transport", ["stdio", "streamable-http", "sse"]);
+        requireString("transport");
+        return;
+      }
+      if (typeof params.action !== "string" || !actions.includes(params.action))
+        throw new Error("Invalid parameter: action");
+      if (params.action === "add") {
+        if (isRecord(params.config)) {
+          requireStringFrom(params.config, "id");
+          requireStringFrom(params.config, "name");
+          requireTransportFrom(params.config);
+        } else {
+          requireString("name");
+          requireString("transport");
+          if (params.command !== undefined && typeof params.command !== "string")
+            throw new Error("Invalid parameter: command");
+        }
+        return;
+      }
+      requireString("id");
+      if (params.action === "update" || params.action === "connect") {
+        if (params.config !== undefined && !isRecord(params.config))
+          throw new Error("Invalid parameter: config");
+      }
+      if (params.action === "toggle" && typeof params.enabled !== "boolean")
+        throw new Error("Invalid parameter: enabled must be boolean");
+      return;
+    }
+    case "mcpTools":
+      return;
+    case "mcpCallTool":
+      requireString("name");
+      if (params.arguments !== undefined && !isRecord(params.arguments))
+        throw new Error("Invalid parameter: arguments");
       return;
     case "runSchedule":
       requireString("scheduleId");
