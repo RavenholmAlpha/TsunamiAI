@@ -17,7 +17,44 @@ export interface BrowserPanelProps {
     method: "browserOpen" | "browserAction" | "browserClose",
     params?: Record<string, unknown>,
   ) => Promise<unknown>;
+  labels?: Partial<BrowserPanelCopy>;
+  copy?: Partial<BrowserPanelCopy>;
 }
+
+export interface BrowserPanelCopy {
+  ariaLabel: string;
+  title: string;
+  close: string;
+  url: string;
+  open: string;
+  selector: string;
+  text: string;
+  fillText: string;
+  snapshot: string;
+  navigate: string;
+  click: string;
+  fill: string;
+  content: string;
+  unsupported: string;
+}
+
+export const defaultBrowserPanelCopy: BrowserPanelCopy = {
+  ariaLabel: "Browser",
+  title: "Browser session",
+  close: "Close",
+  url: "Browser URL",
+  open: "Open",
+  selector: "Browser selector",
+  text: "Browser text",
+  fillText: "Fill text",
+  snapshot: "Snapshot",
+  navigate: "Navigate",
+  click: "Click",
+  fill: "Fill",
+  content: "Content",
+  unsupported:
+    "Arbitrary browser script execution is not exposed by the Host; this panel supports typed actions only.",
+};
 
 export function buildBrowserAction(
   action: BrowserActionInput["action"],
@@ -36,7 +73,8 @@ function resultText(value: unknown): string {
     : (JSON.stringify(value, null, 2) ?? "");
 }
 
-export function BrowserPanel({ onRequest }: BrowserPanelProps) {
+export function BrowserPanel({ onRequest, labels, copy }: BrowserPanelProps) {
+  const textCopy = { ...defaultBrowserPanelCopy, ...labels, ...copy };
   const [url, setUrl] = useState("");
   const [selector, setSelector] = useState("");
   const [text, setText] = useState("");
@@ -61,22 +99,25 @@ export function BrowserPanel({ onRequest }: BrowserPanelProps) {
     run(() => onRequest("browserAction", input));
 
   return (
-    <section className="product-panel browser-panel" aria-label="Browser">
+    <section
+      className="product-panel browser-panel"
+      aria-label={textCopy.ariaLabel}
+    >
       <div className="product-panel-head">
         <div>
           <span className="eyebrow">BROWSER</span>
-          <h2>Browser session</h2>
+          <h2>{textCopy.title}</h2>
         </div>
         <button
           disabled={busy}
           onClick={() => void run(() => onRequest("browserClose"))}
         >
-          Close
+          {textCopy.close}
         </button>
       </div>
       <div className="mcp-compose browser-compose">
         <input
-          aria-label="Browser URL"
+          aria-label={textCopy.url}
           placeholder="https://example.com"
           value={url}
           onChange={(event) => setUrl(event.target.value)}
@@ -89,17 +130,17 @@ export function BrowserPanel({ onRequest }: BrowserPanelProps) {
             )
           }
         >
-          Open
+          {textCopy.open}
         </button>
         <input
-          aria-label="Browser selector"
-          placeholder="CSS selector"
+          aria-label={textCopy.selector}
+          placeholder={textCopy.selector}
           value={selector}
           onChange={(event) => setSelector(event.target.value)}
         />
         <input
-          aria-label="Browser text"
-          placeholder="Fill text"
+          aria-label={textCopy.text}
+          placeholder={textCopy.fillText}
           value={text}
           onChange={(event) => setText(event.target.value)}
         />
@@ -109,7 +150,7 @@ export function BrowserPanel({ onRequest }: BrowserPanelProps) {
           disabled={busy}
           onClick={() => void action(buildBrowserAction("snapshot"))}
         >
-          Snapshot
+          {textCopy.snapshot}
         </button>
         <button
           disabled={busy || !url.trim()}
@@ -117,7 +158,7 @@ export function BrowserPanel({ onRequest }: BrowserPanelProps) {
             void action(buildBrowserAction("navigate", { url: url.trim() }))
           }
         >
-          Navigate
+          {textCopy.navigate}
         </button>
         <button
           disabled={busy || !selector.trim()}
@@ -127,7 +168,7 @@ export function BrowserPanel({ onRequest }: BrowserPanelProps) {
             )
           }
         >
-          Click
+          {textCopy.click}
         </button>
         <button
           disabled={busy || !selector.trim()}
@@ -137,7 +178,7 @@ export function BrowserPanel({ onRequest }: BrowserPanelProps) {
             )
           }
         >
-          Fill
+          {textCopy.fill}
         </button>
         <button
           disabled={busy}
@@ -150,7 +191,7 @@ export function BrowserPanel({ onRequest }: BrowserPanelProps) {
             )
           }
         >
-          Content
+          {textCopy.content}
         </button>
       </div>
       {error && (
@@ -163,7 +204,7 @@ export function BrowserPanel({ onRequest }: BrowserPanelProps) {
           {resultText((result as BrowserResult)?.value ?? result)}
         </pre>
       )}
-      <p className="panel-empty-text">{browserUnsupportedMessage()}</p>
+      <p className="panel-empty-text">{textCopy.unsupported}</p>
     </section>
   );
 }

@@ -11,7 +11,49 @@ export interface SchedulePanelProps {
     params: Record<string, unknown>,
   ) => Promise<unknown>;
   onChanged?: () => Promise<void>;
+  labels?: Partial<SchedulePanelCopy>;
+  copy?: Partial<SchedulePanelCopy>;
 }
+
+export interface SchedulePanelCopy {
+  ariaLabel: string;
+  title: string;
+  empty: string;
+  local: string;
+  every: string;
+  minutes: string;
+  enabled: string;
+  disabled: string;
+  next: string;
+  runNow: string;
+  edit: string;
+  enable: string;
+  disable: string;
+  delete: string;
+  deleteConfirm: (name: string) => string;
+  scheduleName: string;
+  template: string;
+}
+
+export const defaultSchedulePanelCopy: SchedulePanelCopy = {
+  ariaLabel: "Scheduler",
+  title: "Automations",
+  empty: "No scheduled runs.",
+  local: "local",
+  every: "every",
+  minutes: "min",
+  enabled: "enabled",
+  disabled: "disabled",
+  next: "Next",
+  runNow: "Run now",
+  edit: "Edit",
+  enable: "Enable",
+  disable: "Disable",
+  delete: "Delete",
+  deleteConfirm: (name) => "Delete " + name + "?",
+  scheduleName: "Schedule name",
+  template: "Template",
+};
 
 /** Scheduler surface. Edit/toggle/delete remain explicit until Host methods exist. */
 export function SchedulePanel({
@@ -19,7 +61,10 @@ export function SchedulePanel({
   onRun,
   onRequest,
   onChanged,
+  labels,
+  copy,
 }: SchedulePanelProps) {
+  const text = { ...defaultSchedulePanelCopy, ...labels, ...copy };
   const mutate = async (
     method: "updateSchedule" | "toggleSchedule" | "deleteSchedule",
     schedule: ScheduleSummary,
@@ -27,7 +72,7 @@ export function SchedulePanel({
     if (!onRequest) return;
     if (
       method === "deleteSchedule" &&
-      !window.confirm(`Delete ${schedule.name}?`)
+      !window.confirm(text.deleteConfirm(schedule.name))
     )
       return;
     const params =
@@ -35,10 +80,10 @@ export function SchedulePanel({
         ? {
             scheduleId: schedule.id,
             name:
-              window.prompt("Schedule name", schedule.name)?.trim() ||
+              window.prompt(text.scheduleName, schedule.name)?.trim() ||
               schedule.name,
             template:
-              window.prompt("Template", schedule.template)?.trim() ||
+              window.prompt(text.template, schedule.template)?.trim() ||
               schedule.template,
             intervalMs: schedule.intervalMs,
           }
@@ -49,15 +94,18 @@ export function SchedulePanel({
     await onChanged?.();
   };
   return (
-    <section className="product-panel schedule-panel" aria-label="Scheduler">
+    <section
+      className="product-panel schedule-panel"
+      aria-label={text.ariaLabel}
+    >
       <div className="product-panel-head">
         <div>
           <span className="eyebrow">SCHEDULER</span>
-          <h2>Automations</h2>
+          <h2>{text.title}</h2>
         </div>
       </div>
       {schedules.length === 0 && (
-        <p className="panel-empty-text">No scheduled runs.</p>
+        <p className="panel-empty-text">{text.empty}</p>
       )}
       <div className="product-list">
         {schedules.map((schedule) => (
@@ -66,13 +114,13 @@ export function SchedulePanel({
               <strong>{schedule.name}</strong>
               <small>
                 {schedule.expression
-                  ? `${schedule.expression} · ${schedule.timezone ?? "local"}`
-                  : `every ${Math.round(schedule.intervalMs / 60000)} min`}{" "}
-                · {schedule.enabled ? "enabled" : "disabled"}
+                  ? `${schedule.expression} · ${schedule.timezone ?? text.local}`
+                  : `${text.every} ${Math.round(schedule.intervalMs / 60000)} ${text.minutes}`}{" "}
+                · {schedule.enabled ? text.enabled : text.disabled}
               </small>
               {schedule.nextRunAt && (
                 <small>
-                  Next: {new Date(schedule.nextRunAt).toLocaleString()}
+                  {text.next}: {new Date(schedule.nextRunAt).toLocaleString()}
                 </small>
               )}
             </div>
@@ -93,7 +141,7 @@ export function SchedulePanel({
                 disabled={!onRequest}
                 onClick={() => void mutate("toggleSchedule", schedule)}
               >
-                {schedule.enabled ? "Disable" : "Enable"}
+                {schedule.enabled ? text.disable : text.enable}
               </button>
               <button
                 className="danger"

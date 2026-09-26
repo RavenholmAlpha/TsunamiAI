@@ -11,7 +11,38 @@ export interface MemoryPanelProps {
   sessionId?: string;
   entries?: MemoryPanelEntry[];
   onRequest: MemoryRequest;
+  labels?: Partial<MemoryPanelCopy>;
+  copy?: Partial<MemoryPanelCopy>;
 }
+
+export interface MemoryPanelCopy {
+  ariaLabel: string;
+  title: string;
+  search: string;
+  searchPlaceholder: string;
+  keyPlaceholder: string;
+  contentPlaceholder: string;
+  remember: string;
+  empty: string;
+  save: string;
+  forget: string;
+  unsupported: string;
+}
+
+export const defaultMemoryPanelCopy: MemoryPanelCopy = {
+  ariaLabel: "Memory",
+  title: "Persistent memory",
+  search: "Search",
+  searchPlaceholder: "Search memory",
+  keyPlaceholder: "Key",
+  contentPlaceholder: "Remember something",
+  remember: "Remember",
+  empty: "No memory entries loaded.",
+  save: "Save current",
+  forget: "Forget",
+  unsupported:
+    "Memory artifacts are metadata only; the Host does not expose artifact content operations.",
+};
 
 export interface MemoryPanelEntry {
   id: string;
@@ -45,7 +76,10 @@ export function MemoryPanel({
   sessionId,
   entries: initialEntries = [],
   onRequest,
+  labels,
+  copy,
 }: MemoryPanelProps) {
+  const text = { ...defaultMemoryPanelCopy, ...labels, ...copy };
   const [entries, setEntries] = useState<MemoryPanelEntry[]>(initialEntries);
   const [query, setQuery] = useState("");
   const [key, setKey] = useState("");
@@ -111,32 +145,32 @@ export function MemoryPanel({
     });
 
   return (
-    <section className="product-panel memory-panel" aria-label="Memory">
+    <section className="product-panel memory-panel" aria-label={text.ariaLabel}>
       <div className="product-panel-head">
         <div>
           <span className="eyebrow">MEMORY</span>
-          <h2>Persistent memory</h2>
+          <h2>{text.title}</h2>
         </div>
         <button disabled={busy} onClick={() => void search()}>
-          Search
+          {text.search}
         </button>
       </div>
       <div className="mcp-compose memory-compose">
         <input
           aria-label="Memory search"
-          placeholder="Search memory"
+          placeholder={text.searchPlaceholder}
           value={query}
           onChange={(event) => setQuery(event.target.value)}
         />
         <input
           aria-label="Memory key"
-          placeholder="Key"
+          placeholder={text.keyPlaceholder}
           value={key}
           onChange={(event) => setKey(event.target.value)}
         />
         <input
           aria-label="Memory content"
-          placeholder="Remember something"
+          placeholder={text.contentPlaceholder}
           value={content}
           onChange={(event) => setContent(event.target.value)}
         />
@@ -144,7 +178,7 @@ export function MemoryPanel({
           disabled={busy || !key.trim() || !content.trim()}
           onClick={() => void remember()}
         >
-          Remember
+          {text.remember}
         </button>
       </div>
       {error && (
@@ -154,7 +188,7 @@ export function MemoryPanel({
       )}
       <div className="product-list">
         {entries.length === 0 ? (
-          <p className="panel-empty-text">No memory entries loaded.</p>
+          <p className="panel-empty-text">{text.empty}</p>
         ) : (
           entries.map((entry) => (
             <article className="product-row memory-row" key={entry.id}>
@@ -167,21 +201,21 @@ export function MemoryPanel({
               </div>
               <div className="product-row-actions">
                 <button disabled={busy} onClick={() => void update(entry)}>
-                  Save current
+                  {text.save}
                 </button>
                 <button
                   className="danger"
                   disabled={busy}
                   onClick={() => void forget(entry.id)}
                 >
-                  Forget
+                  {text.forget}
                 </button>
               </div>
             </article>
           ))
         )}
       </div>
-      <p className="panel-empty-text">{memoryUnsupportedMessage()}</p>
+      <p className="panel-empty-text">{text.unsupported}</p>
     </section>
   );
 }

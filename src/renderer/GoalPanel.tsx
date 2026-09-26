@@ -39,7 +39,54 @@ export interface GoalPanelProps {
     permissionMode: PermissionMode,
   ) => Promise<unknown>;
   onChanged?: () => Promise<void>;
+  labels?: Partial<GoalPanelCopy>;
+  copy?: Partial<GoalPanelCopy>;
 }
+
+export interface GoalPanelCopy {
+  ariaLabel: string;
+  title: string;
+  empty: string;
+  noProgress: string;
+  evidence: string;
+  cancel: string;
+  addEvidence: string;
+  runId: string;
+  attachRun: string;
+  progress: string;
+  recordProgress: string;
+  complete: string;
+  runs: string;
+  multiAgent: string;
+  launchTasks: string;
+  launchHint: string;
+  tasksPlaceholder: string;
+  launching: string;
+  launchAgents: string;
+}
+
+export const defaultGoalPanelCopy: GoalPanelCopy = {
+  ariaLabel: "Goal lifecycle",
+  title: "Persistent goals",
+  empty: "No goals yet. Create one from the composer.",
+  noProgress: "No progress recorded",
+  evidence: "Evidence",
+  cancel: "Cancel",
+  addEvidence: "Add evidence",
+  runId: "Run ID",
+  attachRun: "Attach run",
+  progress: "Progress",
+  recordProgress: "Record progress",
+  complete: "Complete",
+  runs: "Runs",
+  multiAgent: "MULTI-AGENT",
+  launchTasks: "Launch parallel tasks",
+  launchHint:
+    "One task per line. Results and failures are returned by the Host.",
+  tasksPlaceholder: "Inspect tests\nReview implementation",
+  launching: "Launching…",
+  launchAgents: "Launch agents",
+};
 
 /** Durable goal controls. Every mutation is routed through the Host request API. */
 export function GoalPanel({
@@ -49,7 +96,10 @@ export function GoalPanel({
   onRequest,
   onMultiAgent,
   onChanged,
+  labels,
+  copy,
 }: GoalPanelProps) {
+  const text = { ...defaultGoalPanelCopy, ...labels, ...copy };
   const [loadedRuns, setLoadedRuns] =
     useState<Record<string, GoalRunSummary[]>>(runs);
   useEffect(() => {
@@ -105,18 +155,14 @@ export function GoalPanel({
     }
   };
   return (
-    <section className="product-panel goal-panel" aria-label="Goal lifecycle">
+    <section className="product-panel goal-panel" aria-label={text.ariaLabel}>
       <div className="product-panel-head">
         <div>
           <span className="eyebrow">GOALS</span>
-          <h2>Persistent goals</h2>
+          <h2>{text.title}</h2>
         </div>
       </div>
-      {goals.length === 0 && (
-        <p className="panel-empty-text">
-          No goals yet. Create one from the composer.
-        </p>
-      )}
+      {goals.length === 0 && <p className="panel-empty-text">{text.empty}</p>}
       <div className="product-list">
         {goals.map((goal) => {
           const action = goalActionForStatus(goal.status);
@@ -127,10 +173,12 @@ export function GoalPanel({
                 <strong>{goal.objective}</strong>
                 <small>
                   <span className={`tag ${goal.status}`}>{goal.status}</span>{" "}
-                  {goal.progress || "No progress recorded"}
+                  {goal.progress || text.noProgress}
                 </small>
                 {goal.evidence.length > 0 && (
-                  <small>Evidence: {goal.evidence.join(" · ")}</small>
+                  <small>
+                    {text.evidence}: {goal.evidence.join(" · ")}
+                  </small>
                 )}
               </div>
               <div className="product-row-actions">
@@ -141,40 +189,43 @@ export function GoalPanel({
                 )}
                 {goal.status === "active" && (
                   <button onClick={() => void act("cancelGoal", goal.id)}>
-                    Cancel
+                    {text.cancel}
                   </button>
                 )}
                 {(goal.status === "active" || goal.status === "paused") && (
                   <button
                     onClick={() => {
-                      const evidence = window.prompt("Evidence");
+                      const evidence = window.prompt(text.evidence);
                       if (evidence?.trim())
                         void act("goalEvidence", goal.id, {
                           evidence: evidence.trim(),
                         });
                     }}
                   >
-                    Add evidence
+                    {text.addEvidence}
                   </button>
                 )}
                 {goal.status === "active" && (
                   <button
                     onClick={() => {
-                      const runId = window.prompt("Run ID");
+                      const runId = window.prompt(text.runId);
                       if (runId?.trim())
                         void act("attachGoalRun", goal.id, {
                           runId: runId.trim(),
                         });
                     }}
                   >
-                    Attach run
+                    {text.attachRun}
                   </button>
                 )}
                 {goal.status === "active" && goalRuns.length > 0 && (
                   <button
                     onClick={() => {
-                      const runId = window.prompt("Run ID", goalRuns[0]?.runId);
-                      const progress = window.prompt("Progress");
+                      const runId = window.prompt(
+                        text.runId,
+                        goalRuns[0]?.runId,
+                      );
+                      const progress = window.prompt(text.progress);
                       if (runId?.trim() && progress?.trim())
                         void act("recordGoalRunProgress", goal.id, {
                           runId: runId.trim(),
@@ -183,7 +234,7 @@ export function GoalPanel({
                         });
                     }}
                   >
-                    Record progress
+                    {text.recordProgress}
                   </button>
                 )}
                 {goal.status === "active" && goal.evidence.length > 0 && (
@@ -194,13 +245,13 @@ export function GoalPanel({
                       })
                     }
                   >
-                    Complete
+                    {text.complete}
                   </button>
                 )}
               </div>
               {goalRuns.length > 0 && (
                 <div className="goal-runs">
-                  <small>Runs</small>
+                  <small>{text.runs}</small>
                   {goalRuns.map((run) => (
                     <span key={run.runId} className="tag">
                       {run.runId} · {run.status} · {run.progress || "—"}
@@ -215,17 +266,15 @@ export function GoalPanel({
       {onMultiAgent && (
         <div className="multi-agent-compose">
           <div>
-            <span className="eyebrow">MULTI-AGENT</span>
-            <h3>Launch parallel tasks</h3>
-            <small>
-              One task per line. Results and failures are returned by the Host.
-            </small>
+            <span className="eyebrow">{text.multiAgent}</span>
+            <h3>{text.launchTasks}</h3>
+            <small>{text.launchHint}</small>
           </div>
           <textarea
             aria-label="Multi-agent tasks"
             value={tasksText}
             onChange={(event) => setTasksText(event.target.value)}
-            placeholder="Inspect tests\nReview implementation"
+            placeholder={text.tasksPlaceholder}
             rows={3}
           />
           <button
@@ -233,7 +282,7 @@ export function GoalPanel({
             disabled={agentBusy || !projectId || !tasksText.trim()}
             onClick={() => void launchAgents()}
           >
-            {agentBusy ? "Launching…" : "Launch agents"}
+            {agentBusy ? text.launching : text.launchAgents}
           </button>
           {agentResult && (
             <pre className="panel-output" aria-live="polite">

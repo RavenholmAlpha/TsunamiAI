@@ -37,7 +37,49 @@ export interface McpSettingsProps {
   ) => Promise<unknown>;
   onChanged?: () => Promise<void>;
   disabled?: boolean;
+  labels?: Partial<McpSettingsCopy>;
+  copy?: Partial<McpSettingsCopy>;
 }
+
+export interface McpSettingsCopy {
+  ariaLabel: string;
+  title: string;
+  serverName: string;
+  transport: string;
+  commandOrUrl: string;
+  command: string;
+  endpointPlaceholder: string;
+  add: string;
+  empty: string;
+  connected: string;
+  disconnected: string;
+  tools: string;
+  enable: string;
+  disable: string;
+  connect: string;
+  disconnect: string;
+  remove: string;
+}
+
+export const defaultMcpSettingsCopy: McpSettingsCopy = {
+  ariaLabel: "MCP settings",
+  title: "Servers",
+  serverName: "MCP server name",
+  transport: "MCP transport",
+  commandOrUrl: "MCP command or URL",
+  command: "Command",
+  endpointPlaceholder: "https://…/mcp",
+  add: "Add",
+  empty: "No MCP servers configured.",
+  connected: "connected",
+  disconnected: "disconnected",
+  tools: "tools",
+  enable: "Enable",
+  disable: "Disable",
+  connect: "Connect",
+  disconnect: "Disconnect",
+  remove: "Remove",
+};
 
 /** A focused MCP editor that keeps the Host command schema visible in the UI. */
 export function McpSettings({
@@ -45,7 +87,10 @@ export function McpSettings({
   onRequest,
   onChanged,
   disabled,
+  labels,
+  copy,
 }: McpSettingsProps) {
+  const text = { ...defaultMcpSettingsCopy, ...labels, ...copy };
   const [name, setName] = useState("");
   const [transport, setTransport] = useState<McpConfig["transport"]>("stdio");
   const [endpoint, setEndpoint] = useState("");
@@ -103,22 +148,22 @@ export function McpSettings({
     }
   };
   return (
-    <section className="product-panel mcp-settings" aria-label="MCP settings">
+    <section className="product-panel mcp-settings" aria-label={text.ariaLabel}>
       <div className="product-panel-head">
         <div>
           <span className="eyebrow">MCP</span>
-          <h2>Servers</h2>
+          <h2>{text.title}</h2>
         </div>
       </div>
       <div className="mcp-compose">
         <input
-          aria-label="MCP server name"
+          aria-label={text.serverName}
           value={name}
           onChange={(event) => setName(event.target.value)}
-          placeholder="Server name"
+          placeholder={text.serverName}
         />
         <select
-          aria-label="MCP transport"
+          aria-label={text.transport}
           value={transport}
           onChange={(event) =>
             setTransport(event.target.value as McpConfig["transport"])
@@ -129,10 +174,12 @@ export function McpSettings({
           <option value="sse">SSE</option>
         </select>
         <input
-          aria-label="MCP command or URL"
+          aria-label={text.commandOrUrl}
           value={endpoint}
           onChange={(event) => setEndpoint(event.target.value)}
-          placeholder={transport === "stdio" ? "Command" : "https://…/mcp"}
+          placeholder={
+            transport === "stdio" ? text.command : text.endpointPlaceholder
+          }
         />
         <button
           className="primary-button"
@@ -141,7 +188,7 @@ export function McpSettings({
           }
           onClick={() => void submit()}
         >
-          Add
+          {text.add}
         </button>
       </div>
       {error && (
@@ -151,7 +198,7 @@ export function McpSettings({
       )}
       <div className="product-list">
         {servers.length === 0 && (
-          <p className="panel-empty-text">No MCP servers configured.</p>
+          <p className="panel-empty-text">{text.empty}</p>
         )}
         {servers.map((server) => (
           <div className="product-row" key={server.id}>
@@ -159,8 +206,8 @@ export function McpSettings({
               <strong>{server.name}</strong>
               <small>
                 {server.transport} ·{" "}
-                {server.connected ? "connected" : "disconnected"} ·{" "}
-                {server.tools} tools
+                {server.connected ? text.connected : text.disconnected} ·{" "}
+                {server.tools} {text.tools}
               </small>
             </div>
             <div className="product-row-actions">
@@ -168,7 +215,7 @@ export function McpSettings({
                 disabled={disabled || Boolean(busy)}
                 onClick={() => void invoke(server, "toggle", !server.enabled)}
               >
-                {server.enabled ? "Disable" : "Enable"}
+                {server.enabled ? text.disable : text.enable}
               </button>
               <button
                 disabled={disabled || Boolean(busy)}
@@ -179,14 +226,14 @@ export function McpSettings({
                   )
                 }
               >
-                {server.connected ? "Disconnect" : "Connect"}
+                {server.connected ? text.disconnect : text.connect}
               </button>
               <button
                 className="danger"
                 disabled={disabled || Boolean(busy)}
                 onClick={() => void invoke(server, "remove")}
               >
-                Remove
+                {text.remove}
               </button>
             </div>
           </div>

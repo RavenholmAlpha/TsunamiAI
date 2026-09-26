@@ -1,10 +1,13 @@
+import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 import {
+  BrowserPanel,
   browserUnsupportedMessage,
   buildBrowserAction,
 } from "../src/renderer/BrowserPanel.js";
 import {
   buildMemorySearchParams,
+  MemoryPanel,
   memoryUnsupportedMessage,
 } from "../src/renderer/MemoryPanel.js";
 
@@ -34,5 +37,37 @@ describe("memory and browser renderer surfaces", () => {
 
   it("names unsupported browser operations explicitly", () => {
     expect(browserUnsupportedMessage()).toContain("not exposed");
+  });
+
+  it("renders localized memory and browser copy when labels are provided", () => {
+    const memory = renderToStaticMarkup(
+      <MemoryPanel
+        labels={{
+          title: "Mémoire",
+          search: "Chercher",
+          remember: "Mémoriser",
+          empty: "Aucune entrée",
+        }}
+        onRequest={async () => []}
+      />,
+    );
+    const browser = renderToStaticMarkup(
+      <BrowserPanel
+        labels={{
+          title: "Navigateur",
+          open: "Ouvrir",
+          close: "Fermer",
+          snapshot: "Instantané",
+        }}
+        onRequest={async () => undefined}
+      />,
+    );
+    expect(memory).toContain("Mémoire");
+    expect(memory).toContain("Chercher");
+    expect(memory).toContain("Mémoriser");
+    expect(browser).toContain("Navigateur");
+    expect(browser).toContain("Ouvrir");
+    expect(browser).toContain("Fermer");
+    expect(browser).toContain("Instantané");
   });
 });
