@@ -1,7 +1,7 @@
 import fs from "node:fs/promises";
-import { createRequire } from "node:module";
 import path from "node:path";
-import { pathToFileURL } from "node:url";
+import { Worker } from "node:worker_threads";
+import { resolveCapabilities, validateConfig } from "./plugin-capabilities.js";
 import type { RuntimeStore } from "./store.js";
 
 export interface PluginManifest {
@@ -20,10 +20,15 @@ export interface PluginContext {
   input?: unknown;
   signal?: AbortSignal;
   config?: Record<string, unknown>;
+  capabilities?: string[];
 }
 export interface PluginInvocationOptions {
   timeoutMs?: number;
   signal?: AbortSignal;
+  capabilities?: string[];
+}
+export interface PluginManagerOptions {
+  allowedCapabilities?: readonly string[];
 }
 
 const ID_PATTERN = /^[a-z0-9][a-z0-9_.-]{1,63}$/;
@@ -33,6 +38,7 @@ export class PluginManager {
   constructor(
     private readonly store: RuntimeStore,
     private readonly dataDir: string,
+    private readonly options: PluginManagerOptions = {},
   ) {}
 
   async installLocal(sourcePath: string): Promise<PluginManifest> {
@@ -113,21 +119,97 @@ export class PluginManager {
     if (!plugin || !plugin.enabled)
       throw new Error("Plugin is not installed or enabled");
     const manifest = plugin.manifest as unknown as PluginManifest;
+    const requested = options.capabilities ?? context.capabilities ?? [];
+    const capabilities = resolveCapabilities(
+      manifest.permissions ?? [],
+      requested,
+      this.options.allowedCapabilities,
+    );
+    validateConfig(context.config, manifest.configSchema);
     const entry = path.resolve(plugin.path, manifest.entry);
     assertWithin(entry, plugin.path);
     if (!(await fs.stat(entry).catch(() => undefined))?.isFile())
       throw new Error("Plugin entry does not exist");
-    const runContext = { ...context, signal: options.signal };
-    const loaded = await loadEntry(entry);
-    if (typeof loaded.run !== "function")
-      throw new Error("Plugin entry must export run(context)");
-    const operation = Promise.resolve(loaded.run(runContext));
-    return withTimeout(
-      operation,
-      options.timeoutMs ?? 120_000,
-      "Plugin invocation timed out",
+    return invokeWorker(
+      entry,
+      {
+        cwd: context.cwd,
+        input: context.input,
+        config: context.config,
+        capabilities,
+      },
+      options,
     );
   }
+}
+
+function invokeWorker(
+  entry: string,
+  context: Record<string, unknown>,
+  options: PluginInvocationOptions,
+): Promise<unknown> {
+  const workerSource = `
+    const { parentPort, workerData } = require('node:worker_threads');
+    const { createRequire } = require('node:module');
+    const { pathToFileURL } = require('node:url');
+    const controller = new AbortController();
+    parentPort.on('message', (message) => { if (message && message.type === 'abort') controller.abort(); });
+    (async () => {
+      try {
+        const loaded = workerData.entry.endsWith('.cjs') ? createRequire(workerData.entry)(workerData.entry) : await import(pathToFileURL(workerData.entry).href);
+        if (typeof loaded.run !== 'function') throw new Error('Plugin entry must export run(context)');
+        const granted = new Set(workerData.context.capabilities || []);
+        const capabilities = { granted: [...granted], has: (name) => granted.has(name), assert: (name) => { if (!granted.has(name)) throw new Error('Plugin capability denied: ' + name); } };
+        parentPort.postMessage({ ok: true, value: await loaded.run({ ...workerData.context, signal: controller.signal, capabilities }) });
+      } catch (error) { parentPort.postMessage({ ok: false, error: error instanceof Error ? error.message : String(error) }); }
+    })();`;
+  return new Promise((resolve, reject) => {
+    const worker = new Worker(workerSource, {
+      eval: true,
+      workerData: { entry, context },
+    });
+    let settled = false;
+    const finish = (fn: (value: any) => void, value: any) => {
+      if (settled) return;
+      settled = true;
+      void worker.terminate();
+      fn(value);
+    };
+    const timer = setTimeout(
+      () => finish(reject, new Error("Plugin invocation timed out")),
+      options.timeoutMs ?? 120_000,
+    );
+    worker.once(
+      "message",
+      (message: { ok: boolean; value?: unknown; error?: string }) => {
+        clearTimeout(timer);
+        if (message.ok) finish(resolve, message.value);
+        else finish(reject, new Error(message.error));
+      },
+    );
+    worker.once("error", (error) => {
+      clearTimeout(timer);
+      finish(reject, error);
+    });
+    worker.once("exit", (code) => {
+      if (!settled && code !== 0) {
+        clearTimeout(timer);
+        finish(reject, new Error(`Plugin worker exited with code ${code}`));
+      }
+    });
+    if (options.signal) {
+      const abort = () => {
+        if (settled) return;
+        worker.postMessage({ type: "abort" });
+        clearTimeout(timer);
+        settled = true;
+        reject(new Error("Plugin invocation aborted"));
+        setTimeout(() => void worker.terminate(), 100);
+      };
+      if (options.signal.aborted) abort();
+      else options.signal.addEventListener("abort", abort, { once: true });
+    }
+  });
 }
 
 async function findManifest(root: string): Promise<string> {
@@ -164,19 +246,14 @@ async function readManifest(filePath: string): Promise<PluginManifest> {
       value.permissions.some((item) => typeof item !== "string"))
   )
     throw new Error("Plugin permissions must be string[]");
+  if (
+    value.configSchema !== undefined &&
+    (!value.configSchema ||
+      typeof value.configSchema !== "object" ||
+      Array.isArray(value.configSchema))
+  )
+    throw new Error("Plugin configSchema must be an object");
   return value as unknown as PluginManifest;
-}
-async function loadEntry(
-  entry: string,
-): Promise<{ run?: (context: PluginContext) => unknown | Promise<unknown> }> {
-  if (path.extname(entry).toLowerCase() === ".cjs")
-    return createRequire(import.meta.url)(entry) as {
-      run?: (context: PluginContext) => unknown | Promise<unknown>;
-    };
-  const module = (await import(pathToFileURL(entry).href)) as {
-    run?: (context: PluginContext) => unknown | Promise<unknown>;
-  };
-  return module;
 }
 function assertWithin(target: string, root: string): void {
   const t = path.resolve(target);
@@ -194,21 +271,4 @@ function randomId(): string {
   return (
     Math.random().toString(36).slice(2, 10) + Date.now().toString(36).slice(-4)
   );
-}
-async function withTimeout<T>(
-  promise: Promise<T>,
-  timeoutMs: number,
-  message: string,
-): Promise<T> {
-  let timer: NodeJS.Timeout | undefined;
-  try {
-    return await Promise.race([
-      promise,
-      new Promise<T>((_, reject) => {
-        timer = setTimeout(() => reject(new Error(message)), timeoutMs);
-      }),
-    ]);
-  } finally {
-    if (timer) clearTimeout(timer);
-  }
 }
