@@ -152,6 +152,69 @@ export function EmptyState({
   );
 }
 
+const FOCUSABLE =
+  'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+
+/**
+ * Modal behavior for hand-built dialogs: moves focus inside on open, keeps Tab
+ * within the dialog, closes on Escape, and returns focus to the opener.
+ * Attach the returned ref to the element carrying role="dialog".
+ */
+export function useModalDialog<T extends HTMLElement>(onClose: () => void) {
+  const ref = useRef<T>(null);
+  const closeRef = useRef(onClose);
+  closeRef.current = onClose;
+  useEffect(() => {
+    const dialog = ref.current;
+    if (!dialog) return;
+    const opener =
+      document.activeElement instanceof HTMLElement
+        ? document.activeElement
+        : undefined;
+    const focusables = () =>
+      [...dialog.querySelectorAll<HTMLElement>(FOCUSABLE)].filter(
+        (element) =>
+          element.offsetParent !== null || element === document.activeElement,
+      );
+    const first =
+      dialog.querySelector<HTMLElement>("[autofocus]") ??
+      focusables().find(
+        (element) => !element.classList.contains("modal-close"),
+      ) ??
+      dialog;
+    first.focus();
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        event.stopPropagation();
+        closeRef.current();
+        return;
+      }
+      if (event.key !== "Tab") return;
+      const items = focusables();
+      if (items.length === 0) {
+        event.preventDefault();
+        return;
+      }
+      const head = items[0]!;
+      const tail = items[items.length - 1]!;
+      if (event.shiftKey && document.activeElement === head) {
+        event.preventDefault();
+        tail.focus();
+      } else if (!event.shiftKey && document.activeElement === tail) {
+        event.preventDefault();
+        head.focus();
+      }
+    };
+    dialog.addEventListener("keydown", onKeyDown);
+    return () => {
+      dialog.removeEventListener("keydown", onKeyDown);
+      if (opener?.isConnected) opener.focus();
+    };
+  }, []);
+  return ref;
+}
+
 export function ConfirmDialog({
   open,
   title,

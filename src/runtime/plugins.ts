@@ -11,7 +11,7 @@ export interface PluginManifest {
   entry: string;
   description?: string;
   permissions?: string[];
-  compatibility?: { tsunami?: string; pi?: string };
+  compatibility?: { tsunami?: string; engine?: string };
   configSchema?: Record<string, unknown>;
   scope?: "global" | "project";
 }

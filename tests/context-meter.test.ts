@@ -10,14 +10,14 @@ afterEach(async () => {
     await fs.rm(root, { recursive: true, force: true });
 });
 
-it("accounts the latest Pi compaction branch without double counting archived turns", async () => {
+it("accounts the latest Engine compaction branch without double counting archived turns", async () => {
   const dataDir = await fs.mkdtemp(
     path.join(os.tmpdir(), "tsunami-context-meter-"),
   );
   roots.push(dataDir);
   const sessionId = "sess_test";
   const cwd = path.join(dataDir, "project");
-  const dir = path.join(dataDir, "pi", sessionId, "sessions");
+  const dir = path.join(dataDir, "engine", sessionId, "sessions");
   await fs.mkdir(dir, { recursive: true });
   const records = [
     { type: "session", id: sessionId, cwd },

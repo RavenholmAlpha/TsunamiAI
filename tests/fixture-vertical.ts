@@ -83,7 +83,7 @@ try {
     name: "Fixture",
     protocol: "openai-chat",
     baseUrl: `http://127.0.0.1:${address.port}/v1`,
-    // Pi requires a configured credential even for this deterministic local
+    // Engine requires a configured credential even for this deterministic local
     // fixture. The value is never sent to an external service.
     apiKey: "fixture",
     modelId: "fixture",

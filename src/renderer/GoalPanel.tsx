@@ -3,7 +3,157 @@ import type {
   Goal,
   GoalRunSummary,
   PermissionMode,
+  RunEvent,
 } from "../shared/contracts.js";
+
+export type MultiAgentTaskStatus =
+  | "pending"
+  | "running"
+  | "succeeded"
+  | "failed"
+  | "skipped"
+  | "cancelled"
+  | "interrupted"
+  | "unknown";
+
+export interface MultiAgentTaskView {
+  taskId: string;
+  title: string;
+  status: MultiAgentTaskStatus;
+  runId?: string;
+  worktreePath?: string;
+  verified?: boolean;
+  diffSummary?: string;
+  error?: string;
+}
+
+export interface MultiAgentBatchView {
+  batchId: string;
+  done: boolean;
+  error?: string;
+  tasks: MultiAgentTaskView[];
+}
+
+/** "3 files, +12 −4" from a unified diff; empty string when nothing changed. */
+export function summarizeDiff(diff: string): string {
+  if (!diff.trim()) return "";
+  let files = 0;
+  let added = 0;
+  let removed = 0;
+  for (const line of diff.split(/\r?\n/)) {
+    if (line.startsWith("diff --git ")) files += 1;
+    else if (line.startsWith("+") && !line.startsWith("+++")) added += 1;
+    else if (line.startsWith("-") && !line.startsWith("---")) removed += 1;
+  }
+  return `${Math.max(files, 1)} file${files === 1 ? "" : "s"}, +${added} −${removed}`;
+}
+
+const TASK_STATUSES = new Set<MultiAgentTaskStatus>([
+  "pending",
+  "running",
+  "succeeded",
+  "failed",
+  "skipped",
+  "cancelled",
+  "interrupted",
+  "unknown",
+]);
+
+/**
+ * Fold one Host event into the batch list. Pure so it can be tested without a
+ * renderer. Task events are matched by batchId, except multi_agent.cancelled,
+ * which carries only the worker's runId.
+ */
+export function reduceMultiAgentBatches(
+  batches: MultiAgentBatchView[],
+  event: RunEvent,
+): MultiAgentBatchView[] {
+  if (!event.type.startsWith("multi_agent.")) return batches;
+  const payload = event.payload;
+  const batchId =
+    typeof payload.batchId === "string" ? payload.batchId : undefined;
+  const taskId =
+    typeof payload.taskId === "string" ? payload.taskId : undefined;
+  const index = batches.findIndex((batch) =>
+    batchId
+      ? batch.batchId === batchId
+      : Boolean(event.runId) &&
+        batch.tasks.some((task) => task.runId === event.runId),
+  );
+  if (index < 0) return batches;
+  const batch = batches[index]!;
+  const patchTask = (
+    match: (task: MultiAgentTaskView) => boolean,
+    patch: Partial<MultiAgentTaskView>,
+  ): MultiAgentBatchView => ({
+    ...batch,
+    tasks: batch.tasks.map((task) =>
+      match(task) ? { ...task, ...patch } : task,
+    ),
+  });
+  let next: MultiAgentBatchView = batch;
+  switch (event.type) {
+    case "multi_agent.dispatched":
+      if (taskId)
+        next = patchTask((task) => task.taskId === taskId, {
+          status: "running",
+          ...(event.runId ? { runId: event.runId } : {}),
+          ...(typeof payload.worktreePath === "string"
+            ? { worktreePath: payload.worktreePath }
+            : {}),
+        });
+      break;
+    case "multi_agent.completed":
+    case "multi_agent.failed": {
+      if (!taskId) break;
+      const reported =
+        typeof payload.status === "string" &&
+        TASK_STATUSES.has(payload.status as MultiAgentTaskStatus)
+          ? (payload.status as MultiAgentTaskStatus)
+          : event.type === "multi_agent.completed"
+            ? "succeeded"
+            : "failed";
+      next = patchTask((task) => task.taskId === taskId, {
+        status: reported,
+        ...(typeof payload.verified === "boolean"
+          ? { verified: payload.verified }
+          : {}),
+        ...(typeof payload.diff === "string"
+          ? { diffSummary: summarizeDiff(payload.diff) }
+          : {}),
+        ...(typeof payload.error === "string" ? { error: payload.error } : {}),
+      });
+      break;
+    }
+    case "multi_agent.skipped":
+      if (taskId)
+        next = patchTask((task) => task.taskId === taskId, {
+          status: "skipped",
+          ...(typeof payload.reason === "string"
+            ? { error: payload.reason }
+            : {}),
+        });
+      break;
+    case "multi_agent.cancelled":
+      next = patchTask((task) => task.runId === event.runId, {
+        status: "cancelled",
+      });
+      break;
+    case "multi_agent.finished":
+      next = { ...batch, done: true };
+      break;
+    case "multi_agent.aborted":
+      next = {
+        ...batch,
+        done: true,
+        ...(typeof payload.error === "string" ? { error: payload.error } : {}),
+      };
+      break;
+    default:
+      return batches;
+  }
+  return batches.map((item, position) => (position === index ? next : item));
+}
 
 export type GoalRequest = (
   method:
@@ -39,6 +189,8 @@ export interface GoalPanelProps {
     permissionMode: PermissionMode,
   ) => Promise<unknown>;
   onChanged?: () => Promise<void>;
+  /** Subscribe to Host events; returns an unsubscribe function. */
+  subscribe?: (listener: (event: RunEvent) => void) => () => void;
   labels?: Partial<GoalPanelCopy>;
   copy?: Partial<GoalPanelCopy>;
 }
@@ -63,6 +215,12 @@ export interface GoalPanelCopy {
   tasksPlaceholder: string;
   launching: string;
   launchAgents: string;
+  batch: string;
+  batchRunning: string;
+  batchDone: string;
+  verified: string;
+  noChanges: string;
+  taskStatus: Record<MultiAgentTaskStatus, string>;
 }
 
 export const defaultGoalPanelCopy: GoalPanelCopy = {
@@ -86,6 +244,21 @@ export const defaultGoalPanelCopy: GoalPanelCopy = {
   tasksPlaceholder: "Inspect tests\nReview implementation",
   launching: "Launching…",
   launchAgents: "Launch agents",
+  batch: "Batch",
+  batchRunning: "Running",
+  batchDone: "Finished",
+  verified: "Verified",
+  noChanges: "No changes",
+  taskStatus: {
+    pending: "Pending",
+    running: "Running",
+    succeeded: "Succeeded",
+    failed: "Failed",
+    skipped: "Skipped",
+    cancelled: "Cancelled",
+    interrupted: "Interrupted",
+    unknown: "Unknown",
+  },
 };
 
 /** Durable goal controls. Every mutation is routed through the Host request API. */
@@ -96,10 +269,18 @@ export function GoalPanel({
   onRequest,
   onMultiAgent,
   onChanged,
+  subscribe,
   labels,
   copy,
 }: GoalPanelProps) {
   const text = { ...defaultGoalPanelCopy, ...labels, ...copy };
+  const [batches, setBatches] = useState<MultiAgentBatchView[]>([]);
+  useEffect(() => {
+    if (!subscribe) return;
+    return subscribe((event) =>
+      setBatches((current) => reduceMultiAgentBatches(current, event)),
+    );
+  }, [subscribe]);
   const [loadedRuns, setLoadedRuns] =
     useState<Record<string, GoalRunSummary[]>>(runs);
   useEffect(() => {
@@ -142,11 +323,33 @@ export function GoalPanel({
       .filter(Boolean);
     if (tasks.length === 0) return;
     setAgentBusy(true);
+    setAgentResult(undefined);
     try {
       const result = await onMultiAgent(projectId, tasks, "auto");
-      setAgentResult(
-        typeof result === "string" ? result : JSON.stringify(result, null, 2),
-      );
+      const started = result as { batchId?: unknown; taskIds?: unknown };
+      if (
+        typeof started?.batchId === "string" &&
+        Array.isArray(started.taskIds)
+      ) {
+        const batchId = started.batchId;
+        const taskIds = started.taskIds.map(String);
+        setBatches((current) => [
+          {
+            batchId,
+            done: false,
+            tasks: taskIds.map((taskId, index) => ({
+              taskId,
+              title: tasks[index] ?? taskId,
+              status: "pending" as const,
+            })),
+          },
+          ...current.filter((batch) => batch.batchId !== batchId).slice(0, 4),
+        ]);
+      } else {
+        setAgentResult(
+          typeof result === "string" ? result : JSON.stringify(result, null, 2),
+        );
+      }
       setTasksText("");
     } catch (reason) {
       setAgentResult(reason instanceof Error ? reason.message : String(reason));
@@ -289,6 +492,59 @@ export function GoalPanel({
               {agentResult}
             </pre>
           )}
+          {batches.map((batch) => (
+            <section
+              key={batch.batchId}
+              className="multi-agent-batch"
+              aria-label={`${text.batch} ${batch.batchId}`}
+            >
+              <header>
+                <strong>{text.batch}</strong>
+                <code>{batch.batchId}</code>
+                <span
+                  className={`multi-agent-status ${batch.done ? "succeeded" : "running"}`}
+                >
+                  {batch.done ? text.batchDone : text.batchRunning}
+                </span>
+              </header>
+              {batch.error && (
+                <p className="multi-agent-error" role="alert">
+                  {batch.error}
+                </p>
+              )}
+              <ul aria-live="polite">
+                {batch.tasks.map((task) => (
+                  <li key={task.taskId} className="multi-agent-task">
+                    <span className={`multi-agent-status ${task.status}`}>
+                      {text.taskStatus[task.status]}
+                    </span>
+                    <span className="multi-agent-task-title" title={task.title}>
+                      {task.title}
+                    </span>
+                    {task.verified && (
+                      <span className="multi-agent-verified">
+                        {text.verified}
+                      </span>
+                    )}
+                    {task.diffSummary !== undefined && (
+                      <small>{task.diffSummary || text.noChanges}</small>
+                    )}
+                    {task.worktreePath && (
+                      <code
+                        className="multi-agent-worktree"
+                        title={task.worktreePath}
+                      >
+                        {task.worktreePath}
+                      </code>
+                    )}
+                    {task.error && (
+                      <small className="multi-agent-error">{task.error}</small>
+                    )}
+                  </li>
+                ))}
+              </ul>
+            </section>
+          ))}
         </div>
       )}
     </section>

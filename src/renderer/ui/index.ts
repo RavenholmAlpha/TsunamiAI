@@ -7,4 +7,6 @@ export {
   ListRow,
   PanelHeader,
   StatusBadge,
+  useModalDialog,
 } from "./primitives.js";
+export { useConfirm } from "./useConfirm.js";

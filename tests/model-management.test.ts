@@ -105,13 +105,17 @@ describe("model management", () => {
     await expect(
       client.request("listModels", { sourceProviderId: "second" }),
     ).resolves.toEqual([{ id: "second" }]);
+    // Adding a model that already exists on the same connection reuses the
+    // existing entry instead of creating a duplicate.
     await expect(
       client.request("saveProvider", {
         id: "duplicate",
         sourceProviderId: "second",
         modelId: "second",
       }),
-    ).rejects.toThrow(/already exists/i);
+    ).resolves.toMatchObject({ id: "second", modelId: "second" });
+    const after = (await client.request("snapshot")) as AppSnapshot;
+    expect(after.providers.map((item) => item.id)).not.toContain("duplicate");
   });
 
   it("discovers Anthropic model pages using an unsaved API key", async () => {

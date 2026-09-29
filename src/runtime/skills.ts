@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import fsSync from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import type { SkillSummary } from "../shared/contracts.js";
 import type { RuntimeStore } from "./store.js";
 
@@ -57,6 +58,36 @@ const MAX_NAME_LENGTH = 64;
 const MAX_DESCRIPTION_LENGTH = 1024;
 const MANAGED_FILE = ".tsunami-source.json";
 
+/**
+ * Locate the skills that ship with TSUNAMI itself.
+ *
+ * These teach the agent about capabilities it cannot discover by reading the
+ * project: VAULT semantics, verification expectations, and this host's
+ * native-module ABI switch. They are read-only inputs to discovery, so a
+ * missing directory is not an error.
+ */
+export function findBuiltinSkillsRoot(): string | undefined {
+  const isDirectory = (candidate: string): boolean =>
+    fsSync.existsSync(candidate) && fsSync.statSync(candidate).isDirectory();
+  // An explicit override is authoritative. Falling through to the search
+  // candidates would quietly load the repository's own skills when the
+  // override points somewhere else, hiding the misconfiguration.
+  const override = process.env.TSUNAMI_BUILTIN_SKILLS;
+  if (override) {
+    const resolved = path.resolve(override);
+    return isDirectory(resolved) ? resolved : undefined;
+  }
+  const candidates: string[] = [];
+  const resourcesPath = (process as NodeJS.Process & { resourcesPath?: string })
+    .resourcesPath;
+  if (resourcesPath)
+    candidates.push(path.resolve(resourcesPath, "upstream", "skills"));
+  const here = path.dirname(fileURLToPath(import.meta.url));
+  for (const base of [process.cwd(), path.resolve(here, "..", ".."), here])
+    candidates.push(path.join(base, "skills"));
+  return candidates.find(isDirectory);
+}
+
 export class SkillsManager {
   private readonly configuredSearchPaths: string[];
   private diagnostics: SkillDiagnostic[] = [];
@@ -98,9 +129,19 @@ export class SkillsManager {
         priority: 10,
       },
     ];
+    // Built-ins sit at the lowest priority so a user or project skill with
+    // the same name always wins the collision.
+    const builtinRoot = findBuiltinSkillsRoot();
+    if (builtinRoot)
+      roots.push({
+        root: builtinRoot,
+        scope: "global",
+        source: "builtin",
+        priority: 5,
+      });
     if (projectRoot) {
       roots.push({
-        root: path.join(projectRoot, ".pi", "skills"),
+        root: path.join(projectRoot, ".tsunami", "skills"),
         scope: "project",
         source: "project",
         priority: 30,
@@ -428,7 +469,7 @@ export class SkillsManager {
     if (scope === "project") {
       if (!projectRoot)
         throw new Error("projectRoot is required for project skills");
-      return path.join(path.resolve(projectRoot), ".pi", "skills");
+      return path.join(path.resolve(projectRoot), ".tsunami", "skills");
     }
     return path.join(this.dataDir, "skills");
   }
@@ -656,6 +697,10 @@ function priority(skill: SkillSummary, projectRoot?: string): number {
   if (skill.scope === "project")
     return projectRoot && isWithin(skill.path, projectRoot) ? 100 : 70;
   if (skill.source === "custom") return 50;
+  // Skills shipped with TSUNAMI rank below every user-authored skill, so a
+  // user can override a built-in by reusing its name. Without this they tied
+  // with global user skills at 10 and the winner depended on scan order.
+  if (skill.source === "builtin") return 5;
   return 10;
 }
 function cryptoRandom(): string {

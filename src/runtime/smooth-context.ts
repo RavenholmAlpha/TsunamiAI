@@ -9,7 +9,7 @@ import {
 /**
  * TSUNAMI's own per-session smooth context controller.
  *
- * Smooth mode never lets Pi rewrite its transcript. Pi keeps appending verbatim
+ * Smooth mode never lets Engine rewrite its transcript. Engine keeps appending verbatim
  * turns to its own JSONL session; this controller decides how much of that
  * transcript a provider request still needs, publishes that decision in a small
  * state file, and the generated projection extension
@@ -27,7 +27,7 @@ import {
  *
  * - "phase" is "global" or "transition" (SMOOTH_PROJECTION_PHASES).
  * - "summary" is the machine-generated text that replaces the frozen prefix.
- * - "cutoffTimestamp" is a millisecond epoch taken from Pi's own message
+ * - "cutoffTimestamp" is a millisecond epoch taken from Engine's own message
  *   timestamp (the number on the model message, not the ISO string on the
  *   entry), and it is the boundary of what the summary stands for. The
  *   projection treats it as coverage: it drops a message only when that message
@@ -67,21 +67,21 @@ import {
  *
  * What one round does
  * -------------------
- * 1. Read Pi's authoritative JSONL for the session and find the active branch:
+ * 1. Read Engine's authoritative JSONL for the session and find the active branch:
  *    the last entry, then parentId back to the root.
  * 2. Estimate the request the projection would produce (summary plus every
  *    message after the current cutoff), in characters; tokens are
  *    ceil(chars / 4). The number is marked as an estimate everywhere it
  *    appears, because that is what it is. It counts only the transcript
  *    TSUNAMI owns, so a trigger budget taken from a context window has to leave
- *    room for Pi's system prompt and tool declarations.
+ *    room for Engine's system prompt and tool declarations.
  * 3. When the estimate crosses the trigger budget, freeze the complete turns
  *    between the covered cutoff and the new one, keeping the most recent
  *    keepTurns turns verbatim. A turn whose tool call is only answered inside
  *    the retained window is retained as well, so a call and its result never end
  *    up on opposite sides of the cutoff.
  * 4. Summarize that frozen prefix in the background through the injected
- *    summarize(snapshot, signal) function. No Pi process is involved and the
+ *    summarize(snapshot, signal) function. No Engine process is involved and the
  *    foreground turn is never blocked.
  * 5. On success, merge the previous summary with the new part, re-read the
  *    branch, prove the frozen prefix is unchanged (snapshot hash) and that the
@@ -94,7 +94,7 @@ import {
  * The branch comes from the JSONL file this session is writing, and the
  * controller fails closed when it cannot prove which file that is:
  * - a file whose recorded cwd is not the project root belongs to a session that
- *   merely reused the id (Pi starts a new file when it is launched from another
+ *   merely reused the id (Engine starts a new file when it is launched from another
  *   root), so it is refused as "session-file-unreadable" and never summarized;
  * - two files that both carry the id and the project root are refused instead
  *   of being picked by name or write time.
@@ -165,7 +165,7 @@ export const SMOOTH_DEFAULT_OUTPUT_RESERVE = 8_192;
 /**
  * Default share of the usable window the trigger may consume when it is derived
  * from a context window. Below 1 on purpose: the estimate counts only the
- * transcript TSUNAMI owns, not Pi's system prompt or tool declarations.
+ * transcript TSUNAMI owns, not Engine's system prompt or tool declarations.
  */
 export const SMOOTH_DEFAULT_TRIGGER_RATIO = 0.6;
 
@@ -241,15 +241,15 @@ const KNOWN_ROLES = new Set<string>([
 
 const SESSION_ID_PATTERN = /^[A-Za-z0-9._-]+$/;
 
-/** One entry of Pi's active branch, reduced to what summarization needs. */
+/** One entry of Engine's active branch, reduced to what summarization needs. */
 export interface SmoothBranchEntry {
-  /** Pi entry id, unique inside the session file. */
+  /** Engine entry id, unique inside the session file. */
   id: string;
-  /** Pi entry type: "message", "compaction", "branch_summary", ... */
+  /** Engine entry type: "message", "compaction", "branch_summary", ... */
   type: string;
   /** Model-visible role. State-only entries are dropped before this point. */
   role: SmoothEntryRole;
-  /** Millisecond epoch from the model message, or null when Pi has none. */
+  /** Millisecond epoch from the model message, or null when Engine has none. */
   timestamp: number | null;
   /** Plain text of the entry. Empty for system messages, which are replayed. */
   text: string;
@@ -303,7 +303,7 @@ export interface SmoothSummarizeSnapshot {
 /**
  * The injected summarizer. It runs in the background, receives an abort signal
  * wired to the round's real timeout and to stop(), and returns the summary
- * text. It must not touch Pi: it is a plain async function of the snapshot.
+ * text. It must not touch Engine: it is a plain async function of the snapshot.
  */
 export type SmoothSummarizer = (
   snapshot: SmoothSummarizeSnapshot,
@@ -423,7 +423,7 @@ export interface SmoothContextStatus {
   sessionId: string;
   /** Path of the state file the projection must be pointed at. */
   stateFile: string;
-  /** Pi JSONL the last evaluation read, or null when none was found. */
+  /** Engine JSONL the last evaluation read, or null when none was found. */
   sessionFile: string | null;
   /** Phase currently published, or null before the first successful round. */
   phase: SmoothPhase | null;
@@ -458,11 +458,11 @@ export interface SmoothContextCommonOptions {
   dataDir: string;
   /** TSUNAMI session id; also the state file name. */
   sessionId: string;
-  /** Injected background summarizer. No Pi process, no foreground work. */
+  /** Injected background summarizer. No Engine process, no foreground work. */
   summarize: SmoothSummarizer;
   /**
-   * Directory holding Pi's JSONL session files. Defaults to
-   * <dataDir>/pi/<sessionId>/sessions, which is where the agent engine points
+   * Directory holding Engine's JSONL session files. Defaults to
+   * <dataDir>/engine/<sessionId>/sessions, which is where the agent engine points
    * the adapter.
    */
   sessionDir?: string;
@@ -476,7 +476,7 @@ export interface SmoothContextCommonOptions {
    * larger value here would leave smooth mode failing instead of compacting.
    */
   keepTurns?: number;
-  /** Tokens reserved for the answer and Pi's own overhead. Default 8192. */
+  /** Tokens reserved for the answer and Engine's own overhead. Default 8192. */
   outputReserve?: number;
   /** Share of the usable window the trigger may use. Default 0.6, in (0, 1). */
   triggerRatio?: number;
@@ -530,7 +530,7 @@ export type SmoothContextOptions = SmoothContextCommonOptions &
  * A round that froze a prefix is still summarizing it, and the foreground must
  * not wait for that: this block licenses the projection to show only the most
  * recent windowTurns complete turns while the summary lands. The frozen prefix
- * is never lost - Pi's session ledger still holds it - and the block stops
+ * is never lost - Engine's session ledger still holds it - and the block stops
  * licensing anything once its deadline passes or the controller releases it.
  */
 export interface SmoothStateFilePending {
@@ -567,7 +567,7 @@ export function smoothStateFile(dataDir: string, sessionId: string): string {
   return join(resolve(dataDir), "smooth", sessionId + ".json");
 }
 
-/** Tokens from characters: Pi's own chars/4 rule, rounded up. */
+/** Tokens from characters: Engine's own chars/4 rule, rounded up. */
 export function estimateSmoothTokens(chars: number): number {
   return Math.ceil(Math.max(0, chars) / 4);
 }
@@ -876,7 +876,7 @@ export function planSmoothRound(
 }
 
 // ---------------------------------------------------------------------------
-// Pi JSONL reading
+// Engine JSONL reading
 // ---------------------------------------------------------------------------
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -1017,7 +1017,7 @@ function parseSession(raw: string): ParsedSession | null {
     try {
       parsed = JSON.parse(line);
     } catch {
-      // Pi appends line by line, so the tail can be half-written: stop there
+      // Engine appends line by line, so the tail can be half-written: stop there
       // instead of failing the whole read.
       break;
     }
@@ -1139,7 +1139,7 @@ function describeError(error: unknown): string {
 /**
  * Resolve the trigger budget once. A number is used as is, a function is read
  * again at every evaluation, and a context window is turned into a conservative
- * budget that leaves the answer and Pi's own prompt room. There is deliberately
+ * budget that leaves the answer and Engine's own prompt room. There is deliberately
  * no token default: any fixed number is wrong for some model.
  */
 function resolveTriggerBudget(options: SmoothContextOptions): () => number {
@@ -1254,7 +1254,7 @@ export class SmoothContextController {
     this.sessionId = sessionId;
     this.summarize = options.summarize;
     this.sessionDir =
-      options.sessionDir ?? join(dataDir, "pi", sessionId, "sessions");
+      options.sessionDir ?? join(dataDir, "engine", sessionId, "sessions");
     this.cwd = options.cwd === undefined ? undefined : resolve(options.cwd);
     this.keepTurns = keepTurns;
     this.triggerBudget = resolveTriggerBudget(options);
@@ -1300,7 +1300,7 @@ export class SmoothContextController {
   }
 
   /**
-   * Call before a turn is sent to Pi. Never blocks the turn: when the estimate
+   * Call before a turn is sent to Engine. Never blocks the turn: when the estimate
    * crosses the trigger it freezes the prefix and returns while the summary
    * runs in the background. Also a safety net for a missed settle event.
    */
@@ -2172,7 +2172,7 @@ export class SmoothContextController {
         reason: "session-file-missing",
         detail:
           code === "ENOENT"
-            ? "no Pi session directory at " + this.sessionDir
+            ? "no Engine session directory at " + this.sessionDir
             : "cannot list " + this.sessionDir + ": " + describeError(error),
       };
     }
@@ -2185,7 +2185,7 @@ export class SmoothContextController {
       };
 
     // Every candidate is examined and the result is only used when exactly one
-    // of them can be proven to be this session's transcript. Pi names session
+    // of them can be proven to be this session's transcript. Engine names session
     // files <fileTimestamp>_<sessionId>.jsonl and records the cwd it was started
     // in, and it starts a NEW file when it runs from another root, so an old
     // file that happens to carry the same id is a different session. Picking one
@@ -2226,19 +2226,19 @@ export class SmoothContextController {
           reason: "session-file-unreadable",
           detail:
             String(otherCwd.length) +
-            " Pi session file(s) carry id " +
+            " Engine session file(s) carry id " +
             this.sessionId +
             " but none of them records " +
             this.cwd +
             " as its cwd (" +
             otherCwd.join(", ") +
-            "); Pi starts a new file when it runs from another root, so none of them is this session's transcript",
+            "); Engine starts a new file when it runs from another root, so none of them is this session's transcript",
         };
       return {
         ok: false,
         reason: "session-file-missing",
         detail:
-          "no Pi session file for " + this.sessionId + " in " + this.sessionDir,
+          "no Engine session file for " + this.sessionId + " in " + this.sessionDir,
       };
     }
     if (matched.length > 1)
@@ -2249,7 +2249,7 @@ export class SmoothContextController {
         reason: "session-file-unreadable",
         detail:
           String(matched.length) +
-          " Pi session files carry id " +
+          " Engine session files carry id " +
           this.sessionId +
           " (" +
           matched.map((candidate) => candidate.name).join(", ") +
@@ -2261,7 +2261,7 @@ export class SmoothContextController {
         ok: false,
         reason: "session-file-missing",
         detail:
-          "no Pi session file for " + this.sessionId + " in " + this.sessionDir,
+          "no Engine session file for " + this.sessionId + " in " + this.sessionDir,
       };
     return only.read;
   }

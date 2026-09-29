@@ -1,14 +1,19 @@
 import { execFile } from "node:child_process";
 import crypto from "node:crypto";
+import type { Dirent } from "node:fs";
 import fs from "node:fs/promises";
 import net, { type Socket } from "node:net";
+import os from "node:os";
 import path from "node:path";
 import type {
   AgentMode,
   HostMethod,
   PermissionMode,
+  ProjectTreeEntry,
   ProviderConfig,
+  ProviderQuotaInfo,
   RunEvent,
+  SessionMetaPatch,
 } from "../shared/contracts.js";
 import {
   CONTEXT_MODES,
@@ -16,11 +21,13 @@ import {
   isRunnableContextMode,
 } from "../shared/contracts.js";
 import { AgentEngine, type ApprovalRequest } from "./agent-engine.js";
-import { AttachmentService } from "./attachments.js";
+import { AttachmentService, resolveMessageImages } from "./attachments.js";
 import { type BrowserActionInput, BrowserManager } from "./browser.js";
 import { readSessionContextUsage } from "./context-meter.js";
 import { DiagnosticsService } from "./diagnostics.js";
+import { detectEngineRpcEntry, EngineAdapter } from "./engine-adapter.js";
 import { GitService } from "./git.js";
+import { listPullRequests } from "./github.js";
 import { GoalController } from "./goal-controller.js";
 import {
   type McpConfigCommand,
@@ -28,26 +35,31 @@ import {
   type McpServerConfig,
 } from "./mcp.js";
 import { McpToolBridge } from "./mcp-tool-bridge.js";
-import { type AgentTaskSpec, MultiAgentCoordinator } from "./multi-agent.js";
+import type { McpAgentToolProvider } from "./mcp-tool-source.js";
+import { MultiAgentCoordinator, normalizeTaskSpecs } from "./multi-agent.js";
 import {
   CODEX_BASE_URL,
   CODEX_CREDENTIAL_REF,
   CodexOAuthBridge,
+  type OAuthCredential,
 } from "./oauth-bridge.js";
-import { detectPiRpcEntry, PiAdapter } from "./pi-adapter.js";
 import { PluginManager } from "./plugins.js";
 import { ProviderRegistry } from "./providers.js";
 import { fetchProviderQuota } from "./quota.js";
 import { SecretStore } from "./secrets.js";
+import { forkEngineSessionFile } from "./session-fork.js";
 import { SkillsManager } from "./skills.js";
 import {
   SmoothContextController,
   type SmoothSummarizeSnapshot,
 } from "./smooth-context.js";
 import { RuntimeStore } from "./store.js";
+import { estimateSystemPromptTokens } from "./system-prompt.js";
+import { TerminalService } from "./terminal.js";
 import { executeTool } from "./tools.js";
 import { UpdateManager } from "./update-manager.js";
 import { VaultAdapter } from "./vault-adapter.js";
+import { buildWorkstationBoard } from "./workstations.js";
 
 interface HostRequest {
   id: string;
@@ -75,6 +87,7 @@ const HOST_METHODS = [
   "snapshot",
   "createProject",
   "createSession",
+  "forkSession",
   "setSessionContextMode",
   "sendMessage",
   "abortRun",
@@ -92,6 +105,8 @@ const HOST_METHODS = [
   "gitDiscardAll",
   "gitInit",
   "gitStage",
+  "listPullRequests",
+  "gitApplyHunk",
   "gitStageAll",
   "gitUnstage",
   "gitUnstageAll",
@@ -102,6 +117,7 @@ const HOST_METHODS = [
   "gitCreateBranch",
   "gitCheckpoint",
   "gitRevertCheckpoint",
+  "rewindRun",
   "createWorktree",
   "removeWorktree",
   "listWorktrees",
@@ -132,6 +148,20 @@ const HOST_METHODS = [
   "oauthRefresh",
   "oauthLogout",
   "attachFile",
+  "attachData",
+  "readAttachmentImage",
+  "renameSession",
+  "updateSessionMeta",
+  "terminalStart",
+  "terminalList",
+  "terminalWrite",
+  "terminalResize",
+  "terminalKill",
+  "generateCommitMessage",
+  "listProjectFiles",
+  "listProjectTree",
+  "readProjectFile",
+  "deleteSession",
   "listAttachments",
   "browserOpen",
   "browserAction",
@@ -147,6 +177,8 @@ const HOST_METHODS = [
   "updateMemory",
   "forgetMemory",
   "memorySnapshot",
+  "vaultProjectGraph",
+  "workstationBoard",
   "startGoal",
   "pauseGoal",
   "resumeGoal",
@@ -157,6 +189,7 @@ const HOST_METHODS = [
   "recordGoalRunProgress",
   "listGoalRuns",
   "runMultiAgent",
+  "resumeRun",
   "hostStatus",
   "runtimeStats",
   "exportDiagnostics",
@@ -172,8 +205,7 @@ const HOST_METHODS = [
 export function isHostMethod(value: unknown): value is HostMethod {
   return (
     typeof value === "string" &&
-    ((HOST_METHODS as readonly string[]).includes(value) ||
-      value.startsWith("git"))
+    (HOST_METHODS as readonly string[]).includes(value)
   );
 }
 
@@ -191,14 +223,14 @@ function smoothSummaryPrompt(snapshot: SmoothSummarizeSnapshot): string {
 }
 
 /**
- * How long the Codex summarizer waits for Pi to accept its prompt. The round's
+ * How long the Codex summarizer waits for Engine to accept its prompt. The round's
  * real budget belongs to the Smooth controller, which aborts the signal this
- * adapter is wired to; this value only bounds a Pi that never answers.
+ * adapter is wired to; this value only bounds a Engine that never answers.
  */
 const CODEX_SUMMARY_PROMPT_TIMEOUT_MS = 60_000;
 
 /**
- * How long a cancelled round waits for Pi to acknowledge the abort before the
+ * How long a cancelled round waits for Engine to acknowledge the abort before the
  * child is terminated. Kept short: the round is already cancelled by then and
  * only the process teardown is still outstanding.
  */
@@ -211,6 +243,20 @@ export class RuntimeHost {
   readonly skills: SkillsManager;
   readonly mcp: McpManager;
   private readonly mcpTools: McpToolBridge;
+  private readonly terminal: TerminalService;
+  /** Bridge MCP tools into agent runs; declarations are narrowed to Engine's shape. */
+  private mcpAgentTools(): McpAgentToolProvider {
+    return {
+      listTools: async (signal) =>
+        (await this.mcpTools.listTools(signal)).map((tool) => ({
+          name: tool.name,
+          description: tool.description,
+          parameters: tool.parameters,
+        })),
+      callTool: (name, args, signal) =>
+        this.mcpTools.callTool(name, args, signal),
+    };
+  }
   private readonly providers: ProviderRegistry;
   private readonly gitService = new GitService();
   private readonly oauthBridges = new Map<string, CodexOAuthBridge>();
@@ -223,6 +269,7 @@ export class RuntimeHost {
   private readonly updates: UpdateManager;
   private readonly diagnostics: DiagnosticsService;
   private readonly sockets = new Set<Socket>();
+  private readonly sessionApprovalRules = new Map<string, Set<string>>();
   private readonly pendingApprovals = new Map<
     string,
     { resolve: (allowed: boolean) => void }
@@ -260,6 +307,7 @@ export class RuntimeHost {
         }),
     });
     this.mcpTools = new McpToolBridge(this.mcp);
+    this.terminal = new TerminalService((event) => this.emit(event));
     this.providers = new ProviderRegistry(this.secrets);
     this.attachments = new AttachmentService(this.store, dataDir);
     this.plugins = new PluginManager(this.store, dataDir);
@@ -272,7 +320,8 @@ export class RuntimeHost {
       this.skills,
       dataDir,
       (event) => this.emit(event),
-      {},
+      // Workers go through the same human approval path as the main agent.
+      { approval: (input) => this.requestApproval(input) },
       this.oauth,
     );
     this.updates = new UpdateManager(dataDir);
@@ -363,6 +412,18 @@ export class RuntimeHost {
       });
     await this.skills.discover();
     await this.mcp.reconnectPersisted();
+    // Multi-agent batches survive a restart: finished workers keep their
+    // results, interrupted ones resume, unknown ones are reported failed.
+    try {
+      this.coordinator.recover();
+    } catch (error) {
+      this.emit({
+        type: "multi_agent.recovery_failed",
+        payload: {
+          error: error instanceof Error ? error.message : String(error),
+        },
+      });
+    }
     this.scheduler = setInterval(() => {
       void this.runSchedules();
     }, this.schedulerIntervalMs);
@@ -396,6 +457,7 @@ export class RuntimeHost {
     this.smoothControllers.clear();
     this.smoothStarts.clear();
     await this.browser.close();
+    this.terminal.disposeAll();
     await this.mcp.disconnectAll();
     for (const socket of this.sockets) socket.destroy();
     this.sockets.clear();
@@ -523,9 +585,7 @@ export class RuntimeHost {
         .listProjects()
         .find((item) => item.id === session.projectId);
       if (!project) throw new Error("Project not found");
-      const lastRun = this.store
-        .listRuns()
-        .find((item) => item.sessionId === sessionId);
+      const lastRun = this.store.latestSessionRun(sessionId);
       const provider = this.store
         .listProviders()
         .find(
@@ -548,10 +608,12 @@ export class RuntimeHost {
         mode: session.contextMode,
         contextWindow,
         ...(smoothState ? { smooth: smoothState } : {}),
-        systemPromptTokens: Math.ceil(
-          `You are TSUNAMI, a coding agent running in ${project.rootPath}. Use Pi's tools to inspect and modify the project. Respect the user's request and report evidence.`
-            .length / 4,
-        ),
+        // Estimated from the real prompt builder; a copied literal here
+        // silently drifted from the prompt the agent actually receives.
+        systemPromptTokens: estimateSystemPromptTokens({
+          cwd: project.rootPath,
+          mode: "execute",
+        }),
       });
     }
     if (method === "snapshot") {
@@ -635,6 +697,7 @@ export class RuntimeHost {
         (optionalString(params, "contextMode") as ContextMode | undefined) ??
           "native",
       );
+    if (method === "forkSession") return this.forkSession(params);
     if (method === "setSessionContextMode")
       return this.store.setSessionContextMode(
         stringParam(params, "sessionId"),
@@ -646,8 +709,11 @@ export class RuntimeHost {
       return { ok: true };
     }
     if (method === "approve") {
+      const approvalId = stringParam(params, "approvalId");
+      if (params.allowed === true && params.remember === true)
+        this.rememberApproval(approvalId);
       const resolved = this.resolveApproval(
-        stringParam(params, "approvalId"),
+        approvalId,
         params.allowed as boolean,
       );
       return { ok: true, resolved };
@@ -714,6 +780,12 @@ export class RuntimeHost {
     if (method === "gitDiscardAll") return this.gitDiscardAll(params);
     if (method === "gitInit") return this.gitInit(params);
     if (method === "gitStage") return this.gitStage(params);
+    if (method === "listPullRequests") {
+      const project = this.projectFor(params);
+      if (!project) throw new Error("Project not found");
+      return listPullRequests(project.rootPath);
+    }
+    if (method === "gitApplyHunk") return this.gitApplyHunk(params);
     if (method === "gitStageAll") return this.gitStageAll(params);
     if (method === "gitUnstage") return this.gitUnstage(params);
     if (method === "gitUnstageAll") return this.gitUnstageAll(params);
@@ -725,12 +797,18 @@ export class RuntimeHost {
     if (method === "gitCheckpoint") return this.gitCheckpoint(params);
     if (method === "gitRevertCheckpoint")
       return this.gitRevertCheckpoint(params);
+    if (method === "rewindRun") return this.rewindRun(params);
     if (method === "createWorktree") return this.createWorktree(params);
     if (method === "removeWorktree") return this.removeWorktree(params);
     if (method === "listWorktrees")
       return this.store.listWorktrees(optionalString(params, "projectId"));
     if (method === "listFiles")
       return this.listFiles(optionalString(params, "projectId"));
+    if (method === "listProjectFiles")
+      return this.listProjectFiles(optionalString(params, "projectId"));
+    if (method === "listProjectTree")
+      return this.listProjectTree(optionalString(params, "projectId"));
+    if (method === "readProjectFile") return this.readProjectFile(params);
     if (method === "installSkill") return this.installSkill(params);
     if (method === "updateSkill") return this.updateSkill(params);
     if (method === "uninstallSkill")
@@ -831,6 +909,8 @@ export class RuntimeHost {
           "permissionMode",
           "lastProjectId",
           "lastProviderId",
+          "vaultTools",
+          "aiCommitMessages",
         ].includes(key)
       )
         throw new Error(`Unsupported setting: ${key}`);
@@ -882,6 +962,88 @@ export class RuntimeHost {
         name: optionalString(params, "name"),
         mimeType: optionalString(params, "mimeType"),
       });
+    if (method === "attachData")
+      return this.attachments.saveData({
+        dataBase64: stringParam(params, "dataBase64"),
+        name: stringParam(params, "name"),
+        mimeType: stringParam(params, "mimeType"),
+        projectId: optionalString(params, "projectId"),
+        sessionId: optionalString(params, "sessionId"),
+      });
+    if (method === "readAttachmentImage") {
+      const sessionId = stringParam(params, "sessionId");
+      const session = this.store.getSession(sessionId);
+      if (!session) throw new Error("Session not found");
+      const attachmentId = stringParam(params, "attachmentId");
+      const row = this.store.getAttachment(attachmentId);
+      if (!row) throw new Error("Image preview is unavailable");
+      return this.attachments.readImage(
+        attachmentId,
+        sessionId,
+        session.projectId,
+      );
+    }
+    if (method === "terminalStart") {
+      const project = this.projectFor(params);
+      if (!project) throw new Error("Project not found");
+      return this.terminal.start({
+        projectId: project.id,
+        cwd: project.rootPath,
+        command: optionalString(params, "command"),
+        cols: typeof params.cols === "number" ? params.cols : undefined,
+        rows: typeof params.rows === "number" ? params.rows : undefined,
+      });
+    }
+    if (method === "terminalList") {
+      const project = this.projectFor(params);
+      if (!project) throw new Error("Project not found");
+      return this.terminal.list(project.id);
+    }
+    if (method === "terminalWrite")
+      return {
+        ok: this.terminal.write(
+          stringParam(params, "terminalId"),
+          typeof params.data === "string" ? params.data : "",
+        ),
+      };
+    if (method === "terminalResize")
+      return {
+        ok: this.terminal.resize(
+          stringParam(params, "terminalId"),
+          numberParam(params, "cols", 20, 400),
+          numberParam(params, "rows", 5, 200),
+        ),
+      };
+    if (method === "terminalKill")
+      return { ok: this.terminal.kill(stringParam(params, "terminalId")) };
+    if (method === "generateCommitMessage")
+      return this.generateCommitMessage(params);
+    if (method === "renameSession") {
+      const title = stringParam(params, "title").trim().slice(0, 200);
+      if (!title) throw new Error("Session title is required");
+      return this.store.updateSessionTitle(
+        stringParam(params, "sessionId"),
+        title,
+      );
+    }
+    if (method === "updateSessionMeta") {
+      const patch: SessionMetaPatch = {};
+      for (const key of ["pinned", "archived", "unread"] as const)
+        if (typeof params[key] === "boolean") patch[key] = params[key];
+      if (typeof params.group === "string" || params.group === null)
+        patch.group = params.group;
+      return this.store.updateSessionMeta(
+        stringParam(params, "sessionId"),
+        patch,
+      );
+    }
+    if (method === "deleteSession") {
+      const sessionId = stringParam(params, "sessionId");
+      if (this.store.hasActiveSessionRun(sessionId))
+        throw new Error("Stop the running task before deleting this session");
+      this.store.deleteSession(sessionId);
+      return { ok: true };
+    }
     if (method === "listAttachments")
       return this.store.listAttachments(
         optionalString(params, "projectId"),
@@ -937,6 +1099,45 @@ export class RuntimeHost {
       return this.vault.forget(stringParam(params, "id"));
     if (method === "memorySnapshot")
       return this.vault.snapshot(params as never);
+    if (method === "vaultProjectGraph") {
+      // Vault keys collaboration by workspace repo_root, so the requested
+      // project must be resolved to its root before aggregating.
+      const projectId = optionalString(params, "projectId");
+      const project = projectId
+        ? this.store.listProjects().find((item) => item.id === projectId)
+        : this.store.listProjects()[0];
+      if (!project)
+        return {
+          available: false,
+          reason: "No project configured",
+          projectRoot: "",
+          tasks: [],
+          runs: [],
+          leases: [],
+          conflicts: [],
+          commits: [],
+        };
+      return this.vault.projectGraph(project.rootPath);
+    }
+    if (method === "workstationBoard") {
+      const requested = optionalString(params, "projectId");
+      const project = requested
+        ? this.store.listProjects().find((item) => item.id === requested)
+        : this.store.listProjects()[0];
+      if (!project)
+        return {
+          available: false,
+          reason: "No project configured",
+          projectId: requested ?? "",
+          desks: [],
+        };
+      return buildWorkstationBoard(
+        this.store,
+        this.vault,
+        project.id,
+        this.dataDir,
+      );
+    }
     if (method === "startGoal")
       return this.goals.start(stringParam(params, "goalId"));
     if (method === "pauseGoal")
@@ -989,13 +1190,20 @@ export class RuntimeHost {
       );
     if (method === "listGoalRuns")
       return this.store.listGoalRuns(stringParam(params, "goalId"));
+    if (method === "resumeRun")
+      return this.resumeRun(
+        stringParam(params, "runId"),
+        params.allowUnknown === true,
+        optionalString(params, "note"),
+      );
     if (method === "runMultiAgent")
-      return this.coordinator.run(
+      return this.coordinator.start(
         stringParam(params, "projectId"),
-        (Array.isArray(params.tasks) ? params.tasks : []) as AgentTaskSpec[],
+        normalizeTaskSpecs(Array.isArray(params.tasks) ? params.tasks : []),
         (optionalString(params, "permissionMode") as
           | PermissionMode
           | undefined) ?? "auto",
+        optionalString(params, "parentSessionId"),
       );
     if (method === "pickProject") return undefined;
     throw new Error(`Unsupported host method: ${method}`);
@@ -1061,17 +1269,9 @@ export class RuntimeHost {
       throw new Error("This session is already preparing a run");
     this.claimingSessions.add(sessionId);
     try {
-      if (
-        this.store
-          .listRuns()
-          .some(
-            (run) =>
-              run.sessionId === sessionId &&
-              ["queued", "running", "waiting"].includes(run.status),
-          )
-      )
+      if (this.store.hasActiveSessionRun(sessionId))
         throw new Error("This session already has an active run");
-      // An unknown strategy must never fall back to an uncompressed Pi run.
+      // An unknown strategy must never fall back to an uncompressed Engine run.
       if (!isRunnableContextMode(session.contextMode))
         throw new Error(
           `Context mode "${session.contextMode}" is experimental and cannot run yet; create the session with context mode "native"`,
@@ -1092,6 +1292,23 @@ export class RuntimeHost {
               goal.projectId === session.projectId &&
               ["draft", "active", "paused"].includes(goal.status),
           )?.id;
+      const selectedProvider = optionalString(params, "providerId");
+      const provider = selectedProvider
+        ? this.store
+            .listProviders()
+            .find((item) => item.id === selectedProvider && item.enabled)
+        : this.store.listProviders().find((item) => item.enabled);
+      const attachmentIds =
+        params.attachmentIds === undefined
+          ? []
+          : (params.attachmentIds as string[]);
+      const images = await resolveMessageImages(
+        this.attachments,
+        attachmentIds,
+        provider,
+        sessionId,
+        session.projectId,
+      );
       if (goalId) {
         const goal = this.store.listGoals().find((item) => item.id === goalId);
         if (!goal || goal.projectId !== session.projectId)
@@ -1101,12 +1318,6 @@ export class RuntimeHost {
         else if (goal.status !== "active")
           throw new Error(`Goal cannot run from ${goal.status}`);
       }
-      const selectedProvider = optionalString(params, "providerId");
-      const provider = selectedProvider
-        ? this.store
-            .listProviders()
-            .find((item) => item.id === selectedProvider && item.enabled)
-        : this.store.listProviders().find((item) => item.enabled);
       const smooth =
         session.contextMode === "smooth"
           ? await this.getSmoothController(
@@ -1115,6 +1326,7 @@ export class RuntimeHost {
               session.projectId,
             )
           : undefined;
+      let finalText: string | undefined;
       const engine = new AgentEngine(
         this.store,
         this.secrets,
@@ -1123,6 +1335,14 @@ export class RuntimeHost {
         (input) => this.requestApproval(input),
         (event) => {
           this.broadcast(event);
+          // run.finished carries only status and stats; the answer that is the
+          // goal's progress and evidence arrives in assistant.final just before.
+          if (
+            goalId &&
+            event.type === "assistant.final" &&
+            typeof event.payload.text === "string"
+          )
+            finalText = event.payload.text;
           if (
             goalId &&
             event.runId &&
@@ -1134,12 +1354,15 @@ export class RuntimeHost {
                 : event.type === "run.cancelled"
                   ? "cancelled"
                   : "failed";
-            const text =
-              typeof event.payload.text === "string"
-                ? event.payload.text.slice(0, 2_000)
-                : typeof event.payload.error === "string"
-                  ? event.payload.error.slice(0, 2_000)
-                  : event.type;
+            const text = (
+              status === "succeeded" && finalText
+                ? finalText
+                : typeof event.payload.text === "string"
+                  ? event.payload.text
+                  : typeof event.payload.error === "string"
+                    ? event.payload.error
+                    : event.type
+            ).slice(0, 2_000);
             void Promise.resolve()
               .then(() =>
                 this.goals.recordRunProgress(goalId!, event.runId!, {
@@ -1174,12 +1397,14 @@ export class RuntimeHost {
         this.oauth,
         smooth,
       );
+      engine.setMcpTools(this.mcpAgentTools());
       const run = engine.start(
         sessionId,
         prompt,
         mode,
         permissionMode,
         optionalString(params, "providerId"),
+        { images, attachmentIds },
       );
       if (goalId) {
         try {
@@ -1194,6 +1419,53 @@ export class RuntimeHost {
     } finally {
       this.claimingSessions.delete(sessionId);
     }
+  }
+
+  /**
+   * Resume an interrupted run in its original session. Unknown runs (a tool
+   * was mid-execution) need allowUnknown, which the UI only sends after the
+   * user decided how to treat the uncertain side effect.
+   */
+  private resumeRun(
+    runId: string,
+    allowUnknown: boolean,
+    note?: string,
+  ): { runId: string } {
+    const run = this.store.getRun(runId);
+    if (!run) throw new Error("Run not found");
+    const session = this.store.getSession(run.sessionId);
+    if (!session) throw new Error("Session not found");
+    if (session.contextMode === "smooth")
+      throw new Error("Resuming SmoothContext sessions is not supported yet");
+    if (this.store.hasActiveSessionRun(run.sessionId))
+      throw new Error("This session already has an active run");
+    const engine = new AgentEngine(
+      this.store,
+      this.secrets,
+      this.vault,
+      this.skills,
+      (input) => this.requestApproval(input),
+      (event) => {
+        this.broadcast(event);
+        if (
+          event.runId &&
+          [
+            "run.finished",
+            "run.failed",
+            "run.cancelled",
+            "run.interrupted",
+            "run.unknown",
+          ].includes(event.type)
+        )
+          this.activeAgents.delete(event.runId);
+      },
+      this.dataDir,
+      this.oauth,
+    );
+    engine.setMcpTools(this.mcpAgentTools());
+    engine.resume(runId, { allowUnknown, ...(note ? { note } : {}) });
+    this.activeAgents.set(runId, engine);
+    return { runId };
   }
 
   private async getSmoothController(
@@ -1215,17 +1487,17 @@ export class RuntimeHost {
       throw new Error(
         "SmoothContext requires a configured context window greater than 8192 for this model",
       );
-    // A ChatGPT OAuth provider is summarized by a temporary Pi process that
+    // A ChatGPT OAuth provider is summarized by a temporary Engine process that
     // carries the stored credential (see summarizeCodexSnapshot). That transport
-    // has to exist before the session claims to be runnable, so a missing Pi RPC
+    // has to exist before the session claims to be runnable, so a missing Engine RPC
     // entry still fails here with a clear reason instead of degrading Smooth
     // mode on the first background round.
     if (provider.protocol === "openai-codex") {
-      const availability = detectPiRpcEntry();
+      const availability = detectEngineRpcEntry();
       if (!availability.available)
         throw new Error(
           availability.reason ??
-            "Pi RPC is unavailable for ChatGPT OAuth summarization",
+            "Engine RPC is unavailable for ChatGPT OAuth summarization",
         );
     }
     const project = this.store
@@ -1238,9 +1510,7 @@ export class RuntimeHost {
         sessionId,
         cwd: project.rootPath,
         triggerTokens: () => {
-          const lastProvider = this.store
-            .listRuns()
-            .find((run) => run.sessionId === sessionId)?.provider;
+          const lastProvider = this.store.latestSessionRun(sessionId)?.provider;
           const window =
             this.store.listProviders().find((item) => item.id === lastProvider)
               ?.contextWindow ?? provider.contextWindow;
@@ -1259,9 +1529,7 @@ export class RuntimeHost {
             payload: event as unknown as Record<string, unknown>,
           }),
         summarize: async (snapshot, signal) => {
-          const lastProvider = this.store
-            .listRuns()
-            .find((run) => run.sessionId === sessionId)?.provider;
+          const lastProvider = this.store.latestSessionRun(sessionId)?.provider;
           const summaryProvider =
             this.store
               .listProviders()
@@ -1316,17 +1584,17 @@ export class RuntimeHost {
    *
    * ProviderRegistry.complete speaks plain API-key protocols and cannot carry a
    * ChatGPT OAuth credential, so this path borrows the transport the foreground
-   * turn already uses: one temporary Pi process wired to the credential stored
+   * turn already uses: one temporary Engine process wired to the credential stored
    * in the SecretStore. It stays a background job in every respect:
    *
    * - the adapter is built per round, never shared with the foreground run, so
-   *   the two never contend for one Pi process;
+   *   the two never contend for one Engine process;
    * - persistSession is off, so the summary is not appended to this session's
-   *   Pi JSONL and the projection the foreground turn reads is untouched;
+   *   Engine JSONL and the projection the foreground turn reads is untouched;
    * - tools and compatibility tools are off, so a summary cannot mutate the
    *   project even if the model misbehaves;
    * - the round's abort signal aborts and disposes that process, so stop() does
-   *   not leave a Pi child holding a provider connection;
+   *   not leave a Engine child holding a provider connection;
    * - the rotated credential is written back to the SecretStore exactly like the
    *   foreground run does, guarded by the same refresh-token comparison.
    *
@@ -1341,10 +1609,10 @@ export class RuntimeHost {
     if (signal.aborted)
       throw new Error("Codex summarization was cancelled before it started");
     // Read the credential through the bridge, never from the store directly: an
-    // expired token is refreshed (deduplicated by the bridge) before Pi sees it.
+    // expired token is refreshed (deduplicated by the bridge) before Engine sees it.
     const credential = await this.oauth.credential(signal);
-    const adapter = new PiAdapter({
-      // Pi's own coding-agent prompt is added to this instruction, so the
+    const adapter = new EngineAdapter({
+      // Engine's own coding-agent prompt is added to this instruction, so the
       // process runs in the data dir rather than in the user's project: the
       // summary must not depend on project context files.
       projectRoot: this.dataDir,
@@ -1368,7 +1636,7 @@ export class RuntimeHost {
       await adapter.dispose();
       throw new Error(
         adapter.status.reason ??
-          "Pi RPC is unavailable for ChatGPT OAuth summarization",
+          "Engine RPC is unavailable for ChatGPT OAuth summarization",
       );
     }
     let aborting: Promise<void> | undefined;
@@ -1384,7 +1652,7 @@ export class RuntimeHost {
         message: smoothSummaryPrompt(snapshot),
         timeoutMs: CODEX_SUMMARY_PROMPT_TIMEOUT_MS,
       });
-      // The round is cancelled as soon as its signal fires, whatever Pi reports
+      // The round is cancelled as soon as its signal fires, whatever Engine reports
       // afterwards: a cancelled summary must never be published.
       if (signal.aborted) throw new Error("Codex summarization was cancelled");
       if (result.events.some((event) => event.type === "tool_execution_start"))
@@ -1400,7 +1668,7 @@ export class RuntimeHost {
     } finally {
       signal.removeEventListener("abort", onAbort);
       try {
-        // Pi may have rotated the OAuth token in its own auth.json; the host
+        // Engine may have rotated the OAuth token in its own auth.json; the host
         // owns the stored copy, so the same write-back the foreground run
         // performs happens here too. syncCredential ignores a credential whose
         // refresh token no longer matches, so a concurrent foreground rotation
@@ -1427,33 +1695,41 @@ export class RuntimeHost {
       if (!source) throw new Error("Provider not found");
       const modelId = stringParam(params, "modelId").trim();
       if (!modelId) throw new Error("Model ID is required");
-      if (this.store.listProviders().some((item) => item.id === id))
-        throw new Error("Model connection ID already exists");
-      if (
-        this.store
-          .listProviders()
-          .some(
-            (item) =>
-              item.name === source.name &&
+
+      const existingMatch = this.store
+        .listProviders()
+        .find(
+          (item) =>
+            item.id === id ||
+            (item.name === source.name &&
               item.protocol === source.protocol &&
               item.baseUrl === source.baseUrl &&
               item.credentialRef === source.credentialRef &&
-              item.modelId === modelId,
-          )
-      )
-        throw new Error("Model already exists for this provider");
+              item.modelId === modelId),
+        );
+
+      const targetId = existingMatch ? existingMatch.id : id;
+      const contextWindow =
+        optionalInteger(params, "contextWindow") ??
+        existingMatch?.contextWindow ??
+        source.contextWindow;
+
       return this.store.saveProvider({
-        id,
+        id: targetId,
         name: source.name,
         protocol: source.protocol,
         baseUrl: source.baseUrl,
         modelId,
-        contextWindow: source.contextWindow,
+        contextWindow,
+        pricing: isRecord(params.pricing)
+          ? (params.pricing as ProviderConfig["pricing"])
+          : (existingMatch?.pricing ?? source.pricing),
         credentialRef: source.credentialRef,
         enabled: true,
         capabilities: source.capabilities,
       });
     }
+
     const protocol = stringParam(
       params,
       "protocol",
@@ -1500,14 +1776,37 @@ export class RuntimeHost {
             ? existing?.credentialRef
             : undefined;
     if (credential) await this.secrets.set(credentialRef!, credential);
-    return this.store.saveProvider({
+
+    const modelId = stringParam(params, "modelId").trim();
+    if (!modelId) throw new Error("Model ID is required");
+
+    // If another entry in the same connection already has this modelId, remove the duplicate
+    const duplicateModel = this.store
+      .listProviders()
+      .find(
+        (item) =>
+          item.id !== id &&
+          item.name === stringParam(params, "name") &&
+          item.protocol === protocol &&
+          item.baseUrl === baseUrl &&
+          item.modelId === modelId,
+      );
+    if (duplicateModel) {
+      this.store.deleteProvider(duplicateModel.id);
+    }
+
+    const saved = this.store.saveProvider({
       id,
       name: stringParam(params, "name"),
       protocol,
       baseUrl,
-      modelId: stringParam(params, "modelId"),
+      modelId,
       contextWindow:
         optionalInteger(params, "contextWindow") ?? existing?.contextWindow,
+      // The store keeps only finite, non-negative rates.
+      pricing: isRecord(params.pricing)
+        ? (params.pricing as ProviderConfig["pricing"])
+        : existing?.pricing,
       credentialRef,
       enabled: params.enabled !== false,
       capabilities: {
@@ -1517,6 +1816,34 @@ export class RuntimeHost {
         parallelTools: params.parallelTools !== false,
       },
     });
+
+    // Also update any siblings sharing this connection
+    if (existing) {
+      const siblings = this.store
+        .listProviders()
+        .filter(
+          (item) =>
+            item.id !== id &&
+            item.name === existing.name &&
+            item.protocol === existing.protocol &&
+            item.baseUrl === existing.baseUrl &&
+            item.credentialRef === existing.credentialRef,
+        );
+      for (const sibling of siblings) {
+        this.store.saveProvider({
+          ...sibling,
+          name: stringParam(params, "name"),
+          protocol,
+          baseUrl,
+          credentialRef,
+          ...(optionalInteger(params, "contextWindow") !== undefined
+            ? { contextWindow: optionalInteger(params, "contextWindow") }
+            : {}),
+        });
+      }
+    }
+
+    return saved;
   }
 
   private async listModels(params: Record<string, unknown>): Promise<unknown> {
@@ -1538,51 +1865,124 @@ export class RuntimeHost {
   private async testProvider(
     params: Record<string, unknown>,
   ): Promise<unknown> {
-    const config = this.store
-      .listProviders()
-      .find((item) => item.id === stringParam(params, "id"));
-    if (!config) throw new Error("Provider not found");
-    if (config.protocol === "openai-codex") {
-      const started = Date.now();
-      const bridge = this.getOAuthBridge(config.credentialRef);
-      const credential = await bridge.credential();
-      const adapter = new PiAdapter({
-        projectRoot: this.dataDir,
-        model: {
-          protocol: "openai-codex",
-          baseUrl: CODEX_BASE_URL,
-          modelId: config.modelId,
-          providerName: config.name,
-          reasoning: config.capabilities.reasoning,
-          oauthCredential: credential,
-        },
-        persistSession: false,
-        enableTools: false,
-      });
-      if (!adapter.status.available)
-        throw new Error(adapter.status.reason ?? "Pi RPC is unavailable");
-      try {
-        const result = await adapter.run({
-          message: "Reply with the single word OK.",
-        });
-        if (!result.accepted || !result.settled || result.error)
-          throw new Error(result.error ?? "Codex connection test failed");
+    const started = Date.now();
+    try {
+      const config = this.store
+        .listProviders()
+        .find((item) => item.id === stringParam(params, "id"));
+      if (!config) {
         return {
-          ok: true,
-          message:
-            result.assistantText.trim().slice(0, 120) || "Connection succeeded",
+          ok: false,
+          message: "Provider not found",
           latencyMs: Date.now() - started,
         };
-      } finally {
+      }
+      if (config.protocol === "openai-codex") {
+        const bridge = this.getOAuthBridge(config.credentialRef);
+        let credential: OAuthCredential;
         try {
-          const updated = await adapter.readOAuthCredential();
-          if (updated) await bridge.syncCredential(updated, credential.refresh);
+          credential = await bridge.credential();
+        } catch (credErr) {
+          const errMsg =
+            credErr instanceof Error ? credErr.message : String(credErr);
+          bridge.markInvalidated(errMsg);
+          return {
+            ok: false,
+            message: errMsg.includes("invalidated oauth token")
+              ? "OAuth 授权已失效，请重新登录"
+              : errMsg,
+            latencyMs: Date.now() - started,
+          };
+        }
+        const adapter = new EngineAdapter({
+          projectRoot: this.dataDir,
+          model: {
+            protocol: "openai-codex",
+            baseUrl: CODEX_BASE_URL,
+            modelId: config.modelId,
+            providerName: config.name,
+            reasoning: config.capabilities.reasoning,
+            oauthCredential: credential,
+          },
+          persistSession: false,
+          enableTools: false,
+        });
+        if (!adapter.status.available) {
+          return {
+            ok: false,
+            message: adapter.status.reason ?? "Engine RPC is unavailable",
+            latencyMs: Date.now() - started,
+          };
+        }
+        try {
+          const result = await adapter.run({
+            message: "Reply with the single word OK.",
+          });
+          if (!result.accepted || !result.settled || result.error) {
+            const errStr = result.error ?? "Codex connection test failed";
+            if (
+              errStr.includes("invalidated oauth token") ||
+              errStr.includes("token_revoked") ||
+              errStr.includes("401")
+            ) {
+              bridge.markInvalidated(errStr);
+              return {
+                ok: false,
+                message: "OAuth 授权已失效，请重新登录",
+                latencyMs: Date.now() - started,
+              };
+            }
+            return {
+              ok: false,
+              message: errStr,
+              latencyMs: Date.now() - started,
+            };
+          }
+          return {
+            ok: true,
+            message:
+              result.assistantText.trim().slice(0, 120) ||
+              "Connection succeeded",
+            latencyMs: Date.now() - started,
+          };
+        } catch (runErr) {
+          const runErrMsg =
+            runErr instanceof Error ? runErr.message : String(runErr);
+          if (
+            runErrMsg.includes("invalidated oauth token") ||
+            runErrMsg.includes("token_revoked") ||
+            runErrMsg.includes("401")
+          ) {
+            bridge.markInvalidated(runErrMsg);
+            return {
+              ok: false,
+              message: "OAuth 授权已失效，请重新登录",
+              latencyMs: Date.now() - started,
+            };
+          }
+          return {
+            ok: false,
+            message: runErrMsg,
+            latencyMs: Date.now() - started,
+          };
         } finally {
-          await adapter.dispose();
+          try {
+            const updated = await adapter.readOAuthCredential();
+            if (updated)
+              await bridge.syncCredential(updated, credential.refresh);
+          } finally {
+            await adapter.dispose();
+          }
         }
       }
+      return await this.providers.test(config, new AbortController().signal);
+    } catch (error) {
+      return {
+        ok: false,
+        message: error instanceof Error ? error.message : String(error),
+        latencyMs: Date.now() - started,
+      };
     }
-    return this.providers.test(config, new AbortController().signal);
   }
 
   private async providerQuota(
@@ -1594,7 +1994,23 @@ export class RuntimeHost {
     if (id) {
       provider = this.store.listProviders().find((item) => item.id === id);
     }
-    return fetchProviderQuota(provider, this.secrets, this.store, isOAuth);
+    const quota = (await fetchProviderQuota(
+      provider,
+      this.secrets,
+      this.store,
+      isOAuth,
+    )) as ProviderQuotaInfo;
+    if (
+      isOAuth &&
+      quota.oauth &&
+      (quota.oauth.status === 401 || quota.oauth.statusCode === "unauthorized")
+    ) {
+      const bridge = this.getOAuthBridge(provider?.credentialRef);
+      bridge.markInvalidated(
+        quota.oauth.statusMessage || "Token 已过期或需重新授权",
+      );
+    }
+    return quota;
   }
 
   private async git(
@@ -1642,6 +2058,65 @@ export class RuntimeHost {
         },
       ),
     );
+  }
+
+  /**
+   * Draft a conventional commit message from the staged diff (or the working
+   * tree when nothing is staged) using the active provider.
+   */
+  private async generateCommitMessage(
+    params: Record<string, unknown>,
+  ): Promise<{ message: string }> {
+    const project = this.projectFor(params);
+    if (!project) throw new Error("Project not found");
+    const providerId =
+      optionalString(params, "providerId") ??
+      this.store.getSettings().lastProviderId;
+    const provider = this.store
+      .listProviders()
+      .find((item) => item.id === providerId && item.enabled);
+    if (!provider) throw new Error("No active model is configured");
+    const staged = await this.git(true, project.id, true);
+    const diff = staged.trim()
+      ? staged
+      : await this.git(true, project.id, false);
+    const clipped = diff.trim().slice(0, 24_000);
+    if (!clipped) throw new Error("Nothing to commit");
+    const language = this.store.getSettings().language;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 45_000);
+    try {
+      const result = await this.providers.complete(
+        provider,
+        [
+          {
+            role: "system",
+            content:
+              "You write git commit messages. Reply with the message only: a conventional subject of at most 72 characters, then an optional body. No quotes, no markdown fences, no commentary.",
+          },
+          {
+            role: "user",
+            content:
+              (language === "zh-CN"
+                ? "用中文写提交说明。\n\n"
+                : "Write the commit message in English.\n\n") +
+              "Diff:\n" +
+              clipped,
+          },
+        ],
+        [],
+        controller.signal,
+        () => {},
+      );
+      const message = result.text
+        .replace(/^```[a-z]*\n?/i, "")
+        .replace(/```$/i, "")
+        .trim();
+      if (!message) throw new Error("The model returned an empty message");
+      return { message: message.slice(0, 2_000) };
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
   private async gitLog(params: Record<string, unknown>): Promise<string> {
@@ -1821,6 +2296,37 @@ export class RuntimeHost {
         },
       );
     });
+  }
+
+  /**
+   * Stage (or, with reverse, unstage) a single hunk. The patch is applied to
+   * the index only, so the working tree is never touched.
+   */
+  private async gitApplyHunk(
+    params: Record<string, unknown>,
+  ): Promise<{ success: boolean; output: string }> {
+    const project = this.projectFor(params);
+    if (!project) throw new Error("Project not found");
+    const patch = stringParam(params, "patch");
+    if (!patch.includes("\n@@ ")) throw new Error("Invalid hunk patch");
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), "tsunami-hunk-"));
+    const file = path.join(dir, "hunk.patch");
+    try {
+      await fs.writeFile(file, patch, "utf8");
+      const result = await this.gitService.run(project.rootPath, [
+        "apply",
+        "--cached",
+        "--recount",
+        ...(params.reverse === true ? ["--reverse"] : []),
+        file,
+      ]);
+      return {
+        success: result.ok,
+        output: result.ok ? result.stdout : result.stderr,
+      };
+    } finally {
+      await fs.rm(dir, { recursive: true, force: true });
+    }
   }
 
   private async gitStage(
@@ -2088,6 +2594,68 @@ export class RuntimeHost {
     );
   }
 
+  /**
+   * Restore the project's files to the snapshot taken before a run started.
+   * The ref is derived from the run id on the Host side, so the renderer can
+   * never point the restore at an arbitrary ref or directory.
+   */
+  /**
+   * Branch a session: the new session gets the transcript and Engine history up
+   * to (not including) user turn `keepUserTurns + 1`. Omitting keepUserTurns
+   * copies the whole conversation. The source session is never modified.
+   */
+  private async forkSession(params: Record<string, unknown>): Promise<unknown> {
+    const source = this.store.getSession(stringParam(params, "sessionId"));
+    if (!source) throw new Error("Session not found");
+    const keepUserTurns =
+      typeof params.keepUserTurns === "number"
+        ? params.keepUserTurns
+        : Number.MAX_SAFE_INTEGER;
+    const fork = this.store.createSession(
+      source.projectId,
+      `${source.title} (fork)`,
+      source.mode,
+      source.contextMode,
+      source.id,
+    );
+    this.store.copyMessages(source.id, fork.id, keepUserTurns);
+    await forkEngineSessionFile({
+      sourceDir: path.join(this.dataDir, "engine", source.id, "sessions"),
+      sourceSessionId: source.id,
+      targetDir: path.join(this.dataDir, "engine", fork.id, "sessions"),
+      targetSessionId: fork.id,
+      keepUserTurns,
+    });
+    return fork;
+  }
+
+  private async rewindRun(params: Record<string, unknown>): Promise<unknown> {
+    const run = this.store.getRun(stringParam(params, "runId"));
+    if (!run) throw new Error("Run not found");
+    const session = this.store.getSession(run.sessionId);
+    if (!session) throw new Error("Session not found");
+    for (const activeId of this.activeAgents.keys())
+      if (this.store.getRun(activeId)?.sessionId === session.id)
+        throw new Error("Stop the running agent before rewinding");
+    const project = this.store
+      .listProjects()
+      .find((item) => item.id === session.projectId);
+    if (!project) throw new Error("Project not found");
+    const result = await this.gitService.restoreSnapshot(
+      project.rootPath,
+      `refs/tsunami/checkpoints/run-${run.id}`,
+    );
+    if (result.ok)
+      this.emit({
+        type: "checkpoint.restored",
+        projectId: project.id,
+        sessionId: session.id,
+        runId: run.id,
+        payload: { removed: result.removed },
+      });
+    return result;
+  }
+
   private async gitRevertCheckpoint(
     params: Record<string, unknown>,
   ): Promise<unknown> {
@@ -2136,6 +2704,148 @@ export class RuntimeHost {
     return projectId
       ? this.store.listProjects().find((item) => item.id === projectId)
       : this.store.listProjects()[0];
+  }
+
+  /**
+   * Project-relative file paths for @mentions: tracked plus untracked,
+   * non-ignored files from git, or a bounded directory walk outside git.
+   */
+  /**
+   * Read one project file for the viewer. The path must resolve (after
+   * following symlinks) inside the project root; binary files are refused
+   * and text is capped so a huge file can't flood IPC.
+   */
+  private async readProjectFile(
+    params: Record<string, unknown>,
+  ): Promise<{ path: string; text: string; truncated: boolean; size: number }> {
+    const project = this.projectFor(params);
+    if (!project) throw new Error("Project not found");
+    const relative = stringParam(params, "path");
+    const root = await fs.realpath(project.rootPath);
+    const target = await fs.realpath(path.resolve(root, relative));
+    const inside = path.relative(root, target);
+    if (!inside || inside.startsWith("..") || path.isAbsolute(inside))
+      throw new Error("Path is outside the project");
+    const stat = await fs.stat(target);
+    if (!stat.isFile()) throw new Error("Not a file");
+    const MAX = 512 * 1024;
+    const handle = await fs.open(target, "r");
+    try {
+      const buffer = Buffer.alloc(Math.min(stat.size, MAX));
+      await handle.read(buffer, 0, buffer.length, 0);
+      if (buffer.subarray(0, 8000).includes(0)) throw new Error("Binary file");
+      return {
+        path: inside.split(path.sep).join("/"),
+        text: buffer.toString("utf8"),
+        truncated: stat.size > MAX,
+        size: stat.size,
+      };
+    } finally {
+      await handle.close();
+    }
+  }
+
+  private async listProjectFiles(
+    projectId: string | undefined,
+  ): Promise<string[]> {
+    const project = projectId
+      ? this.store.listProjects().find((item) => item.id === projectId)
+      : this.store.listProjects()[0];
+    if (!project) return [];
+    const MAX = 20_000;
+    const git = await this.gitService.run(project.rootPath, [
+      "ls-files",
+      "-z",
+      "--cached",
+      "--others",
+      "--exclude-standard",
+    ]);
+    if (git.ok) return git.stdout.split("\0").filter(Boolean).slice(0, MAX);
+    const files: string[] = [];
+    const skip = new Set([".git", "node_modules", "dist", "build", ".tsunami"]);
+    const visit = async (dir: string, rel: string, depth: number) => {
+      if (depth > 6 || files.length >= MAX) return;
+      let entries: Dirent[];
+      try {
+        entries = await fs.readdir(dir, { withFileTypes: true });
+      } catch {
+        return;
+      }
+      for (const entry of entries) {
+        if (files.length >= MAX) return;
+        if (skip.has(entry.name)) continue;
+        const childRel = rel ? `${rel}/${entry.name}` : entry.name;
+        if (entry.isDirectory())
+          await visit(path.join(dir, entry.name), childRel, depth + 1);
+        else if (entry.isFile()) files.push(childRel);
+      }
+    };
+    await visit(project.rootPath, "", 0);
+    return files;
+  }
+
+  private async listProjectTree(
+    projectId: string | undefined,
+  ): Promise<ProjectTreeEntry[]> {
+    const project = projectId
+      ? this.store.listProjects().find((item) => item.id === projectId)
+      : this.store.listProjects()[0];
+    if (!project) return [];
+    const root = await fs.realpath(project.rootPath);
+    const files = await this.listProjectFiles(project.id);
+    const statusResult = await this.gitService.run(root, [
+      "status",
+      "--porcelain=v1",
+      "-z",
+      "--untracked-files=all",
+    ]);
+    const statuses = statusResult.ok
+      ? parseProjectStatuses(statusResult.stdout)
+      : new Map<string, ProjectTreeEntry["gitStatus"]>();
+    const entries = new Map<string, ProjectTreeEntry>();
+    for (let start = 0; start < files.length; start += 64) {
+      await Promise.all(
+        files.slice(start, start + 64).map(async (raw) => {
+          const relative = raw.replaceAll("\\", "/");
+          const target = path.resolve(root, relative);
+          const inside = path.relative(root, target);
+          if (!inside || inside.startsWith("..") || path.isAbsolute(inside))
+            return;
+          let size: number | undefined;
+          try {
+            const actual = await fs.realpath(target);
+            const actualInside = path.relative(root, actual);
+            if (
+              !actualInside ||
+              actualInside.startsWith("..") ||
+              path.isAbsolute(actualInside)
+            )
+              return;
+            const stat = await fs.stat(actual);
+            if (!stat.isFile()) return;
+            size = stat.size;
+          } catch {
+            if (statuses.get(relative) !== "deleted") return;
+          }
+          entries.set(relative, {
+            path: relative,
+            kind: "file",
+            ...(size === undefined ? {} : { size }),
+            ...(statuses.get(relative)
+              ? { gitStatus: statuses.get(relative) }
+              : {}),
+          });
+          const parts = relative.split("/");
+          for (let i = 1; i < parts.length; i++) {
+            const dir = parts.slice(0, i).join("/");
+            entries.set(dir, { path: dir, kind: "directory" });
+          }
+        }),
+      );
+    }
+    return [...entries.values()]
+      .slice(0, 20_000)
+      .sort((left, right) => left.path.localeCompare(right.path));
   }
 
   private async listFiles(projectId: string | undefined): Promise<unknown> {
@@ -2336,9 +3046,34 @@ export class RuntimeHost {
     }
   }
 
+  /**
+   * Remember an approved request for the rest of this session. Only this Host
+   * process remembers it; a restart asks again, which is the safe default.
+   */
+  private rememberApproval(approvalId: string): void {
+    const approval = this.store.getApproval(approvalId);
+    if (!approval?.sessionId) return;
+    const key = approvalRuleKey(approval.tool, approval.args, approval.risk);
+    if (!key) return;
+    const rules =
+      this.sessionApprovalRules.get(approval.sessionId) ?? new Set();
+    rules.add(key);
+    this.sessionApprovalRules.set(approval.sessionId, rules);
+  }
+
   private requestApproval(
     input: ApprovalRequest & { runId: string; sessionId: string },
   ): Promise<boolean> {
+    const key = approvalRuleKey(input.tool, input.args, input.risk);
+    if (key && this.sessionApprovalRules.get(input.sessionId)?.has(key)) {
+      this.emit({
+        type: "approval.auto",
+        sessionId: input.sessionId,
+        runId: input.runId,
+        payload: { tool: input.tool, rule: key },
+      });
+      return Promise.resolve(true);
+    }
     const session = this.store.getSession(input.sessionId);
     const approval = this.store.createApproval({
       projectId: session?.projectId,
@@ -2386,9 +3121,7 @@ export class RuntimeHost {
       await engine.abort(runId);
       return;
     }
-    const run = this.store
-      .listRuns()
-      .find((candidate) => candidate.id === runId);
+    const run = this.store.getRun(runId);
     if (
       !run ||
       ["succeeded", "failed", "cancelled", "interrupted", "unknown"].includes(
@@ -2515,6 +3248,33 @@ async function endpointReachable(endpoint: string): Promise<boolean> {
     });
   });
 }
+const SHELL_TOOLS = new Set(["bash", "powershell", "run_command"]);
+
+/**
+ * The key a remembered approval matches on. Shell tools are keyed by the
+ * command's program name so allowing `npm test` does not also allow `rm`;
+ * commands chaining several programs are never remembered. Requests that
+ * leave the project root carry a path-specific risk and are not remembered.
+ */
+export function approvalRuleKey(
+  tool: string | undefined,
+  args: unknown,
+  risk?: string,
+): string | undefined {
+  if (!tool) return undefined;
+  if (risk && /outside the project root/i.test(risk)) return undefined;
+  const record =
+    args && typeof args === "object" ? (args as Record<string, unknown>) : {};
+  if (!SHELL_TOOLS.has(tool)) return tool;
+  const command = record.command ?? record.cmd;
+  if (typeof command !== "string") return undefined;
+  const trimmed = command.trim();
+  // Chaining, substitution, redirection or multi-line input: never remember.
+  if (!trimmed || /[;&|`$<>\r\n]/.test(trimmed)) return undefined;
+  const program = trimmed.split(/\s+/)[0]!.toLowerCase();
+  return `${tool}:${program}`;
+}
+
 export function endpointFor(dataDir: string): string {
   const hash = crypto
     .createHash("sha1")
@@ -2557,6 +3317,47 @@ function optionalInteger(
   return typeof value === "number" && Number.isInteger(value) && value >= 0
     ? value
     : undefined;
+}
+
+function parseProjectStatuses(
+  output: string,
+): Map<string, ProjectTreeEntry["gitStatus"]> {
+  const result = new Map<string, ProjectTreeEntry["gitStatus"]>();
+  const records = output.split("\0");
+  for (let i = 0; i < records.length; i++) {
+    const record = records[i];
+    if (!record || record.length < 4) continue;
+    const code = record.slice(0, 2);
+    const file = record.slice(3).replaceAll("\\", "/");
+    const status: ProjectTreeEntry["gitStatus"] =
+      code === "??"
+        ? "untracked"
+        : code.includes("D")
+          ? "deleted"
+          : code.includes("A") || code.includes("R")
+            ? "added"
+            : "modified";
+    result.set(file, status);
+    if (code.includes("R") || code.includes("C")) i++;
+  }
+  return result;
+}
+
+function numberParam(
+  params: Record<string, unknown>,
+  key: string,
+  min: number,
+  max: number,
+): number {
+  const value = params[key];
+  if (
+    typeof value !== "number" ||
+    !Number.isInteger(value) ||
+    value < min ||
+    value > max
+  )
+    throw new Error(`Invalid parameter: ${key}`);
+  return value;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -2638,6 +3439,15 @@ function validateParams(
       /* ContextMode is a separate axis from AgentMode and never shares a key. */
       optionalEnum("contextMode", CONTEXT_MODES);
       return;
+    case "forkSession":
+      requireString("sessionId");
+      if (
+        params.keepUserTurns !== undefined &&
+        (!Number.isSafeInteger(params.keepUserTurns) ||
+          (params.keepUserTurns as number) < 0)
+      )
+        throw new Error("Invalid parameter: keepUserTurns");
+      return;
     case "setSessionContextMode":
       requireString("sessionId");
       requireString("contextMode");
@@ -2649,6 +3459,15 @@ function validateParams(
       requireString("prompt");
       optionalEnum("mode", ["plan", "execute", "goal"]);
       optionalEnum("permissionMode", ["ask", "auto", "full", "yolo"]);
+      if (
+        params.attachmentIds !== undefined &&
+        (!Array.isArray(params.attachmentIds) ||
+          params.attachmentIds.length > 8 ||
+          params.attachmentIds.some(
+            (id) => typeof id !== "string" || !id.startsWith("att_"),
+          ))
+      )
+        throw new Error("Invalid parameter: attachmentIds");
       return;
     case "abortRun":
       requireString("runId");
@@ -2657,6 +3476,8 @@ function validateParams(
       requireString("approvalId");
       if (typeof params.allowed !== "boolean")
         throw new Error("Invalid parameter: allowed must be boolean");
+      if (params.remember !== undefined && typeof params.remember !== "boolean")
+        throw new Error("Invalid parameter: remember must be boolean");
       return;
     case "saveProvider":
       if (
@@ -2744,7 +3565,16 @@ function validateParams(
         throw new Error("Invalid parameter: headless");
       return;
     case "browserAction":
-      optionalEnum("action", ["snapshot", "click", "fill", "screenshot"]);
+      optionalEnum("action", [
+        "snapshot",
+        "click",
+        "fill",
+        "screenshot",
+        "wait",
+        "navigate",
+        "content",
+        "frame",
+      ]);
       requireString("action");
       return;
     case "gitCheckpoint":
@@ -2752,6 +3582,9 @@ function validateParams(
       return;
     case "gitRevertCheckpoint":
       requireString("checkpointPath");
+      return;
+    case "rewindRun":
+      requireString("runId");
       return;
     case "createWorktree":
       requireString("targetPath");
@@ -2905,6 +3738,60 @@ function validateParams(
     case "attachFile":
       requireString("sourcePath");
       return;
+    case "terminalStart":
+      return;
+    case "terminalList":
+      requireString("projectId");
+      return;
+    case "terminalWrite":
+      requireString("terminalId");
+      if (typeof params.data !== "string")
+        throw new Error("Invalid parameter: data");
+      return;
+    case "terminalResize":
+      requireString("terminalId");
+      for (const key of ["cols", "rows"]) {
+        const value = params[key];
+        if (typeof value !== "number" || !Number.isInteger(value) || value <= 0)
+          throw new Error(`Invalid parameter: ${key}`);
+      }
+      return;
+    case "terminalKill":
+      requireString("terminalId");
+      return;
+    case "generateCommitMessage":
+      return;
+    case "readProjectFile":
+      requireString("path");
+      return;
+    case "renameSession":
+      requireString("sessionId");
+      requireString("title");
+      return;
+    case "deleteSession":
+      requireString("sessionId");
+      return;
+    case "updateSessionMeta":
+      requireString("sessionId");
+      for (const key of ["pinned", "archived", "unread"])
+        if (params[key] !== undefined && typeof params[key] !== "boolean")
+          throw new Error(`Invalid ${key}`);
+      if (
+        params.group !== undefined &&
+        params.group !== null &&
+        (typeof params.group !== "string" || params.group.length > 80)
+      )
+        throw new Error("Invalid group");
+      return;
+    case "attachData":
+      requireString("dataBase64");
+      requireString("name");
+      requireString("mimeType");
+      return;
+    case "readAttachmentImage":
+      requireString("sessionId");
+      requireString("attachmentId");
+      return;
     case "togglePlugin":
       requireString("id");
       if (typeof params.enabled !== "boolean")
@@ -2943,11 +3830,21 @@ function validateParams(
     case "listGoalRuns":
       requireString("goalId");
       return;
+    case "resumeRun":
+      requireString("runId");
+      if (
+        params.allowUnknown !== undefined &&
+        typeof params.allowUnknown !== "boolean"
+      )
+        throw new Error("Invalid parameter: allowUnknown must be boolean");
+      return;
     case "runMultiAgent":
       requireString("projectId");
       if (!Array.isArray(params.tasks))
         throw new Error("Invalid parameter: tasks");
       optionalEnum("permissionMode", ["ask", "auto", "full", "yolo"]);
+      if (params.parentSessionId !== undefined)
+        requireString("parentSessionId");
       return;
     default:
       return;

@@ -1,5 +1,11 @@
 import { contextBridge, ipcRenderer } from "electron";
-import type { HostMethod, IpcApi, RunEvent } from "../shared/contracts.js";
+import type {
+  BrowserSurfaceBounds,
+  BrowserSurfaceState,
+  HostMethod,
+  IpcApi,
+  RunEvent,
+} from "../shared/contracts.js";
 
 /** Keep renderer requests on the typed Host boundary and normalize omitted params. */
 function invokeHost(method: HostMethod, params?: Record<string, unknown>) {
@@ -7,6 +13,62 @@ function invokeHost(method: HostMethod, params?: Record<string, unknown>) {
 }
 
 const api: IpcApi = {
+  browserSurface: {
+    state: () =>
+      ipcRenderer.invoke(
+        "tsunami:browser-state",
+      ) as Promise<BrowserSurfaceState>,
+    createTab: (url: string, projectId?: string) =>
+      ipcRenderer.invoke(
+        "tsunami:browser-create-tab",
+        url,
+        projectId,
+      ) as Promise<BrowserSurfaceState>,
+    selectTab: (id: string) =>
+      ipcRenderer.invoke(
+        "tsunami:browser-select-tab",
+        id,
+      ) as Promise<BrowserSurfaceState>,
+    closeTab: (id: string) =>
+      ipcRenderer.invoke(
+        "tsunami:browser-close-tab",
+        id,
+      ) as Promise<BrowserSurfaceState>,
+    navigate: (id: string, url: string) =>
+      ipcRenderer.invoke(
+        "tsunami:browser-navigate",
+        id,
+        url,
+      ) as Promise<BrowserSurfaceState>,
+    back: (id: string) =>
+      ipcRenderer.invoke(
+        "tsunami:browser-back",
+        id,
+      ) as Promise<BrowserSurfaceState>,
+    forward: (id: string) =>
+      ipcRenderer.invoke(
+        "tsunami:browser-forward",
+        id,
+      ) as Promise<BrowserSurfaceState>,
+    reload: (id: string) =>
+      ipcRenderer.invoke(
+        "tsunami:browser-reload",
+        id,
+      ) as Promise<BrowserSurfaceState>,
+    setBounds: (bounds: BrowserSurfaceBounds) =>
+      ipcRenderer.invoke("tsunami:browser-bounds", bounds) as Promise<void>,
+    setVisible: (visible: boolean) =>
+      ipcRenderer.invoke("tsunami:browser-visible", visible) as Promise<void>,
+    onState: (listener: (state: BrowserSurfaceState) => void) => {
+      const handler = (
+        _event: Electron.IpcRendererEvent,
+        state: BrowserSurfaceState,
+      ) => listener(state);
+      ipcRenderer.on("tsunami:browser-surface-state", handler);
+      return () =>
+        ipcRenderer.removeListener("tsunami:browser-surface-state", handler);
+    },
+  },
   request: invokeHost,
   onEvent: (listener: (event: RunEvent) => void) => {
     const handler = (_event: Electron.IpcRendererEvent, value: RunEvent) =>
@@ -18,8 +80,25 @@ const api: IpcApi = {
     ipcRenderer.invoke("tsunami:pick-project") as Promise<string | undefined>,
   pickFile: () =>
     ipcRenderer.invoke("tsunami:pick-file") as Promise<string | undefined>,
+  revealProjectFile: (projectId: string, relativePath: string) =>
+    ipcRenderer.invoke(
+      "tsunami:reveal-project-file",
+      projectId,
+      relativePath,
+    ) as Promise<void>,
   openExternal: (url: string) =>
     ipcRenderer.invoke("tsunami:open-external", url) as Promise<void>,
+  openProjectIn: (projectId: string, target: "vscode" | "explorer") =>
+    ipcRenderer.invoke(
+      "tsunami:open-project-in",
+      projectId,
+      target,
+    ) as Promise<void>,
+  openSessionWindow: (sessionId: string) =>
+    ipcRenderer.invoke(
+      "tsunami:open-session-window",
+      sessionId,
+    ) as Promise<void>,
   closeWindow: () =>
     ipcRenderer.invoke("tsunami:close-window") as Promise<void>,
   quitUi: () => ipcRenderer.invoke("tsunami:quit-ui") as Promise<void>,

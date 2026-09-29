@@ -81,6 +81,51 @@ describe("MultiAgentCoordinator", () => {
     }
   });
 
+  it("start() validates synchronously and returns a batch id without waiting", async () => {
+    const root = await fs.mkdtemp(
+      path.join(os.tmpdir(), "tsunami-multi-agent-start-"),
+    );
+    roots.push(root);
+    const dataDir = path.join(root, "data");
+    const store = new RuntimeStore(dataDir);
+    const parent = store.createProject({ rootPath: root, name: "Parent" });
+    const vault = new VaultAdapter(dataDir);
+    const events: string[] = [];
+    const coordinator = new MultiAgentCoordinator(
+      store,
+      new SecretStore(dataDir),
+      vault,
+      new SkillsManager(store, dataDir),
+      dataDir,
+      (event) => events.push(event.type),
+    );
+    try {
+      expect(() => coordinator.start(parent.id, [])).toThrow(/No multi-agent/);
+      expect(() =>
+        coordinator.start(parent.id, [
+          { id: "a", title: "A", prompt: "a", dependsOn: ["b"] },
+          { id: "b", title: "B", prompt: "b", dependsOn: ["a"] },
+        ]),
+      ).toThrow(/acyclic/);
+      expect(() => coordinator.start("missing", [])).toThrow(/Project/);
+      const started = coordinator.start(parent.id, [
+        { id: "only", title: "Only", prompt: "noop" },
+      ]);
+      expect(started.batchId).toMatch(/^multi_/);
+      expect(started.taskIds).toEqual(["only"]);
+      // The root is not a Git repository, so the worker fails in the
+      // background and the batch still finishes with a terminal event.
+      const deadline = Date.now() + 20_000;
+      while (!events.includes("multi_agent.finished") && Date.now() < deadline)
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      expect(events).toContain("multi_agent.failed");
+      expect(events).toContain("multi_agent.finished");
+    } finally {
+      store.close();
+      vault.close();
+    }
+  });
+
   it("rejects duplicate task ids before creating any worktree", async () => {
     const root = await fs.mkdtemp(
       path.join(os.tmpdir(), "tsunami-multi-agent-dup-"),

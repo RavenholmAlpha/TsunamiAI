@@ -1,8 +1,8 @@
 import type { McpManager, McpToolSummary } from "./mcp.js";
 import type { ToolSchema } from "./providers.js";
 
-/** A Pi/provider-compatible tool declaration backed by an MCP server. */
-export type PiMcpTool = ToolSchema & {
+/** A Engine/provider-compatible tool declaration backed by an MCP server. */
+export type EngineMcpTool = ToolSchema & {
   mcpServerId: string;
   mcpToolName: string;
 };
@@ -15,9 +15,9 @@ export class McpToolBridge {
 
   constructor(private readonly manager: McpManager) {}
 
-  async listTools(signal?: AbortSignal): Promise<PiMcpTool[]> {
+  async listTools(signal?: AbortSignal): Promise<EngineMcpTool[]> {
     signal?.throwIfAborted?.();
-    const declarations: PiMcpTool[] = [];
+    const declarations: EngineMcpTool[] = [];
     this.tools.clear();
     for (const server of this.manager.listConnected()) {
       const tools = await this.manager.listTools(server.id, signal);

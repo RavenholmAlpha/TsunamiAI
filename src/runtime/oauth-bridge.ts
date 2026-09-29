@@ -94,7 +94,7 @@ export interface CodexAuthResult {
 }
 
 export interface CodexLoginOptions {
-  /** Selects Pi's real browser or device-code flow without pretending login succeeded. */
+  /** Selects Engine's real browser or device-code flow without pretending login succeeded. */
   method?: "browser" | "device_code";
   signal?: AbortSignal;
   prompt?: (prompt: CodexAuthPrompt) => Promise<string>;
@@ -103,15 +103,15 @@ export interface CodexLoginOptions {
 
 export interface CodexOAuthBridgeOptions {
   secretStore: SecretStore;
-  piRoot?: string;
-  /** Optional explicit compiled pi-ai OAuth loader path, primarily useful for packaged builds/tests. */
+  engineRoot?: string;
+  /** Optional explicit compiled tsunami-ai OAuth loader path, primarily useful for packaged builds/tests. */
   loaderPath?: string;
   credentialRef?: string;
   onEvent?: (event: CodexAuthEvent) => void;
 }
 
-export interface PiOAuthAuth {
-  login(interaction: PiOAuthInteraction): Promise<OAuthCredential>;
+export interface EngineOAuthAuth {
+  login(interaction: EngineOAuthInteraction): Promise<OAuthCredential>;
   refresh(
     credential: OAuthCredential,
     signal: AbortSignal,
@@ -119,7 +119,7 @@ export interface PiOAuthAuth {
   toAuth?(credential: OAuthCredential): Promise<{ apiKey?: string }>;
 }
 
-interface PiOAuthInteraction {
+interface EngineOAuthInteraction {
   signal: AbortSignal;
   prompt(prompt: CodexAuthPrompt): Promise<string>;
   notify(
@@ -155,11 +155,11 @@ export interface CodexAuthorizationUrlOptions {
 }
 
 /**
- * Locate the compiled pi-ai OAuth loader. Source-only checkouts intentionally
+ * Locate the compiled tsunami-ai OAuth loader. Source-only checkouts intentionally
  * report unavailable; this bridge never reports a fake successful login.
  */
-export function detectPiOAuthLoader(
-  piRoot = resolve(process.cwd(), "pi"),
+export function detectEngineOAuthLoader(
+  engineRoot = resolve(process.cwd(), "engine"),
   explicitPath?: string,
 ): OAuthLoaderAvailability {
   const candidates: string[] = [];
@@ -174,16 +174,16 @@ export function detectPiOAuthLoader(
       ? { available: true, loaderPath }
       : {
           available: false,
-          reason: `Pi OAuth loader not found at explicit path: ${candidates[0]}`,
+          reason: `Engine OAuth loader not found at explicit path: ${candidates[0]}`,
         };
   }
   const resourcesPath = (process as NodeJS.Process & { resourcesPath?: string })
     .resourcesPath;
   if (resourcesPath)
-    add(join(resourcesPath, "upstream", "pi-ai", "auth", "oauth", "load.js"));
+    add(join(resourcesPath, "upstream", "tsunami-ai", "auth", "oauth", "load.js"));
   const roots = [
-    resolve(piRoot),
-    resolve(process.cwd(), "pi"),
+    resolve(engineRoot),
+    resolve(process.cwd(), "engine"),
     resolve(process.cwd()),
   ];
   for (const root of roots) {
@@ -195,7 +195,7 @@ export function detectPiOAuthLoader(
     ? { available: true, loaderPath }
     : {
         available: false,
-        reason: `Pi OAuth loader not found. Checked: ${candidates.join(", ")}`,
+        reason: `Engine OAuth loader not found. Checked: ${candidates.join(", ")}`,
       };
 }
 
@@ -222,7 +222,7 @@ export function verifyCodexOAuthState(
   );
 }
 
-/** Build the same authorization contract used by pi's OpenAI Codex provider. */
+/** Build the same authorization contract used by engine's OpenAI Codex provider. */
 export function buildCodexAuthorizationUrl(
   options: CodexAuthorizationUrlOptions,
 ): string {
@@ -241,7 +241,7 @@ export function buildCodexAuthorizationUrl(
 }
 
 /**
- * Host-side bridge for Pi's real OpenAI Codex OAuth provider.
+ * Host-side bridge for Engine's real OpenAI Codex OAuth provider.
  * Credentials remain in SecretStore and are never returned in UI events.
  */
 export class CodexOAuthBridge {
@@ -249,20 +249,32 @@ export class CodexOAuthBridge {
   private readonly credentialRef: string;
   private readonly options: CodexOAuthBridgeOptions;
   private readonly availability: OAuthLoaderAvailability;
-  private loadedAuth: PiOAuthAuth | undefined;
-  private loadingAuth: Promise<PiOAuthAuth> | undefined;
+  private loadedAuth: EngineOAuthAuth | undefined;
+  private loadingAuth: Promise<EngineOAuthAuth> | undefined;
   private refreshInFlight: Promise<CodexAuthResult> | undefined;
   private activeLogin: AbortController | undefined;
+  private invalidatedReason?: string;
 
   constructor(options: CodexOAuthBridgeOptions) {
     this.options = options;
     this.secretStore = options.secretStore;
     this.credentialRef = options.credentialRef ?? CODEX_CREDENTIAL_REF;
-    this.availability = detectPiOAuthLoader(options.piRoot, options.loaderPath);
+    this.availability = detectEngineOAuthLoader(options.engineRoot, options.loaderPath);
   }
 
   get loaderStatus(): OAuthLoaderAvailability {
     return this.availability;
+  }
+
+  markInvalidated(
+    reason = "Encountered invalidated oauth token for user, failing request",
+  ): void {
+    this.invalidatedReason = reason;
+    this.emit({ type: "unauthorized", reason });
+  }
+
+  clearInvalidated(): void {
+    this.invalidatedReason = undefined;
   }
 
   async status(): Promise<CodexAuthStatus> {
@@ -283,6 +295,17 @@ export class CodexOAuthBridge {
         authorized: false,
         state: "unauthorized",
         reason: "No ChatGPT/Codex OAuth credential is stored",
+      };
+    }
+    if (this.invalidatedReason) {
+      return {
+        provider: "openai-codex",
+        available: true,
+        authorized: false,
+        state: "expired",
+        expiresAt: credential.expires,
+        ...(credential.accountId ? { accountId: credential.accountId } : {}),
+        reason: this.invalidatedReason,
       };
     }
     const state: CodexAuthState =
@@ -320,8 +343,8 @@ export class CodexOAuthBridge {
         prompt: async (prompt) => {
           if (prompt.type === "select" && options.method) return options.method;
           if (prompt.type === "manual_code" && options.method === "browser") {
-            // Pi races this prompt with the loopback callback. Keep the prompt
-            // pending until Pi cancels it after the browser callback arrives.
+            // Engine races this prompt with the loopback callback. Keep the prompt
+            // pending until Engine cancels it after the browser callback arrives.
             return new Promise<string>((_resolve, reject) => {
               const onAbort = () => {
                 prompt.signal?.removeEventListener("abort", onAbort);
@@ -375,6 +398,7 @@ export class CodexOAuthBridge {
         this.credentialRef,
         JSON.stringify(credential),
       );
+      this.invalidatedReason = undefined;
       this.emit({
         type: "login_succeeded",
         expiresAt: credential.expires,
@@ -430,6 +454,7 @@ export class CodexOAuthBridge {
           "ChatGPT authorization changed during refresh",
         );
       await this.secretStore.set(this.credentialRef, JSON.stringify(refreshed));
+      this.invalidatedReason = undefined;
       this.emit({
         type: "refreshed",
         expiresAt: refreshed.expires,
@@ -438,6 +463,7 @@ export class CodexOAuthBridge {
       return { ok: true, status: await this.status() };
     } catch (error) {
       const reason = error instanceof Error ? error.message : String(error);
+      this.invalidatedReason = reason;
       this.emit({ type: "unauthorized", reason });
       this.emit({ type: "error", operation: "refresh", reason });
       return {
@@ -463,6 +489,8 @@ export class CodexOAuthBridge {
     const status = await this.status();
     if (!status.available || status.state === "unauthorized")
       return { ok: false, status, error: status.reason };
+    if (this.invalidatedReason)
+      return { ok: false, status, error: this.invalidatedReason };
     if (
       status.state === "authorized" &&
       status.expiresAt !== undefined &&
@@ -504,6 +532,7 @@ export class CodexOAuthBridge {
     )
       return;
     await this.secretStore.set(this.credentialRef, JSON.stringify(updated));
+    this.invalidatedReason = undefined;
     this.emit({
       type: "refreshed",
       expiresAt: updated.expires,
@@ -513,6 +542,7 @@ export class CodexOAuthBridge {
 
   async logout(): Promise<CodexAuthResult> {
     const hadCredential = Boolean(await this.readCredential());
+    this.invalidatedReason = undefined;
     try {
       await this.secretStore.delete(this.credentialRef);
       this.emit({ type: "logout" });
@@ -538,7 +568,7 @@ export class CodexOAuthBridge {
     operation: "login" | "refresh",
   ): Promise<CodexAuthResult | undefined> {
     if (this.availability.available) return undefined;
-    const reason = this.availability.reason ?? "Pi OAuth loader is unavailable";
+    const reason = this.availability.reason ?? "Engine OAuth loader is unavailable";
     this.emit({ type: "unavailable", reason });
     return {
       ok: false,
@@ -568,11 +598,11 @@ export class CodexOAuthBridge {
     };
   }
 
-  private async loadAuth(): Promise<PiOAuthAuth> {
+  private async loadAuth(): Promise<EngineOAuthAuth> {
     if (this.loadedAuth) return this.loadedAuth;
     if (!this.availability.loaderPath)
       throw new Error(
-        this.availability.reason ?? "Pi OAuth loader is unavailable",
+        this.availability.reason ?? "Engine OAuth loader is unavailable",
       );
     this.loadingAuth ??= import(
       pathToFileURL(this.availability.loaderPath).href
@@ -581,13 +611,13 @@ export class CodexOAuthBridge {
         !isRecord(module) ||
         typeof module.loadOpenAICodexOAuth !== "function"
       )
-        throw new Error("Pi OAuth loader does not export loadOpenAICodexOAuth");
+        throw new Error("Engine OAuth loader does not export loadOpenAICodexOAuth");
       const auth = await (
         module.loadOpenAICodexOAuth as () => Promise<unknown>
       )();
       if (!isOAuthAuth(auth))
         throw new Error(
-          "Pi OAuth loader returned an invalid OpenAI Codex provider",
+          "Engine OAuth loader returned an invalid OpenAI Codex provider",
         );
       this.loadedAuth = auth;
       return auth;
@@ -628,7 +658,7 @@ function isOAuthCredential(value: unknown): value is OAuthCredential {
   );
 }
 
-function isOAuthAuth(value: unknown): value is PiOAuthAuth {
+function isOAuthAuth(value: unknown): value is EngineOAuthAuth {
   return (
     isRecord(value) &&
     typeof value.login === "function" &&

@@ -52,7 +52,7 @@ it("runs Smooth and native sessions independently through Host, reporting contex
   const host = new RuntimeHost(dataDir, 3_600_000);
   hosts.push(host);
   // The embedded Vault bundle uses Electron's native SQLite ABI in this checkout.
-  // Isolate the context test from that optional integration; keep Host and Pi real.
+  // Isolate the context test from that optional integration; keep Host and Engine real.
   host.vault.initialize = () => ({
     available: false,
     message: "fixture Vault disabled",
@@ -174,11 +174,11 @@ it("runs Smooth and native sessions independently through Host, reporting contex
 }, 45_000);
 
 // ---------------------------------------------------------------------------
-// Smooth compaction acceptance through the real Host and the real Pi RPC.
+// Smooth compaction acceptance through the real Host and the real Engine RPC.
 //
 // The fixture provider is fake, so no real model tokens are spent, but every
 // other participant is real: the Runtime Host, its smooth context controller,
-// Pi's JSONL session, the generated projection extension inside Pi, and the
+// Engine's JSONL session, the generated projection extension inside Engine, and the
 // context meter the UI progress bar reads.
 // ---------------------------------------------------------------------------
 
@@ -189,7 +189,7 @@ const SMOOTH_OUTPUT_RESERVE = 8_192;
 const SMOOTH_INPUT_BUDGET = SMOOTH_WINDOW - SMOOTH_OUTPUT_RESERVE;
 /** Host trigger budget: floor((contextWindow - outputReserve) * 0.6). */
 const SMOOTH_TRIGGER = Math.floor(SMOOTH_INPUT_BUDGET * 0.6);
-/** Seeded turns must cross the trigger and still fit Pi's own input budget. */
+/** Seeded turns must cross the trigger and still fit Engine's own input budget. */
 const SEED_TURN_COUNT = 6;
 const SEED_MESSAGE_CHARS = 5_500;
 const SUMMARY_MARKER = "SMOOTH_HOST_SUMMARY_MARKER";
@@ -200,8 +200,8 @@ const FIXTURE_PROVIDER_ID = "smooth-compaction-fixture";
 const FIXTURE_REPLY = "fixture reply";
 
 interface FixtureRequest {
-  /** "pi" is Pi's own agent request; "summary" is the Host's background summarizer. */
-  kind: "pi" | "summary";
+  /** "engine" is Engine's own agent request; "summary" is the Host's background summarizer. */
+  kind: "engine" | "summary";
   body: Record<string, unknown>;
 }
 
@@ -209,15 +209,15 @@ interface FixtureProvider {
   server: http.Server;
   baseUrl: string;
   requests: FixtureRequest[];
-  piRequests: () => FixtureRequest[];
+  engineRequests: () => FixtureRequest[];
   summaryRequests: () => FixtureRequest[];
   releaseSummaries: () => void;
 }
 
 /**
- * Fake OpenAI-chat provider for both real Pi and the Host's summarizer.
+ * Fake OpenAI-chat provider for both real Engine and the Host's summarizer.
  *
- * Pi requests are answered immediately. Summarizer requests are held until the
+ * Engine requests are answered immediately. Summarizer requests are held until the
  * test releases them, which is what lets the test prove that the foreground
  * turn finishes while the background round is still in flight.
  */
@@ -254,13 +254,13 @@ async function startFixtureProvider(): Promise<FixtureProvider> {
           ? (first as { content?: unknown }).content
           : undefined;
       // The Host's summarizer prompt is the only system message that starts
-      // this way; Pi's leading message is its own system prompt.
+      // this way; Engine's leading message is its own system prompt.
       const isSummary =
         typeof firstContent === "string" &&
         firstContent.startsWith(
           "Summarize the chronological coding-agent transcript",
         );
-      requests.push({ kind: isSummary ? "summary" : "pi", body });
+      requests.push({ kind: isSummary ? "summary" : "engine", body });
       if (!isSummary) {
         writeSse(response, FIXTURE_REPLY);
         return;
@@ -276,7 +276,7 @@ async function startFixtureProvider(): Promise<FixtureProvider> {
     server,
     baseUrl: "http://127.0.0.1:" + String(address.port) + "/v1",
     requests,
-    piRequests: () => requests.filter((entry) => entry.kind === "pi"),
+    engineRequests: () => requests.filter((entry) => entry.kind === "engine"),
     summaryRequests: () => requests.filter((entry) => entry.kind === "summary"),
     releaseSummaries: () => release?.(),
   };
@@ -327,10 +327,10 @@ function seedTurns(): SeedTurn[] {
 }
 
 /**
- * Write the Pi JSONL session an earlier run would have left behind.
+ * Write the Engine JSONL session an earlier run would have left behind.
  *
- * Pi owns this file. The Host points the adapter at the same directory and asks
- * Pi for the exact session id, so Pi opens this transcript and keeps appending
+ * Engine owns this file. The Host points the adapter at the same directory and asks
+ * Engine for the exact session id, so Engine opens this transcript and keeps appending
  * to it. Pre-seeding is what lets the fixture cross a 32k window's trigger
  * without spending real model tokens.
  */
@@ -357,8 +357,8 @@ async function writeSeedTranscript(input: {
       provider: "tsunami-openai-chat",
       modelId: "fixture",
     }),
-    // Pi persists its own leading system entry (content plus named sections) on
-    // the first run, so a transcript Pi really wrote has one. Without it the
+    // Engine persists its own leading system entry (content plus named sections) on
+    // the first run, so a transcript Engine really wrote has one. Without it the
     // projection preflight would have no leading message to carry the state.
     JSON.stringify({
       type: "message",
@@ -533,7 +533,7 @@ it("compacts a smooth session in the background, publishes the checkpoint, proje
   let host = new RuntimeHost(dataDir, 3_600_000);
   hosts.push(host);
   // The embedded Vault bundle uses Electron's native SQLite ABI in this
-  // checkout. Isolate only that optional integration; Host and Pi stay real.
+  // checkout. Isolate only that optional integration; Host and Engine stay real.
   host.vault.initialize = () => ({
     available: false,
     message: "fixture Vault disabled",
@@ -565,7 +565,7 @@ it("compacts a smooth session in the background, publishes the checkpoint, proje
   })) as { id: string; contextMode: string };
   expect(session.contextMode).toBe("smooth");
 
-  const sessionDir = path.join(dataDir, "pi", session.id, "sessions");
+  const sessionDir = path.join(dataDir, "engine", session.id, "sessions");
   await writeSeedTranscript({
     sessionDir,
     sessionId: session.id,
@@ -594,7 +594,7 @@ it("compacts a smooth session in the background, publishes the checkpoint, proje
   //    asks the fixture provider for a summary and the fixture holds that
   //    response, so this turn can only finish if the foreground never waits
   //    for the round.
-  const firstPiRequests = fixture.piRequests().length;
+  const firstEngineRequests = fixture.engineRequests().length;
   await sendTurn(client, events, session.id, "First foreground turn");
   const triggered = await waitForEvent(
     events,
@@ -613,7 +613,7 @@ it("compacts a smooth session in the background, publishes the checkpoint, proje
   expect(JSON.stringify(summaryRequest.body.messages)).toContain(
     "SEED_TURN_1_USER",
   );
-  expect(fixture.piRequests().length).toBe(firstPiRequests + 1);
+  expect(fixture.engineRequests().length).toBe(firstEngineRequests + 1);
   // The foreground run is over although the summarizer was never answered.
   expect(
     events.some((event) => event.type === "context.smooth.summarized"),
@@ -628,7 +628,7 @@ it("compacts a smooth session in the background, publishes the checkpoint, proje
   expect(started?.payload).toMatchObject({ kind: "started", resumed: false });
   // The frozen prefix may leave the foreground request only together with a
   // machine generated state block: nothing is dropped silently.
-  const firstText = requestText(fixture.piRequests().at(-1));
+  const firstText = requestText(fixture.engineRequests().at(-1));
   if (!firstText.includes("SEED_TURN_1_USER"))
     expect(firstText).toContain("<smooth-context");
 
@@ -675,12 +675,12 @@ it("compacts a smooth session in the background, publishes the checkpoint, proje
   expect(after.categories.user).toBeLessThan(before.categories.user);
   expect(after.total).toBeLessThan(before.total);
 
-  // 5. The next turn is projected: the bridge carries the summary and Pi no
+  // 5. The next turn is projected: the bridge carries the summary and Engine no
   //    longer sends the prefix the summary stands for.
-  const secondPiRequests = fixture.piRequests().length;
+  const secondEngineRequests = fixture.engineRequests().length;
   await sendTurn(client, events, session.id, "Second foreground turn");
-  expect(fixture.piRequests().length).toBe(secondPiRequests + 1);
-  const projectedRequest = fixture.piRequests().at(-1);
+  expect(fixture.engineRequests().length).toBe(secondEngineRequests + 1);
+  const projectedRequest = fixture.engineRequests().at(-1);
   const projectedMessages = (projectedRequest?.body.messages ?? []) as Array<{
     role?: string;
     content?: unknown;
@@ -706,7 +706,7 @@ it("compacts a smooth session in the background, publishes the checkpoint, proje
   })) as ContextUsage;
 
   // 6. A restarted Host resumes the published checkpoint instead of rewriting it.
-  const piRequestsBeforeRestart = fixture.piRequests().length;
+  const engineRequestsBeforeRestart = fixture.engineRequests().length;
   client.close();
   detach(clients, client);
   await host.stop();
@@ -735,7 +735,7 @@ it("compacts a smooth session in the background, publishes the checkpoint, proje
   expect(recovered.categories).toEqual(settledReport.categories);
 
   await sendTurn(client, resumedEvents, session.id, "Third foreground turn");
-  expect(fixture.piRequests().length).toBe(piRequestsBeforeRestart + 1);
+  expect(fixture.engineRequests().length).toBe(engineRequestsBeforeRestart + 1);
   const resumedStarts = resumedEvents.filter(
     (event) => event.type === "context.smooth.started",
   );
@@ -749,7 +749,7 @@ it("compacts a smooth session in the background, publishes the checkpoint, proje
   expect(
     resumedEvents.some((event) => event.type === "context.smooth.summarized"),
   ).toBe(false);
-  const resumedText = requestText(fixture.piRequests().at(-1));
+  const resumedText = requestText(fixture.engineRequests().at(-1));
   expect(resumedText).toContain(SUMMARY_MARKER);
   expect(resumedText).not.toContain("SEED_TURN_1");
   expect(resumedText).toContain("SEED_TURN_3_USER");

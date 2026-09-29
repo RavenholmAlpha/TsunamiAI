@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
-import { PiAdapter } from "../src/runtime/pi-adapter.js";
+import { EngineAdapter } from "../src/runtime/engine-adapter.js";
 import {
   estimateSmoothTokens,
   mergeSmoothSummaries,
@@ -29,7 +29,7 @@ const STEP = 100;
 
 const roots: string[] = [];
 const controllers: SmoothContextController[] = [];
-const adapters: PiAdapter[] = [];
+const adapters: EngineAdapter[] = [];
 const servers: http.Server[] = [];
 
 afterEach(async () => {
@@ -48,7 +48,7 @@ interface Turn {
   ts: number;
 }
 
-/** Deterministic Pi-shaped turns: one user message and one answer each. */
+/** Deterministic Engine-shaped turns: one user message and one answer each. */
 function turnsOf(count: number, offset = 0): Turn[] {
   const turns: Turn[] = [];
   for (let index = 0; index < count; index += 1) {
@@ -70,7 +70,7 @@ function cutoffAt(turnIndex: number): number {
   return BASE_TS + turnIndex * STEP - 1;
 }
 
-/** Pi session records: header, then one message entry per user/assistant turn. */
+/** Engine session records: header, then one message entry per user/assistant turn. */
 function sessionRecords(
   sessionId: string,
   cwd: string,
@@ -115,7 +115,7 @@ function sessionRecords(
 function sessionFile(dataDir: string, sessionId: string): string {
   return path.join(
     dataDir,
-    "pi",
+    "engine",
     sessionId,
     "sessions",
     "+_" + sessionId + ".jsonl",
@@ -148,7 +148,7 @@ type ProjectionHandler = (event: {
 let extensionCase = 0;
 
 /**
- * Load the generated projection extension exactly as Pi does, pointed at a
+ * Load the generated projection extension exactly as Engine does, pointed at a
  * state file this controller published. Integration checks use it to prove the
  * two layers agree on the file.
  */
@@ -186,7 +186,7 @@ async function loadProjectionExtension(
   return handler;
 }
 
-/** Pi model messages for a branch, in the shape the projection reads. */
+/** Engine model messages for a branch, in the shape the projection reads. */
 function messagesOf(turns: Turn[]): unknown[] {
   const messages: unknown[] = [
     { role: "system", content: "SYS_MARKER", timestamp: 1 },
@@ -340,7 +340,7 @@ async function writeToolBranch(
   await fs.writeFile(file, body + NEWLINE, "utf8");
 }
 
-/** Pi model messages matching writeToolBranch, for the projection. */
+/** Engine model messages matching writeToolBranch, for the projection. */
 function toolMessages(): unknown[] {
   return [
     { role: "system", content: "SYS_MARKER", timestamp: 1 },
@@ -401,7 +401,7 @@ interface SummarizeCall {
   reject: (error: unknown) => void;
 }
 
-/** Fake summarizer: no network, no Pi. The test decides when it answers. */
+/** Fake summarizer: no network, no Engine. The test decides when it answers. */
 function fakeSummarizer(): {
   summarize: SmoothSummarizer;
   calls: SummarizeCall[];
@@ -572,7 +572,7 @@ async function writeToolCycleBranch(
   );
 }
 
-/** Pi model messages matching writeToolCycleBranch. */
+/** Engine model messages matching writeToolCycleBranch. */
 function toolCycleMessages(cycles: number): unknown[] {
   const messages: unknown[] = [
     { role: "system", content: "SYS_MARKER", timestamp: 1 },
@@ -1013,9 +1013,9 @@ describe("smooth context recovery", () => {
 });
 
 describe("smooth context session file discovery", () => {
-  it("fails closed when the Pi session file was recorded in another cwd", async () => {
+  it("fails closed when the Engine session file was recorded in another cwd", async () => {
     const setup = await harness();
-    // The transcript on disk was recorded in another root: Pi writes a new file
+    // The transcript on disk was recorded in another root: Engine writes a new file
     // when it starts elsewhere, so this one is not this session's history.
     const controller = new SmoothContextController({
       dataDir: setup.dataDir,
@@ -1044,7 +1044,7 @@ describe("smooth context session file discovery", () => {
     expect(await exists(status.stateFile)).toBe(false);
   });
 
-  it("fails closed when several Pi session files carry the same id", async () => {
+  it("fails closed when several Engine session files carry the same id", async () => {
     const setup = await harness();
     const otherRoot = path.join(setup.dataDir, "other-root");
     const otherTurns = turnsOf(6).map((turn) => ({
@@ -1674,7 +1674,7 @@ describe("smooth front-stage switch", () => {
     await fs.mkdir(projectRoot, { recursive: true });
     const sessionId = "sess_front_stage";
     const stateFile = smoothStateFile(dataDir, sessionId);
-    const sessionDir = path.join(dataDir, "pi", sessionId, "sessions");
+    const sessionDir = path.join(dataDir, "engine", sessionId, "sessions");
 
     const requests: string[] = [];
     const server = http.createServer((request, response) => {
@@ -1709,9 +1709,9 @@ describe("smooth front-stage switch", () => {
     if (!address || typeof address !== "object")
       throw new Error("fixture provider did not bind");
 
-    const adapter = new PiAdapter({
+    const adapter = new EngineAdapter({
       projectRoot,
-      piRoot: path.resolve("pi"),
+      engineRoot: path.resolve("engine"),
       model: {
         protocol: "openai-chat",
         baseUrl: "http://127.0.0.1:" + String(address.port) + "/v1",

@@ -1,4 +1,5 @@
 import type { ScheduleSummary } from "../shared/contracts.js";
+import { useConfirm } from "./ui/index.js";
 
 export function getDisabledScheduleActions(): readonly string[] {
   return [];
@@ -65,6 +66,7 @@ export function SchedulePanel({
   copy,
 }: SchedulePanelProps) {
   const text = { ...defaultSchedulePanelCopy, ...labels, ...copy };
+  const { confirm, dialog: confirmDialog } = useConfirm();
   const mutate = async (
     method: "updateSchedule" | "toggleSchedule" | "deleteSchedule",
     schedule: ScheduleSummary,
@@ -72,7 +74,10 @@ export function SchedulePanel({
     if (!onRequest) return;
     if (
       method === "deleteSchedule" &&
-      !window.confirm(text.deleteConfirm(schedule.name))
+      !(await confirm({
+        title: text.deleteConfirm(schedule.name),
+        danger: true,
+      }))
     )
       return;
     const params =
@@ -98,6 +103,7 @@ export function SchedulePanel({
       className="product-panel schedule-panel"
       aria-label={text.ariaLabel}
     >
+      {confirmDialog}
       <div className="product-panel-head">
         <div>
           <span className="eyebrow">SCHEDULER</span>

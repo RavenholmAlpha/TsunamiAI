@@ -35,27 +35,7 @@ export function TickScrollbar({
   const [hoverY, setHoverY] = useState<number | null>(null);
   const [isHovered, setIsHovered] = useState(false);
   const [isDragging, setIsDragging] = useState(false);
-  const [isDark, setIsDark] = useState(false);
   const [anchorYMap, setAnchorYMap] = useState<Record<string, number>>({});
-
-  // Detect dark mode
-  useEffect(() => {
-    const checkDark = () => {
-      const dark =
-        document.documentElement.dataset.theme === "dark" ||
-        document.documentElement.classList.contains("theme-dark") ||
-        document.body.classList.contains("dark");
-      setIsDark(dark);
-    };
-    checkDark();
-
-    const observer = new MutationObserver(checkDark);
-    observer.observe(document.documentElement, {
-      attributes: true,
-      attributeFilter: ["data-theme", "class"],
-    });
-    return () => observer.disconnect();
-  }, []);
 
   // Track height of wrapper and container
   const updateLayoutAndScroll = useCallback(() => {
@@ -277,16 +257,16 @@ export function TickScrollbar({
     const focusY = isHovered && hoverY !== null ? hoverY : scrollY;
 
     const rightX = 46;
-    const baseLength = 7.0;
-    const peakLength = 38.0;
-    const bumpScale = isHovered || isDragging ? 1.0 : 0.32;
+    const baseLength = isHovered || isDragging ? 5.0 : 3.5;
+    const peakLength = isHovered || isDragging ? 34.0 : 16.0;
+    const bumpScale = isHovered || isDragging ? 1.0 : 0.2;
     const maxBumpLength = baseLength + (peakLength - baseLength) * bumpScale;
-    const waveRadius = 38.0;
+    const waveRadius = isHovered || isDragging ? 38.0 : 26.0;
 
-    const normalColor = isDark
-      ? "rgba(255, 255, 255, 0.35)"
-      : "rgba(148, 163, 184, 0.9)";
-    const highlightColor = isDark ? "#ffffff" : "#09090b";
+    // Keep the scrollbar tied to the active theme instead of baking in a
+    // light/dark pair. The appearance editor can therefore change the
+    // foreground and accent colors without leaving stale scrollbar colors.
+    const tickColor = "var(--text)";
 
     const tickList = [];
     for (let i = 0; i <= tickCount; i++) {
@@ -304,15 +284,22 @@ export function TickScrollbar({
       const x2 = rightX;
 
       const isCenter = weight > 0.88;
-      const strokeWidth = isCenter ? 2.6 : weight > 0.35 ? 1.9 : 1.5;
+      const strokeWidth =
+        isHovered || isDragging
+          ? isCenter
+            ? 2.2
+            : weight > 0.35
+              ? 1.6
+              : 1.1
+          : isCenter
+            ? 1.5
+            : 1.0;
 
-      let color = normalColor;
+      let opacity = isHovered || isDragging ? 0.26 : 0.12;
       if (isCenter) {
-        color = highlightColor;
+        opacity = isHovered || isDragging ? 1 : 0.55;
       } else if (weight > 0.04) {
-        color = isDark
-          ? `rgba(255, 255, 255, ${0.35 + 0.65 * weight})`
-          : `rgba(9, 9, 11, ${0.45 + 0.55 * weight})`;
+        opacity = (isHovered || isDragging ? 0.25 : 0.12) + 0.65 * weight;
       }
 
       tickList.push({
@@ -321,12 +308,13 @@ export function TickScrollbar({
         x1,
         x2,
         strokeWidth,
-        color,
+        color: tickColor,
+        opacity,
       });
     }
 
     return { ticks: tickList, activeProgressY: scrollY };
-  }, [wrapperHeight, scrollRatio, hoverY, isHovered, isDragging, isDark]);
+  }, [wrapperHeight, scrollRatio, hoverY, isHovered, isDragging]);
 
   // Identify hovered anchor if cursor is near one
   const hoveredAnchor = useMemo(() => {
@@ -422,6 +410,7 @@ export function TickScrollbar({
             x2={t.x2}
             y2={t.y}
             stroke={t.color}
+            strokeOpacity={t.opacity}
             strokeWidth={t.strokeWidth}
             strokeLinecap="round"
           />
@@ -430,7 +419,6 @@ export function TickScrollbar({
         {/* User message anchors (以用户发出消息为锚点) */}
         {userAnchors.map((a) => {
           const isNear = hoveredAnchor?.id === a.id;
-          const accentColor = isDark ? "#38bdf8" : "#2563eb";
           return (
             <g
               key={`anchor-${a.id}`}
@@ -446,7 +434,7 @@ export function TickScrollbar({
                 y1={a.y}
                 x2={46}
                 y2={a.y}
-                stroke={accentColor}
+                stroke="var(--accent)"
                 strokeWidth={isNear ? 2.8 : 2.2}
                 strokeLinecap="round"
               />
@@ -455,19 +443,10 @@ export function TickScrollbar({
                 cx={44}
                 cy={a.y}
                 r={isNear ? 4.2 : 3.0}
-                fill={accentColor}
+                fill="var(--accent)"
               />
               {isNear && (
-                <circle
-                  cx={44}
-                  cy={a.y}
-                  r={7.0}
-                  fill={
-                    isDark
-                      ? "rgba(56, 189, 248, 0.3)"
-                      : "rgba(37, 99, 235, 0.22)"
-                  }
-                />
+                <circle cx={44} cy={a.y} r={7.0} fill="var(--accent-glow)" />
               )}
             </g>
           );
@@ -482,7 +461,7 @@ export function TickScrollbar({
               y1={activeProgressY}
               x2={46}
               y2={activeProgressY}
-              stroke={isDark ? "#38bdf8" : "#2563eb"}
+              stroke="var(--accent)"
               strokeWidth={2.2}
               strokeLinecap="round"
             />

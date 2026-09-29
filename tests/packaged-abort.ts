@@ -74,7 +74,7 @@ try {
     requestClosed,
     new Promise<never>((_, reject) =>
       setTimeout(
-        () => reject(new Error("Packaged Pi request was not closed")),
+        () => reject(new Error("Packaged Engine request was not closed")),
         5_000,
       ),
     ),

@@ -88,7 +88,7 @@ function account(
     result.summary += tokens;
 }
 
-/** Estimates the active Pi branch, not accumulated billing or UI messages. */
+/** Estimates the active Engine branch, not accumulated billing or UI messages. */
 export async function readSessionContextUsage(input: {
   dataDir: string;
   sessionId: string;
@@ -117,9 +117,9 @@ export async function readSessionContextUsage(input: {
     estimated: true,
     categories,
     total: 0,
-    source: "pi-session-estimate",
+    source: "engine-session-estimate",
   };
-  const dir = path.join(input.dataDir, "pi", input.sessionId, "sessions");
+  const dir = path.join(input.dataDir, "engine", input.sessionId, "sessions");
   let files: string[];
   try {
     files = (await readdir(dir)).filter((file) => file.endsWith(".jsonl"));
@@ -146,13 +146,13 @@ export async function readSessionContextUsage(input: {
       path.resolve(input.cwd).toLowerCase()
     )
       throw new Error(
-        "Pi session cwd differs from this project's root; refusing silent history reset",
+        "Engine session cwd differs from this project's root; refusing silent history reset",
       );
     matches.push(records);
   }
   if (matches.length === 0) return base;
   if (matches.length !== 1)
-    throw new Error("Ambiguous Pi session ID: multiple matching transcripts");
+    throw new Error("Ambiguous Engine session ID: multiple matching transcripts");
   const records = matches[0];
   if (!records) return base;
   const entries = records
@@ -239,6 +239,6 @@ export async function readSessionContextUsage(input: {
     categories,
     total,
     ...(input.smooth ? { phase: input.smooth.phase } : {}),
-    source: "Pi JSONL estimate; system/tools may be partial",
+    source: "Engine JSONL estimate; system/tools may be partial",
   };
 }

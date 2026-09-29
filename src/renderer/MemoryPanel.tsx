@@ -157,19 +157,19 @@ export function MemoryPanel({
       </div>
       <div className="mcp-compose memory-compose">
         <input
-          aria-label="Memory search"
+          aria-label={text.searchPlaceholder}
           placeholder={text.searchPlaceholder}
           value={query}
           onChange={(event) => setQuery(event.target.value)}
         />
         <input
-          aria-label="Memory key"
+          aria-label={text.keyPlaceholder}
           placeholder={text.keyPlaceholder}
           value={key}
           onChange={(event) => setKey(event.target.value)}
         />
         <input
-          aria-label="Memory content"
+          aria-label={text.contentPlaceholder}
           placeholder={text.contentPlaceholder}
           value={content}
           onChange={(event) => setContent(event.target.value)}

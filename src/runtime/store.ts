@@ -13,10 +13,12 @@ import type {
   PermissionMode,
   Project,
   ProviderConfig,
+  RunChange,
   RunEvent,
   RunSummary,
   RuntimeStats,
   Session,
+  SessionMetaPatch,
   SkillSummary,
   ThemeMode,
   ToolState,
@@ -62,6 +64,24 @@ export interface RecoveredRun {
   status: "interrupted" | "unknown";
 }
 
+/** How a run was launched; persisted so a crashed run can be resumed. */
+export interface RunLaunchConfig {
+  mode: string;
+  permissionMode: PermissionMode;
+  providerId?: string;
+  goalId?: string;
+}
+
+export interface StoredAgentGroup {
+  id: string;
+  projectId: string;
+  parentSessionId?: string;
+  permissionMode: PermissionMode;
+  depth: number;
+  status: "running" | "finished" | "aborted";
+  tasks: unknown[];
+}
+
 export class RuntimeStore {
   readonly db: SqlDatabase;
   readonly dataDir: string;
@@ -74,6 +94,32 @@ export class RuntimeStore {
     this.db.pragma("busy_timeout = 5000");
     this.db.pragma("foreign_keys = ON");
     this.migrate();
+    this.migrateLegacyEngineNames();
+  }
+
+  /**
+   * Data written before the engine rename used "pi" for the session
+   * directory, event type prefix and event source. Move it once so resume,
+   * forks and recovery keep finding it.
+   */
+  private migrateLegacyEngineNames(): void {
+    const legacyDir = path.join(this.dataDir, "pi");
+    const engineDir = path.join(this.dataDir, "engine");
+    if (fs.existsSync(legacyDir) && !fs.existsSync(engineDir)) {
+      fs.renameSync(legacyDir, engineDir);
+    }
+    this.db.transaction(() => {
+      this.db
+        .prepare(
+          "UPDATE app_events SET type = 'engine.' || substr(type, 4) WHERE type LIKE 'pi.%'",
+        )
+        .run();
+      this.db
+        .prepare(
+          `UPDATE app_events SET payload_json = replace(payload_json, '"source":"pi"', '"source":"engine"') WHERE payload_json LIKE '%"source":"pi"%'`,
+        )
+        .run();
+    })();
   }
 
   close(): void {
@@ -91,6 +137,7 @@ export class RuntimeStore {
         id TEXT PRIMARY KEY, project_id TEXT NOT NULL, title TEXT NOT NULL,
         mode TEXT NOT NULL DEFAULT 'execute', status TEXT NOT NULL DEFAULT 'idle',
         context_mode TEXT NOT NULL DEFAULT 'native',
+        parent_session_id TEXT,
         created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
         FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE
       );
@@ -112,6 +159,12 @@ export class RuntimeStore {
         FOREIGN KEY (session_id) REFERENCES sessions(id) ON DELETE CASCADE
       );
       CREATE INDEX IF NOT EXISTS idx_runs_session ON runs(session_id, started_at DESC);
+      CREATE TABLE IF NOT EXISTS run_changes (
+        run_id TEXT NOT NULL, path TEXT NOT NULL, status TEXT NOT NULL,
+        added INTEGER NOT NULL, removed INTEGER NOT NULL,
+        PRIMARY KEY (run_id, path),
+        FOREIGN KEY (run_id) REFERENCES runs(id) ON DELETE CASCADE
+      );
       CREATE TABLE IF NOT EXISTS goals (
         id TEXT PRIMARY KEY, project_id TEXT NOT NULL, objective TEXT NOT NULL,
         acceptance_json TEXT NOT NULL, status TEXT NOT NULL, budget_json TEXT NOT NULL,
@@ -160,6 +213,12 @@ export class RuntimeStore {
         FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE SET NULL,
         FOREIGN KEY (session_id) REFERENCES sessions(id) ON DELETE SET NULL
       );
+      CREATE TABLE IF NOT EXISTS message_attachments (
+        message_id TEXT NOT NULL, attachment_id TEXT NOT NULL,
+        PRIMARY KEY (message_id, attachment_id),
+        FOREIGN KEY (message_id) REFERENCES messages(id) ON DELETE CASCADE,
+        FOREIGN KEY (attachment_id) REFERENCES attachments(id) ON DELETE CASCADE
+      );
       CREATE TABLE IF NOT EXISTS plugins (
         id TEXT PRIMARY KEY, name TEXT NOT NULL, version TEXT NOT NULL, path TEXT NOT NULL UNIQUE,
         enabled INTEGER NOT NULL DEFAULT 1, manifest_json TEXT NOT NULL, installed_at TEXT NOT NULL
@@ -183,6 +242,47 @@ export class RuntimeStore {
       this.db.exec(
         "ALTER TABLE sessions ADD COLUMN context_mode TEXT NOT NULL DEFAULT 'native'",
       );
+    // Sub-agent parentage is recorded explicitly; legacy rows stay top-level.
+    if (!sessionColumns.some((column) => column.name === "parent_session_id"))
+      this.db.exec("ALTER TABLE sessions ADD COLUMN parent_session_id TEXT");
+    // Sidebar organisation (pin / archive / unread / group); legacy rows default off.
+    for (const [name, ddl] of [
+      ["pinned", "pinned INTEGER NOT NULL DEFAULT 0"],
+      ["archived", "archived INTEGER NOT NULL DEFAULT 0"],
+      ["unread", "unread INTEGER NOT NULL DEFAULT 0"],
+      ["group_name", "group_name TEXT"],
+    ] as const) {
+      if (!sessionColumns.some((column) => column.name === name))
+        this.db.exec(`ALTER TABLE sessions ADD COLUMN ${ddl}`);
+    }
+    const runColumns = this.db
+      .prepare("PRAGMA table_info(runs)")
+      .all() as Array<{ name?: string }>;
+    if (!runColumns.some((column) => column.name === "user_message_id"))
+      this.db.exec("ALTER TABLE runs ADD COLUMN user_message_id TEXT");
+    if (!runColumns.some((column) => column.name === "changes_recorded"))
+      this.db.exec(
+        "ALTER TABLE runs ADD COLUMN changes_recorded INTEGER NOT NULL DEFAULT 0",
+      );
+    // Resume support: how the run was launched and how often it was resumed.
+    if (!runColumns.some((column) => column.name === "config_json"))
+      this.db.exec("ALTER TABLE runs ADD COLUMN config_json TEXT");
+    if (!runColumns.some((column) => column.name === "attempt"))
+      this.db.exec(
+        "ALTER TABLE runs ADD COLUMN attempt INTEGER NOT NULL DEFAULT 1",
+      );
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS agent_groups (
+        id TEXT PRIMARY KEY, project_id TEXT NOT NULL, parent_session_id TEXT,
+        permission_mode TEXT NOT NULL, depth INTEGER NOT NULL DEFAULT 0,
+        status TEXT NOT NULL, tasks_json TEXT NOT NULL,
+        created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS agent_group_tasks (
+        group_id TEXT NOT NULL, task_id TEXT NOT NULL, status TEXT NOT NULL,
+        result_json TEXT, PRIMARY KEY (group_id, task_id)
+      );
+    `);
     this.db
       .prepare(
         "UPDATE sessions SET context_mode = ? WHERE context_mode IS NULL OR context_mode NOT IN (?, ?)",
@@ -193,6 +293,8 @@ export class RuntimeStore {
       .all() as Array<{ name?: string }>;
     if (!providerColumns.some((column) => column.name === "context_window"))
       this.db.exec("ALTER TABLE providers ADD COLUMN context_window INTEGER");
+    if (!providerColumns.some((column) => column.name === "pricing_json"))
+      this.db.exec("ALTER TABLE providers ADD COLUMN pricing_json TEXT");
     if (
       !this.db.prepare("SELECT 1 FROM settings WHERE key = 'language'").get()
     ) {
@@ -221,6 +323,8 @@ export class RuntimeStore {
     );
     const lastProject = values.get("lastProjectId");
     const lastProvider = values.get("lastProviderId");
+    const vaultTools = values.get("vaultTools");
+    const aiCommitMessages = values.get("aiCommitMessages");
     return {
       language: (values.get("language") as Language | undefined) ?? "zh-CN",
       theme: (values.get("theme") as ThemeMode | undefined) ?? "system",
@@ -228,6 +332,8 @@ export class RuntimeStore {
         (values.get("permissionMode") as PermissionMode | undefined) ?? "auto",
       ...(lastProject ? { lastProjectId: lastProject } : {}),
       ...(lastProvider ? { lastProviderId: lastProvider } : {}),
+      ...(vaultTools ? { vaultTools } : {}),
+      ...(aiCommitMessages ? { aiCommitMessages } : {}),
     };
   }
 
@@ -307,9 +413,17 @@ export class RuntimeStore {
     title = "New session",
     mode: Session["mode"] = "execute",
     contextMode: ContextMode = DEFAULT_CONTEXT_MODE,
+    parentSessionId?: string,
   ): Session {
     if (!this.db.prepare("SELECT 1 FROM projects WHERE id = ?").get(projectId))
       throw new Error("Project not found");
+    if (
+      parentSessionId &&
+      !this.db
+        .prepare("SELECT 1 FROM sessions WHERE id = ?")
+        .get(parentSessionId)
+    )
+      throw new Error("Parent session not found");
     if (!isContextMode(contextMode))
       throw new Error(
         `Unsupported context mode: ${String(contextMode)} (expected ${CONTEXT_MODES.join(" | ")})`,
@@ -321,15 +435,16 @@ export class RuntimeStore {
       title,
       mode,
       contextMode,
+      ...(parentSessionId ? { parentSessionId } : {}),
       status: "idle",
       createdAt: now,
       updatedAt: now,
     };
     this.db
       .prepare(
-        "INSERT INTO sessions(id,project_id,title,mode,context_mode,status,created_at,updated_at) VALUES (@id,@projectId,@title,@mode,@contextMode,@status,@createdAt,@updatedAt)",
+        "INSERT INTO sessions(id,project_id,title,mode,context_mode,parent_session_id,status,created_at,updated_at) VALUES (@id,@projectId,@title,@mode,@contextMode,@parentSessionId,@status,@createdAt,@updatedAt)",
       )
-      .run(session);
+      .run({ ...session, parentSessionId: parentSessionId ?? null });
     this.emit({
       type: "session.created",
       projectId,
@@ -448,6 +563,74 @@ export class RuntimeStore {
     return message;
   }
 
+  /**
+   * Copy a session's transcript into another session, stopping before the
+   * (keepUserTurns + 1)-th user message. Original timestamps are kept so the
+   * forked transcript sorts exactly like the source. Returns the copy count.
+   */
+  copyMessages(
+    fromSessionId: string,
+    toSessionId: string,
+    keepUserTurns: number,
+  ): number {
+    const rows = this.db
+      .prepare(
+        "SELECT * FROM messages WHERE session_id = ? ORDER BY created_at, rowid",
+      )
+      .all(fromSessionId) as Array<Record<string, unknown>>;
+    const insert = this.db.prepare(
+      "INSERT INTO messages(id,session_id,role,text,tool_name,tool_state,created_at) VALUES (?,?,?,?,?,?,?)",
+    );
+    let userTurns = 0;
+    let copied = 0;
+    this.db.transaction(() => {
+      for (const row of rows) {
+        if (row.role === "user") {
+          if (userTurns >= keepUserTurns) break;
+          userTurns += 1;
+        }
+        insert.run(
+          `msg_${crypto.randomUUID()}`,
+          toSessionId,
+          row.role,
+          row.text,
+          row.tool_name ?? null,
+          row.tool_state ?? null,
+          row.created_at,
+        );
+        copied += 1;
+      }
+    })();
+    return copied;
+  }
+
+  /**
+   * Remove a session and its transcript. Messages and runs cascade; approval
+   * rows have no foreign key, so they are removed explicitly. Forked children
+   * keep their copy of the history and just lose the parent link.
+   */
+  deleteSession(sessionId: string): void {
+    const session = this.getSession(sessionId);
+    if (!session) throw new Error("Session not found");
+    this.db.transaction(() => {
+      this.db
+        .prepare("DELETE FROM approvals WHERE session_id = ?")
+        .run(sessionId);
+      this.db
+        .prepare(
+          "UPDATE sessions SET parent_session_id = NULL WHERE parent_session_id = ?",
+        )
+        .run(sessionId);
+      this.db.prepare("DELETE FROM sessions WHERE id = ?").run(sessionId);
+    })();
+    this.emit({
+      type: "session.deleted",
+      projectId: session.projectId,
+      sessionId,
+      payload: { id: sessionId },
+    });
+  }
+
   updateSessionTitle(sessionId: string, title: string): Session {
     const session = this.getSession(sessionId);
     if (!session) throw new Error("Session not found");
@@ -461,6 +644,41 @@ export class RuntimeStore {
       projectId: session.projectId,
       sessionId,
       payload: updated,
+    });
+    return updated;
+  }
+
+  /**
+   * Update sidebar metadata only. Does not touch updated_at, so pinning or
+   * archiving never reorders the recency list.
+   */
+  updateSessionMeta(sessionId: string, patch: SessionMetaPatch): Session {
+    const session = this.getSession(sessionId);
+    if (!session) throw new Error("Session not found");
+    const sets: string[] = [];
+    const values: unknown[] = [];
+    for (const key of ["pinned", "archived", "unread"] as const) {
+      if (typeof patch[key] === "boolean") {
+        sets.push(`${key} = ?`);
+        values.push(patch[key] ? 1 : 0);
+      }
+    }
+    if (patch.group !== undefined) {
+      const group =
+        typeof patch.group === "string" ? patch.group.trim().slice(0, 80) : "";
+      sets.push("group_name = ?");
+      values.push(group || null);
+    }
+    if (sets.length > 0)
+      this.db
+        .prepare(`UPDATE sessions SET ${sets.join(", ")} WHERE id = ?`)
+        .run(...values, sessionId);
+    const updated = this.getSession(sessionId) ?? session;
+    this.emit({
+      type: "session.created",
+      projectId: session.projectId,
+      sessionId,
+      payload: { ...updated },
     });
     return updated;
   }
@@ -479,6 +697,25 @@ export class RuntimeStore {
             )
             .all()
     ) as Array<Record<string, unknown>>;
+    const linked = this.db
+      .prepare(
+        sessionId
+          ? "SELECT ma.message_id, a.id, a.name, a.mime_type, a.size_bytes FROM message_attachments ma JOIN attachments a ON a.id = ma.attachment_id JOIN messages m ON m.id = ma.message_id WHERE m.session_id = ?"
+          : "SELECT ma.message_id, a.id, a.name, a.mime_type, a.size_bytes FROM message_attachments ma JOIN attachments a ON a.id = ma.attachment_id WHERE ma.message_id IN (SELECT id FROM messages ORDER BY created_at DESC LIMIT 500)",
+      )
+      .all(...(sessionId ? [sessionId] : [])) as Array<Record<string, unknown>>;
+    const attachments = new Map<string, NonNullable<Message["attachments"]>>();
+    for (const row of linked) {
+      const key = String(row.message_id);
+      const items = attachments.get(key) ?? [];
+      items.push({
+        id: String(row.id),
+        name: String(row.name),
+        sizeBytes: Number(row.size_bytes),
+        ...(row.mime_type ? { mimeType: String(row.mime_type) } : {}),
+      });
+      attachments.set(key, items);
+    }
     return rows.map((r) => ({
       id: String(r.id),
       sessionId: String(r.session_id),
@@ -487,7 +724,22 @@ export class RuntimeStore {
       ...(r.tool_name ? { toolName: String(r.tool_name) } : {}),
       ...(r.tool_state ? { toolState: r.tool_state as ToolState } : {}),
       createdAt: String(r.created_at),
+      ...(attachments.has(String(r.id))
+        ? { attachments: attachments.get(String(r.id)) }
+        : {}),
     }));
+  }
+
+  linkMessageAttachments(
+    messageId: string,
+    attachmentIds: readonly string[],
+  ): void {
+    const insert = this.db.prepare(
+      "INSERT OR IGNORE INTO message_attachments(message_id,attachment_id) VALUES (?,?)",
+    );
+    this.db.transaction(() => {
+      for (const id of attachmentIds) insert.run(messageId, id);
+    })();
   }
 
   listProviders(): ProviderConfig[] {
@@ -502,6 +754,9 @@ export class RuntimeStore {
       modelId: String(r.model_id),
       ...(Number.isSafeInteger(r.context_window) && Number(r.context_window) > 0
         ? { contextWindow: Number(r.context_window) }
+        : {}),
+      ...(parsePricing(r.pricing_json)
+        ? { pricing: parsePricing(r.pricing_json) }
         : {}),
       ...(r.credential_ref ? { credentialRef: String(r.credential_ref) } : {}),
       hasCredential: Boolean(r.credential_ref),
@@ -527,7 +782,7 @@ export class RuntimeStore {
     const now = new Date().toISOString();
     this.db
       .prepare(
-        "INSERT INTO providers(id,name,protocol,base_url,model_id,credential_ref,context_window,capabilities_json,enabled,updated_at) VALUES (@id,@name,@protocol,@baseUrl,@modelId,@credentialRef,@contextWindow,@capabilities,@enabled,@updatedAt) ON CONFLICT(id) DO UPDATE SET name=excluded.name,protocol=excluded.protocol,base_url=excluded.base_url,model_id=excluded.model_id,credential_ref=excluded.credential_ref,context_window=excluded.context_window,capabilities_json=excluded.capabilities_json,enabled=excluded.enabled,updated_at=excluded.updated_at",
+        "INSERT INTO providers(id,name,protocol,base_url,model_id,credential_ref,context_window,pricing_json,capabilities_json,enabled,updated_at) VALUES (@id,@name,@protocol,@baseUrl,@modelId,@credentialRef,@contextWindow,@pricing,@capabilities,@enabled,@updatedAt) ON CONFLICT(id) DO UPDATE SET name=excluded.name,protocol=excluded.protocol,base_url=excluded.base_url,model_id=excluded.model_id,credential_ref=excluded.credential_ref,context_window=excluded.context_window,pricing_json=excluded.pricing_json,capabilities_json=excluded.capabilities_json,enabled=excluded.enabled,updated_at=excluded.updated_at",
       )
       .run({
         id: provider.id,
@@ -537,6 +792,9 @@ export class RuntimeStore {
         modelId: provider.modelId,
         credentialRef: provider.credentialRef ?? null,
         contextWindow: provider.contextWindow ?? null,
+        pricing: parsePricing(provider.pricing)
+          ? JSON.stringify(parsePricing(provider.pricing))
+          : null,
         capabilities: JSON.stringify(provider.capabilities),
         enabled: provider.enabled ? 1 : 0,
         updatedAt: now,
@@ -562,20 +820,31 @@ export class RuntimeStore {
     this.emit({ type: "provider.updated", payload: { id, deleted: true } });
   }
 
-  createRun(sessionId: string, provider?: string, model?: string): RunSummary {
+  createRun(
+    sessionId: string,
+    provider?: string,
+    model?: string,
+    userMessageId?: string,
+  ): RunSummary {
     const run: RunSummary = {
       id: `run_${crypto.randomUUID()}`,
       sessionId,
       status: "queued",
       ...(provider ? { provider } : {}),
       ...(model ? { model } : {}),
+      ...(userMessageId ? { userMessageId } : {}),
       startedAt: new Date().toISOString(),
     };
     this.db
       .prepare(
-        "INSERT INTO runs(id,session_id,status,provider,model,started_at) VALUES (@id,@sessionId,@status,@provider,@model,@startedAt)",
+        "INSERT INTO runs(id,session_id,status,provider,model,user_message_id,started_at) VALUES (@id,@sessionId,@status,@provider,@model,@userMessageId,@startedAt)",
       )
-      .run({ ...run, provider: provider ?? null, model: model ?? null });
+      .run({
+        ...run,
+        provider: provider ?? null,
+        model: model ?? null,
+        userMessageId: userMessageId ?? null,
+      });
     this.setSessionStatus(sessionId, "running");
     return run;
   }
@@ -643,8 +912,8 @@ export class RuntimeStore {
     const activeToolTypes = new Set([
       "tool.running",
       "tool.output",
-      "pi.tool_execution_start",
-      "pi.tool_execution_update",
+      "engine.tool_execution_start",
+      "engine.tool_execution_update",
     ]);
     const transaction = this.db.transaction(() => {
       for (const row of rows) {
@@ -748,9 +1017,203 @@ export class RuntimeStore {
     const rows = this.db
       .prepare("SELECT * FROM runs ORDER BY started_at DESC LIMIT 100")
       .all() as Array<Record<string, unknown>>;
-    return rows.map((r) => ({
+    return rows.map((r) => this.toRunSummary(r));
+  }
+
+  recordRunChanges(runId: string, changes: readonly RunChange[]): void {
+    const insert = this.db.prepare(
+      "INSERT INTO run_changes(run_id,path,status,added,removed) VALUES (?,?,?,?,?)",
+    );
+    this.db.transaction(() => {
+      this.db.prepare("DELETE FROM run_changes WHERE run_id = ?").run(runId);
+      for (const change of changes)
+        insert.run(
+          runId,
+          change.path,
+          change.status,
+          change.added,
+          change.removed,
+        );
+      this.db
+        .prepare("UPDATE runs SET changes_recorded = 1 WHERE id = ?")
+        .run(runId);
+    })();
+  }
+
+  listRunChanges(runId: string): RunChange[] {
+    const rows = this.db
+      .prepare(
+        "SELECT path,status,added,removed FROM run_changes WHERE run_id = ? ORDER BY path",
+      )
+      .all(runId) as Array<RunChange>;
+    return rows.map((row) => ({
+      path: row.path,
+      status: row.status,
+      added: row.added,
+      removed: row.removed,
+    }));
+  }
+
+  /** Lookup by id; unlike listRuns() it is not limited to the newest 100 runs. */
+  getRun(id: string): RunSummary | undefined {
+    const row = this.db.prepare("SELECT * FROM runs WHERE id = ?").get(id) as
+      | Record<string, unknown>
+      | undefined;
+    return row ? this.toRunSummary(row) : undefined;
+  }
+
+  /** Record how a run was launched so it can be resumed after a crash. */
+  setRunConfig(runId: string, config: RunLaunchConfig): void {
+    this.db
+      .prepare("UPDATE runs SET config_json = ? WHERE id = ?")
+      .run(JSON.stringify(config), runId);
+  }
+
+  getRunConfig(runId: string): RunLaunchConfig | undefined {
+    const row = this.db
+      .prepare("SELECT config_json FROM runs WHERE id = ?")
+      .get(runId) as { config_json?: string | null } | undefined;
+    if (!row?.config_json) return undefined;
+    try {
+      return JSON.parse(row.config_json) as RunLaunchConfig;
+    } catch {
+      return undefined;
+    }
+  }
+
+  /**
+   * Move an interrupted (or user-confirmed unknown) run back to queued and
+   * bump its attempt counter. Returns false when the run is not resumable,
+   * which also guards against two resumes racing.
+   */
+  reopenRun(runId: string, allowUnknown = false): boolean {
+    const statuses = allowUnknown
+      ? "('interrupted','unknown')"
+      : "('interrupted')";
+    const result = this.db
+      .prepare(
+        `UPDATE runs SET status = 'queued', ended_at = NULL, attempt = attempt + 1 WHERE id = ? AND status IN ${statuses}`,
+      )
+      .run(runId);
+    if (result.changes === 0) return false;
+    const row = this.db
+      .prepare("SELECT session_id FROM runs WHERE id = ?")
+      .get(runId) as { session_id: string };
+    this.setSessionStatus(row.session_id, "running");
+    return true;
+  }
+
+  saveAgentGroup(group: StoredAgentGroup): void {
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `INSERT INTO agent_groups(id,project_id,parent_session_id,permission_mode,depth,status,tasks_json,created_at,updated_at)
+         VALUES (@id,@projectId,@parentSessionId,@permissionMode,@depth,@status,@tasksJson,@now,@now)
+         ON CONFLICT(id) DO UPDATE SET status = excluded.status, updated_at = excluded.updated_at`,
+      )
+      .run({
+        id: group.id,
+        projectId: group.projectId,
+        parentSessionId: group.parentSessionId ?? null,
+        permissionMode: group.permissionMode,
+        depth: group.depth,
+        status: group.status,
+        tasksJson: JSON.stringify(group.tasks),
+        now,
+      });
+  }
+
+  setAgentGroupStatus(groupId: string, status: StoredAgentGroup["status"]) {
+    this.db
+      .prepare(
+        "UPDATE agent_groups SET status = ?, updated_at = ? WHERE id = ?",
+      )
+      .run(status, new Date().toISOString(), groupId);
+  }
+
+  saveAgentGroupTask(
+    groupId: string,
+    taskId: string,
+    status: string,
+    result?: unknown,
+  ): void {
+    this.db
+      .prepare(
+        `INSERT INTO agent_group_tasks(group_id,task_id,status,result_json) VALUES (?,?,?,?)
+         ON CONFLICT(group_id,task_id) DO UPDATE SET status = excluded.status, result_json = excluded.result_json`,
+      )
+      .run(
+        groupId,
+        taskId,
+        status,
+        result === undefined ? null : JSON.stringify(result),
+      );
+  }
+
+  listUnfinishedAgentGroups(): Array<
+    StoredAgentGroup & {
+      taskStates: Array<{ taskId: string; status: string; result?: unknown }>;
+    }
+  > {
+    const groups = this.db
+      .prepare(
+        "SELECT * FROM agent_groups WHERE status = 'running' ORDER BY created_at",
+      )
+      .all() as Array<Record<string, unknown>>;
+    const taskRows = this.db.prepare(
+      "SELECT task_id, status, result_json FROM agent_group_tasks WHERE group_id = ?",
+    );
+    return groups.map((row) => ({
+      id: String(row.id),
+      projectId: String(row.project_id),
+      ...(row.parent_session_id
+        ? { parentSessionId: String(row.parent_session_id) }
+        : {}),
+      permissionMode: row.permission_mode as PermissionMode,
+      depth: Number(row.depth),
+      status: "running" as const,
+      tasks: JSON.parse(String(row.tasks_json)) as unknown[],
+      taskStates: (
+        taskRows.all(String(row.id)) as Array<{
+          task_id: string;
+          status: string;
+          result_json: string | null;
+        }>
+      ).map((task) => ({
+        taskId: task.task_id,
+        status: task.status,
+        ...(task.result_json ? { result: JSON.parse(task.result_json) } : {}),
+      })),
+    }));
+  }
+
+  /** Newest run of a session (uses idx_runs_session). */
+  latestSessionRun(sessionId: string): RunSummary | undefined {
+    const row = this.db
+      .prepare(
+        "SELECT * FROM runs WHERE session_id = ? ORDER BY started_at DESC LIMIT 1",
+      )
+      .get(sessionId) as Record<string, unknown> | undefined;
+    return row ? this.toRunSummary(row) : undefined;
+  }
+
+  hasActiveSessionRun(sessionId: string): boolean {
+    return (
+      this.db
+        .prepare(
+          "SELECT 1 FROM runs WHERE session_id = ? AND status IN ('queued','running','waiting') LIMIT 1",
+        )
+        .get(sessionId) !== undefined
+    );
+  }
+
+  private toRunSummary(r: Record<string, unknown>): RunSummary {
+    return {
       id: String(r.id),
       sessionId: String(r.session_id),
+      ...(r.user_message_id
+        ? { userMessageId: String(r.user_message_id) }
+        : {}),
       status: r.status as RunSummary["status"],
       ...(r.provider ? { provider: String(r.provider) } : {}),
       ...(r.model ? { model: String(r.model) } : {}),
@@ -758,7 +1221,10 @@ export class RuntimeStore {
       ...(r.ended_at ? { endedAt: String(r.ended_at) } : {}),
       ...(r.tokens !== null ? { tokens: Number(r.tokens) } : {}),
       ...(r.duration_ms !== null ? { durationMs: Number(r.duration_ms) } : {}),
-    }));
+      ...(r.changes_recorded
+        ? { changes: this.listRunChanges(String(r.id)) }
+        : {}),
+    };
   }
 
   createGoal(
@@ -1145,6 +1611,26 @@ export class RuntimeStore {
     }));
   }
 
+  getAttachment(
+    id: string,
+  ): ReturnType<RuntimeStore["listAttachments"]>[number] | undefined {
+    const row = this.db
+      .prepare("SELECT * FROM attachments WHERE id = ?")
+      .get(id) as Record<string, unknown> | undefined;
+    if (!row) return undefined;
+    return {
+      id: String(row.id),
+      ...(row.project_id ? { projectId: String(row.project_id) } : {}),
+      ...(row.session_id ? { sessionId: String(row.session_id) } : {}),
+      name: String(row.name),
+      ...(row.mime_type ? { mimeType: String(row.mime_type) } : {}),
+      path: String(row.path),
+      contentHash: String(row.content_hash),
+      sizeBytes: Number(row.size_bytes),
+      createdAt: String(row.created_at),
+    };
+  }
+
   upsertPlugin(plugin: {
     id: string;
     name: string;
@@ -1427,6 +1913,19 @@ export class RuntimeStore {
     agentId?: string;
     payload: Record<string, unknown>;
   }): RunEvent {
+    // Allocate the sequence and insert in one immediate transaction so two
+    // writers on the same database can never read the same MAX(sequence).
+    return this.db.transaction(() => this.insertEvent(input)).immediate();
+  }
+
+  private insertEvent(input: {
+    type: string;
+    projectId?: string;
+    sessionId?: string;
+    runId?: string;
+    agentId?: string;
+    payload: Record<string, unknown>;
+  }): RunEvent {
     const sequenceRow = this.db
       .prepare("SELECT COALESCE(MAX(sequence),0)+1 AS sequence FROM app_events")
       .get() as { sequence: number };
@@ -1608,9 +2107,18 @@ export class RuntimeStore {
       contextMode: isContextMode(row.context_mode)
         ? row.context_mode
         : DEFAULT_CONTEXT_MODE,
+      ...(typeof row.parent_session_id === "string" && row.parent_session_id
+        ? { parentSessionId: row.parent_session_id }
+        : {}),
       status: row.status as Session["status"],
       createdAt: String(row.created_at),
       updatedAt: String(row.updated_at),
+      ...(Number(row.pinned) ? { pinned: true } : {}),
+      ...(Number(row.archived) ? { archived: true } : {}),
+      ...(Number(row.unread) ? { unread: true } : {}),
+      ...(typeof row.group_name === "string" && row.group_name
+        ? { group: row.group_name }
+        : {}),
     };
   }
 }
@@ -1630,4 +2138,28 @@ function scheduleInterval(value: string): number {
   } catch {
     return 0;
   }
+}
+
+/**
+ * Accept a pricing object (or its JSON) and keep only finite, non-negative
+ * per-million rates. Returns undefined when no rate is usable.
+ */
+function parsePricing(value: unknown): ProviderConfig["pricing"] {
+  let raw: unknown = value;
+  if (typeof raw === "string") {
+    try {
+      raw = JSON.parse(raw);
+    } catch {
+      return undefined;
+    }
+  }
+  if (!raw || typeof raw !== "object") return undefined;
+  const record = raw as Record<string, unknown>;
+  const pricing: NonNullable<ProviderConfig["pricing"]> = {};
+  for (const key of ["input", "output", "cacheRead", "cacheWrite"] as const) {
+    const rate = record[key];
+    if (typeof rate === "number" && Number.isFinite(rate) && rate >= 0)
+      pricing[key] = rate;
+  }
+  return Object.keys(pricing).length > 0 ? pricing : undefined;
 }

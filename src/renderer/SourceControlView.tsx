@@ -1,6 +1,8 @@
 import React, { useCallback, useEffect, useMemo, useState } from "react";
 import type { GitBranch, Language, Project } from "../shared/contracts";
+import { hunkPatch, parseFileDiff, sideBySide } from "./diffModel";
 import { getFileIcon, parseGitLog, parseGitStatus } from "./gitUtils";
+import { useConfirm } from "./ui";
 
 export function SourceControlView({
   project,
@@ -11,6 +13,7 @@ export function SourceControlView({
   onSelectFile,
   onRefresh,
   language,
+  aiCommitMessages = false,
 }: {
   project?: Project;
   gitStatusRaw: string;
@@ -20,7 +23,10 @@ export function SourceControlView({
   onSelectFile: (filePath: string, staged?: boolean) => void;
   onRefresh: () => void;
   language: Language;
+  /** When true, draft the message with the active model instead of a local rule. */
+  aiCommitMessages?: boolean;
 }) {
+  const { confirm, dialog: confirmDialog } = useConfirm();
   const [commitMessage, setCommitMessage] = useState("");
   const [committing, setCommitting] = useState(false);
   const [initializing, setInitializing] = useState(false);
@@ -42,6 +48,7 @@ export function SourceControlView({
   const [isCreatingBranch, setIsCreatingBranch] = useState(false);
   const [switchingBranch, setSwitchingBranch] = useState(false);
   const [showCommitMenu, setShowCommitMenu] = useState(false);
+  const [generating, setGenerating] = useState(false);
 
   const parsedStatus = useMemo(
     () => parseGitStatus(gitStatusRaw),
@@ -158,7 +165,15 @@ export function SourceControlView({
       language === "zh-CN"
         ? `确定要放弃对 "${filePath}" 的更改吗？`
         : `Are you sure you want to discard changes in "${filePath}"?`;
-    if (!window.confirm(confirmPrompt)) return;
+    if (
+      !(await confirm({
+        title: confirmPrompt,
+        danger: true,
+        confirmLabel: language === "zh-CN" ? "放弃更改" : "Discard",
+        cancelLabel: language === "zh-CN" ? "取消" : "Cancel",
+      }))
+    )
+      return;
 
     try {
       await window.tsunami.request("gitDiscard", {
@@ -181,7 +196,15 @@ export function SourceControlView({
       language === "zh-CN"
         ? "确定要放弃所有未暂存的更改吗？此操作无法撤销！"
         : "Are you sure you want to discard ALL uncommitted changes? This cannot be undone!";
-    if (!window.confirm(confirmPrompt)) return;
+    if (
+      !(await confirm({
+        title: confirmPrompt,
+        danger: true,
+        confirmLabel: language === "zh-CN" ? "全部放弃" : "Discard all",
+        cancelLabel: language === "zh-CN" ? "取消" : "Cancel",
+      }))
+    )
+      return;
 
     try {
       await window.tsunami.request("gitDiscardAll", { projectId: project.id });
@@ -326,12 +349,12 @@ export function SourceControlView({
     }
   };
 
-  const handleGenerateMsg = () => {
+  const fallbackMessage = () => {
     const sourceFiles =
       parsedStatus.stagedFiles.length > 0
         ? parsedStatus.stagedFiles
         : parsedStatus.unstagedFiles;
-    if (sourceFiles.length === 0) return;
+    if (sourceFiles.length === 0) return "";
     const names = sourceFiles.map((f) => f.name);
     const isStyleOnly = sourceFiles.every(
       (f) => f.ext === "css" || f.ext === "scss" || f.ext === "less",
@@ -347,8 +370,43 @@ export function SourceControlView({
         : isDocOnly
           ? "docs"
           : "feat";
-    const summary = `${prefix}: update ${names.slice(0, 3).join(", ")}${names.length > 3 ? " and more" : ""}`;
-    setCommitMessage(summary);
+    return `${prefix}: update ${names.slice(0, 3).join(", ")}${names.length > 3 ? " and more" : ""}`;
+  };
+
+  const handleGenerateMsg = async () => {
+    const changed =
+      parsedStatus.stagedFiles.length + parsedStatus.unstagedFiles.length;
+    if (!project?.id || generating || changed === 0) return;
+    setGenerating(true);
+    try {
+      if (aiCommitMessages) {
+        const result = (await window.tsunami.request("generateCommitMessage", {
+          projectId: project.id,
+        })) as { message?: string };
+        if (result?.message) {
+          setCommitMessage(result.message);
+          return;
+        }
+      }
+      setCommitMessage(fallbackMessage());
+      if (!aiCommitMessages)
+        showStatus(
+          language === "zh-CN"
+            ? "已用本地规则生成。可在设置中开启 AI 提交说明。"
+            : "Drafted locally. Enable AI commit messages in Settings.",
+        );
+    } catch (err) {
+      setCommitMessage(fallbackMessage());
+      showStatus(
+        (language === "zh-CN"
+          ? "AI 生成失败，已使用本地草稿："
+          : "AI draft failed, used a local draft: ") +
+          (err instanceof Error ? err.message : String(err)),
+        true,
+      );
+    } finally {
+      setGenerating(false);
+    }
   };
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
@@ -372,6 +430,7 @@ export function SourceControlView({
 
   return (
     <div className="sc-panel">
+      {confirmDialog}
       {/* ─── Source Control Top Header ─── */}
       <div className="sc-header">
         <span className="sc-title">SOURCE CONTROL</span>
@@ -647,21 +706,23 @@ export function SourceControlView({
             <div className="sc-section-bar">
               <div className="sc-section-bar-left">
                 <span className="sc-section-chevron">⌄</span>
-                <span className="sc-section-bar-title">Source Control</span>
+                <span className="sc-section-bar-title">
+                  {language === "zh-CN" ? "源代码管理" : "Source Control"}
+                </span>
               </div>
               <div className="sc-section-bar-right">
                 <button
                   type="button"
                   className="sc-mini-icon-btn"
-                  onClick={handleGenerateMsg}
+                  onClick={() => void handleGenerateMsg()}
                   title={
                     language === "zh-CN"
                       ? "智能生成提交说明"
                       : "Generate commit message"
                   }
-                  disabled={totalChanged === 0}
+                  disabled={totalChanged === 0 || generating}
                 >
-                  ✦
+                  {generating ? "…" : "✦"}
                 </button>
                 <button
                   type="button"
@@ -692,7 +753,7 @@ export function SourceControlView({
                 <button
                   type="button"
                   className="sc-mini-icon-btn"
-                  title="Graph"
+                  title={language === "zh-CN" ? "提交图" : "Graph"}
                   onClick={() => setGraphExpanded(!graphExpanded)}
                 >
                   ⑂
@@ -717,7 +778,7 @@ export function SourceControlView({
                 <button
                   type="button"
                   className="sc-mini-icon-btn"
-                  title="Refresh"
+                  title={language === "zh-CN" ? "刷新" : "Refresh"}
                   onClick={onRefresh}
                   disabled={loading}
                 >
@@ -740,15 +801,21 @@ export function SourceControlView({
                 <button
                   type="button"
                   className="sc-generate-btn"
-                  onClick={handleGenerateMsg}
+                  onClick={() => void handleGenerateMsg()}
                   title={
                     language === "zh-CN"
                       ? "智能生成提交说明"
                       : "Generate commit message"
                   }
-                  disabled={totalChanged === 0}
+                  disabled={totalChanged === 0 || generating}
                 >
-                  <span>Generate</span>
+                  <span>
+                    {generating
+                      ? language === "zh-CN"
+                        ? "生成中"
+                        : "Drafting"
+                      : "Generate"}
+                  </span>
                   <span className="sc-sparkle">✦</span>
                 </button>
               </div>
@@ -1161,6 +1228,7 @@ export function DiffViewer({
   onStage,
   onUnstage,
   onDiscard,
+  onApplyHunk,
 }: {
   filePath: string;
   isStaged?: boolean;
@@ -1170,7 +1238,12 @@ export function DiffViewer({
   onStage?: () => void;
   onUnstage?: () => void;
   onDiscard?: () => void;
+  /** Stage (or unstage, when the diff is staged) a single-hunk patch. */
+  onApplyHunk?: (patch: string, reverse: boolean) => void;
 }) {
+  const zh = language === "zh-CN";
+  const [split, setSplit] = React.useState(false);
+  const parsed = React.useMemo(() => parseFileDiff(diffText), [diffText]);
   const isNotRepo =
     diffText.includes("not a git repository") ||
     diffText.includes("Not a git repository");
@@ -1225,7 +1298,8 @@ export function DiffViewer({
                   : "Stage changes for this file"
               }
             >
-              ＋ {language === "zh-CN" ? "暂存更改" : "Stage"}
+              <span aria-hidden="true">＋</span>{" "}
+              {language === "zh-CN" ? "暂存更改" : "Stage"}
             </button>
           )}
 
@@ -1243,6 +1317,14 @@ export function DiffViewer({
             </button>
           )}
 
+          <button
+            type="button"
+            className="diff-action-btn"
+            aria-pressed={split}
+            onClick={() => setSplit((v) => !v)}
+          >
+            {split ? (zh ? "统一视图" : "Unified") : zh ? "并排视图" : "Split"}
+          </button>
           {/* Close / Back to Chat button */}
           <button
             type="button"
@@ -1263,21 +1345,87 @@ export function DiffViewer({
           </div>
         ) : (
           <>
-            {lines.map((line, idx) => {
-              let lineType = "context";
-              if (line.startsWith("+") && !line.startsWith("+++"))
-                lineType = "addition";
-              else if (line.startsWith("-") && !line.startsWith("---"))
-                lineType = "deletion";
-              else if (line.startsWith("@@")) lineType = "hunk";
+            {parsed.hunks.length > 0 && (split || onApplyHunk)
+              ? parsed.hunks.map((hunk, hunkIndex) => (
+                  <div
+                    className="diff-hunk"
+                    key={`${hunk.header}-${hunkIndex}`}
+                  >
+                    <div className="diff-line diff-line-hunk diff-hunk-head">
+                      <span className="diff-line-content">{hunk.header}</span>
+                      {onApplyHunk && (
+                        <button
+                          type="button"
+                          className="diff-hunk-action"
+                          onClick={() =>
+                            onApplyHunk(hunkPatch(parsed, hunkIndex), isStaged)
+                          }
+                        >
+                          {isStaged
+                            ? zh
+                              ? "取消暂存此块"
+                              : "Unstage hunk"
+                            : zh
+                              ? "暂存此块"
+                              : "Stage hunk"}
+                        </button>
+                      )}
+                    </div>
+                    {split ? (
+                      <div className="diff-split">
+                        {sideBySide(hunk).map((row, rowIndex) => (
+                          <div className="diff-split-row" key={rowIndex}>
+                            <span className="diff-line-num">
+                              {row.left?.num ?? ""}
+                            </span>
+                            <span
+                              className={`diff-split-cell ${row.left ? (row.left.kind === "del" ? "diff-line-deletion" : "") : "diff-split-empty"}`}
+                            >
+                              {row.left?.text ?? ""}
+                            </span>
+                            <span className="diff-line-num">
+                              {row.right?.num ?? ""}
+                            </span>
+                            <span
+                              className={`diff-split-cell ${row.right ? (row.right.kind === "add" ? "diff-line-addition" : "") : "diff-split-empty"}`}
+                            >
+                              {row.right?.text ?? ""}
+                            </span>
+                          </div>
+                        ))}
+                      </div>
+                    ) : (
+                      hunk.lines.map((line, idx) => (
+                        <div
+                          key={idx}
+                          className={`diff-line diff-line-${line.startsWith("+") ? "addition" : line.startsWith("-") ? "deletion" : "context"}`}
+                        >
+                          <span className="diff-line-content">
+                            {line || " "}
+                          </span>
+                        </div>
+                      ))
+                    )}
+                  </div>
+                ))
+              : lines.map((line, idx) => {
+                  let lineType = "context";
+                  if (line.startsWith("+") && !line.startsWith("+++"))
+                    lineType = "addition";
+                  else if (line.startsWith("-") && !line.startsWith("---"))
+                    lineType = "deletion";
+                  else if (line.startsWith("@@")) lineType = "hunk";
 
-              return (
-                <div key={idx} className={`diff-line diff-line-${lineType}`}>
-                  <span className="diff-line-num">{idx + 1}</span>
-                  <span className="diff-line-content">{line || " "}</span>
-                </div>
-              );
-            })}
+                  return (
+                    <div
+                      key={idx}
+                      className={`diff-line diff-line-${lineType}`}
+                    >
+                      <span className="diff-line-num">{idx + 1}</span>
+                      <span className="diff-line-content">{line || " "}</span>
+                    </div>
+                  );
+                })}
             {diffText.trim().length === 0 && (
               <div className="diff-empty-notice">
                 {language === "zh-CN"

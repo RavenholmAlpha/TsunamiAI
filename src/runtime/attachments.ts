@@ -1,9 +1,16 @@
 import crypto from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
+import type { ProviderConfig } from "../shared/contracts.js";
 import type { RuntimeStore } from "./store.js";
 
 const MAX_ATTACHMENT_BYTES = 25 * 1024 * 1024;
+const IMAGE_MIME = /^image\/(png|jpeg|gif|webp)$/;
+export interface ImageBlock {
+  type: "image";
+  data: string;
+  mimeType: string;
+}
 const TEXT_EXTENSIONS = new Set([
   ".txt",
   ".md",
@@ -85,10 +92,50 @@ export class AttachmentService {
     if (stat.size > MAX_ATTACHMENT_BYTES)
       throw new Error("Attachment exceeds the 25 MB limit");
     const content = await fs.readFile(source);
-    const hash = crypto.createHash("sha256").update(content).digest("hex");
     const extension = path.extname(source).toLowerCase();
-    const mimeType = input.mimeType ?? MIME_BY_EXTENSION[extension];
-    const name = path.basename(input.name ?? path.basename(source));
+    return this.store_(content, {
+      ...input,
+      name: path.basename(input.name ?? path.basename(source)),
+      mimeType: input.mimeType ?? MIME_BY_EXTENSION[extension],
+    });
+  }
+
+  /**
+   * Save bytes that did not come from a file path, e.g. an image pasted or
+   * dropped into the composer. Only image types are accepted this way.
+   */
+  async saveData(input: {
+    dataBase64: string;
+    name: string;
+    mimeType: string;
+    projectId?: string;
+    sessionId?: string;
+  }): Promise<ReturnType<RuntimeStore["recordAttachment"]>> {
+    if (!IMAGE_MIME.test(input.mimeType))
+      throw new Error("Only PNG, JPEG, GIF or WebP images can be pasted");
+    if (input.dataBase64.length > Math.ceil((MAX_ATTACHMENT_BYTES * 4) / 3) + 4)
+      throw new Error("Attachment exceeds the 25 MB limit");
+    const content = Buffer.from(input.dataBase64, "base64");
+    if (content.length === 0) throw new Error("Attachment is empty");
+    if (content.length > MAX_ATTACHMENT_BYTES)
+      throw new Error("Attachment exceeds the 25 MB limit");
+    return this.store_(content, {
+      ...input,
+      name: path.basename(input.name.replace(/[\\/]/g, "_")) || "image",
+    });
+  }
+
+  private async store_(
+    content: Buffer,
+    input: {
+      name: string;
+      mimeType?: string;
+      projectId?: string;
+      sessionId?: string;
+    },
+  ): Promise<ReturnType<RuntimeStore["recordAttachment"]>> {
+    const hash = crypto.createHash("sha256").update(content).digest("hex");
+    const { name, mimeType } = input;
     const destination = path.join(
       this.dataDir,
       "attachments",
@@ -123,7 +170,7 @@ export class AttachmentService {
   }
 
   async read(id: string, maxBytes = 1_000_000): Promise<AttachmentReadResult> {
-    const row = this.store.listAttachments().find((item) => item.id === id);
+    const row = this.store.getAttachment(id);
     if (!row) throw new Error("Attachment not found");
     const content = await fs.readFile(row.path);
     const hash = crypto.createHash("sha256").update(content).digest("hex");
@@ -153,4 +200,56 @@ export class AttachmentService {
       truncated: content.length > limited.length,
     };
   }
+
+  async readImage(
+    id: string,
+    sessionId: string,
+    projectId: string,
+  ): Promise<ImageBlock> {
+    const row = this.store.getAttachment(id);
+    if (!row) throw new Error("Attachment not found");
+    if (
+      (row.sessionId
+        ? row.sessionId !== sessionId
+        : row.projectId !== projectId) ||
+      (row.projectId && row.projectId !== projectId)
+    )
+      throw new Error("Attachment session or project ownership mismatch");
+    const mimeType =
+      row.mimeType ?? MIME_BY_EXTENSION[path.extname(row.name).toLowerCase()];
+    if (!mimeType || !IMAGE_MIME.test(mimeType))
+      throw new Error("Attachment is not a supported image");
+    if (row.sizeBytes > MAX_ATTACHMENT_BYTES)
+      throw new Error("Attachment exceeds the 25 MB limit");
+    const content = await fs.readFile(row.path);
+    if (
+      content.length !== row.sizeBytes ||
+      crypto.createHash("sha256").update(content).digest("hex") !==
+        row.contentHash
+    )
+      throw new Error(
+        "Attachment content hash does not match persisted metadata",
+      );
+    return { type: "image", data: content.toString("base64"), mimeType };
+  }
+}
+
+export async function resolveMessageImages(
+  service: AttachmentService,
+  attachmentIds: readonly string[],
+  provider: Pick<ProviderConfig, "capabilities"> | undefined,
+  sessionId: string,
+  projectId: string,
+): Promise<ImageBlock[]> {
+  if (attachmentIds.length === 0) return [];
+  if (
+    attachmentIds.length > 8 ||
+    new Set(attachmentIds).size !== attachmentIds.length
+  )
+    throw new Error("A message may contain up to eight distinct images");
+  if (!provider?.capabilities.images)
+    throw new Error("The selected model does not support images");
+  return Promise.all(
+    attachmentIds.map((id) => service.readImage(id, sessionId, projectId)),
+  );
 }

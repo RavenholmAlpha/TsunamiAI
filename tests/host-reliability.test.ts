@@ -157,7 +157,7 @@ describe("Runtime Host reliability", () => {
     }
   });
 
-  it("aborts the active Pi request when Host IPC cancels a run", async () => {
+  it("aborts the active Engine request when Host IPC cancels a run", async () => {
     const root = await fs.mkdtemp(
       path.join(os.tmpdir(), "tsunami-abort-host-"),
     );
@@ -181,7 +181,7 @@ describe("Runtime Host reliability", () => {
       request.on("end", () => markRequestSeen?.());
       // The request body has already ended by the time the model is waiting
       // for a response, so Node emits `close` rather than `aborted` when the
-      // Pi worker tears down the pending HTTP connection.
+      // Engine worker tears down the pending HTTP connection.
       request.on("close", () => markRequestClosed?.());
     });
     await new Promise<void>((resolve) =>
@@ -224,7 +224,7 @@ describe("Runtime Host reliability", () => {
         requestClosed,
         new Promise<never>((_, reject) =>
           setTimeout(
-            () => reject(new Error("Pi request was not closed after abort")),
+            () => reject(new Error("Engine request was not closed after abort")),
             5_000,
           ),
         ),

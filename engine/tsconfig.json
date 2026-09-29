@@ -1,0 +1,59 @@
+{
+	"extends": "./tsconfig.base.json",
+	"compilerOptions": {
+		"noEmit": true,
+		"module": "NodeNext",
+		"moduleResolution": "NodeNext",
+		"paths": {
+			"*": ["./*"],
+			"@earendil-works/chord": ["./packages/chord/src/index.ts"],
+			"@earendil-works/chord/bundler": ["./packages/chord/src/bundler.ts"],
+			"@earendil-works/chord/context": ["./packages/chord/src/context/index.ts"],
+			"@earendil-works/chord/delta": ["./packages/chord/src/delta/index.ts"],
+			"@earendil-works/chord/node": ["./packages/chord/src/node.ts"],
+			"@tsunami/telemetry": ["./packages/telemetry/src/index.ts"],
+			"@tsunami/telemetry/testing": ["./packages/telemetry/src/testing/index.ts"],
+			"@tsunami/ai": ["./packages/ai/src/index.ts"],
+			"@tsunami/ai/oauth": ["./packages/ai/src/oauth.ts"],
+			"@tsunami/ai/*": ["./packages/ai/src/*.ts", "./packages/ai/src/providers/*.ts"],
+			"@tsunami/ai/dist/*": ["./packages/ai/src/*"],
+			"@tsunami/durable": ["./packages/durable/src/index.ts"],
+			"@tsunami/durable/*": ["./packages/durable/src/*"],
+			"@tsunami/agent-core": ["./packages/agent/src/index.ts"],
+			"@tsunami/agent-core/harness/session/testing": [
+				"./packages/agent/src/harness/session/testing/index.ts"
+			],
+			"@tsunami/agent-core/experimental/pico3": [
+				"./packages/agent/src/harness/pico3/index.ts"
+			],
+			"@tsunami/agent-core/node": ["./packages/agent/src/node.ts"],
+			"@tsunami/agent-core/*": [
+				"./packages/agent/src/*.ts",
+				"./packages/agent/src/*/index.ts",
+				"./packages/agent/src/*"
+			],
+			"@tsunami/session-backend-sqlite-node": ["./packages/session-backends/sqlite-node/src/index.ts"],
+			"@tsunami/coding-agent": ["./packages/coding-agent/src/index.ts"],
+			"@tsunami/coding-agent/experimental/plugin": [
+				"./packages/coding-agent/src/experimental/plugin.ts"
+			],
+			"@tsunami/coding-agent/hooks": ["./packages/coding-agent/src/core/hooks/index.ts"],
+			"@tsunami/coding-agent/*": ["./packages/coding-agent/src/*"],
+			"@tsunami/protocol": ["./packages/protocol/src/index.ts"],
+			"@tsunami/protocol/*": ["./packages/protocol/src/*"],
+			"@tsunami/client": ["./packages/client/src/index.ts"],
+			"@tsunami/client/unix": ["./packages/client/src/unix.ts"],
+			"@tsunami/client/*": ["./packages/client/src/*"],
+			"@tsunami/server": ["./packages/server/src/index.ts"],
+			"@tsunami/server/unix": ["./packages/server/src/transports/unix/index.ts"],
+			"@tsunami/server/*": ["./packages/server/src/*"],
+			"typebox": ["./node_modules/typebox"],
+			"@tsunami/tui": ["./packages/tui/src/index.ts"],
+			"@tsunami/tui/*": ["./packages/tui/src/*"],
+			"@tsunami/agent-old": ["./packages/agent-old/src/index.ts"],
+			"@tsunami/agent-old/*": ["./packages/agent-old/src/*"]
+		}
+	},
+	"include": ["packages/*/src/**/*", "packages/*/test/**/*", "packages/session-backends/*/src/**/*", "packages/session-backends/*/test/**/*", "packages/coding-agent/examples/**/*"],
+	"exclude": ["**/dist/**", "packages/coding-agent/examples/extensions/gondolin/**"]
+}

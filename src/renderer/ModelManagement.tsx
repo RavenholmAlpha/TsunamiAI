@@ -24,6 +24,7 @@ interface ModelManagementProps {
   onRefresh: () => Promise<void>;
   /** ChatGPT authorization state per credentialRef, one entry per account. */
   oauthStatuses: Record<string, OAuthStatus>;
+  onLoginOAuth?: (credentialRef?: string) => Promise<boolean>;
 }
 
 function renderApiQuotaPanel(qInfo?: ProviderQuotaInfo, isZh = true) {
@@ -89,15 +90,15 @@ function renderApiQuotaPanel(qInfo?: ProviderQuotaInfo, isZh = true) {
       <div className="card-quota-section codex-api-key-usage-panel token-plan">
         <div className="codex-api-key-usage-grid">
           <div>
-            <span>Remaining</span>
+            <span>{isZh ? "剩余" : "Remaining"}</span>
             <strong>{remainingVal}</strong>
           </div>
           <div>
-            <span>Plan</span>
+            <span>{isZh ? "套餐" : "Plan"}</span>
             <strong>{planVal}</strong>
           </div>
           <div>
-            <span>Next Reset</span>
+            <span>{isZh ? "下次重置" : "Next Reset"}</span>
             <strong>{resetVal}</strong>
           </div>
         </div>
@@ -249,6 +250,7 @@ export function ModelManagement({
   onSetActiveProvider,
   onRefresh,
   oauthStatuses,
+  onLoginOAuth,
 }: ModelManagementProps) {
   const [quotas, setQuotas] = useState<Record<string, ProviderQuotaInfo>>({});
   const [loadingQuotas, setLoadingQuotas] = useState<Record<string, boolean>>(
@@ -839,8 +841,14 @@ export function ModelManagement({
           const isSelected = Boolean(selectedCards[primary.id]);
           const notice = testNotice?.id === primary.id ? testNotice : null;
           const oauthData = qInfo?.oauth;
+          const credentialRef =
+            primary.credentialRef ?? DEFAULT_CODEX_CREDENTIAL_REF;
+          const currentOauthStatus = oauthStatuses[credentialRef];
           const isAuthorized =
-            primary.hasCredential && oauthData?.status !== 401;
+            primary.hasCredential &&
+            oauthData?.status !== 401 &&
+            currentOauthStatus?.authorized !== false &&
+            currentOauthStatus?.state !== "expired";
 
           return (
             <div
@@ -917,6 +925,11 @@ export function ModelManagement({
                   ) : isAuthorized ? (
                     <span className="card-badge badge-current">
                       {isZh ? "已授权" : "ACTIVE"}
+                    </span>
+                  ) : currentOauthStatus?.state === "expired" ||
+                    oauthData?.status === 401 ? (
+                    <span className="card-badge badge-err-402">
+                      {isZh ? "授权失效" : "EXPIRED"}
                     </span>
                   ) : (
                     <span className="card-badge badge-model-count">
@@ -1076,8 +1089,8 @@ export function ModelManagement({
                 </span>
               </div>
 
-              {/* Error / Warning Notice Banner (e.g. deactivated_workspace) */}
-              {oauthData?.statusCode === "deactivated_workspace" && (
+              {/* Error / Warning Notice Banner (e.g. deactivated_workspace or token expired/invalidated) */}
+              {oauthData?.statusCode === "deactivated_workspace" ? (
                 <div className="card-alert-banner">
                   <div className="alert-content">
                     <svg
@@ -1101,6 +1114,50 @@ export function ModelManagement({
                     {isZh ? "查看详情" : "Details"}
                   </button>
                 </div>
+              ) : (
+                (oauthData?.status === 401 || !isAuthorized) && (
+                  <div className="card-alert-banner">
+                    <div className="alert-content">
+                      <svg
+                        width="14"
+                        height="14"
+                        viewBox="0 0 24 24"
+                        fill="none"
+                        stroke="currentColor"
+                        strokeWidth="2.2"
+                        strokeLinecap="round"
+                        strokeLinejoin="round"
+                        aria-hidden="true"
+                      >
+                        <circle cx="12" cy="12" r="10" />
+                        <line x1="12" y1="8" x2="12" y2="12" />
+                        <line x1="12" y1="16" x2="12.01" y2="16" />
+                      </svg>
+                      <span>
+                        {isZh
+                          ? "OAuth 授权已失效或过期，请重新登录"
+                          : "OAuth token is invalidated or expired, please re-authenticate"}
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      className="alert-action-btn"
+                      onClick={async () => {
+                        if (onLoginOAuth) {
+                          await onLoginOAuth(credentialRef);
+                        } else {
+                          await window.tsunami.request("oauthLogin", {
+                            credentialRef,
+                            method: "browser",
+                          });
+                        }
+                        await fetchQuota(primary.id, true);
+                      }}
+                    >
+                      {isZh ? "重新登录" : "Re-login"}
+                    </button>
+                  </div>
+                )
               )}
 
               {/* Weekly Quota Section */}
@@ -1202,7 +1259,12 @@ export function ModelManagement({
                 </time>
                 <div className="card-toolbar-btns">
                   {/* 1. Terminal */}
-                  <button type="button" className="tool-btn" title="Console">
+                  <button
+                    type="button"
+                    className="tool-btn"
+                    title={isZh ? "控制台" : "Console"}
+                    aria-label={isZh ? "控制台" : "Console"}
+                  >
                     <svg
                       width="13"
                       height="13"

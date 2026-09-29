@@ -110,9 +110,8 @@ describe("provider context window", () => {
     expect((await provider(client, "dialog-provider-2")).contextWindow).toBe(
       200_000,
     );
-    /* The dialog prefills the source window so the field shows what is stored;
-       this branch currently ignores a window sent with the request. Update this
-       expectation together with host.ts if that ever changes. */
+    /* A window sent with the request takes priority over the inherited one,
+       so the dialog can override the source connection's window per model. */
     await client.request("saveProvider", {
       id: "dialog-provider-3",
       sourceProviderId: "dialog-provider",
@@ -120,7 +119,7 @@ describe("provider context window", () => {
       contextWindow: 999_000,
     });
     expect((await provider(client, "dialog-provider-3")).contextWindow).toBe(
-      200_000,
+      999_000,
     );
   });
 });

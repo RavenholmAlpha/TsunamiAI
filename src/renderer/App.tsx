@@ -1,18 +1,26 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  parseVaultToolsConfig,
+  serializeVaultToolsConfig,
+  type VaultToolsConfig,
+} from "../runtime/vault-tools.js";
 import type {
   AgentMode,
   AppSnapshot,
   AvailableModel,
+  ComposerAttachment,
   Language,
   Message,
   PermissionMode,
   Project,
   ProviderConfig,
   ProviderProtocol,
+  RunChange,
   RunEvent,
   RunSummary,
   RuntimeStats,
   Session,
+  SessionMetaPatch,
   ThemeMode,
 } from "../shared/contracts.js";
 import {
@@ -25,15 +33,33 @@ import {
   AppearanceSettingsView,
   applyAppearanceToDom,
   DEFAULT_APPEARANCE_CONFIG,
+  migrateAppearanceConfig,
 } from "./AppearanceSettings";
-import { ArtifactPanel } from "./ArtifactPanel";
+import { AppIcon } from "./AppIcons";
+import type { ArtifactPanelCopy } from "./ArtifactPanel";
+import { isNearBottom, reduceApprovals, removeApproval } from "./approvalQueue";
 import { BrowserPanel, type BrowserPanelCopy } from "./BrowserPanel";
+import { CommandPalette } from "./CommandPalette";
+import {
+  bytesToBase64,
+  imageFiles,
+  pushHistory,
+  stepHistory,
+} from "./composerInput";
+import { groupTranscript } from "./conversation";
+import { GoalDialog, McpAddDialog, SkillInstallDialog } from "./dialogs";
 import { GoalPanel, type GoalPanelCopy } from "./GoalPanel";
 import { parseGitStatus } from "./gitUtils";
 import { MarkdownMessage } from "./MarkdownMessage";
 import { McpSettings, type McpSettingsCopy } from "./McpSettings";
 import { MemoryPanel, type MemoryPanelCopy } from "./MemoryPanel";
 import { ModelManagement } from "./ModelManagement";
+import { ModelPicker } from "./ModelPicker";
+import { applyMention, parseMentionQuery, rankFiles } from "./mentions";
+import { INITIAL_WINDOW, WINDOW_PAGE, windowMessages } from "./messageWindow";
+import { PullRequestPanel } from "./PullRequestPanel";
+import { RightDock } from "./RightDock";
+import type { DockPanelId } from "./rightDockState";
 import { SchedulePanel, type SchedulePanelCopy } from "./SchedulePanel";
 import { DiffViewer, SourceControlView } from "./SourceControlView";
 import {
@@ -42,7 +68,23 @@ import {
   parseSlashQuery,
   type SlashCommand,
 } from "./slashCommands";
+import {
+  isBufferedEvent,
+  reduceStreaming,
+  type StreamingText,
+  streamingForSession,
+} from "./streaming";
+import { TerminalPanel } from "./TerminalPanel";
 import { TickScrollbar } from "./TickScrollbar";
+import { parseToolCall, type ToolCallView } from "./toolCards";
+import { ConfirmDialog, useConfirm, useModalDialog } from "./ui";
+import { ContextMenu, type ContextMenuItem } from "./ui/ContextMenu";
+import { VaultGraphPanel, type VaultGraphPanelCopy } from "./VaultGraphPanel";
+import {
+  WorkstationPanel,
+  type WorkstationPanelCopy,
+} from "./WorkstationPanel";
+import { WorktreePanel } from "./WorktreePanel";
 
 const copy = {
   "zh-CN": {
@@ -63,6 +105,7 @@ const copy = {
     disable: "停用",
     settings: "设置",
     appearance: "外观",
+    themeStudio: "主题编辑器",
     general: "常规",
     welcome: "把想法变成可验证的代码",
     welcomeBody:
@@ -88,16 +131,17 @@ const copy = {
     configure: "配置模型",
     inputPlaceholder: "描述要完成的工作…",
     send: "发送",
-    plan: "Plan",
-    execute: "Execute",
-    goal: "Goal",
+    plan: "规划",
+    execute: "执行",
+    goal: "目标",
     ask: "人工审批",
     auto: "自动审批",
     full: "完全权限",
     yolo: "YOLO",
-    changes: "Changes",
-    files: "Files",
+    changes: "变更",
+    files: "文件",
     runDetails: "运行详情",
+    artifacts: "工件",
     emptySession: "这个会话还没有消息",
     hostReady: "后台已连接",
     hostDisconnected: "后台断开",
@@ -136,6 +180,7 @@ const copy = {
     evidence: "证据",
     refresh: "刷新",
     cancel: "取消",
+    close: "关闭",
     chatgptLogin: "ChatGPT 登录",
     chatgptDeviceLogin: "设备码登录",
     chatgptOpenVerification: "打开验证页面",
@@ -197,6 +242,8 @@ const copy = {
     resources: "资源",
     prompts: "提示",
     backToProjects: "返回项目列表",
+    backToWorkspace: "返回对话",
+    back: "返回",
     /* context meter */
     contextTitle: "上下文",
     contextMeasuring: "统计中",
@@ -261,6 +308,7 @@ const copy = {
     disable: "Disable",
     settings: "Settings",
     appearance: "Appearance",
+    themeStudio: "Theme Studio",
     general: "General",
     welcome: "Turn intent into verifiable code",
     welcomeBody:
@@ -300,6 +348,7 @@ const copy = {
     changes: "Changes",
     files: "Files",
     runDetails: "Run details",
+    artifacts: "Artifacts",
     emptySession: "No messages in this session",
     hostReady: "Host connected",
     hostDisconnected: "Host disconnected",
@@ -340,6 +389,7 @@ const copy = {
     evidence: "Evidence",
     refresh: "Refresh",
     cancel: "Cancel",
+    close: "Close",
     chatgptLogin: "Sign in with ChatGPT",
     chatgptDeviceLogin: "Use device code",
     chatgptOpenVerification: "Open verification page",
@@ -401,6 +451,8 @@ const copy = {
     resources: "Resources",
     prompts: "Prompts",
     backToProjects: "Back to projects",
+    backToWorkspace: "Back to Chat",
+    back: "Back",
     /* context meter */
     contextTitle: "Context",
     contextMeasuring: "Measuring",
@@ -458,8 +510,11 @@ export interface LocalizedPanelCopy {
   mcp: McpSettingsCopy;
   goals: GoalPanelCopy;
   memory: MemoryPanelCopy;
+  vaultGraph: VaultGraphPanelCopy;
+  workstations: WorkstationPanelCopy;
   browser: BrowserPanelCopy;
   schedule: SchedulePanelCopy;
+  artifacts: ArtifactPanelCopy;
 }
 
 export const localizedPanelCopy: Record<Language, LocalizedPanelCopy> = {
@@ -503,6 +558,71 @@ export const localizedPanelCopy: Record<Language, LocalizedPanelCopy> = {
       tasksPlaceholder: "检查测试\n审查实现",
       launching: "启动中…",
       launchAgents: "启动代理",
+      batch: "批次",
+      batchRunning: "运行中",
+      batchDone: "已结束",
+      verified: "已验证",
+      noChanges: "无改动",
+      taskStatus: {
+        pending: "等待",
+        running: "运行中",
+        succeeded: "成功",
+        failed: "失败",
+        skipped: "已跳过",
+        cancelled: "已取消",
+        interrupted: "已中断",
+        unknown: "状态未知",
+      },
+    },
+    vaultGraph: {
+      ariaLabel: "VAULT 协作图",
+      title: "VAULT 协作",
+      refresh: "刷新",
+      empty: "该项目暂无 VAULT 活动。",
+      unavailable: "内嵌 VAULT 不可用",
+      agents: "个代理",
+      locks: "个锁",
+      contested: "处争用",
+      conflicts: "处冲突",
+      readable: "可读取成果",
+      live: "活跃",
+      holders: "个持有者",
+      readableEmpty: "尚未发布成果。",
+      liveUpdating: "实时",
+      hoverHint: "把光标移到某个代理上，查看它正在做什么。",
+      holding: "持锁",
+      published: "已发布",
+      startedAt: "开始",
+      heartbeat: "心跳",
+      idle: "已结束",
+    },
+    workstations: {
+      ariaLabel: "工位画布",
+      title: "工位",
+      refresh: "刷新",
+      empty: "该项目暂无会话。",
+      unavailable: "内嵌 VAULT 不可用",
+      desks: "个工位",
+      working: "在执行",
+      idleActivity: "暂无动作",
+      lockedFiles: "已锁文件",
+      noLocks: "未持有锁",
+      contested: "争用中",
+      results: "项成果",
+      live: "活跃",
+      heartbeat: "心跳",
+      child: "子代理",
+      expiresIn: "剩余",
+      subagents: "个子代理",
+      moreLocks: "个文件",
+      zoomIn: "放大",
+      zoomOut: "缩小",
+      fit: "适应画布",
+      resetLayout: "重置布局",
+      canvasHint: "拖动空白处平移 · 滚轮缩放 · 拖动卡片调整位置",
+      relationships: "会话关系",
+      relationLabel: "连线表示派生的子会话",
+      jumpToSession: "定位会话",
     },
     memory: {
       ariaLabel: "记忆",
@@ -535,7 +655,7 @@ export const localizedPanelCopy: Record<Language, LocalizedPanelCopy> = {
     },
     schedule: {
       ariaLabel: "定时任务",
-      title: "自动化",
+      title: "定时任务",
       empty: "暂无定时运行。",
       local: "本地",
       every: "每",
@@ -551,6 +671,15 @@ export const localizedPanelCopy: Record<Language, LocalizedPanelCopy> = {
       deleteConfirm: (name) => `删除 ${name}？`,
       scheduleName: "任务名称",
       template: "模板",
+    },
+    artifacts: {
+      ariaLabel: "工件与附件",
+      title: "附件与工件",
+      refresh: "刷新",
+      empty: "暂无附件或工件。",
+      preview: "预览",
+      previewHint: "仅元数据；后台暂未提供文件内容读取。",
+      removeUnavailable: "删除（暂不可用）",
     },
   },
   "en-US": {
@@ -594,6 +723,71 @@ export const localizedPanelCopy: Record<Language, LocalizedPanelCopy> = {
       tasksPlaceholder: "Inspect tests\nReview implementation",
       launching: "Launching…",
       launchAgents: "Launch agents",
+      batch: "Batch",
+      batchRunning: "Running",
+      batchDone: "Finished",
+      verified: "Verified",
+      noChanges: "No changes",
+      taskStatus: {
+        pending: "Pending",
+        running: "Running",
+        succeeded: "Succeeded",
+        failed: "Failed",
+        skipped: "Skipped",
+        cancelled: "Cancelled",
+        interrupted: "Interrupted",
+        unknown: "Unknown",
+      },
+    },
+    vaultGraph: {
+      ariaLabel: "VAULT collaboration",
+      title: "VAULT collaboration",
+      refresh: "Refresh",
+      empty: "No VAULT activity for this project yet.",
+      unavailable: "Embedded VAULT is unavailable",
+      agents: "agents",
+      locks: "locks",
+      contested: "contested",
+      conflicts: "conflicts",
+      readable: "Readable results",
+      live: "live",
+      holders: "holders",
+      readableEmpty: "No results published yet.",
+      liveUpdating: "live",
+      hoverHint: "Hover an agent to see what it is doing.",
+      holding: "holding",
+      published: "published",
+      startedAt: "started",
+      heartbeat: "heartbeat",
+      idle: "ended",
+    },
+    workstations: {
+      ariaLabel: "Workstation canvas",
+      title: "Workstations",
+      refresh: "Refresh",
+      empty: "No sessions for this project yet.",
+      unavailable: "Embedded VAULT is unavailable",
+      desks: "desks",
+      working: "working",
+      idleActivity: "No activity yet",
+      lockedFiles: "Locked files",
+      noLocks: "Holds no locks",
+      contested: "contested",
+      results: "results",
+      live: "live",
+      heartbeat: "heartbeat",
+      child: "sub-agent",
+      expiresIn: "expires in",
+      subagents: "sub-agents",
+      moreLocks: "more",
+      zoomIn: "Zoom in",
+      zoomOut: "Zoom out",
+      fit: "Fit",
+      resetLayout: "Reset layout",
+      canvasHint: "Drag background to pan · wheel to zoom · drag cards to move",
+      relationships: "Session relationships",
+      relationLabel: "Line = dispatched sub-agent",
+      jumpToSession: "Jump to session",
     },
     memory: {
       ariaLabel: "Memory",
@@ -628,7 +822,7 @@ export const localizedPanelCopy: Record<Language, LocalizedPanelCopy> = {
     },
     schedule: {
       ariaLabel: "Scheduler",
-      title: "Automations",
+      title: "Scheduled runs",
       empty: "No scheduled runs.",
       local: "local",
       every: "every",
@@ -644,6 +838,15 @@ export const localizedPanelCopy: Record<Language, LocalizedPanelCopy> = {
       deleteConfirm: (name) => `Delete ${name}?`,
       scheduleName: "Schedule name",
       template: "Template",
+    },
+    artifacts: {
+      ariaLabel: "Attachments",
+      title: "Attachments",
+      refresh: "Refresh",
+      empty: "No attachments.",
+      preview: "Preview",
+      previewHint: "Metadata only; Host does not expose file contents here.",
+      removeUnavailable: "Remove (unavailable)",
     },
   },
 };
@@ -698,6 +901,35 @@ function getSessionDisplayTitle(
   return targetSession.title || defaultTitle;
 }
 
+function getAuxiliaryViewTitle(
+  targetView: View,
+  t: Copy,
+  lang: Language,
+): string {
+  switch (targetView) {
+    case "settings":
+      return t.settings;
+    case "skills":
+      return t.skills;
+    case "mcp":
+      return t.mcp;
+    case "automations":
+      return t.automations;
+    case "goals":
+      return t.goalTitle || (lang === "zh-CN" ? "持久目标" : "Goals");
+    case "memory":
+      return t.memory;
+    case "browser":
+      return lang === "zh-CN" ? "内置浏览器" : "Browser";
+    case "stats":
+      return t.stats;
+    case "plugins":
+      return t.plugins;
+    default:
+      return t.settings;
+  }
+}
+
 export type OnboardingStepId = "provider" | "project" | "first-task";
 export type OnboardingStepStatus = "complete" | "current" | "next";
 
@@ -727,20 +959,57 @@ export function isComposerSendDisabled(
   input: string,
   disabled: boolean,
   isAgentRunning: boolean,
+  attachmentCount = 0,
 ): boolean {
-  return disabled || isAgentRunning || !input.trim();
+  return disabled || isAgentRunning || (!input.trim() && attachmentCount === 0);
+}
+
+/**
+ * The concrete operation behind an approval request: the command, or the
+ * target path, or a compact JSON of the arguments. A human cannot judge a risk
+ * sentence without seeing what will actually run.
+ */
+export function approvalDetail(args: unknown): string {
+  if (!args || typeof args !== "object") return "";
+  const record = args as Record<string, unknown>;
+  const primary =
+    record.command ??
+    record.cmd ??
+    record.path ??
+    record.filePath ??
+    record.target;
+  const text = typeof primary === "string" ? primary : JSON.stringify(record);
+  if (!text || text === "{}") return "";
+  return text.length > 400 ? `${text.slice(0, 397)}...` : text;
+}
+
+/** Stable subscription so panels can listen to Host events without re-subscribing. */
+function subscribeHostEvents(listener: (event: RunEvent) => void): () => void {
+  return window.tsunami.onEvent(listener);
+}
+
+function requestDockHost(
+  method: string,
+  params?: Record<string, unknown>,
+): Promise<unknown> {
+  return window.tsunami.request(method as never, params);
 }
 
 export default function App() {
   const [snapshot, setSnapshot] = useState<AppSnapshot | undefined>();
   const [language, setLanguage] = useState<Language>("zh-CN");
+  const languageRef = useRef(language);
+  languageRef.current = language;
   const [theme, setTheme] = useState<ThemeMode>("system");
   const [appearanceConfig, setAppearanceConfig] = useState<AppearanceConfig>(
     () => {
       try {
         const saved = localStorage.getItem("tsunami_appearance_config");
         if (saved) {
-          return { ...DEFAULT_APPEARANCE_CONFIG, ...JSON.parse(saved) };
+          return migrateAppearanceConfig({
+            ...DEFAULT_APPEARANCE_CONFIG,
+            ...JSON.parse(saved),
+          });
         }
       } catch {
         // ignore
@@ -749,10 +1018,22 @@ export default function App() {
     },
   );
   const [view, setView] = useState<View>("workspace");
+  const [settingsTab, setSettingsTab] = useState<
+    "appearance" | "theme" | "models" | "general"
+  >("appearance");
   const [selectedProject, setSelectedProject] = useState<string>();
   const [selectedSession, setSelectedSession] = useState<string>();
   const [mode, setMode] = useState<AgentMode>("execute");
-  const [sidebarOpen, setSidebarOpen] = useState(true);
+  // Below 800px the sidebar is an overlay (styles.css), so it starts closed
+  // there and must not cover the composer on first paint.
+  const narrowQuery = "(max-width: 800px)";
+  const [isNarrow, setIsNarrow] = useState(
+    () =>
+      typeof window !== "undefined" &&
+      typeof window.matchMedia === "function" &&
+      window.matchMedia(narrowQuery).matches,
+  );
+  const [sidebarOpen, setSidebarOpen] = useState(() => !isNarrow);
   const [sidebarWidth, setSidebarWidth] = useState<number>(() => {
     try {
       const saved = localStorage.getItem("tsunami_sidebar_width");
@@ -811,9 +1092,38 @@ export default function App() {
     useState<ContextMode>("native");
   const [permission, setPermission] = useState<PermissionMode>("auto");
   const [input, setInput] = useState("");
-  const [rightPanel, setRightPanel] = useState<
-    "changes" | "files" | "runs" | "artifacts" | undefined
-  >();
+  const [rightPanel, setRightPanel] = useState<DockPanelId | undefined>(() => {
+    try {
+      const saved = localStorage.getItem("tsunami_right_dock_panel");
+      return saved &&
+        [
+          "chat",
+          "terminal",
+          "files",
+          "browser",
+          "changes",
+          "runs",
+          "artifacts",
+        ].includes(saved)
+        ? (saved as DockPanelId)
+        : undefined;
+    } catch {
+      return undefined;
+    }
+  });
+  const [rightDockWidth, setRightDockWidth] = useState<number>(() => {
+    try {
+      const saved = Number.parseInt(
+        localStorage.getItem("tsunami_right_dock_width") ?? "",
+        10,
+      );
+      return Number.isFinite(saved) && saved >= 280 && saved <= 720
+        ? saved
+        : 380;
+    } catch {
+      return 380;
+    }
+  });
   const [sidebarTab, setSidebarTab] = useState<"explorer" | "changes">(
     "explorer",
   );
@@ -824,6 +1134,7 @@ export default function App() {
   const [gitLogOutput, setGitLogOutput] = useState<string>("");
   const [gitLoading, setGitLoading] = useState<boolean>(false);
   const [events, setEvents] = useState<RunEvent[]>([]);
+  const [streaming, setStreaming] = useState<StreamingText>({});
   const [showProvider, setShowProvider] = useState(false);
   const [editingProvider, setEditingProvider] = useState<
     ProviderConfig | undefined
@@ -832,9 +1143,46 @@ export default function App() {
     ProviderConfig | undefined
   >();
   const [showGoal, setShowGoal] = useState(false);
+  const [paletteOpen, setPaletteOpen] = useState(false);
+  const [windowSize, setWindowSize] = useState(INITIAL_WINDOW);
+  const { confirm, dialog: confirmDialog } = useConfirm();
   const [error, setError] = useState<string>();
-  const [approval, setApproval] = useState<RunEvent>();
-  const [attachedFiles, setAttachedFiles] = useState<string[]>([]);
+  const [approvalQueue, setApprovalQueue] = useState<readonly RunEvent[]>([]);
+  const approval = approvalQueue[0];
+  const [attachedFiles, setAttachedFiles] = useState<ComposerAttachment[]>([]);
+  const previewUrls = useRef(new Set<string>());
+  useEffect(
+    () => () => {
+      for (const url of previewUrls.current) URL.revokeObjectURL(url);
+      previewUrls.current.clear();
+    },
+    [],
+  );
+  useEffect(() => {
+    for (const url of previewUrls.current) URL.revokeObjectURL(url);
+    previewUrls.current.clear();
+    setAttachedFiles([]);
+  }, [selectedSession]);
+  const [promptHistory, setPromptHistory] = useState<readonly string[]>(() => {
+    try {
+      const raw = JSON.parse(
+        localStorage.getItem("tsunami.promptHistory") ?? "[]",
+      );
+      return Array.isArray(raw)
+        ? raw.filter((item): item is string => typeof item === "string")
+        : [];
+    } catch {
+      return [];
+    }
+  });
+  /** Follow-ups typed while a run is active, sent in order once it ends. */
+  const [queuedPrompts, setQueuedPrompts] = useState<
+    ReadonlyArray<{
+      sessionId: string;
+      prompt: string;
+      attachmentIds: string[];
+    }>
+  >([]);
   const [activeProviderId, setActiveProviderId] = useState<string>();
   /** Every known ChatGPT account, keyed by credentialRef. */
   const [oauthStatuses, setOauthStatuses] = useState<
@@ -851,6 +1199,41 @@ export default function App() {
   }>();
   const [showSkillInstall, setShowSkillInstall] = useState(false);
   const [showMcpAdd, setShowMcpAdd] = useState(false);
+  const [sessionFilter, setSessionFilter] = useState("");
+  const [renamingSession, setRenamingSession] = useState<{
+    id: string;
+    title: string;
+  }>();
+  const [deletingSessionId, setDeletingSessionId] = useState<string>();
+  const [sessionMenu, setSessionMenu] = useState<{
+    x: number;
+    y: number;
+    sessionId: string;
+  }>();
+  const [splitSessionId, setSplitSessionId] = useState<string>();
+  const [groupPrompt, setGroupPrompt] = useState<{
+    sessionId: string;
+    value: string;
+  }>();
+  const [showArchived, setShowArchived] = useState(false);
+  const closeSessionMenu = useCallback(() => setSessionMenu(undefined), []);
+  // Windows opened via "Open in → New window" carry #session=<id>&standalone=1.
+  const standaloneSessionId = useMemo(() => {
+    const params = new URLSearchParams(window.location.hash.slice(1));
+    return params.get("standalone") === "1"
+      ? (params.get("session") ?? undefined)
+      : undefined;
+  }, []);
+  useEffect(() => {
+    if (!standaloneSessionId) return;
+    setSelectedSession(standaloneSessionId);
+    setSidebarOpen(false);
+  }, [standaloneSessionId]);
+  useEffect(() => {
+    if (!standaloneSessionId) return;
+    const target = snapshot?.sessions.find((s) => s.id === standaloneSessionId);
+    if (target) setSelectedProject(target.projectId);
+  }, [standaloneSessionId, snapshot?.sessions]);
   const [expandedProjects, setExpandedProjects] = useState<
     Record<string, boolean>
   >({});
@@ -862,6 +1245,17 @@ export default function App() {
   const contextRequestRef = useRef(0);
   const contextLoadRef = useRef<() => void>(() => {});
   const t = copy[language];
+
+  useEffect(() => {
+    try {
+      if (rightPanel)
+        localStorage.setItem("tsunami_right_dock_panel", rightPanel);
+      else localStorage.removeItem("tsunami_right_dock_panel");
+      localStorage.setItem("tsunami_right_dock_width", String(rightDockWidth));
+    } catch {
+      // Ignore storage failures in restricted browser contexts.
+    }
+  }, [rightPanel, rightDockWidth]);
 
   const refresh = useCallback(async () => {
     try {
@@ -936,10 +1330,26 @@ export default function App() {
   }, []);
 
   useEffect(() => {
+    if (typeof window.matchMedia !== "function") return;
+    const media = window.matchMedia(narrowQuery);
+    const update = () => {
+      setIsNarrow(media.matches);
+      // Entering overlay mode closes the sidebar; leaving it restores it.
+      setSidebarOpen(!media.matches);
+    };
+    media.addEventListener("change", update);
+    return () => media.removeEventListener("change", update);
+  }, []);
+
+  useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "b") {
         e.preventDefault();
         setSidebarOpen((open) => !open);
+      }
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        setPaletteOpen((open) => !open);
       }
     };
     window.addEventListener("keydown", handleKeyDown);
@@ -947,25 +1357,40 @@ export default function App() {
   }, []);
 
   useEffect(() => {
+    if (!isNarrow || !sidebarOpen) return;
+    const closeOnEscape = (event: KeyboardEvent) => {
+      if (event.key === "Escape" && !event.defaultPrevented)
+        setSidebarOpen(false);
+    };
+    window.addEventListener("keydown", closeOnEscape);
+    return () => window.removeEventListener("keydown", closeOnEscape);
+  }, [isNarrow, sidebarOpen]);
+
+  useEffect(() => {
+    if (!rightPanel) return;
+    const closeDock = (event: KeyboardEvent) => {
+      if (event.key === "Escape" && !event.defaultPrevented)
+        setRightPanel(undefined);
+    };
+    window.addEventListener("keydown", closeDock);
+    return () => window.removeEventListener("keydown", closeDock);
+  }, [rightPanel]);
+
+  useEffect(() => {
     void refresh();
     const unsubscribe = window.tsunami.onEvent((event) => {
-      setEvents((current) => [...current.slice(-199), event]);
-      if (event.type === "approval.created") setApproval(event);
+      setStreaming((current) => reduceStreaming(current, event));
+      if (isBufferedEvent(event))
+        setEvents((current) => [...current.slice(-199), event]);
+      setApprovalQueue((current) => reduceApprovals(current, event));
+      notifyIfBackground(event);
       if (
         [
           "run.finished",
           "run.failed",
           "run.cancelled",
           "run.interrupted",
-        ].includes(event.type)
-      )
-        setApproval(undefined);
-      if (
-        [
-          "run.finished",
-          "run.failed",
-          "run.cancelled",
-          "run.interrupted",
+          "run.unknown",
         ].includes(event.type) ||
         event.type === "context.smooth.summarized" ||
         event.type === "context.smooth.triggered" ||
@@ -984,6 +1409,8 @@ export default function App() {
           "run.failed",
           "run.cancelled",
           "run.interrupted",
+          "run.unknown",
+          "run.changes",
           "project.created",
           "session.created",
           "session.updated",
@@ -998,6 +1425,7 @@ export default function App() {
             "run.failed",
             "run.cancelled",
             "run.interrupted",
+            "run.unknown",
           ].includes(event.type)
         ) {
           setRunningSessionIds((prev) => {
@@ -1013,7 +1441,7 @@ export default function App() {
         typeof event.payload.url === "string"
       ) {
         void window.tsunami.openExternal(event.payload.url);
-        setError(copy[language].oauthStarted);
+        setError(copy[languageRef.current].oauthStarted);
       }
       if (event.type === "oauth.device_code") {
         if (
@@ -1027,9 +1455,27 @@ export default function App() {
           void window.tsunami.openExternal(event.payload.verificationUri);
         }
       }
+      if (
+        event.type === "oauth.unauthorized" ||
+        event.type === "oauth.logout"
+      ) {
+        const payload = event.payload as {
+          credentialRef?: string;
+          reason?: string;
+        };
+        const credentialRef =
+          payload?.credentialRef ?? DEFAULT_CODEX_CREDENTIAL_REF;
+        applyOAuthStatus(credentialRef, {
+          available: true,
+          authorized: false,
+          state: "expired",
+          reason:
+            typeof payload?.reason === "string" ? payload.reason : undefined,
+        });
+      }
     });
     return unsubscribe;
-  }, [refresh, language]);
+  }, [refresh, applyOAuthStatus]);
   useEffect(() => {
     const isDark =
       theme === "dark" ||
@@ -1076,7 +1522,7 @@ export default function App() {
         value: permission,
       }),
     ]).catch(() => {});
-  }, [language, permission, snapshot, theme]);
+  }, [language, permission, theme]);
 
   const project = snapshot?.projects.find(
     (item) => item.id === selectedProject,
@@ -1181,6 +1627,15 @@ export default function App() {
         (session.status === "running" || session.status === "waiting")) ||
       (session && runningSessionIds.has(session.id)),
   );
+  // Drain queued follow-ups one at a time once the session goes idle.
+  useEffect(() => {
+    if (isAgentRunning || !session) return;
+    const next = queuedPrompts.find((item) => item.sessionId === session.id);
+    if (!next) return;
+    setQueuedPrompts((current) => current.filter((item) => item !== next));
+    void dispatchPrompt(next.sessionId, next.prompt, next.attachmentIds);
+    // dispatchPrompt is recreated every render; the queue and run state drive this.
+  }, [isAgentRunning, session?.id, queuedPrompts]);
   const sessionEvents = events
     .filter((event) => {
       if (!session?.id) return false;
@@ -1190,6 +1645,68 @@ export default function App() {
       return Boolean(currentRun?.id && event.runId === currentRun.id);
     })
     .slice(-40);
+  const streamingText = streamingForSession(streaming, session?.id);
+  /**
+   * Edit-and-resend: fork the session up to (not including) this user
+   * message, switch to the fork and put the message back in the composer.
+   */
+  // Stable identity so memoized MessageRows do not re-render on every change.
+  const branchRef = useRef<(id: string, text: string) => void>(() => {});
+  const stableBranch = useCallback(
+    (id: string, text: string) => branchRef.current(id, text),
+    [],
+  );
+  const branchFromMessage = useCallback(
+    async (messageId: string, text: string) => {
+      if (!session) return;
+      const keepUserTurns = messages
+        .slice(
+          0,
+          messages.findIndex((item) => item.id === messageId),
+        )
+        .filter((item) => item.role === "user").length;
+      try {
+        const fork = (await window.tsunami.request("forkSession", {
+          sessionId: session.id,
+          keepUserTurns,
+        })) as Session;
+        await refresh();
+        setSelectedSession(fork.id);
+        setInput(text);
+      } catch (reason) {
+        setError(reason instanceof Error ? reason.message : String(reason));
+      }
+    },
+    [session, messages, refresh],
+  );
+  branchRef.current = (id, text) => void branchFromMessage(id, text);
+  const rewindRun = useCallback(
+    async (runId: string) => {
+      const zh = language === "zh-CN";
+      if (
+        !(await confirm({
+          title: zh ? "回退项目文件？" : "Rewind project files?",
+          description: zh
+            ? "将项目文件恢复到这次运行开始前的状态。之后新建的文件会被删除，被忽略的文件不受影响。"
+            : "Restore project files to how they were before this run. Files created since then are deleted; ignored files are untouched.",
+          danger: true,
+          confirmLabel: zh ? "回退" : "Rewind",
+          cancelLabel: zh ? "取消" : "Cancel",
+        }))
+      )
+        return;
+      try {
+        const result = (await window.tsunami.request("rewindRun", {
+          runId,
+        })) as { ok?: boolean; message?: string };
+        if (!result?.ok) setError(result?.message ?? "Rewind failed");
+        void refresh();
+      } catch (reason) {
+        setError(reason instanceof Error ? reason.message : String(reason));
+      }
+    },
+    [language, refresh],
+  );
 
   /* Context meter: load on session change and after each terminal run event. */
   const sessionId = session?.id;
@@ -1223,13 +1740,41 @@ export default function App() {
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const scrollContainerRef = useRef<HTMLElement>(null);
 
-  // Auto-scroll to bottom on new messages or active run updates
+  // Follow new output only while the user is at the bottom; scrolling up to
+  // read history stops the view from being pulled back down.
+  const stickToBottomRef = useRef(true);
   useEffect(() => {
-    messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
-  }, [messages.length, sessionEvents.length, currentRun?.id]);
+    const el = scrollContainerRef.current;
+    if (!el) return;
+    const onScroll = () => {
+      stickToBottomRef.current = isNearBottom(el);
+    };
+    el.addEventListener("scroll", onScroll, { passive: true });
+    return () => el.removeEventListener("scroll", onScroll);
+  });
+  useEffect(() => {
+    if (!stickToBottomRef.current) return;
+    const el = scrollContainerRef.current;
+    if (el) el.scrollTop = el.scrollHeight;
+  }, [
+    messages.length,
+    sessionEvents.length,
+    currentRun?.id,
+    streamingText?.text.length,
+  ]);
+
+  const windowed = useMemo(
+    () => windowMessages(messages, windowSize),
+    [messages, windowSize],
+  );
+  // Reset the window whenever the selected session changes.
+  useEffect(() => {
+    setWindowSize(INITIAL_WINDOW);
+  }, [selectedSession]);
 
   // Immediate jump to bottom when switching session
   useEffect(() => {
+    stickToBottomRef.current = true;
     if (scrollContainerRef.current) {
       scrollContainerRef.current.scrollTop =
         scrollContainerRef.current.scrollHeight;
@@ -1307,24 +1852,91 @@ export default function App() {
       setError(reason instanceof Error ? reason.message : String(reason));
     }
   }
+  function rememberPrompt(prompt: string): void {
+    setPromptHistory((current) => {
+      const next = pushHistory(current, prompt);
+      if (next !== current)
+        localStorage.setItem("tsunami.promptHistory", JSON.stringify(next));
+      return next;
+    });
+  }
+
   async function send(): Promise<void> {
-    if (!input.trim() || !session || isAgentRunning) return;
+    if ((!input.trim() && attachedFiles.length === 0) || !session) return;
+    if (attachedFiles.some((file) => file.id.startsWith("pending_"))) {
+      setError(
+        language === "zh-CN"
+          ? "图片仍在上传，请稍候"
+          : "Images are still uploading",
+      );
+      return;
+    }
+    const prompt =
+      input.trim() ||
+      (language === "zh-CN"
+        ? "请查看附带的图片。"
+        : "Please inspect the attached image.");
+    const attachmentIds = attachedFiles.map((file) => file.id);
+    rememberPrompt(prompt);
+    if (isAgentRunning) {
+      setQueuedPrompts((current) => [
+        ...current,
+        { sessionId: session.id, prompt, attachmentIds },
+      ]);
+      setInput("");
+      clearComposerAttachments();
+      return;
+    }
+    await dispatchPrompt(session.id, prompt, attachmentIds);
+  }
+
+  async function dispatchPrompt(
+    sessionId: string,
+    prompt: string,
+    attachmentIds: string[] = [],
+    clearInput = true,
+  ): Promise<boolean> {
     setIsSending(true);
     try {
       await window.tsunami.request("sendMessage", {
-        sessionId: session.id,
-        prompt: input.trim(),
+        sessionId,
+        prompt,
         mode,
         permissionMode: permission,
         providerId: activeProviderId,
+        attachmentIds,
       });
-      setInput("");
+      if (clearInput)
+        setInput((current) => (current.trim() === prompt ? "" : current));
+      if (attachmentIds.length) {
+        setAttachedFiles((current) => {
+          for (const file of current)
+            if (attachmentIds.includes(file.id)) {
+              URL.revokeObjectURL(file.previewUrl);
+              previewUrls.current.delete(file.previewUrl);
+            }
+          return current.filter((file) => !attachmentIds.includes(file.id));
+        });
+      }
       await refresh();
+      return true;
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : String(reason));
+      return false;
     } finally {
       setIsSending(false);
     }
+  }
+  async function sendDockPrompt(prompt: string): Promise<boolean> {
+    if (!session) return false;
+    if (isAgentRunning) {
+      setQueuedPrompts((current) => [
+        ...current,
+        { sessionId: session.id, prompt, attachmentIds: [] },
+      ]);
+      return true;
+    }
+    return dispatchPrompt(session.id, prompt, [], false);
   }
   async function saveProvider(data: Record<string, unknown>): Promise<void> {
     try {
@@ -1451,16 +2063,296 @@ export default function App() {
     await refresh();
   }
 
+  async function renameSession(
+    sessionId: string,
+    title: string,
+  ): Promise<void> {
+    setRenamingSession(undefined);
+    if (!title.trim()) return;
+    try {
+      await window.tsunami.request("renameSession", { sessionId, title });
+      await refresh();
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : String(reason));
+    }
+  }
+
+  async function deleteSession(sessionId: string): Promise<void> {
+    setDeletingSessionId(undefined);
+    try {
+      await window.tsunami.request("deleteSession", { sessionId });
+      if (selectedSession === sessionId) setSelectedSession(undefined);
+      await refresh();
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : String(reason));
+    }
+  }
+
+  async function updateSessionMeta(
+    sessionId: string,
+    patch: SessionMetaPatch,
+  ): Promise<void> {
+    try {
+      await window.tsunami.request("updateSessionMeta", {
+        sessionId,
+        ...patch,
+      });
+      await refresh();
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : String(reason));
+    }
+  }
+
+  async function forkSessionById(sessionId: string): Promise<void> {
+    try {
+      const fork = (await window.tsunami.request("forkSession", {
+        sessionId,
+      })) as Session;
+      await refresh();
+      setSelectedSession(fork.id);
+      setView("workspace");
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : String(reason));
+    }
+  }
+
+  function buildSessionMenu(target: Session): ContextMenuItem[] {
+    const zh = language === "zh-CN";
+    const groups = [
+      ...new Set(
+        (snapshot?.sessions ?? [])
+          .filter((s) => s.projectId === target.projectId && s.group)
+          .map((s) => s.group as string),
+      ),
+    ].sort();
+    const title = getSessionDisplayTitle(target, snapshot?.messages, "");
+    return [
+      {
+        label: zh ? "打开方式" : "Open in",
+        submenu: [
+          {
+            label: zh ? "分屏视图" : "Split view",
+            shortcut: "1",
+            disabled: target.id === session?.id,
+            onSelect: () => {
+              setSplitSessionId(target.id);
+              setView("workspace");
+            },
+          },
+          {
+            label: zh ? "新窗口" : "New window",
+            shortcut: "2",
+            onSelect: () =>
+              void window.tsunami
+                .openSessionWindow(target.id)
+                .catch((reason) => setError(String(reason))),
+          },
+          { type: "separator" },
+          {
+            label: "VS Code",
+            shortcut: "3",
+            onSelect: () =>
+              void window.tsunami
+                .openProjectIn(target.projectId, "vscode")
+                .catch((reason) => setError(String(reason))),
+          },
+          {
+            label: zh ? "资源管理器" : "Explorer",
+            shortcut: "4",
+            onSelect: () =>
+              void window.tsunami
+                .openProjectIn(target.projectId, "explorer")
+                .catch((reason) => setError(String(reason))),
+          },
+        ],
+      },
+      { type: "separator" },
+      {
+        label: target.pinned
+          ? zh
+            ? "取消置顶"
+            : "Unpin"
+          : zh
+            ? "置顶"
+            : "Pin",
+        shortcut: "P",
+        onSelect: () =>
+          void updateSessionMeta(target.id, { pinned: !target.pinned }),
+      },
+      {
+        label: target.unread
+          ? zh
+            ? "标记为已读"
+            : "Mark as read"
+          : zh
+            ? "标记为未读"
+            : "Mark as unread",
+        shortcut: "U",
+        onSelect: () =>
+          void updateSessionMeta(target.id, { unread: !target.unread }),
+      },
+      {
+        label: zh ? "重命名" : "Rename",
+        shortcut: "R",
+        onSelect: () => setRenamingSession({ id: target.id, title }),
+      },
+      {
+        label: zh ? "分叉" : "Fork",
+        shortcut: "F",
+        onSelect: () => void forkSessionById(target.id),
+      },
+      { type: "separator" },
+      {
+        label: zh ? "移动到分组" : "Move to group",
+        submenu: [
+          ...groups.map(
+            (group): ContextMenuItem => ({
+              label: group === target.group ? `✓ ${group}` : group,
+              disabled: group === target.group,
+              onSelect: () => void updateSessionMeta(target.id, { group }),
+            }),
+          ),
+          ...(groups.length > 0 ? [{ type: "separator" } as const] : []),
+          {
+            label: zh ? "新建分组…" : "New group…",
+            onSelect: () => setGroupPrompt({ sessionId: target.id, value: "" }),
+          },
+          ...(target.group
+            ? [
+                {
+                  label: zh ? "移出分组" : "Remove from group",
+                  onSelect: () =>
+                    void updateSessionMeta(target.id, { group: null }),
+                },
+              ]
+            : []),
+        ],
+      },
+      { type: "separator" },
+      {
+        label: target.archived
+          ? zh
+            ? "取消归档"
+            : "Unarchive"
+          : zh
+            ? "归档"
+            : "Archive",
+        shortcut: "A",
+        onSelect: () => {
+          void updateSessionMeta(target.id, { archived: !target.archived });
+          if (!target.archived && splitSessionId === target.id)
+            setSplitSessionId(undefined);
+        },
+      },
+      {
+        label: zh ? "删除" : "Delete",
+        shortcut: "D",
+        danger: true,
+        onSelect: () => setDeletingSessionId(target.id),
+      },
+    ];
+  }
+
+  async function attachImages(files: File[]): Promise<void> {
+    if (!session || !project) return;
+    if (files.length + attachedFiles.length > 8) {
+      setError(
+        language === "zh-CN"
+          ? "每条消息最多添加 8 张图片"
+          : "A message can contain up to eight images",
+      );
+      return;
+    }
+    for (const file of files) {
+      const pendingId = `pending_${crypto.randomUUID()}`;
+      const previewUrl = URL.createObjectURL(file);
+      previewUrls.current.add(previewUrl);
+      setAttachedFiles((current) => [
+        ...current,
+        {
+          id: pendingId,
+          name: file.name || "image",
+          mimeType: file.type,
+          sizeBytes: file.size,
+          previewUrl,
+        },
+      ]);
+      try {
+        const bytes = new Uint8Array(await file.arrayBuffer());
+        const saved = (await window.tsunami.request("attachData", {
+          dataBase64: bytesToBase64(bytes),
+          name: file.name || `pasted-${Date.now()}.png`,
+          mimeType: file.type,
+          projectId: project?.id,
+          sessionId: session?.id,
+        })) as { id: string };
+        setAttachedFiles((current) =>
+          current.map((item) =>
+            item.id === pendingId ? { ...item, id: saved.id } : item,
+          ),
+        );
+      } catch (reason) {
+        URL.revokeObjectURL(previewUrl);
+        previewUrls.current.delete(previewUrl);
+        setAttachedFiles((current) =>
+          current.filter((item) => item.id !== pendingId),
+        );
+        setError(reason instanceof Error ? reason.message : String(reason));
+      }
+    }
+  }
+
+  function clearComposerAttachments(): void {
+    for (const file of attachedFiles) {
+      URL.revokeObjectURL(file.previewUrl);
+      previewUrls.current.delete(file.previewUrl);
+    }
+    setAttachedFiles([]);
+  }
+
+  function removeComposerAttachment(id: string): void {
+    const file = attachedFiles.find((item) => item.id === id);
+    if (file) {
+      URL.revokeObjectURL(file.previewUrl);
+      previewUrls.current.delete(file.previewUrl);
+    }
+    setAttachedFiles((current) => current.filter((item) => item.id !== id));
+  }
+
   async function attachFile(): Promise<void> {
+    if (!session || !project) return;
     const file = await window.tsunami.pickFile();
     if (!file) return;
     try {
-      await window.tsunami.request("attachFile", {
+      const saved = (await window.tsunami.request("attachFile", {
         sourcePath: file,
         projectId: project?.id,
         sessionId: session?.id,
-      });
-      setAttachedFiles((current) => [...current, file]);
+      })) as { id: string; name: string; mimeType?: string; sizeBytes: number };
+      if (
+        !saved.mimeType ||
+        !/^image\/(png|jpeg|gif|webp)$/.test(saved.mimeType)
+      )
+        throw new Error(
+          language === "zh-CN"
+            ? "对话附件目前仅支持 PNG、JPEG、GIF 或 WebP 图片"
+            : "Conversation attachments support PNG, JPEG, GIF or WebP images",
+        );
+      const image = (await window.tsunami.request("readAttachmentImage", {
+        attachmentId: saved.id,
+        sessionId: session?.id,
+      })) as { data: string; mimeType: string };
+      const previewUrl = `data:${image.mimeType};base64,${image.data}`;
+      setAttachedFiles((current) => [
+        ...current,
+        {
+          id: saved.id,
+          name: saved.name,
+          mimeType: image.mimeType,
+          sizeBytes: saved.sizeBytes,
+          previewUrl,
+        },
+      ]);
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : String(reason));
     }
@@ -1486,13 +2378,18 @@ export default function App() {
     }
   }
 
-  async function resolveApproval(allowed: boolean): Promise<void> {
+  async function resolveApproval(
+    allowed: boolean,
+    remember = false,
+  ): Promise<void> {
     if (!approval) return;
+    const approvalId = approval.payload.approvalId;
     await window.tsunami.request("approve", {
-      approvalId: String(approval.payload.approvalId ?? ""),
+      approvalId: String(approvalId ?? ""),
       allowed,
+      ...(remember ? { remember: true } : {}),
     });
-    setApproval(undefined);
+    setApprovalQueue((current) => removeApproval(current, approvalId));
   }
 
   /* --- Skills actions --- */
@@ -1630,12 +2527,19 @@ export default function App() {
                   ? "显示侧边栏 (Ctrl+B)"
                   : "Show sidebar (Ctrl+B)"
             }
-            aria-label="Toggle sidebar"
+            aria-label={language === "zh-CN" ? "切换侧边栏" : "Toggle sidebar"}
           >
             <svg width="15" height="15" viewBox="0 0 16 16" fill="currentColor">
               <path d="M2 3a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v10a1 1 0 0 1-1 1H3a1 1 0 0 1-1-1V3zm5 1H3v8h4V4zm1 8h5V4H8v8z" />
             </svg>
           </button>
+          <img
+            className="titlebar-brand-icon"
+            src="./branding/icon.png"
+            width="20"
+            height="20"
+            alt=""
+          />
           <span className="titlebar-brand">TSUNAMI</span>
           <span
             className={`host-dot ${snapshot?.host.status === "ready" ? "ready" : ""}`}
@@ -1736,49 +2640,36 @@ export default function App() {
             }}
           >
             {/* VS Code Style Activity Bar */}
-            <div className="activity-bar">
+            <div
+              className="activity-bar"
+              role="navigation"
+              aria-label={language === "zh-CN" ? "主导航" : "Main navigation"}
+            >
               <div className="activity-bar-group">
                 <button
                   type="button"
-                  className={`activity-bar-btn ${sidebarTab === "explorer" ? "active" : ""}`}
-                  onClick={() => setSidebarTab("explorer")}
+                  className={`activity-bar-btn ${sidebarTab === "explorer" && view === "workspace" ? "active" : ""}`}
+                  onClick={() => {
+                    setSidebarTab("explorer");
+                    if (view !== "workspace") setView("workspace");
+                  }}
                   title={
                     language === "zh-CN" ? "资源管理器 (项目)" : "Explorer"
                   }
                 >
-                  <svg
-                    width="18"
-                    height="18"
-                    viewBox="0 0 16 16"
-                    fill="currentColor"
-                  >
-                    <path d="M14.5 2H5.5a1.5 1.5 0 0 0-1.5 1.5v9a1.5 1.5 0 0 0 1.5 1.5h9a1.5 1.5 0 0 0 1.5-1.5v-9A1.5 1.5 0 0 0 14.5 2zm.5 10.5a.5.5 0 0 1-.5.5h-9a.5.5 0 0 1-.5-.5v-9a.5.5 0 0 1 .5-.5h9a.5.5 0 0 1 .5.5v9z" />
-                    <path d="M2.5 5H1.5A1.5 1.5 0 0 0 0 6.5v8A1.5 1.5 0 0 0 1.5 16h9a1.5 1.5 0 0 0 1.5-1.5v-1h-1v1a.5.5 0 0 1-.5.5h-9a.5.5 0 0 1-.5-.5v-8a.5.5 0 0 1 .5-.5h1V5z" />
-                  </svg>
+                  <AppIcon name="files" />
                 </button>
 
                 <button
                   type="button"
-                  className={`activity-bar-btn ${sidebarTab === "changes" ? "active" : ""}`}
-                  onClick={() => setSidebarTab("changes")}
-                  title={
-                    language === "zh-CN"
-                      ? "源代码管理 (Changes)"
-                      : "Source Control (Changes)"
-                  }
+                  className={`activity-bar-btn ${sidebarTab === "changes" && view === "workspace" ? "active" : ""}`}
+                  onClick={() => {
+                    setSidebarTab("changes");
+                    if (view !== "workspace") setView("workspace");
+                  }}
+                  title={language === "zh-CN" ? "源代码管理" : "Source Control"}
                 >
-                  <svg
-                    width="18"
-                    height="18"
-                    viewBox="0 0 16 16"
-                    fill="currentColor"
-                  >
-                    <path
-                      fillRule="evenodd"
-                      clipRule="evenodd"
-                      d="M11.75 1.5a2.25 2.25 0 1 0-1.748 3.666 4.25 4.25 0 0 1-3.415 3.395 2.25 2.25 0 1 0-1.087 1.488V5.951A2.25 2.25 0 1 0 4 3.75a2.25 2.25 0 0 0 1.5 2.122v4.256A2.25 2.25 0 1 0 6.913 11.8a5.75 5.75 0 0 0 4.337-4.55 2.25 2.25 0 1 0 .5-4.75zM4 2.5a1.25 1.25 0 1 1 0 2.5 1.25 1.25 0 0 1 0-2.5zm1.25 11a1.25 1.25 0 1 1-2.5 0 1.25 1.25 0 0 1 2.5 0zm6.5-9.75a1.25 1.25 0 1 1 0-2.5 1.25 1.25 0 0 1 0 2.5z"
-                    />
-                  </svg>
+                  <AppIcon name="gitBranch" />
                   {uncommittedCount > 0 && (
                     <span className="activity-badge">{uncommittedCount}</span>
                   )}
@@ -1792,7 +2683,7 @@ export default function App() {
                   onClick={() => setView("automations")}
                   title={t.automations}
                 >
-                  <span style={{ fontSize: "16px" }}>◷</span>
+                  <AppIcon name="calendarClock" />
                 </button>
                 <button
                   type="button"
@@ -1800,7 +2691,20 @@ export default function App() {
                   onClick={() => setView("memory")}
                   title={t.memory}
                 >
-                  <span style={{ fontSize: "16px" }}>◌</span>
+                  <AppIcon name="brain" />
+                </button>
+                <button
+                  type="button"
+                  className={`activity-bar-btn ${view === "browser" ? "active" : ""}`}
+                  onClick={() => setView("browser")}
+                  title={
+                    language === "zh-CN" ? "终端与浏览器" : "Terminal & browser"
+                  }
+                  aria-label={
+                    language === "zh-CN" ? "终端与浏览器" : "Terminal & browser"
+                  }
+                >
+                  <AppIcon name="terminal" />
                 </button>
                 <button
                   type="button"
@@ -1808,7 +2712,7 @@ export default function App() {
                   onClick={() => setView("settings")}
                   title={t.settings}
                 >
-                  <span style={{ fontSize: "16px" }}>⚙</span>
+                  <AppIcon name="settings" />
                 </button>
                 <button
                   type="button"
@@ -1816,9 +2720,7 @@ export default function App() {
                   onClick={() => setTheme(theme === "dark" ? "light" : "dark")}
                   title={t.theme}
                 >
-                  <span style={{ fontSize: "16px" }}>
-                    {theme === "dark" ? "☼" : "◐"}
-                  </span>
+                  <AppIcon name={theme === "dark" ? "sun" : "moon"} />
                 </button>
               </div>
             </div>
@@ -1845,15 +2747,59 @@ export default function App() {
                       ＋
                     </button>
                   </div>
+                  <input
+                    type="search"
+                    className="session-search"
+                    value={sessionFilter}
+                    onChange={(event) => setSessionFilter(event.target.value)}
+                    placeholder={
+                      language === "zh-CN" ? "搜索会话…" : "Search sessions…"
+                    }
+                    aria-label={
+                      language === "zh-CN" ? "搜索会话" : "Search sessions"
+                    }
+                  />
+                  <button
+                    type="button"
+                    className={`session-archive-toggle${showArchived ? " active" : ""}`}
+                    aria-pressed={showArchived}
+                    onClick={() => setShowArchived((value) => !value)}
+                  >
+                    {showArchived
+                      ? language === "zh-CN"
+                        ? "← 返回会话"
+                        : "← Back to sessions"
+                      : `${language === "zh-CN" ? "已归档" : "Archived"} (${
+                          snapshot?.sessions.filter((s) => s.archived).length ??
+                          0
+                        })`}
+                  </button>
                   <div className="project-tree-scroll">
                     {(snapshot?.projects ?? []).map((item) => {
-                      const children =
+                      const query = sessionFilter.trim().toLowerCase();
+                      const children = (
                         snapshot?.sessions.filter(
-                          (s) => s.projectId === item.id,
-                        ) ?? [];
+                          (s) =>
+                            s.projectId === item.id &&
+                            Boolean(s.archived) === showArchived &&
+                            (!query ||
+                              getSessionDisplayTitle(s, snapshot?.messages, "")
+                                .toLowerCase()
+                                .includes(query)),
+                        ) ?? []
+                      )
+                        .slice()
+                        .sort(
+                          (a, b) =>
+                            Number(Boolean(b.pinned)) -
+                              Number(Boolean(a.pinned)) ||
+                            (a.group ?? "").localeCompare(b.group ?? ""),
+                        );
+                      if (query && children.length === 0) return null;
                       const expanded =
-                        expandedProjects[item.id] ??
-                        item.id === selectedProject;
+                        Boolean(query) ||
+                        (expandedProjects[item.id] ??
+                          item.id === selectedProject);
                       return (
                         <div className="project-tree-node" key={item.id}>
                           <div className="project-node-row">
@@ -1892,39 +2838,155 @@ export default function App() {
                           </div>
                           {expanded && (
                             <div className="project-tree-sessions">
-                              {children.map((child) => (
-                                <button
-                                  type="button"
-                                  key={child.id}
-                                  className={`session-item ${child.id === session?.id ? "selected" : ""}`}
-                                  onClick={() => {
-                                    setSelectedProject(item.id);
-                                    setSelectedSession(child.id);
-                                    setActiveDiffFile(null);
-                                    setView("workspace");
-                                  }}
-                                >
-                                  <span
-                                    className={`status-pill ${child.status}`}
-                                  />
-                                  <span className="truncate">
-                                    {getSessionDisplayTitle(
-                                      child,
-                                      snapshot?.messages,
-                                      language === "zh-CN"
-                                        ? "新会话"
-                                        : "New session",
-                                    )}
-                                  </span>
-                                </button>
-                              ))}
+                              {children.map((child) =>
+                                renamingSession?.id === child.id ? (
+                                  <form
+                                    key={child.id}
+                                    className="session-rename"
+                                    onSubmit={(event) => {
+                                      event.preventDefault();
+                                      void renameSession(
+                                        child.id,
+                                        renamingSession.title,
+                                      );
+                                    }}
+                                  >
+                                    <input
+                                      ref={(el) => el?.focus()}
+                                      value={renamingSession.title}
+                                      aria-label={
+                                        language === "zh-CN"
+                                          ? "会话名称"
+                                          : "Session name"
+                                      }
+                                      onChange={(event) =>
+                                        setRenamingSession({
+                                          id: child.id,
+                                          title: event.target.value,
+                                        })
+                                      }
+                                      onKeyDown={(event) => {
+                                        if (event.key === "Escape")
+                                          setRenamingSession(undefined);
+                                      }}
+                                      onBlur={() =>
+                                        setRenamingSession(undefined)
+                                      }
+                                    />
+                                  </form>
+                                ) : (
+                                  <div
+                                    className="session-item-row"
+                                    key={child.id}
+                                    onContextMenu={(event) => {
+                                      event.preventDefault();
+                                      setSessionMenu({
+                                        x: event.clientX,
+                                        y: event.clientY,
+                                        sessionId: child.id,
+                                      });
+                                    }}
+                                  >
+                                    <button
+                                      type="button"
+                                      className={`session-item ${child.id === session?.id ? "selected" : ""}${child.unread ? " unread" : ""}${sessionMenu?.sessionId === child.id ? " menu-open" : ""}`}
+                                      onClick={() => {
+                                        setSelectedProject(item.id);
+                                        setSelectedSession(child.id);
+                                        setActiveDiffFile(null);
+                                        setView("workspace");
+                                        if (child.unread)
+                                          void updateSessionMeta(child.id, {
+                                            unread: false,
+                                          });
+                                      }}
+                                    >
+                                      <span
+                                        className={`status-pill ${child.status}`}
+                                      />
+                                      {child.pinned && (
+                                        <span
+                                          className="session-pin"
+                                          aria-label={
+                                            language === "zh-CN"
+                                              ? "已置顶"
+                                              : "Pinned"
+                                          }
+                                        >
+                                          ⌃
+                                        </span>
+                                      )}
+                                      {child.group && (
+                                        <span className="session-group-tag">
+                                          {child.group}
+                                        </span>
+                                      )}
+                                      <span className="truncate">
+                                        {getSessionDisplayTitle(
+                                          child,
+                                          snapshot?.messages,
+                                          language === "zh-CN"
+                                            ? "新会话"
+                                            : "New session",
+                                        )}
+                                      </span>
+                                    </button>
+                                    <span className="session-item-actions">
+                                      <button
+                                        type="button"
+                                        aria-label={
+                                          language === "zh-CN"
+                                            ? "重命名"
+                                            : "Rename"
+                                        }
+                                        title={
+                                          language === "zh-CN"
+                                            ? "重命名"
+                                            : "Rename"
+                                        }
+                                        onClick={() =>
+                                          setRenamingSession({
+                                            id: child.id,
+                                            title: getSessionDisplayTitle(
+                                              child,
+                                              snapshot?.messages,
+                                              "",
+                                            ),
+                                          })
+                                        }
+                                      >
+                                        <span aria-hidden="true">✎</span>
+                                      </button>
+                                      <button
+                                        type="button"
+                                        aria-label={
+                                          language === "zh-CN"
+                                            ? "删除会话"
+                                            : "Delete session"
+                                        }
+                                        title={
+                                          language === "zh-CN"
+                                            ? "删除会话"
+                                            : "Delete session"
+                                        }
+                                        onClick={() =>
+                                          setDeletingSessionId(child.id)
+                                        }
+                                      >
+                                        <span aria-hidden="true">×</span>
+                                      </button>
+                                    </span>
+                                  </div>
+                                ),
+                              )}
                               {children.length === 0 && (
                                 <button
                                   type="button"
                                   className="session-item-empty"
                                   onClick={() => void newSession(item.id)}
                                 >
-                                  ＋ {t.newSession}
+                                  <span aria-hidden="true">＋</span>{" "}
+                                  {t.newSession}
                                 </button>
                               )}
                             </div>
@@ -1938,7 +3000,7 @@ export default function App() {
                         className="project-tree-add"
                         onClick={addProject}
                       >
-                        ＋ {t.addProject}
+                        <span aria-hidden="true">＋</span> {t.addProject}
                       </button>
                     )}
                   </div>
@@ -1953,6 +3015,7 @@ export default function App() {
                   onSelectFile={handleSelectDiffFile}
                   onRefresh={refreshGitStatus}
                   language={language}
+                  aiCommitMessages={snapshot?.settings.aiCommitMessages === "1"}
                 />
               )}
             </div>
@@ -1967,144 +3030,399 @@ export default function App() {
             />
           </aside>
         )}
+        {isNarrow && sidebarOpen && (
+          <button
+            type="button"
+            className="sidebar-backdrop"
+            aria-label={language === "zh-CN" ? "关闭侧边栏" : "Close sidebar"}
+            onClick={() => setSidebarOpen(false)}
+          />
+        )}
 
         {/* ─── Main area ─── */}
         <main className="main-area">
-          <header className="topbar">
-            <div className="breadcrumbs">
-              {!sidebarOpen && (
-                <button
-                  className="breadcrumb-btn sidebar-expand-hint-btn"
-                  onClick={() => setSidebarOpen(true)}
-                  title={language === "zh-CN" ? "显示侧边栏" : "Show sidebar"}
-                >
-                  ☰
-                </button>
-              )}
-              <button
-                className="breadcrumb-btn"
-                onClick={() => {
-                  setSidebarOpen(true);
-                  setView("workspace");
-                }}
-              >
-                {t.projects}
-              </button>
-              {project && (
-                <>
+          <header className={`topbar topbar-${view}`}>
+            {view === "settings" ? (
+              <>
+                <div className="breadcrumbs">
+                  {!sidebarOpen && (
+                    <button
+                      type="button"
+                      className="breadcrumb-btn sidebar-expand-hint-btn"
+                      onClick={() => setSidebarOpen(true)}
+                      title={
+                        language === "zh-CN" ? "显示侧边栏" : "Show sidebar"
+                      }
+                    >
+                      ☰
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="topbar-back-btn"
+                    onClick={() => setView("workspace")}
+                    title={t.backToWorkspace}
+                  >
+                    <svg
+                      width="14"
+                      height="14"
+                      viewBox="0 0 24 24"
+                      fill="none"
+                      stroke="currentColor"
+                      strokeWidth="2.2"
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                      aria-hidden="true"
+                    >
+                      <line x1="19" y1="12" x2="5" y2="12" />
+                      <polyline points="12 19 5 12 12 5" />
+                    </svg>
+                    <span>{t.backToWorkspace}</span>
+                  </button>
                   <span className="slash">/</span>
                   <button
-                    className="breadcrumb-btn active"
-                    onClick={() => setView("workspace")}
+                    type="button"
+                    className="breadcrumb-btn"
+                    onClick={() => setSettingsTab("appearance")}
                   >
-                    {project.name}
+                    {t.settings}
                   </button>
-                </>
-              )}
-              {session && (
-                <>
                   <span className="slash">/</span>
-                  <strong>
-                    {getSessionDisplayTitle(
-                      session,
-                      snapshot?.messages,
-                      language === "zh-CN" ? "新会话" : "New session",
-                    )}
+                  <strong className="topbar-current-page">
+                    {settingsTab === "appearance"
+                      ? t.appearance
+                      : settingsTab === "theme"
+                        ? t.themeStudio
+                        : settingsTab === "models"
+                          ? t.models
+                          : t.general}
                   </strong>
-                </>
-              )}
-            </div>
-            <div className="top-actions">
-              {/* Model quick-switch */}
-              {snapshot && snapshot.providers.length > 0 && (
-                <select
-                  className="model-switcher"
-                  value={activeProviderId ?? ""}
-                  onChange={(e) => selectProvider(e.target.value)}
-                  aria-label={t.selectModel}
-                >
-                  {snapshot.providers
-                    .filter((p) => p.enabled)
-                    .map((p) => (
-                      <option key={p.id} value={p.id}>
-                        {p.name} · {p.modelId}
-                      </option>
-                    ))}
-                </select>
-              )}
-              <button
-                type="button"
-                className={`quiet-button sc-nav-btn ${sidebarTab === "changes" && sidebarOpen ? "active" : ""}`}
-                onClick={() => {
-                  if (view !== "workspace") setView("workspace");
-                  if (!sidebarOpen) {
-                    setSidebarOpen(true);
-                    setSidebarTab("changes");
-                  } else if (sidebarTab === "changes") {
-                    setSidebarTab("explorer");
-                  } else {
-                    setSidebarTab("changes");
-                  }
-                }}
-                title={t.changes}
-              >
-                <svg
-                  width="14"
-                  height="14"
-                  viewBox="0 0 16 16"
-                  fill="currentColor"
-                >
-                  <path
-                    fillRule="evenodd"
-                    clipRule="evenodd"
-                    d="M11.75 1.5a2.25 2.25 0 1 0-1.748 3.666 4.25 4.25 0 0 1-3.415 3.395 2.25 2.25 0 1 0-1.087 1.488V5.951A2.25 2.25 0 1 0 4 3.75a2.25 2.25 0 0 0 1.5 2.122v4.256A2.25 2.25 0 1 0 6.913 11.8a5.75 5.75 0 0 0 4.337-4.55 2.25 2.25 0 1 0 .5-4.75zM4 2.5a1.25 1.25 0 1 1 0 2.5 1.25 1.25 0 0 1 0-2.5zm1.25 11a1.25 1.25 0 1 1-2.5 0 1.25 1.25 0 0 1 2.5 0zm6.5-9.75a1.25 1.25 0 1 1 0-2.5 1.25 1.25 0 0 1 0 2.5z"
+                </div>
+                <div className="top-actions">
+                  <div className="topbar-tabs-segment" role="tablist">
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={settingsTab === "appearance"}
+                      className={`topbar-tab-pill ${settingsTab === "appearance" ? "active" : ""}`}
+                      onClick={() => setSettingsTab("appearance")}
+                    >
+                      <svg
+                        width="13"
+                        height="13"
+                        viewBox="0 0 24 24"
+                        fill="none"
+                        stroke="currentColor"
+                        strokeWidth="2"
+                        strokeLinecap="round"
+                        strokeLinejoin="round"
+                        aria-hidden="true"
+                      >
+                        <circle cx="13.5" cy="6.5" r=".5" fill="currentColor" />
+                        <circle
+                          cx="17.5"
+                          cy="10.5"
+                          r=".5"
+                          fill="currentColor"
+                        />
+                        <circle cx="8.5" cy="7.5" r=".5" fill="currentColor" />
+                        <circle cx="6.5" cy="12.5" r=".5" fill="currentColor" />
+                        <path d="M12 2C6.5 2 2 6.5 2 12s4.5 10 10 10c.926 0 1.648-.746 1.648-1.688 0-.437-.18-.835-.437-1.125-.29-.289-.438-.652-.438-1.125a1.64 1.64 0 0 1 1.668-1.668h1.996c3.051 0 5.555-2.503 5.555-5.554C21.965 6.012 17.461 2 12 2z" />
+                      </svg>
+                      <span>{t.appearance}</span>
+                    </button>
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={settingsTab === "theme"}
+                      className={`topbar-tab-pill ${settingsTab === "theme" ? "active" : ""}`}
+                      onClick={() => setSettingsTab("theme")}
+                    >
+                      <svg
+                        width="13"
+                        height="13"
+                        viewBox="0 0 24 24"
+                        fill="none"
+                        stroke="currentColor"
+                        strokeWidth="2"
+                        strokeLinecap="round"
+                        strokeLinejoin="round"
+                        aria-hidden="true"
+                      >
+                        <path d="m12 19 7-7 3 3-7 7-3-3z" />
+                        <path d="m18 13-1.5-7.5L2 2l3.5 14.5L13 18l5-5z" />
+                        <path d="m2 2 7.586 7.586" />
+                        <circle cx="11" cy="11" r="2" />
+                      </svg>
+                      <span>{t.themeStudio}</span>
+                    </button>
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={settingsTab === "models"}
+                      className={`topbar-tab-pill ${settingsTab === "models" ? "active" : ""}`}
+                      onClick={() => setSettingsTab("models")}
+                    >
+                      <svg
+                        width="13"
+                        height="13"
+                        viewBox="0 0 24 24"
+                        fill="none"
+                        stroke="currentColor"
+                        strokeWidth="2"
+                        strokeLinecap="round"
+                        strokeLinejoin="round"
+                        aria-hidden="true"
+                      >
+                        <rect x="4" y="4" width="16" height="16" rx="2" />
+                        <rect x="9" y="9" width="6" height="6" />
+                        <line x1="9" y1="1" x2="9" y2="4" />
+                        <line x1="15" y1="1" x2="15" y2="4" />
+                        <line x1="9" y1="20" x2="9" y2="23" />
+                        <line x1="15" y1="20" x2="15" y2="23" />
+                        <line x1="20" y1="9" x2="23" y2="9" />
+                        <line x1="20" y1="14" x2="23" y2="14" />
+                        <line x1="1" y1="9" x2="4" y2="9" />
+                        <line x1="1" y1="14" x2="4" y2="14" />
+                      </svg>
+                      <span>{t.models}</span>
+                    </button>
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={settingsTab === "general"}
+                      className={`topbar-tab-pill ${settingsTab === "general" ? "active" : ""}`}
+                      onClick={() => setSettingsTab("general")}
+                    >
+                      <svg
+                        width="13"
+                        height="13"
+                        viewBox="0 0 24 24"
+                        fill="none"
+                        stroke="currentColor"
+                        strokeWidth="2"
+                        strokeLinecap="round"
+                        strokeLinejoin="round"
+                        aria-hidden="true"
+                      >
+                        <circle cx="12" cy="12" r="3" />
+                        <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z" />
+                      </svg>
+                      <span>{t.general}</span>
+                    </button>
+                  </div>
+                </div>
+              </>
+            ) : view !== "workspace" ? (
+              <>
+                <div className="breadcrumbs">
+                  {!sidebarOpen && (
+                    <button
+                      type="button"
+                      className="breadcrumb-btn sidebar-expand-hint-btn"
+                      onClick={() => setSidebarOpen(true)}
+                      title={
+                        language === "zh-CN" ? "显示侧边栏" : "Show sidebar"
+                      }
+                    >
+                      ☰
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="topbar-back-btn"
+                    onClick={() => setView("workspace")}
+                    title={t.backToWorkspace}
+                  >
+                    <svg
+                      width="14"
+                      height="14"
+                      viewBox="0 0 24 24"
+                      fill="none"
+                      stroke="currentColor"
+                      strokeWidth="2.2"
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                      aria-hidden="true"
+                    >
+                      <line x1="19" y1="12" x2="5" y2="12" />
+                      <polyline points="12 19 5 12 12 5" />
+                    </svg>
+                    <span>{t.backToWorkspace}</span>
+                  </button>
+                  <span className="slash">/</span>
+                  <strong className="topbar-current-page">
+                    {getAuxiliaryViewTitle(view, t, language)}
+                  </strong>
+                </div>
+                <div className="top-actions">
+                  <button
+                    type="button"
+                    className="topbar-return-btn"
+                    onClick={() => setView("workspace")}
+                    title={t.backToWorkspace}
+                  >
+                    <svg
+                      width="12"
+                      height="12"
+                      viewBox="0 0 24 24"
+                      fill="none"
+                      stroke="currentColor"
+                      strokeWidth="2.5"
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                      aria-hidden="true"
+                    >
+                      <line x1="18" y1="6" x2="6" y2="18" />
+                      <line x1="6" y1="6" x2="18" y2="18" />
+                    </svg>
+                    <span>{language === "zh-CN" ? "返回对话" : "Done"}</span>
+                  </button>
+                </div>
+              </>
+            ) : (
+              <>
+                <div className="breadcrumbs">
+                  {!sidebarOpen && (
+                    <button
+                      type="button"
+                      className="breadcrumb-btn sidebar-expand-hint-btn"
+                      onClick={() => setSidebarOpen(true)}
+                      title={
+                        language === "zh-CN" ? "显示侧边栏" : "Show sidebar"
+                      }
+                    >
+                      ☰
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="breadcrumb-btn"
+                    onClick={() => {
+                      setSidebarOpen(true);
+                      setView("workspace");
+                    }}
+                  >
+                    {t.projects}
+                  </button>
+                  {project && (
+                    <>
+                      <span className="slash">/</span>
+                      <button
+                        type="button"
+                        className="breadcrumb-btn active"
+                        onClick={() => setView("workspace")}
+                      >
+                        {project.name}
+                      </button>
+                    </>
+                  )}
+                  {session && (
+                    <>
+                      <span className="slash">/</span>
+                      <strong>
+                        {getSessionDisplayTitle(
+                          session,
+                          snapshot?.messages,
+                          language === "zh-CN" ? "新会话" : "New session",
+                        )}
+                      </strong>
+                    </>
+                  )}
+                </div>
+                <div className="top-actions">
+                  {/* Model quick-switch */}
+                  <ModelPicker
+                    providers={snapshot?.providers ?? []}
+                    activeId={activeProviderId}
+                    language={language}
+                    label={t.selectModel}
+                    onChange={selectProvider}
+                    onOpenManagement={() => {
+                      setSettingsTab("models");
+                      setView("settings");
+                    }}
                   />
-                </svg>
-                <span>{t.changes}</span>
-                {uncommittedCount > 0 && (
-                  <span className="sc-badge-bubble">{uncommittedCount}</span>
-                )}
-              </button>
-              <button
-                className={`quiet-button ${rightPanel === "files" ? "active" : ""}`}
-                onClick={() => {
-                  if (view !== "workspace") setView("workspace");
-                  setRightPanel((prev) =>
-                    prev === "files" ? undefined : "files",
-                  );
-                }}
-              >
-                {t.files}
-              </button>
-              <button
-                className={`quiet-button ${rightPanel === "runs" ? "active" : ""}`}
-                onClick={() => {
-                  if (view !== "workspace") setView("workspace");
-                  setRightPanel((prev) =>
-                    prev === "runs" ? undefined : "runs",
-                  );
-                }}
-              >
-                {currentRun ? (
-                  <>
-                    <span className="spinner" /> {t.running}
-                  </>
-                ) : (
-                  t.runDetails
-                )}
-              </button>
-              <button
-                className={`quiet-button ${rightPanel === "artifacts" ? "active" : ""}`}
-                onClick={() => {
-                  if (view !== "workspace") setView("workspace");
-                  setRightPanel((prev) =>
-                    prev === "artifacts" ? undefined : "artifacts",
-                  );
-                }}
-              >
-                Artifacts
-              </button>
-            </div>
+                  <button
+                    type="button"
+                    className={`quiet-button sc-nav-btn ${sidebarTab === "changes" && sidebarOpen ? "active" : ""}`}
+                    onClick={() => {
+                      if (view !== "workspace") setView("workspace");
+                      if (!sidebarOpen) {
+                        setSidebarOpen(true);
+                        setSidebarTab("changes");
+                      } else if (sidebarTab === "changes") {
+                        setSidebarTab("explorer");
+                      } else {
+                        setSidebarTab("changes");
+                      }
+                    }}
+                    title={t.changes}
+                  >
+                    <svg
+                      width="14"
+                      height="14"
+                      viewBox="0 0 16 16"
+                      fill="currentColor"
+                    >
+                      <path
+                        fillRule="evenodd"
+                        clipRule="evenodd"
+                        d="M11.75 1.5a2.25 2.25 0 1 0-1.748 3.666 4.25 4.25 0 0 1-3.415 3.395 2.25 2.25 0 1 0-1.087 1.488V5.951A2.25 2.25 0 1 0 4 3.75a2.25 2.25 0 0 0 1.5 2.122v4.256A2.25 2.25 0 1 0 6.913 11.8a5.75 5.75 0 0 0 4.337-4.55 2.25 2.25 0 1 0 .5-4.75zM4 2.5a1.25 1.25 0 1 1 0 2.5 1.25 1.25 0 0 1 0-2.5zm1.25 11a1.25 1.25 0 1 1-2.5 0 1.25 1.25 0 0 1 2.5 0zm6.5-9.75a1.25 1.25 0 1 1 0-2.5 1.25 1.25 0 0 1 0 2.5z"
+                      />
+                    </svg>
+                    <span>{t.changes}</span>
+                    {uncommittedCount > 0 && (
+                      <span className="sc-badge-bubble">
+                        {uncommittedCount}
+                      </span>
+                    )}
+                  </button>
+                  <button
+                    type="button"
+                    className={`quiet-button ${rightPanel === "files" ? "active" : ""}`}
+                    onClick={() => {
+                      if (view !== "workspace") setView("workspace");
+                      setRightPanel((prev) =>
+                        prev === "files" ? undefined : "files",
+                      );
+                    }}
+                  >
+                    {t.files}
+                  </button>
+                  <button
+                    type="button"
+                    className={`quiet-button ${rightPanel === "runs" ? "active" : ""}`}
+                    onClick={() => {
+                      if (view !== "workspace") setView("workspace");
+                      setRightPanel((prev) =>
+                        prev === "runs" ? undefined : "runs",
+                      );
+                    }}
+                  >
+                    {currentRun ? (
+                      <>
+                        <span className="spinner" /> {t.running}
+                      </>
+                    ) : (
+                      t.runDetails
+                    )}
+                  </button>
+                  <button
+                    type="button"
+                    className={`quiet-button ${rightPanel === "artifacts" ? "active" : ""}`}
+                    onClick={() => {
+                      if (view !== "workspace") setView("workspace");
+                      setRightPanel((prev) =>
+                        prev === "artifacts" ? undefined : "artifacts",
+                      );
+                    }}
+                  >
+                    {t.artifacts}
+                  </button>
+                </div>
+              </>
+            )}
           </header>
           {(currentRun || approval) && (
             <RunStatusBar
@@ -2132,20 +3450,170 @@ export default function App() {
               <button onClick={() => void refresh()}>{t.refresh}</button>
             </div>
           )}
+          {confirmDialog}
+          {sessionMenu &&
+            (() => {
+              const target = snapshot?.sessions.find(
+                (s) => s.id === sessionMenu.sessionId,
+              );
+              return target ? (
+                <ContextMenu
+                  x={sessionMenu.x}
+                  y={sessionMenu.y}
+                  items={buildSessionMenu(target)}
+                  onClose={closeSessionMenu}
+                  label={language === "zh-CN" ? "会话操作" : "Session actions"}
+                />
+              ) : null;
+            })()}
+          {groupPrompt && (
+            <div
+              className="modal-backdrop"
+              role="presentation"
+              onClick={() => setGroupPrompt(undefined)}
+            >
+              <form
+                className="modal group-prompt"
+                role="dialog"
+                aria-modal="true"
+                aria-label={language === "zh-CN" ? "新建分组" : "New group"}
+                onClick={(event) => event.stopPropagation()}
+                onSubmit={(event) => {
+                  event.preventDefault();
+                  const name = groupPrompt.value.trim();
+                  if (name)
+                    void updateSessionMeta(groupPrompt.sessionId, {
+                      group: name,
+                    });
+                  setGroupPrompt(undefined);
+                }}
+              >
+                <h3>{language === "zh-CN" ? "新建分组" : "New group"}</h3>
+                <input
+                  ref={(el) => el?.focus()}
+                  maxLength={80}
+                  value={groupPrompt.value}
+                  placeholder={language === "zh-CN" ? "分组名称" : "Group name"}
+                  aria-label={language === "zh-CN" ? "分组名称" : "Group name"}
+                  onChange={(event) =>
+                    setGroupPrompt({
+                      ...groupPrompt,
+                      value: event.target.value,
+                    })
+                  }
+                  onKeyDown={(event) => {
+                    if (event.key === "Escape") setGroupPrompt(undefined);
+                  }}
+                />
+                <div className="group-prompt-actions">
+                  <button
+                    type="button"
+                    className="secondary-btn"
+                    onClick={() => setGroupPrompt(undefined)}
+                  >
+                    {language === "zh-CN" ? "取消" : "Cancel"}
+                  </button>
+                  <button type="submit" className="primary-btn">
+                    {language === "zh-CN" ? "创建" : "Create"}
+                  </button>
+                </div>
+              </form>
+            </div>
+          )}
+          <CommandPalette
+            open={paletteOpen}
+            onClose={() => setPaletteOpen(false)}
+            language={language}
+            sessions={(snapshot?.sessions ?? []).map((item) => ({
+              id: item.id,
+              projectId: item.projectId,
+              title: getSessionDisplayTitle(
+                item,
+                snapshot?.messages,
+                language === "zh-CN" ? "新会话" : "New session",
+              ),
+            }))}
+            onPick={(item) => {
+              if (item.kind === "new-session") void newSession();
+              else if (item.kind === "session") {
+                setSelectedProject(item.projectId);
+                setSelectedSession(item.id.slice("session:".length));
+                setView("workspace");
+              } else {
+                const id = item.command.id;
+                if (id === "plan" || id === "execute") setMode(id);
+                else if (id === "goal") setShowGoal(true);
+                else if (id === "attach") void attachFile();
+                else if (id === "reset-context") void resetSmoothContext();
+                else if (
+                  id === "ask" ||
+                  id === "auto" ||
+                  id === "full" ||
+                  id === "yolo"
+                )
+                  setPermission(id);
+                else if (id === "context") setView("workspace");
+                else setView(id as View);
+              }
+            }}
+          />
+          <ConfirmDialog
+            open={Boolean(deletingSessionId)}
+            danger
+            title={
+              language === "zh-CN" ? "删除这个会话？" : "Delete this session?"
+            }
+            description={
+              language === "zh-CN"
+                ? "对话记录会被永久删除，项目文件不受影响。"
+                : "The transcript is removed permanently. Project files are not touched."
+            }
+            confirmLabel={language === "zh-CN" ? "删除" : "Delete"}
+            cancelLabel={language === "zh-CN" ? "取消" : "Cancel"}
+            onConfirm={() =>
+              deletingSessionId && void deleteSession(deletingSessionId)
+            }
+            onCancel={() => setDeletingSessionId(undefined)}
+          />
           {approval && (
-            <div className="approval-banner">
-              <span>!</span>
+            <div className="approval-banner" role="alert">
+              <span aria-hidden="true">!</span>
               <div>
-                <strong>{t.approval}</strong>
-                <small>
-                  {String(approval.payload.risk ?? approval.payload.tool ?? "")}
-                </small>
+                <strong>
+                  {t.approval}
+                  {approvalQueue.length > 1
+                    ? ` (1/${approvalQueue.length})`
+                    : ""}
+                  {typeof approval.payload.tool === "string"
+                    ? ` · ${approval.payload.tool}`
+                    : ""}
+                </strong>
+                <small>{String(approval.payload.risk ?? "")}</small>
+                {approvalDetail(approval.payload.args) && (
+                  <code className="approval-banner-args">
+                    {approvalDetail(approval.payload.args)}
+                  </code>
+                )}
               </div>
               <button
                 className="secondary-button"
                 onClick={() => void resolveApproval(false)}
               >
                 {t.rejectRun}
+              </button>
+              <button
+                type="button"
+                className="secondary-button"
+                title={
+                  language === "zh-CN"
+                    ? "本会话内同一工具（命令按程序名）不再询问；越出项目根目录或组合命令仍会询问"
+                    : "Stop asking for this tool (commands match by program) in this session; out-of-project and chained commands still ask"
+                }
+                onClick={() => void resolveApproval(true, true)}
+              >
+                {language === "zh-CN"
+                  ? "本会话始终允许"
+                  : "Always allow in session"}
               </button>
               <button
                 className="primary-button"
@@ -2168,6 +3636,8 @@ export default function App() {
               setAppearanceConfig={setAppearanceConfig}
               permission={permission}
               setPermission={setPermission}
+              settingsTab={settingsTab}
+              setSettingsTab={setSettingsTab}
               onProvider={() => {
                 setEditingProvider(undefined);
                 setAddingToProvider(undefined);
@@ -2202,6 +3672,7 @@ export default function App() {
               onRefresh={refresh}
               onNavigate={(nextView) => setView(nextView)}
               oauthStatuses={oauthStatuses}
+              onOAuth={loginChatGpt}
               onGoalRequest={async (method, params) => {
                 const value = await window.tsunami.request(method, params);
                 await refresh();
@@ -2292,6 +3763,27 @@ export default function App() {
                               void handleSelectDiffFile(activeDiffFile, false);
                             });
                         }}
+                        onApplyHunk={(patch, reverse) => {
+                          void window.tsunami
+                            .request("gitApplyHunk", {
+                              projectId: project?.id,
+                              patch,
+                              reverse,
+                            })
+                            .then((result) => {
+                              const r = result as {
+                                success?: boolean;
+                                output?: string;
+                              };
+                              if (r && r.success === false)
+                                setError(r.output || "git apply failed");
+                              void refreshGitStatus();
+                              void handleSelectDiffFile(
+                                activeDiffFile,
+                                activeDiffStaged,
+                              );
+                            });
+                        }}
                         onDiscard={() => {
                           void window.tsunami
                             .request("gitDiscard", {
@@ -2314,7 +3806,14 @@ export default function App() {
                             <div className="conversation-content">
                               {messages.length === 0 && (
                                 <div className="empty-session">
-                                  <div className="empty-orbit">◌</div>
+                                  <svg
+                                    className="empty-wave"
+                                    viewBox="0 0 120 40"
+                                    aria-hidden="true"
+                                  >
+                                    <path d="M0 26 Q15 10 30 26 T60 26 T90 26 T120 26" />
+                                    <path d="M0 32 Q15 18 30 32 T60 32 T90 32 T120 32" />
+                                  </svg>
                                   <h2>{t.emptySession}</h2>
                                   <p>{t.welcomeBody}</p>
 
@@ -2391,50 +3890,105 @@ export default function App() {
                                     </div>
                                   </div>
 
-                                  <div className="suggestions">
-                                    <button
-                                      onClick={() =>
-                                        setInput(
-                                          language === "zh-CN"
-                                            ? "分析这个项目的结构并告诉我从哪里开始。"
-                                            : "Analyze this project and tell me where to start.",
-                                        )
-                                      }
-                                    >
-                                      {language === "zh-CN"
-                                        ? "分析项目"
-                                        : "Analyze project"}
-                                    </button>
-                                    <button
-                                      onClick={() =>
-                                        setInput(
-                                          language === "zh-CN"
-                                            ? "运行现有测试并修复第一个失败。"
-                                            : "Run the existing tests and fix the first failure.",
-                                        )
-                                      }
-                                    >
-                                      {language === "zh-CN"
-                                        ? "运行测试"
-                                        : "Run tests"}
-                                    </button>
+                                  <div className="quick-starts">
+                                    {QUICK_STARTS.map((item) => (
+                                      <button
+                                        key={item.id}
+                                        type="button"
+                                        className="quick-start-card"
+                                        onClick={() =>
+                                          setInput(
+                                            language === "zh-CN"
+                                              ? item.promptZh
+                                              : item.promptEn,
+                                          )
+                                        }
+                                      >
+                                        <span
+                                          className="quick-start-icon"
+                                          aria-hidden="true"
+                                        >
+                                          {item.icon}
+                                        </span>
+                                        <strong>
+                                          {language === "zh-CN"
+                                            ? item.titleZh
+                                            : item.titleEn}
+                                        </strong>
+                                      </button>
+                                    ))}
                                   </div>
                                 </div>
                               )}
-                              {messages.map((message) => (
-                                <MessageRow
-                                  key={message.id}
-                                  message={message}
-                                  t={t}
-                                />
-                              ))}
+                              {windowed.hidden > 0 && (
+                                <button
+                                  type="button"
+                                  className="load-older"
+                                  onClick={() =>
+                                    setWindowSize((size) => size + WINDOW_PAGE)
+                                  }
+                                >
+                                  {language === "zh-CN"
+                                    ? `加载更早的 ${Math.min(WINDOW_PAGE, windowed.hidden)} 条（共隐藏 ${windowed.hidden} 条）`
+                                    : `Load ${Math.min(WINDOW_PAGE, windowed.hidden)} older (${windowed.hidden} hidden)`}
+                                </button>
+                              )}
+                              {groupTranscript(
+                                windowed.visible,
+                                snapshot?.runs ?? [],
+                              ).map((block) =>
+                                block.kind === "changes" ? (
+                                  <TurnChanges
+                                    key={block.id}
+                                    changes={block.changes}
+                                    t={t}
+                                  />
+                                ) : block.kind === "message" ? (
+                                  <MessageRow
+                                    key={block.message.id}
+                                    message={block.message}
+                                    t={t}
+                                    canBranch={
+                                      block.message.role === "user" &&
+                                      !isAgentRunning
+                                    }
+                                    onBranch={stableBranch}
+                                  />
+                                ) : (
+                                  <TurnActivity
+                                    key={block.id}
+                                    calls={block.calls}
+                                    changes={block.changes}
+                                    t={t}
+                                  />
+                                ),
+                              )}
                               {sessionEvents.map((event) => (
                                 <EventRow
                                   key={event.eventId}
                                   event={event}
                                   t={t}
+                                  onRewind={rewindRun}
                                 />
                               ))}
+                              {streamingText && (
+                                <article
+                                  className="message-row assistant streaming"
+                                  data-role="assistant"
+                                  aria-live="polite"
+                                  aria-busy="true"
+                                >
+                                  <div className="message-meta">
+                                    <span className="role-dot assistant" />
+                                    <span className="role-name">TSUNAMI</span>
+                                  </div>
+                                  <div className="message-body">
+                                    <MarkdownMessage
+                                      content={streamingText.text}
+                                    />
+                                  </div>
+                                </article>
+                              )}
                               {currentRun && (
                                 <div className="working-row">
                                   <span className="spinner" />
@@ -2457,6 +4011,83 @@ export default function App() {
                             containerRef={scrollContainerRef}
                             messages={messages}
                           />
+                          {splitSessionId &&
+                            splitSessionId !== session?.id &&
+                            (() => {
+                              const other = snapshot?.sessions.find(
+                                (s) => s.id === splitSessionId,
+                              );
+                              if (!other) return null;
+                              const otherMessages = (snapshot?.messages ?? [])
+                                .filter(
+                                  (m) =>
+                                    m.sessionId === other.id &&
+                                    (m.role === "user" ||
+                                      m.role === "assistant"),
+                                )
+                                .sort((a, b) =>
+                                  a.createdAt.localeCompare(b.createdAt),
+                                );
+                              return (
+                                <aside
+                                  className="split-pane"
+                                  aria-label={
+                                    language === "zh-CN"
+                                      ? "分屏会话"
+                                      : "Split session"
+                                  }
+                                >
+                                  <header className="split-pane-header">
+                                    <span className="truncate">
+                                      {getSessionDisplayTitle(
+                                        other,
+                                        snapshot?.messages,
+                                        "",
+                                      )}
+                                    </span>
+                                    <button
+                                      type="button"
+                                      title={
+                                        language === "zh-CN"
+                                          ? "切换到此会话"
+                                          : "Switch to this session"
+                                      }
+                                      onClick={() => {
+                                        setSplitSessionId(session?.id);
+                                        setSelectedSession(other.id);
+                                      }}
+                                    >
+                                      ⇄
+                                    </button>
+                                    <button
+                                      type="button"
+                                      aria-label={
+                                        language === "zh-CN"
+                                          ? "关闭分屏"
+                                          : "Close split"
+                                      }
+                                      onClick={() =>
+                                        setSplitSessionId(undefined)
+                                      }
+                                    >
+                                      ×
+                                    </button>
+                                  </header>
+                                  <div className="split-pane-body">
+                                    {otherMessages.map((m) => (
+                                      <div
+                                        key={m.id}
+                                        className={`message-row ${m.role}`}
+                                      >
+                                        <div className="message-body">
+                                          <MarkdownMessage content={m.text} />
+                                        </div>
+                                      </div>
+                                    ))}
+                                  </div>
+                                </aside>
+                              );
+                            })()}
                         </div>
                         <Composer
                           input={input}
@@ -2475,44 +4106,51 @@ export default function App() {
                               ? resetSmoothContext
                               : undefined
                           }
-                          disabled={
-                            !session ||
-                            isAgentRunning ||
-                            !snapshot?.providers.length
-                          }
+                          disabled={!session || !snapshot?.providers.length}
                           isAgentRunning={isAgentRunning}
                           onGoal={() => setShowGoal(true)}
                           onAttach={attachFile}
                           attachedFiles={attachedFiles}
+                          onRemoveAttachment={removeComposerAttachment}
                           providers={snapshot?.providers ?? []}
                           activeProviderId={activeProviderId}
                           onProviderChange={selectProvider}
+                          onOpenModelManagement={() => {
+                            setSettingsTab("models");
+                            setView("settings");
+                          }}
                           onNavigate={(nextView) => setView(nextView)}
+                          history={promptHistory}
+                          projectId={project?.id}
+                          onImages={(files) => void attachImages(files)}
+                          queuedCount={
+                            queuedPrompts.filter(
+                              (item) => item.sessionId === session?.id,
+                            ).length
+                          }
                         />
                       </>
                     )}
                   </>
                 )}
               </div>
-              {rightPanel &&
-                (rightPanel === "artifacts" ? (
-                  <ArtifactPanel
-                    projectId={project?.id}
-                    sessionId={session?.id}
-                    onRequest={(method, params) =>
-                      window.tsunami.request(method, params)
-                    }
-                  />
-                ) : (
-                  <ContextPanel
-                    panel={rightPanel}
-                    snapshot={snapshot}
-                    project={project}
-                    t={t}
-                    language={language}
-                    onClose={() => setRightPanel(undefined)}
-                  />
-                ))}
+              <RightDock
+                activePanel={rightPanel}
+                onPanelChange={(panel) => setRightPanel(panel)}
+                onClose={() => setRightPanel(undefined)}
+                width={rightDockWidth}
+                onWidthChange={setRightDockWidth}
+                isNarrow={isNarrow}
+                projectId={project?.id}
+                sessionId={session?.id}
+                project={project}
+                snapshot={snapshot}
+                language={language}
+                request={requestDockHost}
+                subscribe={subscribeHostEvents}
+                onChatSend={sendDockPrompt}
+                chatDisabled={!session || !snapshot?.providers.length}
+              />
             </div>
           )}
         </main>
@@ -2634,7 +4272,9 @@ function Welcome({
                     : isCurrent
                       ? "var(--accent-soft)"
                       : "var(--surface-2)",
-                  color: isComplete ? "#fff" : "var(--accent-strong)",
+                  color: isComplete
+                    ? "var(--on-accent, #fff)"
+                    : "var(--accent-strong)",
                   fontSize: 11,
                   fontWeight: 700,
                 }}
@@ -2663,7 +4303,7 @@ function Welcome({
                     style={{ justifySelf: "start", marginTop: 4 }}
                     onClick={onAdd}
                   >
-                    ＋ {t.addProject}
+                    <span aria-hidden="true">＋</span> {t.addProject}
                   </button>
                 )}
                 {step.id === "first-task" && (
@@ -2685,14 +4325,38 @@ function Welcome({
 }
 
 /* ─── MessageRow ─── */
-function MessageRow({
+const MessageRow = memo(MessageRowImpl);
+
+function MessageRowImpl({
   message,
   t,
+  canBranch = false,
+  onBranch,
 }: {
   message: AppSnapshot["messages"][number];
   t: Copy;
+  canBranch?: boolean;
+  onBranch?: (messageId: string, text: string) => void;
 }) {
   const isUser = message.role === "user";
+  const zh = t.you === "你";
+  const [copied, setCopied] = useState(false);
+  const copyMessage = () => {
+    void navigator.clipboard
+      ?.writeText(message.text)
+      .then(() => {
+        setCopied(true);
+        setTimeout(() => setCopied(false), 1500);
+      })
+      .catch(() => undefined);
+  };
+  const toolCall = useMemo(
+    () =>
+      message.role === "assistant" && message.toolState === "prepared"
+        ? parseToolCall(message.text, message.toolName)
+        : undefined,
+    [message.role, message.toolState, message.text, message.toolName],
+  );
   return (
     <article
       id={`message-${message.id}`}
@@ -2715,6 +4379,32 @@ function MessageRow({
             minute: "2-digit",
           })}
         </time>
+        {message.role !== "tool" && (
+          <span className="message-actions">
+            <button
+              type="button"
+              className="message-action"
+              onClick={copyMessage}
+              aria-label={zh ? "复制消息" : "Copy message"}
+            >
+              {copied ? (zh ? "已复制" : "Copied") : zh ? "复制" : "Copy"}
+            </button>
+            {canBranch && onBranch && (
+              <button
+                type="button"
+                className="message-action"
+                onClick={() => onBranch(message.id, message.text)}
+                title={
+                  zh
+                    ? "从这条消息之前分叉出新会话，并把它放回输入框以便修改后重发"
+                    : "Fork a new session before this message and put it back in the composer to edit and resend"
+                }
+              >
+                {zh ? "编辑为新分支" : "Edit in new branch"}
+              </button>
+            )}
+          </span>
+        )}
       </div>
       <div
         className={`message-body ${message.toolState ? `tool-${message.toolState}` : ""}`}
@@ -2723,13 +4413,335 @@ function MessageRow({
           <span className="tool-state">{message.toolState}</span>
         )}
         {message.role === "tool" ? (
-          <pre>{message.text}</pre>
+          <ToolResultCard
+            text={message.text}
+            failed={message.toolState === "failed"}
+          />
+        ) : toolCall ? (
+          <ToolCallCard call={toolCall} />
         ) : (
           <MarkdownMessage content={message.text} />
+        )}
+        {isUser && message.attachments && message.attachments.length > 0 && (
+          <div className="message-attachments">
+            {message.attachments.map((attachment) => (
+              <MessageAttachmentThumbnail
+                key={attachment.id}
+                attachment={attachment}
+                sessionId={message.sessionId}
+              />
+            ))}
+          </div>
         )}
       </div>
     </article>
   );
+}
+
+function MessageAttachmentThumbnail({
+  attachment,
+  sessionId,
+}: {
+  attachment: NonNullable<Message["attachments"]>[number];
+  sessionId: string;
+}) {
+  const [source, setSource] = useState<string>();
+  useEffect(() => {
+    if (
+      !attachment.mimeType ||
+      !/^image\/(png|jpeg|gif|webp)$/.test(attachment.mimeType)
+    )
+      return;
+    let active = true;
+    void window.tsunami
+      .request("readAttachmentImage", {
+        attachmentId: attachment.id,
+        sessionId,
+      })
+      .then((value) => {
+        const image = value as { type: string; data: string; mimeType: string };
+        if (
+          active &&
+          image.type === "image" &&
+          /^image\/(png|jpeg|gif|webp)$/.test(image.mimeType)
+        )
+          setSource(`data:${image.mimeType};base64,${image.data}`);
+      })
+      .catch(() => undefined);
+    return () => {
+      active = false;
+    };
+  }, [attachment.id, attachment.mimeType, sessionId]);
+  return (
+    <figure className="message-attachment" title={attachment.name}>
+      {source ? (
+        <img src={source} alt={attachment.name} />
+      ) : (
+        <span className="message-attachment-placeholder">
+          <AppIcon name="files" />
+        </span>
+      )}
+      <figcaption>{attachment.name}</figcaption>
+    </figure>
+  );
+}
+
+/* A turn's tool calls, collapsed to a one-line summary plus the files it changed. */
+function TurnChanges({ changes, t }: { changes: RunChange[]; t: Copy }) {
+  const zh = t.you === "你";
+  const added = changes.reduce((total, change) => total + change.added, 0);
+  const removed = changes.reduce((total, change) => total + change.removed, 0);
+  return (
+    <details className="turn-changes-summary">
+      <summary>
+        <span>
+          {zh
+            ? `本轮修改 ${changes.length} 个文件`
+            : `${changes.length} files changed`}
+        </span>
+        <span className="turn-change-add">+{added}</span>
+        <span className="turn-change-del">−{removed}</span>
+      </summary>
+      {changes.length > 0 && (
+        <ul
+          className="turn-changes"
+          aria-label={zh ? "本轮修改的文件" : "Files changed this turn"}
+        >
+          {changes.map((change) => (
+            <li key={change.path}>
+              <code>{change.path.split("/").pop()}</code>
+              <span className="turn-change-path" title={change.path}>
+                {change.path}
+              </span>
+              <span className="turn-change-add">+{change.added}</span>
+              <span className="turn-change-del">−{change.removed}</span>
+            </li>
+          ))}
+        </ul>
+      )}
+    </details>
+  );
+}
+
+function TurnActivity({
+  calls,
+  changes,
+  t,
+}: {
+  calls: {
+    call: AppSnapshot["messages"][number];
+    result?: AppSnapshot["messages"][number];
+  }[];
+  changes: { path: string; added: number; removed: number }[];
+  t: Copy;
+}) {
+  const zh = t.you === "你";
+  const failed = calls.some((pair) => pair.result?.toolState === "failed");
+  const names = [
+    ...new Set(calls.map((pair) => pair.call.toolName).filter(Boolean)),
+  ];
+  return (
+    <details className={"turn-activity" + (failed ? " failed" : "")}>
+      <summary>
+        <span className="turn-activity-count">
+          {calls.length}{" "}
+          {zh ? "次工具调用" : calls.length === 1 ? "tool call" : "tool calls"}
+        </span>
+        <span className="turn-activity-names">{names.join(" · ")}</span>
+        {failed && (
+          <span className="turn-activity-flag">{zh ? "有失败" : "failed"}</span>
+        )}
+      </summary>
+      <div className="turn-activity-body">
+        {calls.map((pair) => {
+          const parsed = parseToolCall(pair.call.text, pair.call.toolName);
+          return (
+            <div
+              key={pair.call.id}
+              className={`turn-activity-call${pair.result ? "" : " running"}`}
+              aria-busy={pair.result ? undefined : true}
+            >
+              {parsed ? (
+                <ToolCallCard call={parsed} />
+              ) : (
+                <div className="tool-card">
+                  <div className="tool-card-summary">
+                    {pair.call.toolName ?? pair.call.text}
+                  </div>
+                </div>
+              )}
+              {pair.result && (
+                <ToolResultCard
+                  text={pair.result.text}
+                  failed={pair.result.toolState === "failed"}
+                  durationMs={
+                    Date.parse(pair.result.createdAt) -
+                    Date.parse(pair.call.createdAt)
+                  }
+                />
+              )}
+            </div>
+          );
+        })}
+      </div>
+      {changes.length > 0 && (
+        <ul
+          className="turn-changes"
+          aria-label={zh ? "本轮修改的文件" : "Files changed this turn"}
+        >
+          {changes.map((change) => (
+            <li key={change.path}>
+              <code>{change.path.split("/").pop()}</code>
+              <span className="turn-change-path" title={change.path}>
+                {change.path}
+              </span>
+              <span className="turn-change-add">+{change.added}</span>
+              <span className="turn-change-del">−{change.removed}</span>
+            </li>
+          ))}
+        </ul>
+      )}
+    </details>
+  );
+}
+const QUICK_STARTS = [
+  {
+    id: "analyze",
+    icon: "⌕",
+    titleZh: "分析项目",
+    titleEn: "Analyze project",
+    promptZh: "分析这个项目的结构并告诉我从哪里开始。",
+    promptEn: "Analyze this project and tell me where to start.",
+  },
+  {
+    id: "tests",
+    icon: "✓",
+    titleZh: "运行测试",
+    titleEn: "Run tests",
+    promptZh: "运行现有测试并修复第一个失败。",
+    promptEn: "Run the existing tests and fix the first failure.",
+  },
+  {
+    id: "review",
+    icon: "◇",
+    titleZh: "审查改动",
+    titleEn: "Review changes",
+    promptZh: "审查当前未提交的改动，指出问题。",
+    promptEn: "Review the uncommitted changes and point out issues.",
+  },
+  {
+    id: "explain",
+    icon: "¶",
+    titleZh: "讲解代码",
+    titleEn: "Explain code",
+    promptZh: "讲解这个项目的核心模块是如何协作的。",
+    promptEn: "Explain how the core modules of this project fit together.",
+  },
+] as const;
+
+/* ─── Tool cards ─── */
+function ToolCallCard({ call }: { call: ToolCallView }) {
+  const hasDiff = Boolean(call.diff?.length);
+  return (
+    <details className="tool-card">
+      <summary>
+        <span className="tool-card-name">{call.tool}</span>
+        {call.summary && (
+          <code className="tool-card-summary">{call.summary}</code>
+        )}
+      </summary>
+      {hasDiff ? (
+        <pre className="tool-diff" aria-label={`${call.tool} diff`}>
+          {call.diff!.map((line, index) => (
+            <span key={index} className={`diff-${line.kind}`}>
+              {line.kind === "add" ? "+ " : line.kind === "del" ? "- " : "  "}
+              {line.text}
+              {"\n"}
+            </span>
+          ))}
+        </pre>
+      ) : (
+        <pre className="tool-card-args">
+          {JSON.stringify(call.args, null, 2)}
+        </pre>
+      )}
+    </details>
+  );
+}
+
+/** Formats a tool duration compactly: 840ms, 3.2s, 1m 04s. */
+export function formatToolDuration(ms: number): string | null {
+  if (!Number.isFinite(ms) || ms < 0) return null;
+  if (ms < 1000) return `${Math.round(ms)}ms`;
+  if (ms < 60_000) return `${(ms / 1000).toFixed(1)}s`;
+  const minutes = Math.floor(ms / 60_000);
+  const seconds = Math.round((ms % 60_000) / 1000);
+  return `${minutes}m ${String(seconds).padStart(2, "0")}s`;
+}
+
+function ToolResultCard({
+  text,
+  failed,
+  durationMs,
+}: {
+  text: string;
+  failed: boolean;
+  durationMs?: number;
+}) {
+  const lines = text.split("\n");
+  const preview = lines.slice(0, 1).join("").slice(0, 160) || "(no output)";
+  const duration =
+    durationMs === undefined ? null : formatToolDuration(durationMs);
+  return (
+    <details
+      className={`tool-card result${failed ? " failed" : ""}`}
+      open={failed}
+    >
+      <summary>
+        <span
+          className={`tool-status-dot ${failed ? "failed" : "done"}`}
+          aria-hidden="true"
+        />
+        <span className="tool-card-summary">{preview}</span>
+        {lines.length > 1 && (
+          <span className="tool-card-count">{lines.length} lines</span>
+        )}
+        {duration && <span className="tool-card-duration">{duration}</span>}
+      </summary>
+      <pre className="tool-card-output">{text}</pre>
+    </details>
+  );
+}
+
+/** Desktop notification for events worth attention while TSUNAMI is unfocused. */
+function notifyIfBackground(event: RunEvent): void {
+  if (document.hasFocus() || typeof Notification === "undefined") return;
+  const zh = document.documentElement.lang.startsWith("zh");
+  const body =
+    event.type === "approval.created"
+      ? zh
+        ? `需要审批：${String(event.payload.tool ?? "")}`
+        : `Approval needed: ${String(event.payload.tool ?? "")}`
+      : event.type === "run.finished"
+        ? zh
+          ? "任务已完成"
+          : "Run finished"
+        : event.type === "run.failed"
+          ? zh
+            ? "任务失败"
+            : "Run failed"
+          : undefined;
+  if (!body) return;
+  const show = () => new Notification("TSUNAMI", { body, silent: false });
+  if (Notification.permission === "granted") show();
+  else if (Notification.permission !== "denied")
+    void Notification.requestPermission().then((result) => {
+      if (result === "granted") show();
+    });
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
 }
 
 /* ─── EventRow ─── */
@@ -2787,7 +4799,73 @@ function RunStatusBar({
   );
 }
 
-function EventRow({ event, t }: { event: RunEvent; t: Copy }) {
+function EventRow({
+  event,
+  t,
+  onRewind,
+}: {
+  event: RunEvent;
+  t: Copy;
+  onRewind?: (runId: string) => void;
+}) {
+  if (event.type === "run.finished" && isRecord(event.payload.usage)) {
+    const usage = event.payload.usage as Record<string, unknown>;
+    const n = (key: string) =>
+      typeof usage[key] === "number" ? (usage[key] as number) : 0;
+    const cost =
+      typeof event.payload.cost === "number" ? event.payload.cost : undefined;
+    const zh = t.you === "你";
+    return (
+      <div className="event-row run-usage">
+        <span className="event-icon" aria-hidden="true">
+          Σ
+        </span>
+        <span>
+          {zh ? "用量" : "Usage"}: {n("total").toLocaleString()}{" "}
+          {zh ? "tokens" : "tokens"}
+        </span>
+        <span className="event-detail">
+          {zh ? "输入" : "in"} {n("input").toLocaleString()} ·{" "}
+          {zh ? "输出" : "out"} {n("output").toLocaleString()} ·{" "}
+          {zh ? "缓存读" : "cache read"} {n("cacheRead").toLocaleString()} ·{" "}
+          {zh ? "缓存写" : "cache write"} {n("cacheWrite").toLocaleString()}
+          {cost !== undefined ? ` · $${cost.toFixed(4)}` : ""}
+        </span>
+      </div>
+    );
+  }
+  if (
+    event.type === "checkpoint.created" ||
+    event.type === "checkpoint.restored"
+  ) {
+    const restored = event.type === "checkpoint.restored";
+    const zh = t.you === "你";
+    return (
+      <div className={`event-row ${event.type}`}>
+        <span className="event-icon" aria-hidden="true">
+          ⟲
+        </span>
+        <span>
+          {restored
+            ? zh
+              ? "已回退到本次运行前的文件状态"
+              : "Files rewound to before this run"
+            : zh
+              ? "已在运行前创建检查点"
+              : "Checkpoint saved before this run"}
+        </span>
+        {!restored && event.runId && onRewind && (
+          <button
+            type="button"
+            className="event-action"
+            onClick={() => onRewind(event.runId!)}
+          >
+            {zh ? "回退文件" : "Rewind files"}
+          </button>
+        )}
+      </div>
+    );
+  }
   const smoothEventLabels: Record<string, string> = {
     "context.smooth.triggered": t.contextSmoothTriggered,
     "context.smooth.summarized": t.contextSmoothSummarized,
@@ -2796,12 +4874,14 @@ function EventRow({ event, t }: { event: RunEvent; t: Copy }) {
     "context.smooth.discarded": t.contextSmoothDiscarded,
     "context.smooth.started": t.contextSmoothStarted,
   };
+  const isVaultEvent = event.type === "vault.session";
   const isSmoothEvent = event.type.startsWith("context.smooth.");
   if (
     !event.type.startsWith("tool.") &&
     event.type !== "approval.created" &&
     event.type !== "provider.status" &&
-    !isSmoothEvent
+    !isSmoothEvent &&
+    !isVaultEvent
   )
     return null;
   if (event.type === "context.smooth.skipped") return null;
@@ -2818,11 +4898,13 @@ function EventRow({ event, t }: { event: RunEvent; t: Copy }) {
               : "·"}
       </span>
       <span>
-        {isSmoothEvent
-          ? (smoothEventLabels[event.type] ?? t.contextTitle)
-          : event.type === "approval.created"
-            ? t.approval
-            : `${t.tool} ${String(payload.tool ?? payload.status ?? "")}`}
+        {isVaultEvent
+          ? "VAULT session linked"
+          : isSmoothEvent
+            ? (smoothEventLabels[event.type] ?? t.contextTitle)
+            : event.type === "approval.created"
+              ? t.approval
+              : `${t.tool} ${String(payload.tool ?? payload.status ?? "")}`}
       </span>
       <span className="event-detail">
         {typeof payload.result === "string"
@@ -2858,10 +4940,16 @@ function Composer({
   onGoal,
   onAttach,
   attachedFiles,
+  onRemoveAttachment,
   providers,
   activeProviderId,
   onProviderChange,
+  onOpenModelManagement,
   onNavigate,
+  history,
+  onImages,
+  queuedCount,
+  projectId,
 }: {
   input: string;
   setInput: (value: string) => void;
@@ -2879,12 +4967,69 @@ function Composer({
   isAgentRunning?: boolean;
   onGoal: () => void;
   onAttach: () => Promise<void>;
-  attachedFiles: string[];
+  attachedFiles: ComposerAttachment[];
+  onRemoveAttachment: (id: string) => void;
   providers: ProviderConfig[];
   activeProviderId?: string;
   onProviderChange: (id: string) => void;
+  onOpenModelManagement: () => void;
   onNavigate: (view: View) => void;
+  history: readonly string[];
+  onImages: (files: File[]) => void;
+  queuedCount: number;
+  projectId?: string;
 }) {
+  const [caret, setCaret] = useState(0);
+  const [projectFiles, setProjectFiles] = useState<{
+    projectId?: string;
+    files: readonly string[];
+  }>();
+  const [mentionIndex, setMentionIndex] = useState(0);
+  const mention = parseMentionQuery(input, caret);
+  useEffect(() => {
+    if (!mention || projectFiles?.projectId === projectId) return;
+    let cancelled = false;
+    void window.tsunami
+      .request("listProjectFiles", projectId ? { projectId } : {})
+      .then((files) => {
+        if (!cancelled)
+          setProjectFiles({
+            projectId,
+            files: Array.isArray(files)
+              ? files.filter((f): f is string => typeof f === "string")
+              : [],
+          });
+      })
+      .catch(() => {
+        if (!cancelled) setProjectFiles({ projectId, files: [] });
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [mention !== undefined, projectId, projectFiles?.projectId]);
+  const mentionMatches = useMemo(
+    () =>
+      mention && projectFiles
+        ? rankFiles(projectFiles.files, mention.query)
+        : [],
+    [mention?.query, mention !== undefined, projectFiles],
+  );
+  const mentionOpen = mentionMatches.length > 0;
+  const activeMention =
+    mentionMatches[Math.min(mentionIndex, mentionMatches.length - 1)];
+  useEffect(() => setMentionIndex(0), [mention?.query]);
+  const pickMention = (file: string) => {
+    if (!mention) return;
+    const next = applyMention(input, mention, file);
+    setInput(next.text);
+    setCaret(next.caret);
+    requestAnimationFrame(() => {
+      textareaRef.current?.setSelectionRange(next.caret, next.caret);
+      textareaRef.current?.focus();
+    });
+  };
+  const [historyIndex, setHistoryIndex] = useState<number>();
+  const draftRef = useRef("");
   const [showContextExpanded, setShowContextExpanded] = useState(false);
   /** Highlighted entry in the slash menu; reset whenever the query changes. */
   const [slashIndex, setSlashIndex] = useState(0);
@@ -2967,8 +5112,35 @@ function Composer({
           />
         </div>
       )}
+      {mentionOpen && (
+        <div
+          className="slash-menu mention-menu"
+          role="listbox"
+          aria-label={language === "zh-CN" ? "引用文件" : "Mention a file"}
+        >
+          {mentionMatches.map((file) => (
+            <button
+              key={file}
+              type="button"
+              role="option"
+              aria-selected={file === activeMention}
+              className={file === activeMention ? "active" : ""}
+              onMouseDown={(event) => {
+                event.preventDefault();
+                pickMention(file);
+              }}
+            >
+              <code>{file}</code>
+            </button>
+          ))}
+        </div>
+      )}
       {slashOpen && (
-        <div className="slash-menu" role="listbox" aria-label="Commands">
+        <div
+          className="slash-menu"
+          role="listbox"
+          aria-label={language === "zh-CN" ? "快捷命令" : "Commands"}
+        >
           {slashMatches.map((command, index) => (
             <button
               key={command.id}
@@ -3001,15 +5173,76 @@ function Composer({
       )}
       <div className="composer-row">
         <div className="composer">
+          {attachedFiles.length > 0 && (
+            <div
+              className="composer-attachments"
+              aria-label={
+                language === "zh-CN" ? "待发送图片" : "Images to send"
+              }
+            >
+              {attachedFiles.map((file) => (
+                <div className="composer-attachment" key={file.id}>
+                  <img src={file.previewUrl} alt={file.name} />
+                  <span title={file.name}>{file.name}</span>
+                  {file.id.startsWith("pending_") && (
+                    <span
+                      className="composer-attachment-pending"
+                      aria-label={language === "zh-CN" ? "上传中" : "Uploading"}
+                    />
+                  )}
+                  <button
+                    type="button"
+                    aria-label={
+                      language === "zh-CN"
+                        ? `移除 ${file.name}`
+                        : `Remove ${file.name}`
+                    }
+                    title={language === "zh-CN" ? "移除图片" : "Remove image"}
+                    onClick={() => onRemoveAttachment(file.id)}
+                  >
+                    <AppIcon name="close" />
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
           <textarea
             ref={textareaRef}
             value={input}
             onChange={(event) => {
               // Typing again re-opens the menu that a previous pick closed.
               setSlashDismissed(false);
+              setHistoryIndex(undefined);
               setInput(event.target.value);
+              setCaret(event.target.selectionStart);
             }}
+            onSelect={(event) => setCaret(event.currentTarget.selectionStart)}
             onKeyDown={(event) => {
+              if (mentionOpen && activeMention) {
+                if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+                  event.preventDefault();
+                  const delta = event.key === "ArrowDown" ? 1 : -1;
+                  setMentionIndex(
+                    (current) =>
+                      (current + delta + mentionMatches.length) %
+                      mentionMatches.length,
+                  );
+                  return;
+                }
+                if (
+                  (event.key === "Enter" || event.key === "Tab") &&
+                  !event.nativeEvent.isComposing
+                ) {
+                  event.preventDefault();
+                  pickMention(activeMention);
+                  return;
+                }
+                if (event.key === "Escape") {
+                  event.preventDefault();
+                  setCaret(-1);
+                  return;
+                }
+              }
               if (slashOpen) {
                 if (event.key === "ArrowDown") {
                   event.preventDefault();
@@ -3053,20 +5286,71 @@ function Composer({
                   return;
                 }
               }
+              const el = event.currentTarget;
+              // Up on the first line / Down on the last line recalls prompts.
+              if (
+                (event.key === "ArrowUp" || event.key === "ArrowDown") &&
+                !event.shiftKey &&
+                !event.nativeEvent.isComposing &&
+                (event.key === "ArrowUp"
+                  ? !el.value.slice(0, el.selectionStart).includes("\n")
+                  : !el.value.slice(el.selectionEnd).includes("\n"))
+              ) {
+                if (historyIndex === undefined) draftRef.current = input;
+                const step = stepHistory(
+                  history,
+                  historyIndex,
+                  event.key === "ArrowUp" ? "up" : "down",
+                  draftRef.current,
+                );
+                if (step.index !== historyIndex || step.text !== input) {
+                  event.preventDefault();
+                  setHistoryIndex(step.index);
+                  setInput(step.text);
+                }
+                return;
+              }
               if (
                 event.key === "Enter" &&
                 !event.shiftKey &&
                 !event.nativeEvent.isComposing
               ) {
                 event.preventDefault();
-                if (isComposerSendDisabled(input, disabled, !!isAgentRunning))
+                if (
+                  isComposerSendDisabled(
+                    input,
+                    disabled,
+                    false,
+                    attachedFiles.length,
+                  ) ||
+                  attachedFiles.some((file) => file.id.startsWith("pending_"))
+                )
                   return;
+                setHistoryIndex(undefined);
                 void (mode === "goal" ? onGoal() : send());
               }
             }}
+            onPaste={(event) => {
+              const images = imageFiles(event.clipboardData?.files);
+              if (images.length === 0) return;
+              event.preventDefault();
+              onImages(images);
+            }}
+            onDragOver={(event) => {
+              if (Array.from(event.dataTransfer.types).includes("Files"))
+                event.preventDefault();
+            }}
+            onDrop={(event) => {
+              const images = imageFiles(event.dataTransfer?.files);
+              if (images.length === 0) return;
+              event.preventDefault();
+              onImages(images);
+            }}
             placeholder={
               isAgentRunning
-                ? `${t.running}…`
+                ? language === "zh-CN"
+                  ? `${t.running}… 可继续输入，发送后排队`
+                  : `${t.running}… type to queue a follow-up`
                 : disabled
                   ? t.noProviderBody
                   : t.inputPlaceholder
@@ -3075,6 +5359,22 @@ function Composer({
           />
           <div className="composer-toolbar">
             <div className="toolbar-left">
+              <button
+                className="tool-button tool-icon-button"
+                type="button"
+                onClick={() => void onAttach()}
+                aria-label={t.attach}
+                title={t.attach}
+              >
+                <span aria-hidden="true">＋</span>
+              </button>
+              {queuedCount > 0 && (
+                <span className="composer-queued" role="status">
+                  {language === "zh-CN"
+                    ? `已排队 ${queuedCount} 条`
+                    : `${queuedCount} queued`}
+                </span>
+              )}
               <button
                 className="tool-button composer-advanced-toggle"
                 type="button"
@@ -3088,14 +5388,18 @@ function Composer({
             <button
               className={`send-button ${isAgentRunning ? "running-lock" : ""}`}
               onClick={() => void (mode === "goal" ? onGoal() : send())}
-              disabled={isComposerSendDisabled(
-                input,
-                disabled,
-                !!isAgentRunning,
-              )}
+              disabled={
+                isComposerSendDisabled(
+                  input,
+                  disabled,
+                  false,
+                  attachedFiles.length,
+                ) ||
+                attachedFiles.some((file) => file.id.startsWith("pending_"))
+              }
               title={isAgentRunning ? t.running : undefined}
             >
-              {isAgentRunning ? (
+              {isAgentRunning && !input.trim() ? (
                 <>
                   <span className="button-spinner" />
                   <span>{t.running}</span>
@@ -3116,13 +5420,6 @@ function Composer({
               aria-label={t.composerAdvanced}
             >
               <div className="toolbar-left">
-                <button
-                  className="tool-button"
-                  type="button"
-                  onClick={() => void onAttach()}
-                >
-                  ＋ {t.attach}
-                </button>
                 <button className="tool-button" type="button">
                   @ {t.files}
                 </button>
@@ -3130,7 +5427,7 @@ function Composer({
                 <select
                   value={mode}
                   onChange={(event) => setMode(event.target.value as AgentMode)}
-                  aria-label="Mode"
+                  aria-label={t.agentMode}
                 >
                   <option value="plan">{t.plan}</option>
                   <option value="execute">{t.execute}</option>
@@ -3141,37 +5438,24 @@ function Composer({
                   onChange={(event) =>
                     setPermission(event.target.value as PermissionMode)
                   }
-                  aria-label="Permission"
+                  aria-label={t.permission}
                 >
                   <option value="ask">{t.ask}</option>
                   <option value="auto">{t.auto}</option>
                   <option value="full">{t.full}</option>
                   <option value="yolo">{t.yolo}</option>
                 </select>
-                {providers.length > 0 && (
-                  <>
-                    <span className="toolbar-separator" />
-                    <select
-                      className="model-select-composer"
-                      value={activeProviderId ?? ""}
-                      onChange={(e) => onProviderChange(e.target.value)}
-                      aria-label={t.selectModel}
-                    >
-                      {providers
-                        .filter((p) => p.enabled)
-                        .map((p) => (
-                          <option key={p.id} value={p.id}>
-                            {p.name} · {p.modelId}
-                          </option>
-                        ))}
-                    </select>
-                  </>
-                )}
+                <span className="toolbar-separator" />
+                <ModelPicker
+                  providers={providers}
+                  activeId={activeProviderId}
+                  language={language}
+                  label={t.selectModel}
+                  onChange={onProviderChange}
+                  onOpenManagement={onOpenModelManagement}
+                />
               </div>
-              <span
-                className="composer-advanced-hint"
-                style={{ color: "var(--soft)", fontSize: 10 }}
-              >
+              <span className="composer-advanced-hint">
                 {t.composerAdvancedHint}
               </span>
             </div>
@@ -3187,7 +5471,8 @@ function Composer({
         />
       </div>
       <div className="composer-hint">
-        <span>/</span> {t.permission}
+        <span className="composer-hint-key">/</span>{" "}
+        {language === "zh-CN" ? "快捷命令" : "Commands"}
         {attachedFiles.length > 0 && (
           <span className="attachment-hint">
             {" "}
@@ -3698,117 +5983,6 @@ function ContextStripTrigger({
   );
 }
 
-/* ─── ContextPanel ─── */
-
-function ContextPanel({
-  panel,
-  snapshot,
-  project,
-  t,
-  language,
-  onClose,
-}: {
-  panel: "changes" | "files" | "runs";
-  snapshot?: AppSnapshot;
-  project?: Project;
-  t: Copy;
-  language: Language;
-  onClose: () => void;
-}) {
-  const [detail, setDetail] = useState<string>("");
-  const [loading, setLoading] = useState(false);
-  useEffect(() => {
-    let active = true;
-    if (!project)
-      return () => {
-        active = false;
-      };
-    setLoading(true);
-    const load = async () => {
-      try {
-        const value =
-          panel === "files"
-            ? await window.tsunami.request("listFiles", {
-                projectId: project.id,
-              })
-            : panel === "changes"
-              ? await window.tsunami.request("gitDiff", {
-                  projectId: project.id,
-                })
-              : undefined;
-        if (active)
-          setDetail(
-            typeof value === "string" ? value : JSON.stringify(value, null, 2),
-          );
-      } catch (reason) {
-        if (active)
-          setDetail(reason instanceof Error ? reason.message : String(reason));
-      } finally {
-        if (active) setLoading(false);
-      }
-    };
-    void load();
-    return () => {
-      active = false;
-    };
-  }, [panel, project]);
-  return (
-    <aside className="context-panel">
-      <div className="panel-head">
-        <strong>
-          {panel === "changes"
-            ? t.changes
-            : panel === "files"
-              ? t.files
-              : t.runDetails}
-        </strong>
-        <button onClick={onClose}>×</button>
-      </div>
-      {panel === "runs" ? (
-        <div className="panel-list">
-          {snapshot?.runs.slice(0, 20).map((run) => (
-            <div className="run-card" key={run.id}>
-              <span className={`status-pill ${run.status}`} />
-              <div>
-                <strong>{run.status}</strong>
-                <small>
-                  {run.provider ?? "—"} · {run.model ?? "—"}
-                </small>
-              </div>
-              <time>{new Date(run.startedAt).toLocaleTimeString()}</time>
-            </div>
-          ))}
-          {(!snapshot?.runs || snapshot.runs.length === 0) && (
-            <div className="panel-empty-text">
-              <small>
-                {language === "zh-CN" ? "暂无运行记录" : "No runs recorded"}
-              </small>
-            </div>
-          )}
-        </div>
-      ) : (
-        <div className="panel-body">
-          <div className="panel-meta">
-            <span className="panel-meta-icon">
-              {panel === "files" ? "⌘" : "∆"}
-            </span>
-            <span className="panel-meta-path" title={project?.rootPath}>
-              {project ? project.rootPath : t.noProject}
-            </span>
-          </div>
-          {loading ? (
-            <div className="panel-loading">
-              <span className="spinner" />
-            </div>
-          ) : (
-            <pre className="panel-output">{detail || t.noChanges}</pre>
-          )}
-        </div>
-      )}
-    </aside>
-  );
-}
-
 /* ─── AuxiliaryView ─── */
 function AuxiliaryView({
   view,
@@ -3842,8 +6016,11 @@ function AuxiliaryView({
   onRefresh,
   onNavigate,
   oauthStatuses,
+  onOAuth,
   onGoalRequest,
   onRunSchedule,
+  settingsTab,
+  setSettingsTab,
 }: {
   view: View;
   snapshot?: AppSnapshot;
@@ -3876,6 +6053,10 @@ function AuxiliaryView({
   onRefresh: () => Promise<void>;
   onNavigate: (view: View) => void;
   oauthStatuses: Record<string, OAuthStatus>;
+  onOAuth?: (
+    method: "browser" | "device_code",
+    credentialRef?: string,
+  ) => Promise<boolean>;
   onGoalRequest: (
     method:
       | "startGoal"
@@ -3890,13 +6071,29 @@ function AuxiliaryView({
     params: Record<string, unknown>,
   ) => Promise<unknown>;
   onRunSchedule: (scheduleId: string) => Promise<void>;
+  settingsTab?: "appearance" | "theme" | "models" | "general";
+  setSettingsTab?: (tab: "appearance" | "theme" | "models" | "general") => void;
 }) {
   const [scheduleInput, setScheduleInput] = useState("");
   const [scheduleBusy, setScheduleBusy] = useState(false);
   const [stats, setStats] = useState<RuntimeStats>();
-  const [settingsTab, setSettingsTab] = useState<
-    "appearance" | "models" | "general"
-  >("appearance");
+  const [vaultToolsConfig, setVaultToolsConfig] = useState<VaultToolsConfig>(
+    () => parseVaultToolsConfig(snapshot?.settings.vaultTools),
+  );
+  useEffect(() => {
+    setVaultToolsConfig(parseVaultToolsConfig(snapshot?.settings.vaultTools));
+  }, [snapshot?.settings.vaultTools]);
+  const updateVaultToolsConfig = async (
+    next: VaultToolsConfig,
+  ): Promise<void> => {
+    setVaultToolsConfig(next);
+    await window.tsunami.request("setSetting", {
+      key: "vaultTools",
+      value: serializeVaultToolsConfig(next),
+    });
+    await onRefresh();
+  };
+  const currentSettingsTab = settingsTab ?? "appearance";
   useEffect(() => {
     if (view !== "stats") return;
     void window.tsunami
@@ -3909,8 +6106,34 @@ function AuxiliaryView({
     return (
       <div className="aux-view">
         <div className="aux-head">
-          <span className="eyebrow">TSUNAMI</span>
-          <h1>{t.stats}</h1>
+          <div className="aux-head-title-row">
+            <div>
+              <span className="eyebrow">TSUNAMI</span>
+              <h1>{t.stats}</h1>
+            </div>
+            <button
+              type="button"
+              className="aux-back-btn"
+              onClick={() => onNavigate("workspace")}
+              title={t.backToWorkspace}
+            >
+              <svg
+                width="14"
+                height="14"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="2.2"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                aria-hidden="true"
+              >
+                <line x1="19" y1="12" x2="5" y2="12" />
+                <polyline points="12 19 5 12 12 5" />
+              </svg>
+              <span>{t.backToWorkspace}</span>
+            </button>
+          </div>
           <p>{t.connectHint}</p>
         </div>
         <div className="settings-grid">
@@ -3942,108 +6165,43 @@ function AuxiliaryView({
           <p>{t.connectHint}</p>
         </div>
 
-        {/* Settings Tab Bar */}
-        <div className="settings-tabs-bar">
-          <button
-            type="button"
-            className={`settings-tab-btn ${settingsTab === "appearance" ? "active" : ""}`}
-            onClick={() => setSettingsTab("appearance")}
-          >
-            <svg
-              width="15"
-              height="15"
-              viewBox="0 0 24 24"
-              fill="none"
-              stroke="currentColor"
-              strokeWidth="2"
-              strokeLinecap="round"
-              strokeLinejoin="round"
-              className="tab-icon"
-              aria-hidden="true"
-            >
-              <circle cx="13.5" cy="6.5" r=".5" fill="currentColor" />
-              <circle cx="17.5" cy="10.5" r=".5" fill="currentColor" />
-              <circle cx="8.5" cy="7.5" r=".5" fill="currentColor" />
-              <circle cx="6.5" cy="12.5" r=".5" fill="currentColor" />
-              <path d="M12 2C6.5 2 2 6.5 2 12s4.5 10 10 10c.926 0 1.648-.746 1.648-1.688 0-.437-.18-.835-.437-1.125-.29-.289-.438-.652-.438-1.125a1.64 1.64 0 0 1 1.668-1.668h1.996c3.051 0 5.555-2.503 5.555-5.554C21.965 6.012 17.461 2 12 2z" />
-            </svg>
-            <span>{t.appearance}</span>
-          </button>
-          <button
-            type="button"
-            className={`settings-tab-btn ${settingsTab === "models" ? "active" : ""}`}
-            onClick={() => setSettingsTab("models")}
-          >
-            <svg
-              width="15"
-              height="15"
-              viewBox="0 0 24 24"
-              fill="none"
-              stroke="currentColor"
-              strokeWidth="2"
-              strokeLinecap="round"
-              strokeLinejoin="round"
-              className="tab-icon"
-              aria-hidden="true"
-            >
-              <rect x="4" y="4" width="16" height="16" rx="2" />
-              <rect x="9" y="9" width="6" height="6" />
-              <line x1="9" y1="1" x2="9" y2="4" />
-              <line x1="15" y1="1" x2="15" y2="4" />
-              <line x1="9" y1="20" x2="9" y2="23" />
-              <line x1="15" y1="20" x2="15" y2="23" />
-              <line x1="20" y1="9" x2="23" y2="9" />
-              <line x1="20" y1="14" x2="23" y2="14" />
-              <line x1="1" y1="9" x2="4" y2="9" />
-              <line x1="1" y1="14" x2="4" y2="14" />
-            </svg>
-            <span>{t.models}</span>
-          </button>
-          <button
-            type="button"
-            className={`settings-tab-btn ${settingsTab === "general" ? "active" : ""}`}
-            onClick={() => setSettingsTab("general")}
-          >
-            <svg
-              width="15"
-              height="15"
-              viewBox="0 0 24 24"
-              fill="none"
-              stroke="currentColor"
-              strokeWidth="2"
-              strokeLinecap="round"
-              strokeLinejoin="round"
-              className="tab-icon"
-              aria-hidden="true"
-            >
-              <circle cx="12" cy="12" r="3" />
-              <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z" />
-            </svg>
-            <span>{t.general}</span>
-          </button>
-        </div>
-
-        {settingsTab === "appearance" && (
+        {currentSettingsTab === "appearance" && (
           <AppearanceSettingsView
             theme={theme}
             setTheme={setTheme}
             config={appearanceConfig}
             onChangeConfig={setAppearanceConfig}
+            section="basic"
+            onOpenStudio={
+              setSettingsTab ? () => setSettingsTab("theme") : undefined
+            }
           />
         )}
 
-        {settingsTab === "general" && (
+        {currentSettingsTab === "theme" && (
+          <AppearanceSettingsView
+            theme={theme}
+            setTheme={setTheme}
+            config={appearanceConfig}
+            onChangeConfig={setAppearanceConfig}
+            section="studio"
+          />
+        )}
+
+        {currentSettingsTab === "general" && (
           <div className="settings-grid">
             <section className="settings-card">
               <h3>{t.language}</h3>
               <div className="choice-row">
                 <button
+                  type="button"
                   className={language === "zh-CN" ? "selected" : ""}
                   onClick={() => setLanguage("zh-CN")}
                 >
                   {t.chinese}
                 </button>
                 <button
+                  type="button"
                   className={language === "en-US" ? "selected" : ""}
                   onClick={() => setLanguage("en-US")}
                 >
@@ -4053,26 +6211,30 @@ function AuxiliaryView({
             </section>
             <section className="settings-card">
               <h3>{t.permission}</h3>
-              <div className="choice-row wrap">
+              <div className="choice-row permission-choice-row">
                 <button
+                  type="button"
                   className={permission === "ask" ? "selected" : ""}
                   onClick={() => setPermission("ask")}
                 >
                   {t.ask}
                 </button>
                 <button
+                  type="button"
                   className={permission === "auto" ? "selected" : ""}
                   onClick={() => setPermission("auto")}
                 >
                   {t.auto}
                 </button>
                 <button
+                  type="button"
                   className={permission === "full" ? "selected" : ""}
                   onClick={() => setPermission("full")}
                 >
                   {t.full}
                 </button>
                 <button
+                  type="button"
                   className={permission === "yolo" ? "selected" : ""}
                   onClick={() => setPermission("yolo")}
                 >
@@ -4080,26 +6242,180 @@ function AuxiliaryView({
                 </button>
               </div>
             </section>
+            <section className="settings-card">
+              <h3>
+                {language === "zh-CN" ? "Git 提交说明" : "Git commit messages"}
+              </h3>
+              <p className="settings-card-hint">
+                {language === "zh-CN"
+                  ? "开启后，源代码管理里的生成按钮会用当前模型根据差异起草提交说明。关闭时使用本地规则。"
+                  : "When on, the source control generate button drafts the message from the diff with the active model. Off uses a local rule."}
+              </p>
+              <button
+                type="button"
+                className={
+                  snapshot?.settings.aiCommitMessages === "1" ? "selected" : ""
+                }
+                onClick={() =>
+                  void window.tsunami
+                    .request("setSetting", {
+                      key: "aiCommitMessages",
+                      value:
+                        snapshot?.settings.aiCommitMessages === "1" ? "0" : "1",
+                    })
+                    .then(() => onRefresh())
+                }
+              >
+                {snapshot?.settings.aiCommitMessages === "1"
+                  ? language === "zh-CN"
+                    ? "AI 起草已开启"
+                    : "AI drafts on"
+                  : language === "zh-CN"
+                    ? "AI 起草已关闭"
+                    : "AI drafts off"}
+              </button>
+            </section>
+            <section className="settings-card full-width vault-tools-settings-card">
+              <div className="settings-card-heading-row">
+                <div>
+                  <h3>
+                    {language === "zh-CN"
+                      ? "VAULT Agent 工具"
+                      : "VAULT Agent Tools"}
+                  </h3>
+                  <p className="settings-card-hint">
+                    {language === "zh-CN"
+                      ? "控制 agent 是否读取共享协作状态、申请文件租约和提交可追溯结果。"
+                      : "Control whether the agent reads shared state, claims scopes, and records traceable results."}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  className={vaultToolsConfig.enabled ? "selected" : ""}
+                  onClick={() =>
+                    void updateVaultToolsConfig({
+                      ...vaultToolsConfig,
+                      enabled: !vaultToolsConfig.enabled,
+                    })
+                  }
+                >
+                  {vaultToolsConfig.enabled
+                    ? language === "zh-CN"
+                      ? "已启用"
+                      : "Enabled"
+                    : language === "zh-CN"
+                      ? "已停用"
+                      : "Disabled"}
+                </button>
+              </div>
+              <div className="vault-tools-grid">
+                {(
+                  [
+                    ["vault_snapshot", "读取共享快照", "Read shared snapshot"],
+                    ["vault_search", "搜索历史提交", "Search prior commits"],
+                    ["vault_claim_scope", "申请范围租约", "Claim edit scope"],
+                    [
+                      "vault_release_scope",
+                      "释放范围租约",
+                      "Release edit scope",
+                    ],
+                    [
+                      "vault_commit",
+                      "记录协作提交",
+                      "Record collaboration commit",
+                    ],
+                    ["vault_list_leases", "查看当前租约", "List active leases"],
+                  ] as const
+                ).map(([name, zh, en]) => (
+                  <label key={name} className="vault-tool-toggle">
+                    <input
+                      type="checkbox"
+                      checked={vaultToolsConfig.tools[name]}
+                      disabled={!vaultToolsConfig.enabled}
+                      onChange={(event) =>
+                        void updateVaultToolsConfig({
+                          ...vaultToolsConfig,
+                          tools: {
+                            ...vaultToolsConfig.tools,
+                            [name]: event.target.checked,
+                          },
+                        })
+                      }
+                    />
+                    <span>{language === "zh-CN" ? zh : en}</span>
+                  </label>
+                ))}
+              </div>
+              <label className="vault-tools-toggle">
+                <input
+                  type="checkbox"
+                  checked={vaultToolsConfig.promptGuidance}
+                  disabled={!vaultToolsConfig.enabled}
+                  onChange={(event) =>
+                    void updateVaultToolsConfig({
+                      ...vaultToolsConfig,
+                      promptGuidance: event.target.checked,
+                    })
+                  }
+                />
+                <span>
+                  {language === "zh-CN"
+                    ? "在系统提示中指导 agent 主动调用 VAULT"
+                    : "Tell the agent when to call VAULT"}
+                </span>
+              </label>
+              <label className="vault-tools-toggle">
+                <input
+                  type="checkbox"
+                  checked={vaultToolsConfig.approveMutations}
+                  disabled={!vaultToolsConfig.enabled}
+                  onChange={(event) =>
+                    void updateVaultToolsConfig({
+                      ...vaultToolsConfig,
+                      approveMutations: event.target.checked,
+                    })
+                  }
+                />
+                <span>
+                  {language === "zh-CN"
+                    ? "写入/租约操作遵循权限确认"
+                    : "Gate writes and leases with permission policy"}
+                </span>
+              </label>
+            </section>
             <section className="settings-card full-width settings-management">
-              <h3>{language === "zh-CN" ? "管理" : "Management"}</h3>
+              <h3>{language === "zh-CN" ? "系统管理" : "System Management"}</h3>
               <div className="settings-management-links">
-                <button onClick={() => onNavigate("skills")}>
-                  {t.skills}
+                <button type="button" onClick={() => onNavigate("skills")}>
+                  <span>{language === "zh-CN" ? "技能扩展" : "Skills"}</span>
                   <small>{snapshot?.skills.length || 0}</small>
                 </button>
-                <button onClick={() => onNavigate("mcp")}>
-                  {t.mcp}
+                <button type="button" onClick={() => onNavigate("mcp")}>
+                  <span>{language === "zh-CN" ? "MCP 服务" : "MCP"}</span>
                   <small>{snapshot?.mcpServers.length || 0}</small>
                 </button>
-                <button onClick={() => onNavigate("goals")}>
-                  Goals
+                <button type="button" onClick={() => onNavigate("goals")}>
+                  <span>{language === "zh-CN" ? "长期目标" : "Goals"}</span>
                   <small>{snapshot?.goals.length || 0}</small>
                 </button>
-                <button onClick={() => onNavigate("memory")}>Memory</button>
-                <button onClick={() => onNavigate("browser")}>Browser</button>
-                <button onClick={() => onNavigate("stats")}>{t.stats}</button>
-                <button onClick={() => onNavigate("plugins")}>
-                  {t.plugins}
+                <button type="button" onClick={() => onNavigate("memory")}>
+                  <span>{language === "zh-CN" ? "记忆库" : "Memory"}</span>
+                </button>
+                <button type="button" onClick={() => onNavigate("browser")}>
+                  <span>{language === "zh-CN" ? "内置浏览器" : "Browser"}</span>
+                </button>
+                <button type="button" onClick={() => onNavigate("stats")}>
+                  <span>
+                    {language === "zh-CN" ? "配额与统计" : "Statistics"}
+                  </span>
+                </button>
+                <button type="button" onClick={() => onNavigate("automations")}>
+                  <span>
+                    {language === "zh-CN" ? "自动化任务" : "Automations"}
+                  </span>
+                </button>
+                <button type="button" onClick={() => onNavigate("plugins")}>
+                  <span>{language === "zh-CN" ? "插件生态" : "Plugins"}</span>
                   <small>{snapshot?.plugins.length || 0}</small>
                 </button>
               </div>
@@ -4107,7 +6423,7 @@ function AuxiliaryView({
           </div>
         )}
 
-        {settingsTab === "models" && (
+        {currentSettingsTab === "models" && (
           <ModelManagement
             snapshot={snapshot}
             t={t}
@@ -4120,6 +6436,9 @@ function AuxiliaryView({
             onSetActiveProvider={onSetActiveProvider}
             onRefresh={onRefresh}
             oauthStatuses={oauthStatuses}
+            onLoginOAuth={
+              onOAuth ? (ref) => onOAuth("browser", ref) : undefined
+            }
           />
         )}
       </div>
@@ -4130,8 +6449,34 @@ function AuxiliaryView({
     return (
       <div className="aux-view">
         <div className="aux-head">
-          <span className="eyebrow">WORKSPACE</span>
-          <h1>{t.skills}</h1>
+          <div className="aux-head-title-row">
+            <div>
+              <span className="eyebrow">WORKSPACE</span>
+              <h1>{t.skills}</h1>
+            </div>
+            <button
+              type="button"
+              className="aux-back-btn"
+              onClick={() => onNavigate("workspace")}
+              title={t.backToWorkspace}
+            >
+              <svg
+                width="14"
+                height="14"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="2.2"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                aria-hidden="true"
+              >
+                <line x1="19" y1="12" x2="5" y2="12" />
+                <polyline points="12 19 5 12 12 5" />
+              </svg>
+              <span>{t.backToWorkspace}</span>
+            </button>
+          </div>
           <p>
             {language === "zh-CN"
               ? "安装和管理 Skills。支持本地目录或固定 Git commit。"
@@ -4140,7 +6485,7 @@ function AuxiliaryView({
         </div>
         <div className="automation-compose">
           <button className="primary-button" onClick={onShowSkillInstall}>
-            ＋ {t.installSkill}
+            <span aria-hidden="true">＋</span> {t.installSkill}
           </button>
           <button className="secondary-button" onClick={() => void onRefresh()}>
             {t.refresh}
@@ -4200,8 +6545,34 @@ function AuxiliaryView({
     return (
       <div className="aux-view">
         <div className="aux-head">
-          <span className="eyebrow">WORKSPACE</span>
-          <h1>{t.mcp}</h1>
+          <div className="aux-head-title-row">
+            <div>
+              <span className="eyebrow">WORKSPACE</span>
+              <h1>{t.mcp}</h1>
+            </div>
+            <button
+              type="button"
+              className="aux-back-btn"
+              onClick={() => onNavigate("workspace")}
+              title={t.backToWorkspace}
+            >
+              <svg
+                width="14"
+                height="14"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="2.2"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                aria-hidden="true"
+              >
+                <line x1="19" y1="12" x2="5" y2="12" />
+                <polyline points="12 19 5 12 12 5" />
+              </svg>
+              <span>{t.backToWorkspace}</span>
+            </button>
+          </div>
           <p>
             {language === "zh-CN"
               ? "管理 Model Context Protocol 服务。支持 stdio、Streamable HTTP 和 SSE。"
@@ -4230,9 +6601,11 @@ function AuxiliaryView({
               projectId: targetProjectId,
               tasks: tasks.map((prompt) => ({ prompt })),
               permissionMode,
+              ...(session ? { parentSessionId: session.id } : {}),
             })
           }
           onChanged={onRefresh}
+          subscribe={subscribeHostEvents}
         />
       </div>
     );
@@ -4240,11 +6613,30 @@ function AuxiliaryView({
   if (view === "memory")
     return (
       <div className="aux-view">
+        <h1 className="sr-only">
+          {localizedPanelCopy[language].workstations.ariaLabel}
+        </h1>
+        <WorkstationPanel
+          copy={localizedPanelCopy[language].workstations}
+          projectId={projectId}
+          request={(method, params) => window.tsunami.request(method, params)}
+        />
+        <WorktreePanel
+          projectId={projectId}
+          rootPath={
+            snapshot?.projects.find((item) => item.id === projectId)?.rootPath
+          }
+          language={language}
+          request={(method, params) => window.tsunami.request(method, params)}
+        />
         <MemoryPanel
           copy={localizedPanelCopy[language].memory}
           projectId={projectId}
-          sessionId={session?.id}
-          entries={snapshot?.memories}
+          onRequest={(method, params) => window.tsunami.request(method, params)}
+        />
+        <VaultGraphPanel
+          copy={localizedPanelCopy[language].vaultGraph}
+          projectId={projectId}
           onRequest={(method, params) => window.tsunami.request(method, params)}
         />
       </div>
@@ -4253,6 +6645,18 @@ function AuxiliaryView({
   if (view === "browser")
     return (
       <div className="aux-view">
+        <PullRequestPanel
+          projectId={projectId}
+          language={language}
+          request={(method, params) => window.tsunami.request(method, params)}
+          openExternal={(url) => void window.tsunami.openExternal(url)}
+        />
+        <TerminalPanel
+          projectId={projectId}
+          language={language}
+          request={(method, params) => window.tsunami.request(method, params)}
+          subscribe={subscribeHostEvents}
+        />
         <BrowserPanel
           copy={localizedPanelCopy[language].browser}
           onRequest={(method, params) => window.tsunami.request(method, params)}
@@ -4291,8 +6695,34 @@ function AuxiliaryView({
   return (
     <div className="aux-view">
       <div className="aux-head">
-        <span className="eyebrow">WORKSPACE</span>
-        <h1>{title}</h1>
+        <div className="aux-head-title-row">
+          <div>
+            <span className="eyebrow">WORKSPACE</span>
+            <h1>{title}</h1>
+          </div>
+          <button
+            type="button"
+            className="aux-back-btn"
+            onClick={() => onNavigate("workspace")}
+            title={t.backToWorkspace}
+          >
+            <svg
+              width="14"
+              height="14"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="2.2"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              aria-hidden="true"
+            >
+              <line x1="19" y1="12" x2="5" y2="12" />
+              <polyline points="12 19 5 12 12 5" />
+            </svg>
+            <span>{t.backToWorkspace}</span>
+          </button>
+        </div>
         <p>{view === "plugins" ? t.connectHint : t.connectHint}</p>
       </div>
       {view === "automations" && projectId && (
@@ -4317,7 +6747,7 @@ function AuxiliaryView({
             className="primary-button"
             onClick={() => void onInstallPlugin()}
           >
-            ＋ {t.installPlugin}
+            <span aria-hidden="true">＋</span> {t.installPlugin}
           </button>
         </div>
       )}
@@ -4437,8 +6867,22 @@ function ProviderDialog({
   const [showApiKey, setShowApiKey] = useState(false);
   const [useWebSocket, setUseWebSocket] = useState(false);
   const [modelsText, setModelsText] = useState(() => {
-    if (existing?.modelId) return existing.modelId;
-    if (source?.modelId) return source.modelId;
+    if (existing) {
+      const groupModels = configuredModels
+        .filter(
+          (item) =>
+            item.name === existing.name &&
+            item.protocol === existing.protocol &&
+            item.baseUrl === existing.baseUrl &&
+            item.credentialRef === existing.credentialRef,
+        )
+        .map((item) => item.modelId);
+      if (groupModels.length > 0) {
+        return groupModels.join("\n");
+      }
+      return existing.modelId;
+    }
+    if (source?.modelId) return "";
     return "gpt-6-sol\ncodex-auto-review\ngpt-6-astra\ngpt-5.5\ngpt-5.6-terra\ngpt-5.6-sol";
   });
   const [protocol, setProtocol] = useState<ProviderProtocol>(
@@ -4579,15 +7023,34 @@ function ProviderDialog({
     void onOAuthCancel(codexCredentialRef);
   };
 
+  const dialogRef = useModalDialog<HTMLDivElement>(closeDialog);
   return (
     <div className="modal-backdrop">
-      <div className="modal provider-config-modal">
+      <div
+        ref={dialogRef}
+        className="modal provider-config-modal"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="provider-dialog-title"
+        tabIndex={-1}
+      >
         <div className="modal-head">
           <div>
-            <span className="eyebrow">MODEL CONNECTION</span>
-            <h2>{isEdit ? t.editModel : t.configure}</h2>
+            <span className="eyebrow" aria-hidden="true">
+              MODEL CONNECTION
+            </span>
+            <h2 id="provider-dialog-title">
+              {isEdit ? t.editModel : t.configure}
+            </h2>
           </div>
-          <button onClick={closeDialog}>×</button>
+          <button
+            type="button"
+            className="modal-close"
+            aria-label={t.close}
+            onClick={closeDialog}
+          >
+            <span aria-hidden="true">×</span>
+          </button>
         </div>
 
         {/* 1. API Key Input with Eye Toggle */}
@@ -4907,204 +7370,6 @@ function ProviderDialog({
             onClick={() => void onSave(providerData())}
           >
             {t.save}
-          </button>
-        </div>
-      </div>
-    </div>
-  );
-}
-
-/* ─── GoalDialog ─── */
-function GoalDialog({
-  t,
-  onClose,
-  onSave,
-  input,
-  setInput,
-}: {
-  t: Copy;
-  onClose: () => void;
-  onSave: () => Promise<void>;
-  input: string;
-  setInput: (value: string) => void;
-}) {
-  return (
-    <div className="modal-backdrop">
-      <div className="modal">
-        <div className="modal-head">
-          <div>
-            <span className="eyebrow">GOAL</span>
-            <h2>{t.createGoal}</h2>
-          </div>
-          <button onClick={onClose}>×</button>
-        </div>
-        <textarea
-          value={input}
-          onChange={(event) => setInput(event.target.value)}
-          placeholder={t.goalPlaceholder}
-          rows={5}
-        />
-        <div className="modal-actions">
-          <button className="secondary-button" onClick={onClose}>
-            {t.cancel}
-          </button>
-          <button
-            className="primary-button"
-            onClick={() => void onSave()}
-            disabled={!input.trim()}
-          >
-            {t.createGoal}
-          </button>
-        </div>
-      </div>
-    </div>
-  );
-}
-
-/* ─── SkillInstallDialog ─── */
-function SkillInstallDialog({
-  t,
-  onClose,
-  onInstall,
-}: {
-  t: Copy;
-  onClose: () => void;
-  onInstall: (data: { source: string; scope: string }) => Promise<void>;
-}) {
-  const [source, setSource] = useState("");
-  const [scope, setScope] = useState<"global" | "project">("project");
-  return (
-    <div className="modal-backdrop">
-      <div className="modal">
-        <div className="modal-head">
-          <div>
-            <span className="eyebrow">SKILL</span>
-            <h2>{t.installSkill}</h2>
-          </div>
-          <button onClick={onClose}>×</button>
-        </div>
-        <label>
-          {t.skillPath}
-          <input
-            value={source}
-            onChange={(e) => setSource(e.target.value)}
-            placeholder="C:\\skills\\my-skill  or  https://github.com/…@commit"
-          />
-        </label>
-        <label>
-          {t.skillScope}
-          <div className="choice-row" style={{ marginTop: 4 }}>
-            <button
-              className={scope === "project" ? "selected" : ""}
-              onClick={() => setScope("project")}
-            >
-              {t.project}
-            </button>
-            <button
-              className={scope === "global" ? "selected" : ""}
-              onClick={() => setScope("global")}
-            >
-              {t.global}
-            </button>
-          </div>
-        </label>
-        <div className="modal-actions">
-          <button className="secondary-button" onClick={onClose}>
-            {t.cancel}
-          </button>
-          <button
-            className="primary-button"
-            disabled={!source.trim()}
-            onClick={() => void onInstall({ source: source.trim(), scope })}
-          >
-            {t.installSkill}
-          </button>
-        </div>
-      </div>
-    </div>
-  );
-}
-
-/* ─── McpAddDialog ─── */
-function McpAddDialog({
-  t,
-  onClose,
-  onAdd,
-}: {
-  t: Copy;
-  onClose: () => void;
-  onAdd: (data: {
-    name: string;
-    transport: string;
-    command: string;
-  }) => Promise<void>;
-}) {
-  const [name, setName] = useState("");
-  const [transport, setTransport] = useState<
-    "stdio" | "streamable-http" | "sse"
-  >("stdio");
-  const [command, setCommand] = useState("");
-  return (
-    <div className="modal-backdrop">
-      <div className="modal">
-        <div className="modal-head">
-          <div>
-            <span className="eyebrow">MCP SERVER</span>
-            <h2>{t.addMcp}</h2>
-          </div>
-          <button onClick={onClose}>×</button>
-        </div>
-        <label>
-          {t.mcpName}
-          <input
-            value={name}
-            onChange={(e) => setName(e.target.value)}
-            placeholder="my-server"
-          />
-        </label>
-        <label>
-          {t.mcpTransport}
-          <select
-            value={transport}
-            onChange={(e) =>
-              setTransport(
-                e.target.value as "stdio" | "streamable-http" | "sse",
-              )
-            }
-          >
-            <option value="stdio">stdio</option>
-            <option value="streamable-http">Streamable HTTP</option>
-            <option value="sse">SSE</option>
-          </select>
-        </label>
-        <label>
-          {t.mcpCommand}
-          <input
-            value={command}
-            onChange={(e) => setCommand(e.target.value)}
-            placeholder={
-              transport === "stdio"
-                ? "npx -y @modelcontextprotocol/server-filesystem …"
-                : "http://localhost:8080/mcp"
-            }
-          />
-        </label>
-        <div className="modal-actions">
-          <button className="secondary-button" onClick={onClose}>
-            {t.cancel}
-          </button>
-          <button
-            className="primary-button"
-            disabled={!name.trim() || !command.trim()}
-            onClick={() =>
-              void onAdd({
-                name: name.trim(),
-                transport,
-                command: command.trim(),
-              })
-            }
-          >
-            {t.addMcp}
           </button>
         </div>
       </div>

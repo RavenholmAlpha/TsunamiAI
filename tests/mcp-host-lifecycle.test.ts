@@ -134,7 +134,7 @@ describe("MCP host lifecycle", () => {
     }
   });
 
-  it("exposes Pi-compatible tool schemas and preserves structured results and cancellation", async () => {
+  it("exposes Engine-compatible tool schemas and preserves structured results and cancellation", async () => {
     const root = await fs.mkdtemp(
       path.join(os.tmpdir(), "tsunami-mcp-bridge-"),
     );

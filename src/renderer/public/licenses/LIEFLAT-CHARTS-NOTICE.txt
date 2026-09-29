@@ -1,0 +1,4 @@
+Lieflat Charts - G7 Tree LR template
+Source: https://github.com/larashero3-dotcom/lieflat-charts
+License: PolyForm Noncommercial License 1.0.0
+License terms: https://polyformproject.org/licenses/noncommercial/1.0.0/

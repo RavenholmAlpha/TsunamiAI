@@ -16,7 +16,7 @@ it("shows compressed summary and verbatim window without counting the window twi
   );
   roots.push(dataDir);
   const sessionId = "sess_meter";
-  const dir = path.join(dataDir, "pi", sessionId, "sessions");
+  const dir = path.join(dataDir, "engine", sessionId, "sessions");
   await fs.mkdir(dir, { recursive: true });
   const records = [
     { type: "session", id: sessionId, cwd: dataDir },
@@ -81,7 +81,7 @@ it("counts assistant tool calls with tools rather than AI prose", async () => {
   );
   roots.push(dataDir);
   const sessionId = "sess_calls";
-  const dir = path.join(dataDir, "pi", sessionId, "sessions");
+  const dir = path.join(dataDir, "engine", sessionId, "sessions");
   await fs.mkdir(dir, { recursive: true });
   const entries = [
     { type: "session", id: sessionId, cwd: dataDir },

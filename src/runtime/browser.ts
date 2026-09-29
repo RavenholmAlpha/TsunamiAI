@@ -27,7 +27,8 @@ export type BrowserActionInput =
       delayMs?: number;
     }
   | { action: "navigate"; url: string }
-  | { action: "content"; selector?: string };
+  | { action: "content"; selector?: string }
+  | { action: "frame"; quality?: number };
 
 interface BrowserManagerOptions {
   profileDir?: string;
@@ -94,6 +95,22 @@ export class BrowserManager {
             consoleErrors: [...this.consoleErrors],
             pageErrors: [...this.pageErrors],
             failedRequests: [...this.failedRequests],
+          },
+        };
+      }
+      if (input.action === "frame") {
+        // Viewport-only JPEG for the live preview; returned inline so the
+        // renderer never needs file access.
+        const image = await this.page.screenshot({
+          type: "jpeg",
+          quality: clampQuality(input.quality),
+          fullPage: false,
+        });
+        return {
+          ok: true,
+          value: {
+            ...(await this.pageInfo()),
+            image: `data:image/jpeg;base64,${image.toString("base64")}`,
           },
         };
       }
@@ -220,6 +237,12 @@ function validateUrl(value: string, allowedOrigins?: string[]): string {
   }
   return url.toString();
 }
+/** JPEG quality for live frames: low enough to poll, high enough to read. */
+export function clampQuality(value: unknown): number {
+  const quality = typeof value === "number" ? Math.round(value) : 60;
+  return Math.min(90, Math.max(20, Number.isFinite(quality) ? quality : 60));
+}
+
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }

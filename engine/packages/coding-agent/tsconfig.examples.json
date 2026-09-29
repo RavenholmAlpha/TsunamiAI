@@ -1,0 +1,16 @@
+{
+	"extends": "../../tsconfig.base.json",
+	"compilerOptions": {
+		"noEmit": true,
+		"paths": {
+			"@tsunami/coding-agent": ["./src/index.ts"],
+			"@tsunami/coding-agent/hooks": ["./src/core/hooks/index.ts"],
+			"@tsunami/tui": ["../tui/src/index.ts"],
+			"@tsunami/ai": ["../ai/src/index.ts"],
+			"typebox": ["../../node_modules/typebox"]
+		},
+		"skipLibCheck": true
+	},
+	"include": ["examples/**/*.ts"],
+	"exclude": ["node_modules", "dist"]
+}

@@ -170,18 +170,26 @@ export class ProviderRegistry {
     signal: AbortSignal,
   ): Promise<{ ok: boolean; message: string; latencyMs: number }> {
     const started = Date.now();
-    const result = await this.complete(
-      config,
-      [{ role: "user", content: "Reply with the single word OK." }],
-      [],
-      signal,
-      () => {},
-    );
-    return {
-      ok: result.text.length > 0 || result.toolCalls.length === 0,
-      message: result.text.trim().slice(0, 120) || "Connection succeeded",
-      latencyMs: Date.now() - started,
-    };
+    try {
+      const result = await this.complete(
+        config,
+        [{ role: "user", content: "Reply with the single word OK." }],
+        [],
+        signal,
+        () => {},
+      );
+      return {
+        ok: result.text.length > 0 || result.toolCalls.length === 0,
+        message: result.text.trim().slice(0, 120) || "Connection succeeded",
+        latencyMs: Date.now() - started,
+      };
+    } catch (error) {
+      return {
+        ok: false,
+        message: error instanceof Error ? error.message : String(error),
+        latencyMs: Date.now() - started,
+      };
+    }
   }
 
   private async openAiChat(
@@ -588,7 +596,7 @@ async function bundledCodexModels(): Promise<AvailableModel[]> {
           join(
             resourcesPath,
             "upstream",
-            "pi-ai",
+            "tsunami-ai",
             "providers",
             "data",
             "openai-codex.json",
@@ -597,11 +605,11 @@ async function bundledCodexModels(): Promise<AvailableModel[]> {
       : []),
     resolve(
       dirname(fileURLToPath(import.meta.url)),
-      "../../pi/packages/ai/dist/providers/data/openai-codex.json",
+      "../../engine/packages/ai/dist/providers/data/openai-codex.json",
     ),
     resolve(
       process.cwd(),
-      "pi/packages/ai/dist/providers/data/openai-codex.json",
+      "engine/packages/ai/dist/providers/data/openai-codex.json",
     ),
   ];
   for (const path of candidates) {
@@ -623,7 +631,7 @@ async function bundledCodexModels(): Promise<AvailableModel[]> {
         }));
       if (models.length) return models.sort((a, b) => a.id.localeCompare(b.id));
     } catch {
-      // Try the next installed Pi location.
+      // Try the next installed Engine location.
     }
   }
   throw new Error("Bundled Codex model catalog is unavailable");

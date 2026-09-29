@@ -7,6 +7,7 @@ import type {
   ProviderConfig,
 } from "../shared/contracts.js";
 import App from "./App.js";
+import { ErrorBoundary } from "./ErrorBoundary";
 import "./styles.css";
 
 // ── Development Browser Fallback (When running directly in browser without Electron) ──
@@ -65,8 +66,50 @@ if (typeof window !== "undefined" && !window.tsunami) {
     },
   ];
 
+  // Browser-preview only: sidebar metadata kept in memory so pin / archive /
+  // unread / group round-trip through the mock snapshot.
+  const mockMeta: Record<string, Record<string, unknown>> = {};
+
   const browserApi: IpcApi = {
     request: async (method: HostMethod, params?: Record<string, unknown>) => {
+      if (method === "updateSessionMeta") {
+        const id = String(params?.sessionId ?? "");
+        const meta = { ...(mockMeta[id] ?? {}) };
+        for (const key of ["pinned", "archived", "unread"])
+          if (typeof params?.[key] === "boolean") meta[key] = params[key];
+        if (params?.group !== undefined) meta.group = params.group || undefined;
+        mockMeta[id] = meta;
+        return { id, ...meta };
+      }
+      if (method === "listProjectFiles")
+        return [
+          "src/renderer/App.tsx",
+          "src/renderer/main.tsx",
+          "src/runtime/host.ts",
+          "package.json",
+        ];
+      if (method === "listProjectTree")
+        return [
+          { path: "src", kind: "directory" },
+          { path: "src/renderer", kind: "directory" },
+          { path: "src/runtime", kind: "directory" },
+          {
+            path: "src/renderer/App.tsx",
+            kind: "file",
+            size: 200000,
+            gitStatus: "modified",
+          },
+          { path: "src/renderer/main.tsx", kind: "file", size: 3000 },
+          { path: "src/runtime/host.ts", kind: "file", size: 100000 },
+          { path: "package.json", kind: "file", size: 9000 },
+        ];
+      if (method === "readProjectFile")
+        return {
+          path: String(params?.path ?? ""),
+          text: 'export const hello = "world";\n',
+          truncated: false,
+          size: 30,
+        };
       if (method === "snapshot") {
         const snapshot: AppSnapshot = {
           host: {
@@ -94,6 +137,18 @@ if (typeof window !== "undefined" && !window.tsunami) {
               status: "idle",
               createdAt: new Date().toISOString(),
               updatedAt: new Date().toISOString(),
+              ...mockMeta["sess-1"],
+            },
+            {
+              id: "sess-2",
+              projectId: "proj-1",
+              title: "Refactor notes",
+              mode: "execute",
+              contextMode: "native",
+              status: "idle",
+              createdAt: new Date().toISOString(),
+              updatedAt: new Date().toISOString(),
+              ...mockMeta["sess-2"],
             },
           ],
           messages: [],
@@ -258,7 +313,10 @@ if (typeof window !== "undefined" && !window.tsunami) {
     onEvent: () => () => {},
     pickProject: async () => undefined,
     pickFile: async () => undefined,
+    revealProjectFile: async () => {},
     openExternal: async () => {},
+    openProjectIn: async () => {},
+    openSessionWindow: async () => {},
     closeWindow: async () => {},
     quitUi: async () => {},
     minimizeWindow: async () => {},
@@ -274,6 +332,8 @@ const root = document.getElementById("root");
 if (!root) throw new Error("Renderer root is missing");
 createRoot(root).render(
   <StrictMode>
-    <App />
+    <ErrorBoundary>
+      <App />
+    </ErrorBoundary>
   </StrictMode>,
 );

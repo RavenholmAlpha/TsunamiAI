@@ -20,11 +20,13 @@ interface VaultServices {
   task: {
     createTask(input: {
       title: string;
+      description?: string;
       goal?: string;
       constraints?: string[];
       acceptance_criteria?: string[];
     }): VaultTask;
     getTask(id: string): VaultTask | null;
+    listTasks(status?: string): VaultTaskRow[];
   };
   workspace: {
     createWorkspace(input: {
@@ -34,6 +36,7 @@ interface VaultServices {
       branch?: string;
       base_revision?: string;
     }): VaultWorkspace;
+    listWorkspaces(taskId: string): VaultWorkspaceRow[];
   };
   run: {
     registerRun(input: {
@@ -44,6 +47,7 @@ interface VaultServices {
     }): VaultRun;
     heartbeatRun(id: string): VaultRun;
     endRun(id: string, status?: string): VaultRun;
+    listRuns(taskId: string, status?: string): VaultRunRow[];
   };
   snapshot: {
     getSnapshot(input: {
@@ -103,11 +107,118 @@ interface VaultServices {
       risks?: string[];
       next_actions?: string[];
     }): { commit: { id?: string } & Record<string, unknown>; created: boolean };
+    listCommits(taskId: string, limit?: number): VaultCommitRow[];
+  };
+  conflict: {
+    listConflicts(taskId?: string): VaultConflictRow[];
   };
   closeDb?: () => void;
 }
 interface VaultTask {
   id: string;
+}
+/** Rows mirror vault/src/core/types.ts; only fields the graph reads. */
+export interface VaultTaskRow {
+  id: string;
+  title: string;
+  description?: string | null;
+  status: string;
+  goal?: string | null;
+  created_at: string;
+  updated_at: string;
+}
+export interface VaultWorkspaceRow {
+  id: string;
+  task_id: string;
+  name: string;
+  repo_root: string;
+  branch?: string | null;
+  created_at: string;
+}
+export interface VaultRunRow {
+  id: string;
+  task_id: string;
+  workspace_id?: string | null;
+  logical_agent_id: string;
+  session_id?: string | null;
+  status: string;
+  started_at: string;
+  heartbeat_at: string;
+  ended_at?: string | null;
+}
+export interface VaultCommitRow {
+  id: string;
+  task_id: string;
+  run_id: string;
+  agent_id: string;
+  summary: string;
+  status: string;
+  created_at: string;
+}
+export interface VaultConflictRow {
+  scope_a: string;
+  scope_b: string;
+  run_id_a: string;
+  run_id_b: string;
+  level: "high" | "medium";
+  lease_id_a: string;
+  lease_id_b: string;
+}
+
+/** One task shown as a column in the project graph. */
+export interface VaultGraphTask {
+  id: string;
+  title: string;
+  status: string;
+  goal?: string;
+  updatedAt: string;
+  workspaceName: string;
+  branch?: string;
+}
+/** An agent run: the graph node that owns leases and produces commits. */
+export interface VaultGraphRun {
+  id: string;
+  taskId: string;
+  agentId: string;
+  sessionId?: string;
+  status: string;
+  startedAt: string;
+  heartbeatAt: string;
+  endedAt?: string;
+  /** True when this host still holds a live session context for the run. */
+  liveInThisHost: boolean;
+}
+/** An active scope lock held by a run. */
+export interface VaultGraphLease {
+  id: string;
+  taskId: string;
+  runId: string;
+  scope: string;
+  status: string;
+  acquiredAt: string;
+  heartbeatAt: string;
+  expiresAt: string;
+}
+/** A readable result other agents can inherit. */
+export interface VaultGraphCommit {
+  id: string;
+  taskId: string;
+  runId: string;
+  agentId: string;
+  summary: string;
+  status: string;
+  createdAt: string;
+}
+export interface VaultProjectGraph {
+  available: boolean;
+  /** Why the graph is empty when Vault could not be loaded. */
+  reason?: string;
+  projectRoot: string;
+  tasks: VaultGraphTask[];
+  runs: VaultGraphRun[];
+  leases: VaultGraphLease[];
+  conflicts: VaultConflictRow[];
+  commits: VaultGraphCommit[];
 }
 interface VaultWorkspace {
   id: string;
@@ -234,9 +345,19 @@ export function findVaultEntrypoint(
   return undefined;
 }
 
+/** Durable tag identifying the shared Vault task of one TSUNAMI project. */
+export function projectTaskMarker(projectId: string): string {
+  return `[TSUNAMI_PROJECT] ${projectId}`;
+}
+
 export class VaultAdapter implements MemoryService {
   private services?: VaultServices;
   private contextBySession = new Map<string, VaultRunContext>();
+  /** Project-level Vault task/workspace shared by every session of a project. */
+  private taskByProject = new Map<
+    string,
+    { taskId: string; workspaceId: string }
+  >();
   private initialized = false;
   private vaultDbPath?: string;
   private readonly memory: MemoryStore;
@@ -402,43 +523,193 @@ export class VaultAdapter implements MemoryService {
     projectRoot: string,
     title: string,
     objective?: string,
+    /**
+     * The project that dispatched this one as a multi-agent worker. Workers
+     * join the dispatcher's task (with their own workspace for the worktree
+     * root) so siblings and the dispatcher conflict on the same scopes.
+     */
+    collaborationParent?: { projectId: string; rootPath: string },
   ): VaultRunContext | undefined {
     if (!this.services) return undefined;
-    const task = this.services.task.createTask({
-      title,
-      goal: objective,
-      acceptance_criteria: [],
-    });
-    const workspace = this.services.workspace.createWorkspace({
-      task_id: task.id,
-      name: path.basename(projectRoot),
-      repo_root: projectRoot,
-    });
+    // Leases, snapshots and commits are all partitioned by Vault task, so
+    // every session of a project must share one task. Each session still gets
+    // its own run, which is what makes parallel sessions conflict on a scope.
+    const shared = collaborationParent
+      ? (() => {
+          const parent = this.ensureProjectTask(
+            collaborationParent.projectId,
+            collaborationParent.rootPath,
+            title,
+          );
+          return {
+            taskId: parent.taskId,
+            workspaceId: this.ensureWorkspace(parent.taskId, projectRoot),
+          };
+        })()
+      : this.ensureProjectTask(projectId, projectRoot, title);
     const run = this.services.run.registerRun({
-      task_id: task.id,
-      workspace_id: workspace.id,
+      task_id: shared.taskId,
+      workspace_id: shared.workspaceId,
       logical_agent_id: "tsunami-main",
       session_id: sessionId,
     });
     const snapshot = this.services.snapshot.getSnapshot({
-      task_id: task.id,
+      task_id: shared.taskId,
       run_id: run.id,
-      workspace_id: workspace.id,
+      workspace_id: shared.workspaceId,
     }) as { snapshot_version?: number };
     const context: VaultRunContext = {
-      taskId: task.id,
-      workspaceId: workspace.id,
+      taskId: shared.taskId,
+      workspaceId: shared.workspaceId,
       runId: run.id,
       snapshotVersion: snapshot.snapshot_version ?? 0,
     };
     this.contextBySession.set(sessionId, context);
-    void projectId;
+    void objective;
     return context;
+  }
+
+  /**
+   * Find or create the single Vault task for a project. The task is tagged
+   * with a marker description so it is rediscovered after a host restart.
+   */
+  private ensureProjectTask(
+    projectId: string,
+    projectRoot: string,
+    title: string,
+  ): { taskId: string; workspaceId: string } {
+    if (!this.services) throw new Error("Vault unavailable");
+    const cached = this.taskByProject.get(projectId);
+    if (cached) return cached;
+    const marker = projectTaskMarker(projectId);
+    const root = path.resolve(projectRoot);
+    let taskId = this.services.task
+      .listTasks()
+      .find((task) => task.description === marker)?.id;
+    if (!taskId)
+      taskId = this.services.task.createTask({
+        title: `Project ${path.basename(root) || title}`,
+        description: marker,
+        acceptance_criteria: [],
+      }).id;
+    const shared = { taskId, workspaceId: this.ensureWorkspace(taskId, root) };
+    this.taskByProject.set(projectId, shared);
+    return shared;
+  }
+
+  /** Find or create the workspace of a task for one repository root. */
+  private ensureWorkspace(taskId: string, projectRoot: string): string {
+    if (!this.services) throw new Error("Vault unavailable");
+    const root = path.resolve(projectRoot);
+    return (
+      this.services.workspace
+        .listWorkspaces(taskId)
+        .find((workspace) => path.resolve(workspace.repo_root) === root)?.id ??
+      this.services.workspace.createWorkspace({
+        task_id: taskId,
+        name: path.basename(root),
+        repo_root: root,
+      }).id
+    );
+  }
+
+  getSessionContext(sessionId: string): VaultRunContext | undefined {
+    return this.contextBySession.get(sessionId);
   }
 
   heartbeat(sessionId: string): void {
     const context = this.contextBySession.get(sessionId);
     if (context && this.services) this.services.run.heartbeatRun(context.runId);
+  }
+
+  /**
+   * Aggregate the collaboration graph for one project.
+   *
+   * Vault stores no project id: startSession discards it and creates a task
+   * per session. The only project dimension is Workspace.repo_root, so tasks
+   * are matched by resolving that path against the requested root.
+   */
+  projectGraph(projectRoot: string, taskLimit = 12): VaultProjectGraph {
+    const status = this.initialize();
+    const empty: VaultProjectGraph = {
+      available: false,
+      reason: status.message,
+      projectRoot,
+      tasks: [],
+      runs: [],
+      leases: [],
+      conflicts: [],
+      commits: [],
+    };
+    if (!this.services || !status.available) return empty;
+    this.reapExpiredLeases();
+    const target = path.resolve(projectRoot);
+    const liveRunIds = new Set(
+      [...this.contextBySession.values()].map((context) => context.runId),
+    );
+    const graph: VaultProjectGraph = {
+      available: true,
+      projectRoot,
+      tasks: [],
+      runs: [],
+      leases: [],
+      conflicts: [],
+      commits: [],
+    };
+    for (const task of this.services.task.listTasks()) {
+      if (graph.tasks.length >= taskLimit) break;
+      const owned = this.services.workspace
+        .listWorkspaces(task.id)
+        .find((workspace) => path.resolve(workspace.repo_root) === target);
+      if (!owned) continue;
+      graph.tasks.push({
+        id: task.id,
+        title: task.title,
+        status: task.status,
+        ...(task.goal ? { goal: task.goal } : {}),
+        updatedAt: task.updated_at,
+        workspaceName: owned.name,
+        ...(owned.branch ? { branch: owned.branch } : {}),
+      });
+      for (const run of this.services.run.listRuns(task.id))
+        graph.runs.push({
+          id: run.id,
+          taskId: run.task_id,
+          agentId: run.logical_agent_id,
+          ...(run.session_id ? { sessionId: run.session_id } : {}),
+          status: run.status,
+          startedAt: run.started_at,
+          heartbeatAt: run.heartbeat_at,
+          ...(run.ended_at ? { endedAt: run.ended_at } : {}),
+          liveInThisHost: liveRunIds.has(run.id),
+        });
+      for (const lease of this.services.scope.listActiveLeases(task.id))
+        graph.leases.push({
+          id: lease.id,
+          taskId: lease.task_id,
+          runId: lease.run_id,
+          scope:
+            (lease as { scope_name?: string }).scope_name ?? lease.scope_id,
+          status: lease.status,
+          acquiredAt:
+            (lease as { acquired_at?: string }).acquired_at ??
+            lease.heartbeat_at,
+          heartbeatAt: lease.heartbeat_at,
+          expiresAt: lease.expires_at,
+        });
+      for (const commit of this.services.commit.listCommits(task.id, 8))
+        graph.commits.push({
+          id: commit.id,
+          taskId: commit.task_id,
+          runId: commit.run_id,
+          agentId: commit.agent_id,
+          summary: commit.summary,
+          status: commit.status,
+          createdAt: commit.created_at,
+        });
+      graph.conflicts.push(...this.services.conflict.listConflicts(task.id));
+    }
+    return graph;
   }
 
   /**

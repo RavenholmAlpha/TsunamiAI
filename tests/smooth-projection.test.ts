@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { PiAdapter } from "../src/runtime/pi-adapter.js";
+import { EngineAdapter } from "../src/runtime/engine-adapter.js";
 import {
   buildSmoothProjectionExtension,
   SMOOTH_PROJECTION_EXTENSION_FILE,
@@ -12,7 +12,7 @@ import {
 } from "../src/runtime/smooth-projection.js";
 
 const roots: string[] = [];
-const adapters: PiAdapter[] = [];
+const adapters: EngineAdapter[] = [];
 const servers: http.Server[] = [];
 let importCounter = 0;
 
@@ -37,7 +37,7 @@ interface LoadedExtension {
 }
 
 /**
- * Load the generated extension exactly as Pi does: write the file the builder
+ * Load the generated extension exactly as Engine does: write the file the builder
  * produces, import it, and keep the handler it registers.
  */
 async function loadExtension(
@@ -62,7 +62,7 @@ async function loadExtension(
     "utf8",
   );
   const handlers = new Map<string, ContextHandler>();
-  const pi = {
+  const engine = {
     on: (name: string, handler: ContextHandler) => {
       handlers.set(name, handler);
       return () => {};
@@ -72,7 +72,7 @@ async function loadExtension(
   const loaded = (await import(
     pathToFileURL(file).href + "?case=" + String(importCounter)
   )) as { default: (host: unknown) => void };
-  loaded.default(pi);
+  loaded.default(engine);
   const handler = handlers.get("context_with_system");
   if (!handler)
     throw new Error("extension did not register context_with_system");
@@ -196,7 +196,7 @@ describe("smooth context projection extension", () => {
 
     const projected = (await project(extension, messages)) ?? [];
 
-    // Pi reads the prompt and initial tools from the leading system message.
+    // Engine reads the prompt and initial tools from the leading system message.
     expect(roleOf(projected[0])).toBe("system");
     expect(textOf(projected[0])).toContain("SYS_PROMPT_MARKER");
     expect(textOf(projected[0])).toContain('<smooth-context phase="global"');
@@ -550,7 +550,7 @@ describe("smooth context projection extension", () => {
   });
 });
 describe("smooth context projection fail-safe", () => {
-  it("returns Pi's own context when the state declares no summary boundary", async () => {
+  it("returns Engine's own context when the state declares no summary boundary", async () => {
     const stderr = vi
       .spyOn(process.stderr, "write")
       .mockImplementation(() => true);
@@ -760,13 +760,13 @@ describe("smooth projection options", () => {
 });
 
 interface SmoothHarness {
-  adapter: PiAdapter;
+  adapter: EngineAdapter;
   requests: string[];
   stateFile: string;
   agentDir: string;
 }
 
-/** A Pi adapter over the local smoke provider, recording every request body. */
+/** A Engine adapter over the local smoke provider, recording every request body. */
 async function startSmoothHarness(options: {
   windowTurns: number;
   contextWindow?: number;
@@ -808,9 +808,9 @@ async function startSmoothHarness(options: {
   if (!address || typeof address !== "object")
     throw new Error("fixture provider did not bind");
 
-  const adapter = new PiAdapter({
+  const adapter = new EngineAdapter({
     projectRoot,
-    piRoot: path.resolve("pi"),
+    engineRoot: path.resolve("engine"),
     agentDir,
     model: {
       protocol: "openai-chat",
@@ -831,8 +831,8 @@ async function startSmoothHarness(options: {
   return { adapter, requests, stateFile, agentDir };
 }
 
-describe("PiAdapter smooth projection wiring", () => {
-  it("loads the generated extension, disables Pi auto compaction, and projects the next request", async () => {
+describe("EngineAdapter smooth projection wiring", () => {
+  it("loads the generated extension, disables Engine auto compaction, and projects the next request", async () => {
     const harness = await startSmoothHarness({ windowTurns: 1 });
 
     const first = await harness.adapter.run({
@@ -841,7 +841,7 @@ describe("PiAdapter smooth projection wiring", () => {
     });
     expect(first.accepted, first.error).toBe(true);
     expect(first.settled, first.error).toBe(true);
-    // No state file yet, so the extension leaves Pi's own context untouched.
+    // No state file yet, so the extension leaves Engine's own context untouched.
     expect(
       harness.requests.some((body) => body.includes("FIRST_TURN_MARKER")),
     ).toBe(true);
@@ -867,12 +867,12 @@ describe("PiAdapter smooth projection wiring", () => {
     const projected = harness.requests.find((body) =>
       body.includes("SECOND_TURN_MARKER"),
     );
-    expect(projected, "Pi sent the second prompt").toBeDefined();
+    expect(projected, "Engine sent the second prompt").toBeDefined();
     expect(projected).toContain("SMOOTH_SUMMARY_MARKER");
     expect(projected).toContain("smooth-context");
     expect(projected).not.toContain("FIRST_TURN_MARKER");
 
-    // Pi must not compact the transcript behind the projection's back.
+    // Engine must not compact the transcript behind the projection's back.
     const state = await harness.adapter.getState();
     expect(state?.["autoCompactionEnabled"]).toBe(false);
     await expect(
@@ -912,7 +912,7 @@ describe("PiAdapter smooth projection wiring", () => {
       timeoutMs: 60_000,
     });
 
-    // Fail closed: the prompt is never sent and Pi never falls back to an
+    // Fail closed: the prompt is never sent and Engine never falls back to an
     // unprojected transcript.
     expect(third.accepted).toBe(false);
     expect(third.error ?? "").toMatch(/windowTurns/);
@@ -968,7 +968,7 @@ describe("PiAdapter smooth projection wiring", () => {
     const projected = harness.requests
       .slice(sentBefore)
       .find((body) => body.includes("THIRD_TURN_MARKER"));
-    expect(projected, "Pi sent the third prompt").toBeDefined();
+    expect(projected, "Engine sent the third prompt").toBeDefined();
     expect(projected).toContain("THIRD_TURN_MARKER");
     expect(projected).toContain("frozen for summarization");
     expect(projected).toContain("epoch 4");

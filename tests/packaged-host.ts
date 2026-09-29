@@ -6,15 +6,27 @@ import os from "node:os";
 import path from "node:path";
 
 const root = await fs.mkdtemp(path.join(os.tmpdir(), "tsunami-packaged-host-"));
-const exe = path.resolve("dist/win-unpacked/TSUNAMI.exe");
+const exe = path.resolve(process.argv[2] ?? "dist/win-unpacked/TSUNAMI.exe");
+let stderr = "";
+let exitStatus = "still running";
 const child = spawn(exe, ["--host", `--data-dir=${root}`], {
   windowsHide: true,
-  stdio: "ignore",
+  stdio: ["ignore", "ignore", "pipe"],
+});
+child.stderr?.on("data", (chunk: Buffer) => {
+  stderr = `${stderr}${chunk.toString("utf8")}`.slice(-8_192);
+});
+child.once("exit", (code, signal) => {
+  exitStatus = `exit code ${code ?? "none"}, signal ${signal ?? "none"}`;
 });
 try {
   let info: { endpoint: string; token: string } | undefined;
   const started = Date.now();
-  while (!info && Date.now() - started < 20_000) {
+  while (
+    !info &&
+    exitStatus === "still running" &&
+    Date.now() - started < 20_000
+  ) {
     try {
       info = JSON.parse(
         await fs.readFile(path.join(root, "host.json"), "utf8"),
@@ -22,7 +34,10 @@ try {
     } catch {}
     await new Promise((resolve) => setTimeout(resolve, 100));
   }
-  assert(info, "packaged Host did not write host.json");
+  assert(
+    info,
+    `packaged Host did not write host.json (${exitStatus})\n${stderr}`,
+  );
   const response = await new Promise<{
     ok: boolean;
     result?: { vault?: { available?: boolean; message?: string } };

@@ -1,0 +1,9 @@
+{
+  "vault": {
+    "remote": "https://github.com/RavenholmAlpha/vault",
+    "revision": "051a5ee8bffc6cb45295cc258a4cfc48182f9df5",
+    "build": [
+      "npm ci --ignore-scripts"
+    ]
+  }
+}

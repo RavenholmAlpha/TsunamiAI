@@ -4,7 +4,7 @@ import type {
   PermissionMode,
   RunSummary,
 } from "../shared/contracts.js";
-import { AgentEngine } from "./agent-engine.js";
+import { AgentEngine, type ApprovalRequest } from "./agent-engine.js";
 import { GitService } from "./git.js";
 import type { CodexOAuthBridge } from "./oauth-bridge.js";
 import type { SecretStore } from "./secrets.js";
@@ -48,16 +48,72 @@ interface WorkerRecord {
   completion: Promise<void>;
 }
 
+export type WorkerApproval = (
+  input: ApprovalRequest & { runId: string; sessionId: string },
+) => Promise<boolean>;
+
 interface CoordinatorOptions {
   maxConcurrency?: number;
   runTimeoutMs?: number;
+  /** Maximum sub-agent nesting below a top-level session (default 2). */
+  maxDepth?: number;
+  /**
+   * Resolves a worker's permission request. Without one, every request is
+   * denied: a worker must never be granted more than the human approved.
+   */
+  approval?: WorkerApproval;
+}
+
+/** Upper bound on predecessor context forwarded into a dependent task. */
+const DEPENDENCY_CONTEXT_CHARS = 6_000;
+
+/**
+ * Turn loosely shaped task input (for example one prompt per line from the UI)
+ * into complete specs. Missing ids and titles are derived deterministically so
+ * validateTasks can still reject genuine duplicates and cycles.
+ */
+export function normalizeTaskSpecs(raw: readonly unknown[]): AgentTaskSpec[] {
+  return raw.map((value, index) => {
+    const input =
+      typeof value === "string"
+        ? { prompt: value }
+        : value && typeof value === "object"
+          ? (value as Record<string, unknown>)
+          : {};
+    const prompt = typeof input.prompt === "string" ? input.prompt.trim() : "";
+    const id =
+      typeof input.id === "string" && input.id.trim()
+        ? input.id.trim()
+        : `task-${index + 1}`;
+    const firstLine = prompt.split(/\r?\n/, 1)[0] ?? "";
+    const title =
+      typeof input.title === "string" && input.title.trim()
+        ? input.title.trim()
+        : firstLine.length > 60
+          ? `${firstLine.slice(0, 57)}...`
+          : firstLine || id;
+    const dependsOn = Array.isArray(input.dependsOn)
+      ? input.dependsOn.filter(
+          (item): item is string => typeof item === "string",
+        )
+      : undefined;
+    return {
+      id,
+      title,
+      prompt,
+      ...(typeof input.role === "string" ? { role: input.role } : {}),
+      ...(typeof input.branch === "string" ? { branch: input.branch } : {}),
+      ...(dependsOn?.length ? { dependsOn } : {}),
+    };
+  });
 }
 
 export class MultiAgentCoordinator {
   private readonly git = new GitService();
   private readonly workers = new Map<string, WorkerRecord>();
   private readonly batches = new Map<string, Set<string>>();
-  private readonly options: Required<CoordinatorOptions>;
+  private readonly options: Required<Omit<CoordinatorOptions, "approval">>;
+  private readonly approval: WorkerApproval;
 
   constructor(
     private readonly store: RuntimeStore,
@@ -75,7 +131,9 @@ export class MultiAgentCoordinator {
         Math.min(8, Math.floor(options.maxConcurrency ?? 2)),
       ),
       runTimeoutMs: Math.max(1_000, options.runTimeoutMs ?? 15 * 60_000),
+      maxDepth: Math.max(1, Math.floor(options.maxDepth ?? 2)),
     };
+    this.approval = options.approval ?? (async () => false);
   }
 
   /**
@@ -88,14 +146,16 @@ export class MultiAgentCoordinator {
     projectId: string,
     tasks: AgentTaskSpec[],
     permissionMode: PermissionMode = "auto",
+    /** Session that dispatched this batch; each worker becomes its child. */
+    parentSessionId?: string,
+    batchId = `multi_${cryptoRandomId()}`,
+    /** Task results recovered from a previous Host process. */
+    restored?: Map<string, AgentTaskResult>,
   ): Promise<AgentTaskResult[]> {
-    const parent = this.store
-      .listProjects()
-      .find((project) => project.id === projectId);
-    if (!parent) throw new Error("Project not found");
+    const parent = this.requireProject(projectId);
     this.validateTasks(tasks);
     if (tasks.length === 0) return [];
-    const batchId = `multi_${cryptoRandomId()}`;
+    const depth = this.checkDepth(parentSessionId);
     const taskMap = new Map(tasks.map((task) => [task.id, task]));
     const states = new Map<
       string,
@@ -111,6 +171,64 @@ export class MultiAgentCoordinator {
       payload: { batchId, taskCount: tasks.length },
     });
     for (const task of tasks) states.set(task.id, "pending");
+    this.store.saveAgentGroup({
+      id: batchId,
+      projectId,
+      ...(parentSessionId ? { parentSessionId } : {}),
+      permissionMode,
+      depth,
+      status: "running",
+      tasks,
+    });
+    const persist = (
+      taskId: string,
+      status: string,
+      result?: AgentTaskResult,
+    ) =>
+      this.store.saveAgentGroupTask(
+        batchId,
+        taskId,
+        status,
+        result ? { ...result, diff: undefined } : undefined,
+      );
+    const track = (task: AgentTaskSpec, worker: WorkerRecord) => {
+      this.workers.set(task.id, worker);
+      batchWorkers.add(task.id);
+      states.set(task.id, "running");
+      records.set(task.id, worker.result);
+      persist(task.id, "running", worker.result);
+      const completion = worker.completion.then(() => {
+        const status = worker.result.status;
+        const state =
+          status === "succeeded"
+            ? "succeeded"
+            : status === "skipped"
+              ? "skipped"
+              : "failed";
+        states.set(task.id, state);
+        persist(task.id, state, worker.result);
+      });
+      worker.completion = completion;
+      active.add(completion);
+      completion
+        .finally(() => active.delete(completion))
+        .catch(() => undefined);
+    };
+    for (const [taskId, result] of restored ?? []) {
+      const task = taskMap.get(taskId);
+      if (!task) continue;
+      const status = result.status;
+      if (
+        status === "succeeded" ||
+        status === "skipped" ||
+        status === "failed"
+      ) {
+        states.set(taskId, status);
+        records.set(taskId, result);
+      } else if (result.runId) {
+        track(task, this.adoptWorker(task, result, projectId, batchId));
+      }
+    }
 
     try {
       while (
@@ -142,6 +260,7 @@ export class MultiAgentCoordinator {
               "A dependency failed or was skipped",
             );
             records.set(task.id, skipped);
+            persist(task.id, "skipped", skipped);
             this.emit({
               type: "multi_agent.skipped",
               projectId,
@@ -161,31 +280,13 @@ export class MultiAgentCoordinator {
             continue;
           const worker = await this.dispatchTask(
             parent,
-            task,
+            this.withDependencyContext(task, records),
             projectId,
             permissionMode,
             batchId,
+            parentSessionId,
           );
-          this.workers.set(task.id, worker);
-          batchWorkers.add(task.id);
-          states.set(task.id, "running");
-          records.set(task.id, worker.result);
-          const completion = worker.completion.then(() => {
-            const status = worker.result.status;
-            states.set(
-              task.id,
-              status === "succeeded"
-                ? "succeeded"
-                : status === "skipped"
-                  ? "skipped"
-                  : "failed",
-            );
-          });
-          worker.completion = completion;
-          active.add(completion);
-          completion
-            .finally(() => active.delete(completion))
-            .catch(() => undefined);
+          track(task, worker);
           dispatched = true;
         }
         if (!dispatched && active.size > 0) await Promise.race(active);
@@ -193,6 +294,7 @@ export class MultiAgentCoordinator {
           throw new Error("Multi-agent scheduler made no progress");
       }
       const results = tasks.map((task) => records.get(task.id)!);
+      this.store.setAgentGroupStatus(batchId, "finished");
       this.emit({
         type: "multi_agent.finished",
         projectId,
@@ -205,9 +307,175 @@ export class MultiAgentCoordinator {
         },
       });
       return results;
+    } catch (error) {
+      this.store.setAgentGroupStatus(batchId, "aborted");
+      throw error;
     } finally {
       this.batches.delete(batchId);
     }
+  }
+
+  /**
+   * Continue every batch a previous Host process left running. Finished
+   * workers keep their results, interrupted workers resume in their own
+   * session and worktree, and pending tasks are scheduled normally. A worker
+   * that was mid-tool (unknown) is reported failed: its side effect is
+   * uncertain and needs a human decision.
+   */
+  recover(): string[] {
+    const recovered: string[] = [];
+    for (const group of this.store.listUnfinishedAgentGroups()) {
+      const tasks = normalizeTaskSpecs(group.tasks);
+      const restored = new Map<string, AgentTaskResult>();
+      for (const state of group.taskStates) {
+        const result = state.result as AgentTaskResult | undefined;
+        if (!result) continue;
+        restored.set(state.taskId, {
+          ...result,
+          ...(state.status === "running"
+            ? {}
+            : { status: state.status as AgentTaskResult["status"] }),
+        });
+      }
+      void this.run(
+        group.projectId,
+        tasks,
+        group.permissionMode,
+        group.parentSessionId,
+        group.id,
+        restored,
+      ).catch((error: unknown) => {
+        this.emit({
+          type: "multi_agent.aborted",
+          projectId: group.projectId,
+          payload: {
+            batchId: group.id,
+            error: error instanceof Error ? error.message : String(error),
+          },
+        });
+      });
+      this.emit({
+        type: "multi_agent.recovered",
+        projectId: group.projectId,
+        payload: { batchId: group.id, restoredTasks: restored.size },
+      });
+      recovered.push(group.id);
+    }
+    return recovered;
+  }
+
+  /** Pick up a worker whose run was started by a previous Host process. */
+  private adoptWorker(
+    task: AgentTaskSpec,
+    result: AgentTaskResult,
+    parentProjectId: string,
+    batchId: string,
+  ): WorkerRecord {
+    const run = this.store.getRun(result.runId);
+    if (run?.status === "interrupted") {
+      const engine = this.createEngine();
+      try {
+        engine.resume(result.runId);
+        return {
+          task,
+          result,
+          engine,
+          completion: this.monitor(task, result, parentProjectId, batchId),
+        };
+      } catch (error) {
+        result.error = error instanceof Error ? error.message : String(error);
+      }
+    }
+    if (run?.status === "unknown")
+      result.error =
+        "Worker stopped during a tool call; its outcome is uncertain and it was not resumed";
+    return {
+      task,
+      result,
+      completion: this.monitor(task, result, parentProjectId, batchId),
+    };
+  }
+
+  private createEngine(): AgentEngine {
+    return new AgentEngine(
+      this.store,
+      this.secrets,
+      this.vault,
+      this.skills,
+      (input) => this.approval(input),
+      (event) => this.emit(event),
+      this.dataDir,
+      this.oauth,
+    );
+  }
+
+  /**
+   * Depth of a new batch: 0 under a top-level session. Workers of a batch at
+   * depth d live at depth d + 1, which may not exceed maxDepth.
+   */
+  private checkDepth(parentSessionId?: string): number {
+    let depth = 0;
+    const seen = new Set<string>();
+    let current = parentSessionId
+      ? this.store.getSession(parentSessionId)
+      : undefined;
+    while (current?.parentSessionId && !seen.has(current.id)) {
+      seen.add(current.id);
+      depth += 1;
+      current = this.store.getSession(current.parentSessionId);
+    }
+    if (depth + 1 > this.options.maxDepth)
+      throw new Error(
+        `Sub-agent nesting limit reached (max depth ${this.options.maxDepth})`,
+      );
+    return depth;
+  }
+
+  /**
+   * Validate a batch synchronously and run it in the background. A batch can
+   * take many minutes, so an RPC caller must not be held open for it; progress
+   * and results arrive as multi_agent.* events carrying the returned batchId.
+   */
+  start(
+    projectId: string,
+    tasks: AgentTaskSpec[],
+    permissionMode: PermissionMode = "auto",
+    parentSessionId?: string,
+  ): { batchId: string; taskIds: string[] } {
+    this.requireProject(projectId);
+    this.validateTasks(tasks);
+    if (tasks.length === 0) throw new Error("No multi-agent tasks to run");
+    this.checkDepth(parentSessionId);
+    const batchId = `multi_${cryptoRandomId()}`;
+    void this.run(
+      projectId,
+      tasks,
+      permissionMode,
+      parentSessionId,
+      batchId,
+    ).catch((error: unknown) => {
+      this.emit({
+        type: "multi_agent.aborted",
+        projectId,
+        payload: {
+          batchId,
+          error: error instanceof Error ? error.message : String(error),
+        },
+      });
+    });
+    return { batchId, taskIds: tasks.map((task) => task.id) };
+  }
+
+  private requireProject(projectId: string): {
+    id: string;
+    name: string;
+    rootPath: string;
+  } {
+    const parent = this.store
+      .listProjects()
+      .find((project) => project.id === projectId);
+    if (!parent) throw new Error("Project not found");
+    return parent;
   }
 
   cancel(runId: string): boolean {
@@ -243,6 +511,7 @@ export class MultiAgentCoordinator {
     parentProjectId: string,
     permissionMode: PermissionMode,
     batchId: string,
+    parentSessionId?: string,
   ): Promise<WorkerRecord> {
     const worktreePath = path.join(
       this.dataDir,
@@ -272,17 +541,10 @@ export class MultiAgentCoordinator {
         childProject.id,
         task.title,
         "execute",
+        undefined,
+        parentSessionId,
       );
-      const engine = new AgentEngine(
-        this.store,
-        this.secrets,
-        this.vault,
-        this.skills,
-        async () => true,
-        (event) => this.emit(event),
-        this.dataDir,
-        this.oauth,
-      );
+      const engine = this.createEngine();
       const run = engine.start(
         session.id,
         task.prompt,
@@ -365,9 +627,7 @@ export class MultiAgentCoordinator {
   private async waitForTerminal(runId: string): Promise<RunSummary["status"]> {
     const deadline = Date.now() + this.options.runTimeoutMs;
     while (Date.now() < deadline) {
-      const run = this.store
-        .listRuns()
-        .find((candidate) => candidate.id === runId);
+      const run = this.store.getRun(runId);
       if (
         run &&
         ["succeeded", "failed", "cancelled", "interrupted", "unknown"].includes(
@@ -378,6 +638,51 @@ export class MultiAgentCoordinator {
       await new Promise((resolve) => setTimeout(resolve, 50));
     }
     return "unknown";
+  }
+
+  /**
+   * Workers of a dependent task start from the parent's HEAD in their own
+   * worktree, so they cannot see what a predecessor did. Forward each
+   * predecessor's final answer and diff as bounded, explicit context.
+   */
+  private withDependencyContext(
+    task: AgentTaskSpec,
+    records: Map<string, AgentTaskResult>,
+  ): AgentTaskSpec {
+    const dependencies = task.dependsOn ?? [];
+    if (dependencies.length === 0) return task;
+    const budget = Math.floor(DEPENDENCY_CONTEXT_CHARS / dependencies.length);
+    const sections = dependencies.map((dependencyId) => {
+      const result = records.get(dependencyId);
+      const answer = result?.sessionId
+        ? (this.store
+            .listMessages(result.sessionId)
+            .filter(
+              (message) => message.role === "assistant" && !message.toolName,
+            )
+            .at(-1)?.text ?? "")
+        : "";
+      const body = [
+        `Status: ${result?.status ?? "unknown"}`,
+        result?.worktreePath ? `Worktree: ${result.worktreePath}` : "",
+        answer ? `Final answer:\n${answer}` : "",
+        result?.diff?.trim() ? `Diff:\n${result.diff}` : "",
+      ]
+        .filter(Boolean)
+        .join("\n");
+      const clipped =
+        body.length > budget ? `${body.slice(0, budget)}\n[truncated]` : body;
+      return `### Predecessor task ${dependencyId}\n${clipped}`;
+    });
+    return {
+      ...task,
+      prompt: [
+        task.prompt,
+        "",
+        "Context from the tasks this one depends on. Their changes live in their own worktrees and are NOT present in yours:",
+        ...sections,
+      ].join("\n"),
+    };
   }
 
   private skippedResult(

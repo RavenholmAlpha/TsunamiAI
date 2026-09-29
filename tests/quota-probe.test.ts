@@ -190,6 +190,10 @@ describe("fetchProviderQuota", () => {
       updatedAt: new Date().toISOString(),
     };
 
+    // Identity comes from the JWT; keep the usage probe offline so the test
+    // never waits on chatgpt.com (its 4s+ timeouts exceeded the test budget
+    // under full-suite load).
+    vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("offline"));
     const res1 = await fetchProviderQuota(
       provider1,
       mockSecrets,

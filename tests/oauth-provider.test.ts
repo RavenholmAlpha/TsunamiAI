@@ -5,7 +5,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { HostClient } from "../src/desktop/host-client.js";
 import { RuntimeHost } from "../src/runtime/host.js";
 import { CodexOAuthBridge } from "../src/runtime/oauth-bridge.js";
-import { PiAdapter } from "../src/runtime/pi-adapter.js";
+import { EngineAdapter } from "../src/runtime/engine-adapter.js";
 import type { AppSnapshot } from "../src/shared/contracts.js";
 
 const roots: string[] = [];
@@ -123,7 +123,7 @@ describe("OpenAI OAuth model provider", () => {
     expect(removed.settings.lastProviderId).toBeUndefined();
   });
 
-  it("passes a refreshed OAuth credential to Pi for the selected provider", async () => {
+  it("passes a refreshed OAuth credential to Engine for the selected provider", async () => {
     const root = await fs.mkdtemp(
       path.join(os.tmpdir(), "tsunami-oauth-provider-"),
     );
@@ -163,8 +163,8 @@ describe("OpenAI OAuth model provider", () => {
       expires: Date.now() + 3600000,
     });
     let usedCredential: unknown;
-    vi.spyOn(PiAdapter.prototype, "run").mockImplementation(async function (
-      this: PiAdapter,
+    vi.spyOn(EngineAdapter.prototype, "run").mockImplementation(async function (
+      this: EngineAdapter,
     ) {
       usedCredential = (
         this as unknown as { options: { model: { oauthCredential?: unknown } } }

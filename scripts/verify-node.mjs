@@ -9,5 +9,5 @@ const run = (command, args) => {
 // Native modules must match the active Node ABI before running Node fixtures.
 run("npm", ["run", "rebuild:node"]);
 run("npm", ["test"]);
-run("npm", ["run", "verify:pi"]);
+run("npm", ["run", "verify:engine"]);
 run("npm", ["run", "verify:vault"]);

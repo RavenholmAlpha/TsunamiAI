@@ -19,7 +19,9 @@ interface EncryptedSecret {
 export class SecretStore {
   private readonly file: string;
   private readonly values = new Map<string, EncryptedSecret>();
-  private loaded = false;
+  private loading?: Promise<void>;
+  /** Writes are chained so concurrent renames never race on secrets.json. */
+  private writing: Promise<void> = Promise.resolve();
 
   constructor(dataDir: string) {
     this.file = path.join(dataDir, "secrets.json");
@@ -41,13 +43,18 @@ export class SecretStore {
     this.values.delete(ref);
     await this.persist();
   }
-  has(ref: string): boolean {
+  async has(ref: string): Promise<boolean> {
+    await this.load();
     return this.values.has(ref);
   }
 
-  private async load(): Promise<void> {
-    if (this.loaded) return;
-    this.loaded = true;
+  private load(): Promise<void> {
+    // Every caller awaits the same read, so none observes a half-loaded map.
+    this.loading ??= this.readFile();
+    return this.loading;
+  }
+
+  private async readFile(): Promise<void> {
     try {
       const raw = await fs.readFile(this.file, "utf8");
       const parsed = JSON.parse(raw) as Record<string, EncryptedSecret>;
@@ -58,13 +65,28 @@ export class SecretStore {
     }
   }
 
-  private async persist(): Promise<void> {
+  private persist(): Promise<void> {
+    const next = this.writing.then(() => this.writeFile());
+    // A failed write must not wedge later writes; the caller still sees it.
+    this.writing = next.catch(() => undefined);
+    return next;
+  }
+
+  private async writeFile(): Promise<void> {
     await fs.mkdir(path.dirname(this.file), { recursive: true });
+    // Write-then-rename so a crash mid-write never truncates every credential.
+    const temp = `${this.file}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
     await fs.writeFile(
-      this.file,
+      temp,
       JSON.stringify(Object.fromEntries(this.values), null, 2),
       { encoding: "utf8", mode: 0o600 },
     );
+    try {
+      await fs.rename(temp, this.file);
+    } catch (error) {
+      await fs.rm(temp, { force: true });
+      throw error;
+    }
   }
 
   private encrypt(value: string): EncryptedSecret {
@@ -74,6 +96,13 @@ export class SecretStore {
         mode: "electron",
         value: safeStorage.encryptString(value).toString("base64"),
       };
+    // The AES fallback key is derived from hostname + username, which any local
+    // process can recompute; it is obfuscation, not protection. Inside the app
+    // we refuse it rather than silently storing credentials that weakly.
+    if (process.versions.electron && !allowInsecureFallback())
+      throw new Error(
+        "OS credential protection (safeStorage) is unavailable; refusing to store the credential insecurely",
+      );
     const iv = crypto.randomBytes(12);
     const cipher = crypto.createCipheriv("aes-256-gcm", machineKey(), iv);
     const ciphertext = Buffer.concat([
@@ -110,6 +139,11 @@ export class SecretStore {
       decipher.final(),
     ]).toString("utf8");
   }
+}
+
+/** Explicit opt-in for headless environments without an OS keyring. */
+function allowInsecureFallback(): boolean {
+  return process.env.TSUNAMI_ALLOW_INSECURE_SECRETS === "1";
 }
 
 function machineKey(): Buffer {

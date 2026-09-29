@@ -1,0 +1,468 @@
+import { FitAddon } from "@xterm/addon-fit";
+import { Terminal as XTerm } from "@xterm/xterm";
+import "@xterm/xterm/css/xterm.css";
+import { useCallback, useEffect, useRef, useState } from "react";
+import type { Language, RunEvent } from "../shared/contracts";
+
+/** Output kept in the fallback view; xterm keeps its own bounded scrollback. */
+export const MAX_VIEW_CHARS = 200_000;
+
+export function appendOutput(current: string, text: string): string {
+  const next = current + text;
+  return next.length > MAX_VIEW_CHARS ? next.slice(-MAX_VIEW_CHARS) : next;
+}
+
+interface Session {
+  id: string;
+  title: string;
+  output: string;
+  live: boolean;
+  exitCode?: number | null;
+}
+
+type TerminalMethod =
+  | "terminalStart"
+  | "terminalList"
+  | "terminalWrite"
+  | "terminalResize"
+  | "terminalKill";
+type Request = (
+  method: TerminalMethod,
+  params: Record<string, unknown>,
+) => Promise<unknown>;
+
+interface XTermEntry {
+  terminal: XTerm;
+  fit: FitAddon;
+  data: { dispose(): void };
+  resize?: ResizeObserver;
+}
+
+let sessionSeq = 1;
+
+export function TerminalPanel({
+  projectId,
+  language,
+  request,
+  subscribe,
+}: {
+  projectId?: string;
+  language: Language;
+  request: Request;
+  subscribe: (listener: (event: RunEvent) => void) => () => void;
+}) {
+  const zh = language === "zh-CN";
+  const [sessions, setSessions] = useState<Session[]>([]);
+  const [activeId, setActiveId] = useState<string>();
+  const [draft, setDraft] = useState("");
+  const [history, setHistory] = useState<string[]>([]);
+  const [historyAt, setHistoryAt] = useState<number>();
+  const [xtermError, setXtermError] = useState<string>();
+  const terminalHostsRef = useRef(new Map<string, HTMLDivElement>());
+  const inputRef = useRef<HTMLTextAreaElement>(null);
+  const sessionsRef = useRef(sessions);
+  const entriesRef = useRef(new Map<string, XTermEntry>());
+  sessionsRef.current = sessions;
+
+  const patch = (id: string, update: (session: Session) => Session) =>
+    setSessions((current) =>
+      current.map((session) => (session.id === id ? update(session) : session)),
+    );
+
+  useEffect(
+    () =>
+      subscribe((event) => {
+        const id = event.payload.terminalId;
+        if (typeof id !== "string") return;
+        if (event.type === "terminal.output") {
+          const text = String(event.payload.text ?? "");
+          entriesRef.current.get(id)?.terminal.write(text);
+          patch(id, (session) => ({
+            ...session,
+            output: appendOutput(session.output, text),
+          }));
+        }
+        if (event.type === "terminal.exit") {
+          const code =
+            typeof event.payload.exitCode === "number" ||
+            event.payload.exitCode === null
+              ? (event.payload.exitCode as number | null)
+              : null;
+          patch(id, (session) => ({
+            ...session,
+            live: false,
+            exitCode: code,
+            output: appendOutput(
+              session.output,
+              `\n[${zh ? "退出码" : "exit"} ${code === null ? "?" : String(code)}]\n`,
+            ),
+          }));
+        }
+      }),
+    [subscribe, zh],
+  );
+
+  const active = sessions.find((session) => session.id === activeId);
+
+  useEffect(() => {
+    const host = activeId ? terminalHostsRef.current.get(activeId) : undefined;
+    if (!host || !activeId) return;
+    for (const [id, entry] of entriesRef.current) {
+      entry.resize?.disconnect();
+      entry.resize = undefined;
+      if (id !== activeId) continue;
+    }
+    const existing = entriesRef.current.get(activeId);
+    if (existing) {
+      existing.fit.fit();
+      void request("terminalResize", {
+        terminalId: activeId,
+        cols: existing.terminal.cols,
+        rows: existing.terminal.rows,
+      });
+      if (typeof ResizeObserver !== "undefined") {
+        existing.resize = new ResizeObserver(() => {
+          existing.fit.fit();
+          void request("terminalResize", {
+            terminalId: activeId,
+            cols: existing.terminal.cols,
+            rows: existing.terminal.rows,
+          });
+        });
+        existing.resize.observe(host);
+      }
+      existing.terminal.focus();
+      return;
+    }
+    const session = sessionsRef.current.find((item) => item.id === activeId);
+    if (!session) return;
+    try {
+      const terminal = new XTerm({
+        convertEol: false,
+        cursorBlink: true,
+        scrollback: 5_000,
+        theme: {
+          background: "#10151b",
+          foreground: "#d6e1eb",
+          cursor: "#69c2ff",
+        },
+      });
+      const fit = new FitAddon();
+      terminal.loadAddon(fit);
+      terminal.open(host);
+      fit.fit();
+      if (session.output) terminal.write(session.output);
+      const entry: XTermEntry = {
+        terminal,
+        fit,
+        data: terminal.onData((data) => {
+          if (!session.live) return;
+          void request("terminalWrite", { terminalId: activeId, data });
+        }),
+      };
+      const resize = () => {
+        try {
+          fit.fit();
+          const dimensions = fit.proposeDimensions();
+          if (dimensions)
+            void request("terminalResize", {
+              terminalId: activeId,
+              cols: dimensions.cols,
+              rows: dimensions.rows,
+            });
+        } catch {
+          // The host can be detached while the panel is closing.
+        }
+      };
+      if (typeof ResizeObserver !== "undefined") {
+        entry.resize = new ResizeObserver(resize);
+        entry.resize.observe(host);
+      }
+      entriesRef.current.set(activeId, entry);
+      setXtermError(undefined);
+      resize();
+      terminal.focus();
+    } catch (reason) {
+      setXtermError(reason instanceof Error ? reason.message : String(reason));
+    }
+  }, [activeId, request]);
+
+  useEffect(
+    () => () => {
+      for (const entry of entriesRef.current.values()) {
+        entry.resize?.disconnect();
+        entry.data.dispose();
+        entry.terminal.dispose();
+      }
+      entriesRef.current.clear();
+    },
+    [],
+  );
+
+  const openShell = useCallback(async () => {
+    if (!projectId) return;
+    const title = (zh ? "终端 " : "Terminal ") + sessionSeq++;
+    try {
+      const result = (await request("terminalStart", {
+        projectId,
+        cols: 80,
+        rows: 24,
+      })) as { terminalId: string };
+      const known = (await request("terminalList", { projectId })) as Array<{
+        terminalId: string;
+        output: string;
+      }>;
+      const session: Session = {
+        id: result.terminalId,
+        title,
+        output:
+          known.find((item) => item.terminalId === result.terminalId)?.output ??
+          "",
+        live: true,
+      };
+      setSessions((current) => [...current, session]);
+      setActiveId(session.id);
+      inputRef.current?.focus();
+    } catch (reason) {
+      const message = reason instanceof Error ? reason.message : String(reason);
+      setSessions((current) => [
+        ...current,
+        {
+          id: `local-${sessionSeq++}`,
+          title,
+          output: `${message}\n`,
+          live: false,
+        },
+      ]);
+    }
+  }, [projectId, request, zh]);
+
+  useEffect(() => {
+    if (!projectId) return;
+    let active = true;
+    void request("terminalList", { projectId })
+      .then((value) => {
+        if (!active) return;
+        const existing = Array.isArray(value)
+          ? (value as Array<{ terminalId: string; output: string }>)
+          : [];
+        if (existing.length === 0) {
+          void openShell();
+          return;
+        }
+        setSessions(
+          existing.map((item, index) => ({
+            id: item.terminalId,
+            title: `${zh ? "终端" : "Terminal"} ${index + 1}`,
+            output: item.output,
+            live: true,
+          })),
+        );
+        setActiveId(existing[0]?.terminalId);
+      })
+      .catch(() => {
+        if (active) void openShell();
+      });
+    return () => {
+      active = false;
+    };
+  }, [projectId, request, openShell, zh]);
+
+  const submitFallback = async () => {
+    const value = draft.replace(/\n$/, "");
+    if (!value.trim() || !active?.live) return;
+    setHistory((current) => [...current.slice(-49), value]);
+    setHistoryAt(undefined);
+    setDraft("");
+    try {
+      await request("terminalWrite", {
+        terminalId: active.id,
+        data: `${value}\r\n`,
+      });
+    } catch (reason) {
+      patch(active.id, (session) => ({
+        ...session,
+        output: appendOutput(
+          session.output,
+          `${reason instanceof Error ? reason.message : String(reason)}\n`,
+        ),
+      }));
+    }
+  };
+
+  const closeSession = (id: string) => {
+    const session = sessionsRef.current.find((item) => item.id === id);
+    if (session?.live) void request("terminalKill", { terminalId: id });
+    const entry = entriesRef.current.get(id);
+    entry?.resize?.disconnect();
+    entry?.data.dispose();
+    entry?.terminal.dispose();
+    entriesRef.current.delete(id);
+    setSessions((current) => current.filter((item) => item.id !== id));
+    setActiveId((current) =>
+      current === id
+        ? sessionsRef.current.find((item) => item.id !== id)?.id
+        : current,
+    );
+  };
+
+  return (
+    <section className="terminal-panel" aria-label={zh ? "终端" : "Terminal"}>
+      <div className="terminal-header">
+        <div className="terminal-tabs" role="tablist">
+          {sessions.map((session) => (
+            <button
+              key={session.id}
+              type="button"
+              role="tab"
+              aria-selected={session.id === activeId}
+              className={`terminal-tab${session.id === activeId ? " active" : ""}`}
+              onClick={() => setActiveId(session.id)}
+            >
+              <span
+                className={`terminal-tab-dot${session.live ? " live" : ""}`}
+              />
+              <span>{session.title}</span>
+              <span
+                className="terminal-tab-close"
+                role="button"
+                aria-label={zh ? "关闭" : "Close"}
+                onClick={(event) => {
+                  event.stopPropagation();
+                  closeSession(session.id);
+                }}
+              >
+                ×
+              </span>
+            </button>
+          ))}
+          <button
+            type="button"
+            className="terminal-new"
+            onClick={() => void openShell()}
+            disabled={!projectId}
+          >
+            ＋ {zh ? "新建" : "New"}
+          </button>
+        </div>
+        <div className="terminal-header-actions">
+          <button
+            type="button"
+            onClick={() => {
+              if (!active) return;
+              entriesRef.current.get(active.id)?.terminal.clear();
+              patch(active.id, (session) => ({ ...session, output: "" }));
+            }}
+            disabled={!active}
+          >
+            {zh ? "清空" : "Clear"}
+          </button>
+          {active?.live && (
+            <button
+              type="button"
+              className="danger"
+              onClick={() =>
+                void request("terminalKill", { terminalId: active.id })
+              }
+            >
+              {zh ? "停止" : "Kill"}
+            </button>
+          )}
+        </div>
+      </div>
+      <div className="terminal-xterm-stack">
+        {sessions.map((session) => (
+          <div
+            key={session.id}
+            ref={(node) => {
+              if (node) terminalHostsRef.current.set(session.id, node);
+              else terminalHostsRef.current.delete(session.id);
+            }}
+            className={`terminal-xterm${session.id === activeId ? " active" : ""}`}
+            role="textbox"
+            aria-label={zh ? "终端输出" : "Terminal output"}
+            aria-hidden={session.id !== activeId}
+            tabIndex={session.id === activeId ? 0 : -1}
+          />
+        ))}
+        {!active && (
+          <div className="terminal-xterm terminal-xterm-empty">
+            {zh
+              ? "新建一个终端，在项目根目录里交互运行命令。"
+              : "Open a terminal to run commands interactively in the project root."}
+          </div>
+        )}
+        {xtermError && (
+          <span className="terminal-xterm-error">{xtermError}</span>
+        )}
+      </div>
+      <span className="terminal-aria-status" aria-live="polite">
+        {active
+          ? active.live
+            ? zh
+              ? "终端已连接"
+              : "Terminal connected"
+            : zh
+              ? "终端已退出"
+              : "Terminal exited"
+          : zh
+            ? "未打开终端"
+            : "No terminal open"}
+      </span>
+      <form
+        className={`terminal-input${xtermError ? " fallback-visible" : ""}`}
+        onSubmit={(event) => {
+          event.preventDefault();
+          void submitFallback();
+        }}
+      >
+        <span className="terminal-prompt" aria-hidden="true">
+          {active?.live ? "›" : "·"}
+        </span>
+        <textarea
+          ref={inputRef}
+          value={draft}
+          rows={1}
+          onChange={(event) => setDraft(event.target.value)}
+          onKeyDown={(event) => {
+            if (event.key === "Enter" && !event.shiftKey) {
+              event.preventDefault();
+              void submitFallback();
+              return;
+            }
+            if (
+              (event.key === "ArrowUp" || event.key === "ArrowDown") &&
+              !draft.includes("\n")
+            ) {
+              const next =
+                event.key === "ArrowUp"
+                  ? (historyAt ?? history.length) - 1
+                  : historyAt === undefined
+                    ? undefined
+                    : historyAt + 1;
+              if (next === undefined || next >= history.length) {
+                setHistoryAt(undefined);
+                setDraft("");
+              } else if (next >= 0 && history[next]) {
+                event.preventDefault();
+                setHistoryAt(next);
+                setDraft(history[next] ?? "");
+              }
+            }
+          }}
+          placeholder={
+            active?.live
+              ? zh
+                ? "xterm 初始化失败时可输入命令"
+                : "Fallback command input"
+              : zh
+                ? "先新建一个终端"
+                : "Open a terminal first"
+          }
+          aria-label={zh ? "命令" : "Command"}
+          disabled={!active?.live}
+        />
+      </form>
+    </section>
+  );
+}

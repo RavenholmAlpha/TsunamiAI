@@ -1,5 +1,7 @@
+import hljs from "highlight.js/lib/common";
 import { marked } from "marked";
-import { useCallback, useMemo, useRef } from "react";
+import { memo, useCallback, useMemo, useRef } from "react";
+import { escapeHtml, isSafeExternalUrl } from "../shared/safe-url.js";
 
 // Configure marked defaults
 marked.setOptions({
@@ -7,19 +9,32 @@ marked.setOptions({
   breaks: true,
 });
 
+/** Code blocks larger than this skip highlighting to keep rendering fast. */
+const MAX_HIGHLIGHT_CHARS = 100_000;
+
+/**
+ * Highlight code with highlight.js. Its output escapes the source text and
+ * only adds <span class="hljs-..."> wrappers, so it is safe to inject.
+ * Unknown languages and oversized blocks fall back to escaped plain text.
+ */
+export function highlightCode(text: string, language: string): string {
+  if (text.length > MAX_HIGHLIGHT_CHARS) return escapeHtml(text);
+  try {
+    if (language && language !== "text" && hljs.getLanguage(language))
+      return hljs.highlight(text, { language, ignoreIllegals: true }).value;
+  } catch {
+    /* fall through to plain text */
+  }
+  return escapeHtml(text);
+}
+
 // Custom renderer to format code blocks with header and copy button
 const renderer = new marked.Renderer();
 
 renderer.code = function ({ text, lang }: { text: string; lang?: string }) {
   const language = (lang || "").trim() || "text";
   const safeLang = language.replace(/[^a-zA-Z0-9_-]/g, "");
-  // Escape HTML characters for code block content
-  const escaped = text
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;")
-    .replace(/'/g, "&#39;");
+  const escaped = highlightCode(text, safeLang);
 
   const encodedRaw = encodeURIComponent(text);
 
@@ -35,7 +50,7 @@ renderer.code = function ({ text, lang }: { text: string; lang?: string }) {
       <span>复制</span>
     </button>
   </div>
-  <pre><code class="language-${safeLang}">${escaped}</code></pre>
+  <pre><code class="hljs language-${safeLang}">${escaped}</code></pre>
 </div>
 `;
 };
@@ -49,12 +64,43 @@ renderer.link = function ({
   title?: string | null;
   text: string;
 }) {
-  const safeHref = href.startsWith("javascript:") ? "#" : href;
-  const titleAttr = title ? ` title="${title.replace(/"/g, "&quot;")}"` : "";
-  return `<a href="${safeHref}" target="_blank" rel="noopener noreferrer"${titleAttr}>${text}</a>`;
+  const titleAttr = title ? ` title="${escapeHtml(title)}"` : "";
+  // Only absolute http/https/mailto links are clickable; anything else is
+  // rendered as plain text so it can never navigate or launch a handler.
+  if (!isSafeExternalUrl(href)) return `<span${titleAttr}>${text}</span>`;
+  return `<a href="${escapeHtml(href)}" target="_blank" rel="noopener noreferrer"${titleAttr}>${text}</a>`;
 };
 
-export function MarkdownMessage({
+// Model output is untrusted: raw HTML is shown as text instead of injected.
+renderer.html = function ({ text }: { text: string }) {
+  return escapeHtml(text);
+};
+
+renderer.image = function ({
+  href,
+  title,
+  text,
+}: {
+  href: string;
+  title?: string | null;
+  text: string;
+}) {
+  const titleAttr = title ? ` title="${escapeHtml(title)}"` : "";
+  if (!isSafeExternalUrl(href) || href.startsWith("mailto:"))
+    return escapeHtml(text);
+  return `<img src="${escapeHtml(href)}" alt="${escapeHtml(text)}"${titleAttr} loading="lazy" referrerpolicy="no-referrer">`;
+};
+
+/** Render untrusted Markdown to HTML with raw HTML and unsafe URLs neutralized. */
+export function renderMarkdown(content: string): string {
+  try {
+    return marked.parse(content, { renderer }) as string;
+  } catch {
+    return escapeHtml(content);
+  }
+}
+
+function MarkdownMessageImpl({
   content,
   className = "",
 }: {
@@ -63,13 +109,7 @@ export function MarkdownMessage({
 }) {
   const containerRef = useRef<HTMLDivElement>(null);
 
-  const html = useMemo(() => {
-    try {
-      return marked.parse(content, { renderer }) as string;
-    } catch {
-      return content;
-    }
-  }, [content]);
+  const html = useMemo(() => renderMarkdown(content), [content]);
 
   // Click delegation for code block copy buttons
   const handleClick = useCallback((e: React.MouseEvent) => {
@@ -106,3 +146,6 @@ export function MarkdownMessage({
     />
   );
 }
+
+/** Memoized: long transcripts re-render often, and parsing is the costly part. */
+export const MarkdownMessage = memo(MarkdownMessageImpl);

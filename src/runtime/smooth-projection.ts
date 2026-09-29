@@ -3,9 +3,9 @@ import { resolve } from "node:path";
 /**
  * Request-time context projection for TSUNAMI's smooth context mode.
  *
- * Smooth mode is not Pi's compaction. Pi rewrites its own transcript; a smooth
+ * Smooth mode is not Engine's compaction. Engine rewrites its own transcript; a smooth
  * session keeps a TSUNAMI-owned state file that says how far the current
- * summary reaches. For every provider request the generated Pi extension
+ * summary reaches. For every provider request the generated Engine extension
  * projects the transcript to [leading system prompt carrying the bridge]
  * followed by every message the summary does not provably cover, and refuses
  * the projection whenever it cannot prove the result is safe. This module owns
@@ -27,12 +27,12 @@ import { resolve } from "node:path";
  *    summary alone proves nothing, and a "global" state without a boundary
  *    drops nothing at all. Unsummarized content is therefore never trimmed,
  *    neither by windowTurns nor by the token budget.
- * 2. Fail closed instead of falling back. Pi swallows whatever an extension
- *    returns or throws, so a refusal inside Pi only produces Pi's own
+ * 2. Fail closed instead of falling back. Engine swallows whatever an extension
+ *    returns or throws, so a refusal inside Engine only produces Engine's own
  *    transcript - exactly the unprojected request a smooth session must not
  *    send silently. The generated module therefore exports the same evaluation
- *    it runs in Pi, and the adapter repeats it before the prompt (see
- *    PiAdapter.gateSmoothProjection): a projection that cannot be built, a
+ *    it runs in Engine, and the adapter repeats it before the prompt (see
+ *    EngineAdapter.gateSmoothProjection): a projection that cannot be built, a
  *    windowTurns ceiling that is exceeded, or an unprojected transcript that
  *    cannot fit the input budget all fail the run before the prompt is sent.
  */
@@ -41,7 +41,7 @@ export interface SmoothProjectionOptions {
   stateFile: string;
   /** Provider context window in tokens. */
   contextWindow: number;
-  /** Tokens reserved for the response and Pi's own request overhead. */
+  /** Tokens reserved for the response and Engine's own request overhead. */
   outputReserve: number;
   /**
    * Ceiling on the verbatim (unsummarized) segments a projection may carry. It is
@@ -52,7 +52,7 @@ export interface SmoothProjectionOptions {
   windowTurns: number;
 }
 
-/** File name of the generated extension inside the prepared Pi agent dir. */
+/** File name of the generated extension inside the prepared Engine agent dir. */
 export const SMOOTH_PROJECTION_EXTENSION_FILE = "tsunami-smooth-projection.mjs";
 
 /**
@@ -74,8 +74,8 @@ export type SmoothProjectionValidation =
  * Verdict of one projection evaluation, produced by the generated extension.
  *
  * The adapter repeats the evaluation before a prompt (the preflight gate)
- * because Pi swallows whatever an extension returns: a handler that declines
- * just leaves Pi on its own transcript, which is exactly the fallback a smooth
+ * because Engine swallows whatever an extension returns: a handler that declines
+ * just leaves Engine on its own transcript, which is exactly the fallback a smooth
  * session must not perform silently.
  */
 export type SmoothProjectionVerdict =
@@ -110,7 +110,7 @@ export type SmoothProjectionVerdict =
 
 /** Surface of the generated extension module used by the adapter preflight. */
 export interface SmoothProjectionModule {
-  default?: (pi: unknown) => void;
+  default?: (engine: unknown) => void;
   evaluateSmoothProjection?: (
     messages: readonly unknown[],
   ) => Promise<SmoothProjectionVerdict>;
@@ -121,8 +121,8 @@ function isPositiveInteger(value: unknown): value is number {
 }
 
 /**
- * Validate the adapter option before any Pi process is started. A smooth
- * session must never fall back to Pi's own context management silently, so an
+ * Validate the adapter option before any Engine process is started. A smooth
+ * session must never fall back to Engine's own context management silently, so an
  * unusable option is an error rather than a disabled feature.
  */
 export function validateSmoothProjectionOptions(
@@ -176,11 +176,11 @@ export function validateSmoothProjectionOptions(
 }
 
 /**
- * Build the Pi extension that performs the request-time projection.
+ * Build the Engine extension that performs the request-time projection.
  *
- * The extension is a standalone ESM file because Pi loads it from the prepared
+ * The extension is a standalone ESM file because Engine loads it from the prepared
  * agent dir, which is not part of TSUNAMI's module graph. It must never write
- * to stdout, because that stream carries Pi's JSONL RPC protocol; diagnostics
+ * to stdout, because that stream carries Engine's JSONL RPC protocol; diagnostics
  * go to stderr, which the adapter captures.
  */
 export function buildSmoothProjectionExtension(
@@ -211,7 +211,7 @@ function log(message) {
   try {
     process.stderr.write("[tsunami-smooth-projection] " + message + NEWLINE);
   } catch {
-    // Diagnostics are best effort. stdout carries Pi's JSONL RPC protocol.
+    // Diagnostics are best effort. stdout carries Engine's JSONL RPC protocol.
   }
 }
 
@@ -249,7 +249,7 @@ function contentChars(content) {
   return chars;
 }
 ` +
-      String.raw`// Mirrors Pi's chars/4 estimator for the roles Pi models and overestimates the rest.
+      String.raw`// Mirrors Engine's chars/4 estimator for the roles Engine models and overestimates the rest.
 function estimateMessage(message) {
   if (!isRecord(message)) return 0;
   const role = message.role;
@@ -413,7 +413,7 @@ function repairWindow(messages, turns, windowStart) {
   return -1;
 }
 ` +
-      String.raw`// Replay every system message into one leading system message the way Pi does
+      String.raw`// Replay every system message into one leading system message the way Engine does
 // for a transformed transcript: later content is appended, sections are
 // patched by name, and tools are resolved through add/remove deltas. The
 // request keeps the current prompt and tool declarations even after the
@@ -475,7 +475,7 @@ function sanitizeSummary(summary) {
 //
 // A message that is neither is never omitted. The pending licence is what lets
 // the foreground switch to the local window while the summary lands: the frozen
-// prefix stays in Pi's session ledger and returns verbatim if the round does
+// prefix stays in Engine's session ledger and returns verbatim if the round does
 // not publish, and an expired pending block licenses nothing at all.
 function projectionLicence(state, now) {
   const summaryReady = sanitizeSummary(state.summary).length > 0;
@@ -534,7 +534,7 @@ function firstUnlicensedIndex(messages, turns, licence) {
 
 // The bridge travels inside the leading system message. Injecting a synthetic
 // user turn would fake user input and change the conversation shape, so the
-// state is carried the way Pi itself carries prompt text.
+// state is carried the way Engine itself carries prompt text.
 function buildBridge(state, facts) {
   const lines = [];
   lines.push(
@@ -555,7 +555,7 @@ function buildBridge(state, facts) {
         String(facts.pendingEpoch) +
         ", provisional window until " +
         String(facts.pendingUntil) +
-        "). They are absent from this request only until that round publishes, they are still stored in Pi's session ledger, and they return verbatim if it does not.",
+        "). They are absent from this request only until that round publishes, they are still stored in Engine's session ledger, and they return verbatim if it does not.",
     );
   }
   lines.push(
@@ -803,9 +803,9 @@ function buildProjection(messages, state, now) {
 ` +
       String.raw`// Evaluate the projection for one request and report what would be sent.
 //
-// The verdict is explicit instead of an optional message list because Pi
+// The verdict is explicit instead of an optional message list because Engine
 // swallows whatever an extension returns or throws: a handler that declines
-// simply leaves Pi on its own transcript. The adapter runs this same
+// simply leaves Engine on its own transcript. The adapter runs this same
 // evaluation before the prompt (the preflight gate) and fails the run closed
 // when the answer is anything other than a usable projection.
 //
@@ -918,24 +918,24 @@ async function evaluateSmoothProjection(messages, now) {
 
 export { evaluateSmoothProjection };
 
-export default function tsunamiSmoothProjectionExtension(pi) {
-  if (!pi || typeof pi.on !== "function") {
-    log("extension host does not expose pi.on; smooth projection is disabled");
+export default function tsunamiSmoothProjectionExtension(engine) {
+  if (!engine || typeof engine.on !== "function") {
+    log("extension host does not expose engine.on; smooth projection is disabled");
     return;
   }
-  pi.on("context_with_system", async function (event) {
+  engine.on("context_with_system", async function (event) {
     let verdict;
     try {
       verdict = await evaluateSmoothProjection(event && event.messages);
     } catch (error) {
-      log("keeping Pi context: " + String((error && error.message) || error));
+      log("keeping Engine context: " + String((error && error.message) || error));
       return undefined;
     }
     if (verdict.status !== "projected") {
-      // Pi restores its own transcript when a handler returns undefined. In a
+      // Engine restores its own transcript when a handler returns undefined. In a
       // smooth session the adapter preflight is what keeps that fallback from
       // happening; this path is only the last line of defence.
-      log("keeping Pi context: " + (verdict.reason || verdict.status));
+      log("keeping Engine context: " + (verdict.reason || verdict.status));
       return undefined;
     }
     return { messages: verdict.messages };

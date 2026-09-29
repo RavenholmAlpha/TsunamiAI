@@ -1,0 +1,17 @@
+{
+	"extends": "../../tsconfig.base.json",
+	"compilerOptions": {
+		"noEmit": true,
+		"module": "NodeNext",
+		"moduleResolution": "NodeNext",
+		"types": ["node", "vitest"],
+		"paths": {
+			"@tsunami/agent-core": ["../agent/src/index.ts"],
+			"@tsunami/ai": ["../ai/src/index.ts"],
+			"@tsunami/ai/*": ["../ai/src/*.ts", "../ai/src/providers/*.ts"],
+			"@tsunami/protocol": ["../protocol/src/index.ts"],
+			"@tsunami/telemetry": ["../telemetry/src/index.ts"]
+		}
+	},
+	"include": ["src/**/*.ts", "test/**/*.ts"]
+}

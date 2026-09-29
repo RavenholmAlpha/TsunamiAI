@@ -6,7 +6,7 @@ import {
   buildCodexAuthorizationUrl,
   CodexOAuthBridge,
   createCodexPkceState,
-  detectPiOAuthLoader,
+  detectEngineOAuthLoader,
   verifyCodexOAuthState,
 } from "../src/runtime/oauth-bridge.js";
 import { SecretStore } from "../src/runtime/secrets.js";
@@ -54,7 +54,7 @@ describe("Codex OAuth contract", () => {
     expect(url.searchParams.has("refresh_token")).toBe(false);
   });
 
-  it("reports unavailable when the local pi-ai dist is absent", async () => {
+  it("reports unavailable when the local tsunami-ai dist is absent", async () => {
     const root = await fs.mkdtemp(
       path.join(os.tmpdir(), "tsunami-oauth-test-"),
     );
@@ -62,13 +62,13 @@ describe("Codex OAuth contract", () => {
     const events: Array<{ type: string; reason?: string }> = [];
     const bridge = new CodexOAuthBridge({
       secretStore: new SecretStore(root),
-      piRoot: root,
+      engineRoot: root,
       loaderPath: path.join(root, "missing", "load.js"),
       onEvent: (event) => events.push(event),
     });
 
     expect(
-      detectPiOAuthLoader(root, path.join(root, "missing", "load.js"))
+      detectEngineOAuthLoader(root, path.join(root, "missing", "load.js"))
         .available,
     ).toBe(false);
     await expect(bridge.status()).resolves.toMatchObject({
@@ -83,7 +83,7 @@ describe("Codex OAuth contract", () => {
   });
 
   it.skipIf(Boolean(process.versions.electron))(
-    "uses the packaged Pi OAuth loader before a checkout copy",
+    "uses the packaged Engine OAuth loader before a checkout copy",
     async () => {
       const root = await fs.mkdtemp(
         path.join(os.tmpdir(), "tsunami-oauth-test-"),
@@ -91,7 +91,7 @@ describe("Codex OAuth contract", () => {
       roots.push(root);
       const source = path.join(
         root,
-        "pi",
+        "engine",
         "packages",
         "ai",
         "dist",
@@ -103,7 +103,7 @@ describe("Codex OAuth contract", () => {
         root,
         "resources",
         "upstream",
-        "pi-ai",
+        "tsunami-ai",
         "auth",
         "oauth",
         "load.js",
@@ -116,7 +116,7 @@ describe("Codex OAuth contract", () => {
       const previous = runtime.resourcesPath;
       runtime.resourcesPath = path.join(root, "resources");
       try {
-        expect(detectPiOAuthLoader(path.join(root, "pi")).loaderPath).toBe(
+        expect(detectEngineOAuthLoader(path.join(root, "engine")).loaderPath).toBe(
           bundled,
         );
       } finally {
@@ -239,7 +239,7 @@ describe("Codex OAuth contract", () => {
   });
 
   it.skipIf(Boolean(process.versions.electron))(
-    "starts the bundled Pi browser OAuth flow and closes it on cancellation",
+    "starts the bundled Engine browser OAuth flow and closes it on cancellation",
     async () => {
       const root = await fs.mkdtemp(
         path.join(os.tmpdir(), "tsunami-oauth-test-"),
@@ -249,7 +249,7 @@ describe("Codex OAuth contract", () => {
       const urls: string[] = [];
       const bridge = new CodexOAuthBridge({
         secretStore: new SecretStore(root),
-        loaderPath: path.resolve("pi/packages/ai/dist/auth/oauth/load.js"),
+        loaderPath: path.resolve("engine/packages/ai/dist/auth/oauth/load.js"),
         onEvent: (event) => {
           if (event.type === "auth_url") {
             urls.push(event.url);
@@ -263,13 +263,13 @@ describe("Codex OAuth contract", () => {
       });
       expect(urls).toHaveLength(1);
       const url = urls[0];
-      if (!url) throw new Error("Pi did not provide an authorization URL");
+      if (!url) throw new Error("Engine did not provide an authorization URL");
       expect(new URL(url).origin).toBe("https://auth.openai.com");
       expect(result.ok).toBe(false);
     },
   );
 
-  it("does not restore a logged-out credential from a running Pi worker", async () => {
+  it("does not restore a logged-out credential from a running Engine worker", async () => {
     const root = await fs.mkdtemp(
       path.join(os.tmpdir(), "tsunami-oauth-test-"),
     );

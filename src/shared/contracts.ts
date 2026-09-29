@@ -17,7 +17,7 @@ export type ContextMode = "native" | "smooth";
 export const CONTEXT_MODES: readonly ContextMode[] = ["native", "smooth"];
 /**
  * Context strategies available for execution. Native remains the default; Smooth
- * uses TSUNAMI's own bounded, asynchronous compaction and Pi request projection.
+ * uses TSUNAMI's own bounded, asynchronous compaction and Engine request projection.
  */
 export const RUNNABLE_CONTEXT_MODES: readonly ContextMode[] = [
   "native",
@@ -76,6 +76,13 @@ export interface Project {
   permissionMode: PermissionMode;
 }
 
+export interface ProjectTreeEntry {
+  path: string;
+  kind: "file" | "directory";
+  size?: number;
+  gitStatus?: "modified" | "added" | "deleted" | "untracked" | "ignored";
+}
+
 export interface Session {
   id: string;
   projectId: string;
@@ -84,9 +91,26 @@ export interface Session {
   mode: AgentMode;
   /** Context handling mode, fixed when the session is created. */
   contextMode: ContextMode;
+  /** Session that dispatched this one as a sub-agent, when known. */
+  parentSessionId?: string;
   status: "idle" | "running" | "waiting" | "completed" | "failed" | "cancelled";
   createdAt: string;
   updatedAt: string;
+  /** Sidebar organisation, all optional so legacy rows read back unchanged. */
+  pinned?: boolean;
+  archived?: boolean;
+  unread?: boolean;
+  /** Free-form sidebar group label; absent = ungrouped. */
+  group?: string;
+}
+
+/** Fields a session's sidebar metadata update may change. */
+export interface SessionMetaPatch {
+  pinned?: boolean;
+  archived?: boolean;
+  unread?: boolean;
+  /** Empty string or null clears the group. */
+  group?: string | null;
 }
 
 export interface Message {
@@ -97,6 +121,19 @@ export interface Message {
   toolName?: string;
   toolState?: ToolState;
   createdAt: string;
+  attachments?: AttachmentSummary[];
+}
+
+export interface AttachmentSummary {
+  id: string;
+  name: string;
+  mimeType?: string;
+  sizeBytes: number;
+}
+
+export interface ComposerAttachment extends AttachmentSummary {
+  mimeType: string;
+  previewUrl: string;
 }
 
 export type ToolState =
@@ -116,6 +153,13 @@ export interface ProviderConfig {
   modelId: string;
   /** Effective model context window, when explicitly configured or known. */
   contextWindow?: number;
+  /** USD per million tokens, used for per-run cost. Unset means unknown. */
+  pricing?: {
+    input?: number;
+    output?: number;
+    cacheRead?: number;
+    cacheWrite?: number;
+  };
   credentialRef?: string;
   hasCredential: boolean;
   capabilities: {
@@ -305,6 +349,7 @@ export interface MemorySummary {
 export interface RunSummary {
   id: string;
   sessionId: string;
+  userMessageId?: string;
   status:
     | "queued"
     | "running"
@@ -320,6 +365,14 @@ export interface RunSummary {
   endedAt?: string;
   tokens?: number;
   durationMs?: number;
+  changes?: RunChange[];
+}
+
+export interface RunChange {
+  path: string;
+  status: "modified" | "added" | "deleted" | "untracked";
+  added: number;
+  removed: number;
 }
 
 export interface RunEvent {
@@ -360,6 +413,10 @@ export interface AppSnapshot {
     lastProjectId?: string;
     lastProviderId?: string;
     permissionMode: PermissionMode;
+    /** JSON-backed configuration for agent-facing VAULT tools. */
+    vaultTools?: string;
+    /** "1" when Git commit messages are drafted by the active model. */
+    aiCommitMessages?: string;
   };
 }
 
@@ -411,6 +468,7 @@ export type HostMethod =
   | "snapshot"
   | "createProject"
   | "createSession"
+  | "forkSession"
   | "setSessionContextMode"
   | "sendMessage"
   | "abortRun"
@@ -428,6 +486,8 @@ export type HostMethod =
   | "gitDiscardAll"
   | "gitInit"
   | "gitStage"
+  | "listPullRequests"
+  | "gitApplyHunk"
   | "gitStageAll"
   | "gitUnstage"
   | "gitUnstageAll"
@@ -438,6 +498,7 @@ export type HostMethod =
   | "gitCreateBranch"
   | "gitCheckpoint"
   | "gitRevertCheckpoint"
+  | "rewindRun"
   | "createWorktree"
   | "removeWorktree"
   | "listWorktrees"
@@ -468,6 +529,20 @@ export type HostMethod =
   | "oauthRefresh"
   | "oauthLogout"
   | "attachFile"
+  | "attachData"
+  | "readAttachmentImage"
+  | "renameSession"
+  | "updateSessionMeta"
+  | "terminalStart"
+  | "terminalList"
+  | "terminalWrite"
+  | "terminalResize"
+  | "terminalKill"
+  | "generateCommitMessage"
+  | "listProjectFiles"
+  | "listProjectTree"
+  | "readProjectFile"
+  | "deleteSession"
   | "listAttachments"
   | "browserOpen"
   | "browserAction"
@@ -483,6 +558,8 @@ export type HostMethod =
   | "updateMemory"
   | "forgetMemory"
   | "memorySnapshot"
+  | "vaultProjectGraph"
+  | "workstationBoard"
   | "startGoal"
   | "pauseGoal"
   | "resumeGoal"
@@ -493,6 +570,7 @@ export type HostMethod =
   | "recordGoalRunProgress"
   | "listGoalRuns"
   | "runMultiAgent"
+  | "resumeRun"
   | "hostStatus"
   | "runtimeStats"
   | "exportDiagnostics"
@@ -510,6 +588,42 @@ export interface GitBranch {
   isRemote: boolean;
 }
 
+export interface BrowserTabState {
+  id: string;
+  url: string;
+  title: string;
+  loading: boolean;
+  canGoBack: boolean;
+  canGoForward: boolean;
+  error?: string;
+}
+
+export interface BrowserSurfaceState {
+  activeTabId?: string;
+  tabs: BrowserTabState[];
+}
+
+export interface BrowserSurfaceBounds {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export interface BrowserSurfaceApi {
+  state(): Promise<BrowserSurfaceState>;
+  createTab(url: string, projectId?: string): Promise<BrowserSurfaceState>;
+  selectTab(id: string): Promise<BrowserSurfaceState>;
+  closeTab(id: string): Promise<BrowserSurfaceState>;
+  navigate(id: string, url: string): Promise<BrowserSurfaceState>;
+  back(id: string): Promise<BrowserSurfaceState>;
+  forward(id: string): Promise<BrowserSurfaceState>;
+  reload(id: string): Promise<BrowserSurfaceState>;
+  setBounds(bounds: BrowserSurfaceBounds): Promise<void>;
+  setVisible(visible: boolean): Promise<void>;
+  onState(listener: (state: BrowserSurfaceState) => void): () => void;
+}
+
 export interface IpcApi {
   request(
     method: HostMethod,
@@ -518,13 +632,20 @@ export interface IpcApi {
   onEvent(listener: (event: RunEvent) => void): () => void;
   pickProject(): Promise<string | undefined>;
   pickFile(): Promise<string | undefined>;
+  revealProjectFile(projectId: string, relativePath: string): Promise<void>;
   openExternal(url: string): Promise<void>;
+  openProjectIn(
+    projectId: string,
+    target: "vscode" | "explorer",
+  ): Promise<void>;
+  openSessionWindow(sessionId: string): Promise<void>;
   closeWindow(): Promise<void>;
   quitUi(): Promise<void>;
   minimizeWindow?(): Promise<void>;
   maximizeWindow?(): Promise<void>;
   isWindowMaximized?(): Promise<boolean>;
   onWindowStateChange?(listener: (isMaximized: boolean) => void): () => void;
+  browserSurface?: BrowserSurfaceApi;
 }
 
 declare global {
