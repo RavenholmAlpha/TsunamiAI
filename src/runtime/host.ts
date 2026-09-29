@@ -54,6 +54,7 @@ import {
   type SmoothSummarizeSnapshot,
 } from "./smooth-context.js";
 import { RuntimeStore } from "./store.js";
+import { SubagentService } from "./subagent-service.js";
 import { estimateSystemPromptTokens } from "./system-prompt.js";
 import { TerminalService } from "./terminal.js";
 import { executeTool } from "./tools.js";
@@ -266,6 +267,8 @@ export class RuntimeHost {
   private readonly plugins: PluginManager;
   private readonly goals: GoalController;
   private readonly coordinator: MultiAgentCoordinator;
+  private readonly subagents: SubagentService;
+  private subagentRunner?: AgentEngine;
   private readonly updates: UpdateManager;
   private readonly diagnostics: DiagnosticsService;
   private readonly sockets = new Set<Socket>();
@@ -324,8 +327,48 @@ export class RuntimeHost {
       { approval: (input) => this.requestApproval(input) },
       this.oauth,
     );
+    this.subagents = new SubagentService({
+      store: this.store,
+      dataDir,
+      coordinator: this.coordinator,
+      runs: {
+        start: (sessionId, prompt, permissionMode, overrides, providerId) => ({
+          runId: this.subagentEngine().start(
+            sessionId,
+            prompt,
+            "execute",
+            permissionMode,
+            providerId,
+            undefined,
+            overrides,
+          ).id,
+        }),
+        abort: (runId) => this.subagentEngine().abort(runId),
+      },
+      emit: (event) => this.emit(event),
+    });
     this.updates = new UpdateManager(dataDir);
     this.diagnostics = new DiagnosticsService(path.join(dataDir, "logs"));
+  }
+
+  /** One shared engine runs every sub-agent; built on first use. */
+  private subagentEngine(): AgentEngine {
+    if (!this.subagentRunner) {
+      this.subagentRunner = new AgentEngine(
+        this.store,
+        this.secrets,
+        this.vault,
+        this.skills,
+        (input) => this.requestApproval(input),
+        (event) => this.broadcast(event),
+        this.dataDir,
+        this.oauth,
+      );
+      this.subagentRunner.setSubagents(this.subagents);
+    }
+    // MCP connections change over time; refresh before each launch.
+    this.subagentRunner.setMcpTools(this.mcpAgentTools());
+    return this.subagentRunner;
   }
 
   private getOAuthBridge(credentialRef?: string): CodexOAuthBridge {
@@ -1398,6 +1441,7 @@ export class RuntimeHost {
         smooth,
       );
       engine.setMcpTools(this.mcpAgentTools());
+      engine.setSubagents(this.subagents);
       const run = engine.start(
         sessionId,
         prompt,
@@ -1463,6 +1507,7 @@ export class RuntimeHost {
       this.oauth,
     );
     engine.setMcpTools(this.mcpAgentTools());
+    engine.setSubagents(this.subagents);
     engine.resume(runId, { allowUnknown, ...(note ? { note } : {}) });
     this.activeAgents.set(runId, engine);
     return { runId };
@@ -3075,6 +3120,8 @@ export class RuntimeHost {
       return Promise.resolve(true);
     }
     const session = this.store.getSession(input.sessionId);
+    // Label sub-agent requests so the user knows which child is asking.
+    const subagent = this.subagents?.forSession(input.sessionId);
     const approval = this.store.createApproval({
       projectId: session?.projectId,
       sessionId: input.sessionId,
@@ -3093,6 +3140,15 @@ export class RuntimeHost {
         tool: input.tool,
         args: input.args,
         risk: input.risk,
+        ...(subagent
+          ? {
+              subagent: {
+                agentId: subagent.id,
+                role: subagent.role,
+                parentSessionId: subagent.parentSessionId,
+              },
+            }
+          : {}),
       },
     });
     return new Promise((resolve) =>

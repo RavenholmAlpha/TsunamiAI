@@ -15,6 +15,7 @@ import {
 } from "./engine-adapter.js";
 import { captureRunBaseline, collectRunChanges, GitService } from "./git.js";
 import {
+  composeToolProviders,
   type McpAgentToolProvider,
   startMcpToolEndpoint,
 } from "./mcp-tool-source.js";
@@ -35,6 +36,8 @@ import type { SecretStore } from "./secrets.js";
 import type { SkillsManager } from "./skills.js";
 import type { SmoothContextController } from "./smooth-context.js";
 import type { RuntimeStore } from "./store.js";
+import type { SubagentService } from "./subagent-service.js";
+import { createSubagentToolProvider } from "./subagent-tools.js";
 import { buildSystemPrompt } from "./system-prompt.js";
 import { findVaultEntrypoint, type VaultAdapter } from "./vault-adapter.js";
 import {
@@ -69,6 +72,7 @@ export class AgentEngine {
   >();
   private readonly oauth: CodexOAuthBridge;
   private mcpTools?: McpAgentToolProvider;
+  private subagents?: SubagentService;
   /** Backoff for transient provider failures; tests shorten the delays. */
   retryPolicy: RetryPolicy = DEFAULT_RETRY_POLICY;
   private readonly git = new GitService();
@@ -99,6 +103,11 @@ export class AgentEngine {
   /** Offer the Host's connected MCP tools to the agent on later runs. */
   setMcpTools(provider: McpAgentToolProvider | undefined): void {
     this.mcpTools = provider;
+  }
+
+  /** Offer model-facing sub-agent tools on later runs. */
+  setSubagents(service: SubagentService | undefined): void {
+    this.subagents = service;
   }
 
   start(
@@ -573,13 +582,25 @@ export class AgentEngine {
       mode === "plan" || this.runOverrides.get(runId)?.readOnly === true;
     // MCP tools are unavailable in plan mode; a failed listing never blocks
     // the run, it only leaves the agent without MCP tools.
-    const mcpEndpoint =
-      this.mcpTools && mode !== "plan"
-        ? await startMcpToolEndpoint(
+    const toolProvider =
+      mode === "plan"
+        ? undefined
+        : composeToolProviders(
             this.mcpTools,
-            this.controllers.get(runId)?.signal,
-          ).catch(() => undefined)
-        : undefined;
+            this.subagents
+              ? createSubagentToolProvider(
+                  this.subagents,
+                  { sessionId: session.id, permissionMode },
+                  cwd,
+                )
+              : undefined,
+          );
+    const mcpEndpoint = toolProvider
+      ? await startMcpToolEndpoint(
+          toolProvider,
+          this.controllers.get(runId)?.signal,
+        ).catch(() => undefined)
+      : undefined;
     const adapter = new EngineAdapter({
       projectRoot: cwd,
       ...(mcpEndpoint
