@@ -8,6 +8,11 @@ import type {
   Session,
 } from "../shared/contracts.js";
 import type { ImageBlock } from "./attachments.js";
+import {
+  EngineAdapter,
+  type EngineAdapterEvent,
+  type EngineToolExecutionEvent,
+} from "./engine-adapter.js";
 import { captureRunBaseline, collectRunChanges, GitService } from "./git.js";
 import {
   type McpAgentToolProvider,
@@ -18,11 +23,6 @@ import {
   CodexOAuthBridge,
   type OAuthCredential,
 } from "./oauth-bridge.js";
-import {
-  EngineAdapter,
-  type EngineAdapterEvent,
-  type EngineToolExecutionEvent,
-} from "./engine-adapter.js";
 import {
   backoffDelayMs,
   classifyProviderError,
@@ -45,6 +45,11 @@ import {
 import { parentProjectIdFromRoot } from "./workstations.js";
 
 export type AgentEventSink = (event: RunEvent) => void;
+/** Per-run restrictions layered on top of the mode, e.g. for sub-agents. */
+export interface RunOverrides {
+  readOnly?: boolean;
+}
+
 export interface ApprovalRequest {
   tool: string;
   args: Record<string, unknown>;
@@ -53,6 +58,7 @@ export interface ApprovalRequest {
 
 export class AgentEngine {
   private readonly controllers = new Map<string, AbortController>();
+  private readonly runOverrides = new Map<string, RunOverrides>();
   private readonly adapters = new Map<string, EngineAdapter>();
   private readonly executions = new Map<string, Promise<void>>();
   private readonly cancelledRuns = new Set<string>();
@@ -102,6 +108,7 @@ export class AgentEngine {
     permissionMode: PermissionMode,
     providerId?: string,
     attachments?: { images: ImageBlock[]; attachmentIds: string[] },
+    overrides?: RunOverrides,
   ): RunSummary {
     const session = this.store.getSession(sessionId);
     if (!session) throw new Error("Session not found");
@@ -134,6 +141,7 @@ export class AgentEngine {
       permissionMode,
       ...(provider ? { providerId: provider.id } : {}),
     });
+    this.runOverrides.set(run.id, overrides ?? {});
     return this.launch(
       run,
       session,
@@ -290,6 +298,7 @@ export class AgentEngine {
     void execution.finally(() => {
       this.executions.delete(run.id);
       this.changeFinalizers.delete(run.id);
+      this.runOverrides.delete(run.id);
     });
     return run;
   }
@@ -559,6 +568,9 @@ export class AgentEngine {
     } else {
       apiKey = rawCredential;
     }
+    // Plan mode and read-only sub-agents inspect the code; they never write.
+    const readOnly =
+      mode === "plan" || this.runOverrides.get(runId)?.readOnly === true;
     // MCP tools are unavailable in plan mode; a failed listing never blocks
     // the run, it only leaves the agent without MCP tools.
     const mcpEndpoint =
@@ -608,9 +620,8 @@ export class AgentEngine {
       approveProject: true,
       persistSession: true,
       permissionMode,
-      // Plan mode inspects the code with read-only tools; it never writes.
-      readOnlyTools: mode === "plan",
-      includeCompatibilityTools: mode !== "plan",
+      readOnlyTools: readOnly,
+      includeCompatibilityTools: !readOnly,
       vaultTools: (() => {
         const context = this.vault.getSessionContext(session.id);
         const bundlePath = findVaultEntrypoint(this.dataDir, {
@@ -902,7 +913,9 @@ export class AgentEngine {
   }
 }
 
-export function extractEngineTokens(events: readonly EngineAdapterEvent[]): number {
+export function extractEngineTokens(
+  events: readonly EngineAdapterEvent[],
+): number {
   const messageTotals: number[] = [];
   let lastUsage = 0;
   for (const event of events) {
@@ -964,7 +977,9 @@ export interface ModelPricing {
  * message_end usage is summed, so streamed partial usage is not double
  * counted across a tool loop.
  */
-export function extractEngineUsage(events: readonly EngineAdapterEvent[]): RunUsage {
+export function extractEngineUsage(
+  events: readonly EngineAdapterEvent[],
+): RunUsage {
   const usage: RunUsage = {
     input: 0,
     output: 0,

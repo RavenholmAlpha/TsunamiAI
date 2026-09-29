@@ -33,7 +33,7 @@ export interface AgentTaskResult {
   verified?: boolean;
 }
 
-interface CoordinatorEvent {
+export interface CoordinatorEvent {
   type: string;
   projectId?: string;
   sessionId?: string;
@@ -509,6 +509,41 @@ export class MultiAgentCoordinator {
     };
   }
 
+  /**
+   * Create an isolated git worktree plus the child project that owns it.
+   * The batch is part of the path and branch: two batches may reuse a task id.
+   */
+  async createWorkspace(
+    parentProjectId: string,
+    batchId: string,
+    taskId: string,
+    title: string,
+    permissionMode: PermissionMode,
+    branch?: string,
+  ): Promise<{ projectId: string; worktreePath: string; branch: string }> {
+    const parent = this.store
+      .listProjects()
+      .find((project) => project.id === parentProjectId);
+    if (!parent) throw new Error("Project not found");
+    const branchName =
+      branch ?? `tsunami-${safeName(batchId)}-${safeName(taskId)}`;
+    const worktree = await this.git.createWorktree(
+      parent.rootPath,
+      path.join(this.dataDir, "worktrees", parent.id, batchId, taskId),
+      branchName,
+    );
+    const childProject = this.store.createProject({
+      rootPath: worktree.path,
+      name: `${parent.name} · ${title}`,
+      permissionMode,
+    });
+    return {
+      projectId: childProject.id,
+      worktreePath: worktree.path,
+      branch: branchName,
+    };
+  }
+
   private async dispatchTask(
     parent: { id: string; name: string; rootPath: string },
     task: AgentTaskSpec,
@@ -533,16 +568,16 @@ export class MultiAgentCoordinator {
       worktreePath,
     };
     try {
-      const worktree = await this.git.createWorktree(
-        parent.rootPath,
-        worktreePath,
-        task.branch ?? `tsunami-${safeName(batchId)}-${safeName(task.id)}`,
-      );
-      const childProject = this.store.createProject({
-        rootPath: worktree.path,
-        name: `${parent.name} · ${task.title}`,
+      const workspace = await this.createWorkspace(
+        parent.id,
+        batchId,
+        task.id,
+        task.title,
         permissionMode,
-      });
+        task.branch,
+      );
+      const worktree = { path: workspace.worktreePath };
+      const childProject = { id: workspace.projectId };
       const session = this.store.createSession(
         childProject.id,
         task.title,
