@@ -24,6 +24,13 @@ export interface SubagentRecord {
   worktreePath?: string;
   branch?: string;
   status: SubagentStatus;
+  /** Settings reused when send_message continues the same child session. */
+  permissionMode: PermissionMode;
+  readOnly: boolean;
+  allowedTools?: string[];
+  model?: string;
+  /** Background results reach the parent as a notification, not a return. */
+  background: boolean;
 }
 
 export interface SubagentResult extends SubagentRecord {
@@ -104,6 +111,12 @@ export class SubagentService {
   private readonly git = new GitService();
   private readonly records = new Map<string, SubagentRecord>();
   private readonly completions = new Map<string, Promise<SubagentResult>>();
+  private readonly slots = new Map<string, Set<Promise<void>>>();
+  /** Finished background agents not yet seen by their parent, per parent session. */
+  private readonly notifications = new Map<
+    string,
+    Array<{ id: string; text: string }>
+  >();
   private readonly maxDepth: number;
   private readonly maxConcurrent: number;
   private readonly timeoutMs: number;
@@ -163,74 +176,233 @@ export class SubagentService {
       throw new Error(
         `Sub-agent nesting limit reached (max depth ${this.maxDepth})`,
       );
-    // Over the limit, queue behind the oldest running sibling instead of failing.
-    for (;;) {
-      const running = this.list(parent.sessionId).filter(
-        (record) => record.status === "running",
-      );
-      if (running.length < this.maxConcurrent) break;
-      await this.completions.get(running[0]?.id ?? "");
-    }
     const permissionMode = narrowPermission(
       parent.permissionMode,
       input.permission_mode,
     );
-    const id = `agent_${crypto.randomUUID().slice(0, 8)}`;
-    let projectId = project.id;
-    let worktreePath: string | undefined;
-    let branch: string | undefined;
-    if (role.isolation === "worktree") {
-      const workspace = await this.deps.coordinator.createWorkspace(
-        project.id,
-        id,
-        "work",
-        input.description,
-        permissionMode,
-      );
-      ({ projectId, worktreePath, branch } = workspace);
-    }
-    const session = store.createSession(
-      projectId,
-      input.description,
-      "execute",
-      undefined,
+    const dependencyContext = await this.dependencyContext(
       parent.sessionId,
+      input.depends_on ?? [],
     );
-    const { runId } = this.deps.runs.start(
-      session.id,
-      `${role.instructions}\n\n## Task\n${input.prompt}`,
-      permissionMode,
-      { readOnly: role.readOnly },
-      role.model,
-    );
-    const record: SubagentRecord = {
-      id,
-      parentSessionId: parent.sessionId,
-      role: role.name,
-      description: input.description,
-      sessionId: session.id,
-      runId,
-      projectId,
-      ...(worktreePath ? { worktreePath, branch } : {}),
-      status: "running",
-    };
-    this.records.set(id, record);
-    this.deps.emit({
-      type: "multi_agent.dispatched",
-      projectId: project.id,
-      sessionId: session.id,
-      runId,
-      payload: {
-        agentId: id,
-        role: role.name,
+    const release = await this.reserveSlot(parent.sessionId);
+    try {
+      const id = `agent_${crypto.randomUUID().slice(0, 8)}`;
+      let projectId = project.id;
+      let worktreePath: string | undefined;
+      let branch: string | undefined;
+      if (role.isolation === "worktree") {
+        const workspace = await this.deps.coordinator.createWorkspace(
+          project.id,
+          id,
+          "work",
+          input.description,
+          permissionMode,
+        );
+        ({ projectId, worktreePath, branch } = workspace);
+      }
+      const session = store.createSession(
+        projectId,
+        input.description,
+        "execute",
+        undefined,
+        parent.sessionId,
+      );
+      const allowedTools = role.tools ? [...role.tools] : undefined;
+      const { runId } = this.deps.runs.start(
+        session.id,
+        `${role.instructions}\n\n## Task\n${input.prompt}${dependencyContext}`,
+        permissionMode,
+        {
+          readOnly: role.readOnly,
+          ...(allowedTools ? { allowedTools } : {}),
+        },
+        role.model,
+      );
+      const record: SubagentRecord = {
+        id,
         parentSessionId: parent.sessionId,
-        ...(worktreePath ? { worktreePath } : {}),
-      },
+        role: role.name,
+        description: input.description,
+        sessionId: session.id,
+        runId,
+        projectId,
+        ...(worktreePath ? { worktreePath, branch } : {}),
+        status: "running",
+        permissionMode,
+        readOnly: role.readOnly,
+        ...(allowedTools ? { allowedTools } : {}),
+        ...(role.model ? { model: role.model } : {}),
+        background: input.run_in_background === true,
+      };
+      this.records.set(id, record);
+      this.deps.emit({
+        type: "multi_agent.dispatched",
+        projectId: project.id,
+        sessionId: session.id,
+        runId,
+        payload: {
+          agentId: id,
+          role: role.name,
+          parentSessionId: parent.sessionId,
+          ...(worktreePath ? { worktreePath } : {}),
+        },
+      });
+      const done = this.finish(record).finally(release);
+      this.completions.set(id, done);
+      if (input.run_in_background) return { id, status: "running" };
+      return done;
+    } catch (error) {
+      release();
+      throw error;
+    }
+  }
+
+  /** A parent may only reach its own sub-agents. */
+  private owned(parentSessionId: string, id: string): SubagentRecord {
+    const record = this.records.get(id);
+    if (!record || record.parentSessionId !== parentSessionId)
+      throw new Error(`Sub-agent not found: ${id}`);
+    return record;
+  }
+
+  async wait(
+    parentSessionId: string,
+    ids: string[],
+    timeoutMs = this.timeoutMs,
+  ): Promise<SubagentResult[]> {
+    const pending = ids.map((id) => {
+      this.owned(parentSessionId, id);
+      return this.completions.get(id) as Promise<SubagentResult>;
     });
+    let timer: NodeJS.Timeout | undefined;
+    const timeout = new Promise<undefined>((resolve) => {
+      timer = setTimeout(() => resolve(undefined), timeoutMs);
+    });
+    const results = await Promise.race([Promise.all(pending), timeout]).finally(
+      () => clearTimeout(timer),
+    );
+    // Timed out waiting: report current state without aborting anything.
+    if (!results)
+      return ids.map((id) => ({
+        ...this.owned(parentSessionId, id),
+        answer: "",
+        changedFiles: [],
+        diffSummary: "",
+      }));
+    // The caller now holds these results; drop their queued notifications.
+    const queue = this.notifications.get(parentSessionId);
+    if (queue)
+      this.notifications.set(
+        parentSessionId,
+        queue.filter((note) => !ids.includes(note.id)),
+      );
+    return results;
+  }
+
+  /** Take and clear the notifications waiting for a parent session. */
+  drainNotifications(parentSessionId: string): string[] {
+    const queue = this.notifications.get(parentSessionId) ?? [];
+    this.notifications.delete(parentSessionId);
+    return queue.map((note) => note.text);
+  }
+
+  async cancel(parentSessionId: string, id: string): Promise<SubagentRecord> {
+    const record = this.owned(parentSessionId, id);
+    if (record.status === "running")
+      await this.deps.runs.abort(record.runId).catch(() => undefined);
+    await this.completions.get(id)?.catch(() => undefined);
+    return record;
+  }
+
+  /** Cancel every running descendant of a session, deepest last. */
+  async cancelChildren(parentSessionId: string): Promise<void> {
+    await Promise.all(
+      this.list(parentSessionId).map(async (child) => {
+        await this.cancelChildren(child.sessionId);
+        if (child.status === "running")
+          await this.deps.runs.abort(child.runId).catch(() => undefined);
+      }),
+    );
+  }
+
+  async sendMessage(
+    parentSessionId: string,
+    id: string,
+    message: string,
+  ): Promise<SubagentResult | { id: string; status: "queued" }> {
+    const record = this.owned(parentSessionId, id);
+    if (record.status === "running") {
+      // Delivered as the next turn once the current one ends.
+      const next = (this.completions.get(id) ?? Promise.resolve())
+        .catch(() => undefined)
+        .then(() => this.continueRun(record, message));
+      this.completions.set(id, next);
+      return { id, status: "queued" };
+    }
+    return this.continueRun(record, message);
+  }
+
+  private continueRun(
+    record: SubagentRecord,
+    message: string,
+  ): Promise<SubagentResult> {
+    const { runId } = this.deps.runs.start(
+      record.sessionId,
+      message,
+      record.permissionMode,
+      {
+        readOnly: record.readOnly,
+        ...(record.allowedTools ? { allowedTools: record.allowedTools } : {}),
+      },
+      record.model,
+    );
+    record.runId = runId;
+    record.status = "running";
     const done = this.finish(record);
-    this.completions.set(id, done);
-    if (input.run_in_background) return { id, status: "running" };
+    this.completions.set(record.id, done);
     return done;
+  }
+
+  /** Wait for dependencies and hand their results to the dependent prompt. */
+  private async dependencyContext(
+    parentSessionId: string,
+    ids: string[],
+  ): Promise<string> {
+    if (ids.length === 0) return "";
+    for (const id of ids) this.owned(parentSessionId, id);
+    const results = await Promise.all(
+      ids.map((id) => this.completions.get(id) as Promise<SubagentResult>),
+    );
+    const failed = results.find((result) => result.status !== "succeeded");
+    if (failed)
+      throw new Error(`A dependency failed: ${failed.id} (${failed.status})`);
+    const budget = Math.floor(DIFF_BUDGET / results.length);
+    const sections = results.map((result) =>
+      `### ${result.id}: ${result.description}\n${result.answer}\n${result.diffSummary}`.slice(
+        0,
+        budget,
+      ),
+    );
+    return `\n\n## Results from dependencies\n${sections.join("\n\n")}`;
+  }
+
+  /** Reserve before any asynchronous workspace preparation can race another spawn. */
+  private async reserveSlot(parentSessionId: string): Promise<() => void> {
+    let slots = this.slots.get(parentSessionId);
+    if (!slots) {
+      slots = new Set();
+      this.slots.set(parentSessionId, slots);
+    }
+    while (slots.size >= this.maxConcurrent) await Promise.race(slots);
+    let resolve!: () => void;
+    const done = new Promise<void>((complete) => {
+      resolve = complete;
+    });
+    slots.add(done);
+    return () => {
+      slots.delete(done);
+      resolve();
+    };
   }
 
   /** Sub-agent ancestors above a session; a top-level session is depth 0. */
@@ -286,13 +458,27 @@ export class SubagentService {
         parentSessionId: record.parentSessionId,
       },
     });
-    return {
+    const result: SubagentResult = {
       ...record,
       answer,
       changedFiles,
       diffSummary,
       ...(error ? { error } : {}),
     };
+    if (record.background) {
+      const queue = this.notifications.get(record.parentSessionId) ?? [];
+      queue.push({
+        id: record.id,
+        text: `<subagent-notification agentId="${record.id}" status="${record.status}">\n${answer.slice(0, 2_000)}\n</subagent-notification>`,
+      });
+      this.notifications.set(record.parentSessionId, queue);
+      this.deps.emit({
+        type: "multi_agent.notification",
+        sessionId: record.parentSessionId,
+        payload: { agentId: record.id, status: record.status },
+      });
+    }
+    return result;
   }
 
   /** Uncommitted worker changes, read without touching the index. */

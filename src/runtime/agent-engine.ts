@@ -51,6 +51,7 @@ export type AgentEventSink = (event: RunEvent) => void;
 /** Per-run restrictions layered on top of the mode, e.g. for sub-agents. */
 export interface RunOverrides {
   readOnly?: boolean;
+  allowedTools?: readonly string[];
 }
 
 export interface ApprovalRequest {
@@ -328,6 +329,8 @@ export class AgentEngine {
     const execution = this.executions.get(runId);
     this.store.updateRun(runId, "cancelled");
     this.fire({ type: "run.cancelled", runId, payload: {} });
+    // A cancelled parent must not leave its sub-agents running unobserved.
+    void this.subagents?.cancelChildren(run.sessionId);
     await adapter?.abort(timeoutMs).catch(() => undefined);
     if (execution)
       await Promise.race([
@@ -578,8 +581,8 @@ export class AgentEngine {
       apiKey = rawCredential;
     }
     // Plan mode and read-only sub-agents inspect the code; they never write.
-    const readOnly =
-      mode === "plan" || this.runOverrides.get(runId)?.readOnly === true;
+    const overrides = this.runOverrides.get(runId);
+    const readOnly = mode === "plan" || overrides?.readOnly === true;
     // MCP tools are unavailable in plan mode; a failed listing never blocks
     // the run, it only leaves the agent without MCP tools.
     const toolProvider =
@@ -642,6 +645,7 @@ export class AgentEngine {
       persistSession: true,
       permissionMode,
       readOnlyTools: readOnly,
+      allowedTools: overrides?.allowedTools,
       includeCompatibilityTools: !readOnly,
       vaultTools: (() => {
         const context = this.vault.getSessionContext(session.id);
@@ -700,11 +704,15 @@ export class AgentEngine {
     try {
       const policy = this.retryPolicy;
       const allEvents: EngineAdapterEvent[] = [];
+      // Background sub-agents that finished since the last turn report here.
+      const notes = this.subagents?.drainNotifications(session.id) ?? [];
+      const firstMessage =
+        notes.length > 0 ? [...notes, prompt].join("\n\n") : prompt;
       for (let attempt = 1; ; attempt += 1) {
         const result = await adapter.run({
           message:
             attempt === 1
-              ? prompt
+              ? firstMessage
               : "The previous model request failed with a transient provider error before any tool ran. Continue the task from where you left off.",
           images: attempt === 1 ? images : [],
           timeoutMs: 15 * 60_000,

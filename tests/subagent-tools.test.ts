@@ -1,7 +1,13 @@
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
 import { describe, expect, it } from "vitest";
 import {
+  buildMcpToolExtension,
   composeToolProviders,
   type McpAgentToolProvider,
+  startMcpToolEndpoint,
 } from "../src/runtime/mcp-tool-source.js";
 import type { SubagentService } from "../src/runtime/subagent-service.js";
 import { createSubagentToolProvider } from "../src/runtime/subagent-tools.js";
@@ -64,14 +70,71 @@ describe("subagent tool provider", () => {
       permission_mode: "yolo",
     });
     expect(out).toMatchObject({
-      agentId: "agent_1",
-      status: "succeeded",
-      answer: "ok",
+      structuredContent: {
+        agentId: "agent_1",
+        status: "succeeded",
+        answer: "ok",
+      },
     });
     expect(spawned[0]).toMatchObject({
       parent: { sessionId: "s1" },
       input: { subagent_type: "explore", permission_mode: "yolo" },
     });
+  });
+
+  it("delivers the agent answer and diff through the actual Engine bridge", async () => {
+    const service = {
+      roles: () => [{ name: "explore", description: "Read-only search" }],
+      spawn: async () => ({
+        id: "agent_bridge",
+        status: "succeeded",
+        answer: "Found the parser",
+        changedFiles: ["parser.ts"],
+        diffSummary: "+ repaired parser",
+      }),
+    } as unknown as SubagentService;
+    const endpoint = await startMcpToolEndpoint(
+      createSubagentToolProvider(
+        service,
+        { sessionId: "parent", permissionMode: "auto" },
+        "/repo",
+      ),
+    );
+    if (!endpoint) throw new Error("Endpoint missing");
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), "subagent-bridge-"));
+    try {
+      const file = path.join(dir, "tools.mjs");
+      await fs.writeFile(file, buildMcpToolExtension(endpoint), "utf8");
+      type Tool = {
+        name: string;
+        execute: (
+          id: string,
+          args: Record<string, unknown>,
+        ) => Promise<{ content: { text: string }[] }>;
+      };
+      const extension = (await import(pathToFileURL(file).href)) as {
+        default: (engine: { registerTool: (tool: Tool) => void }) => void;
+      };
+      const tools: Tool[] = [];
+      extension.default({ registerTool: (tool) => tools.push(tool) });
+      const agent = tools.find((tool) => tool.name === "agent");
+      if (!agent) throw new Error("Agent tool missing");
+      const result = await agent.execute("call", {
+        description: "Find parser",
+        prompt: "Find the parser",
+        subagent_type: "explore",
+      });
+      expect(JSON.parse(result.content[0]?.text ?? "")).toEqual({
+        agentId: "agent_bridge",
+        status: "succeeded",
+        answer: "Found the parser",
+        changedFiles: ["parser.ts"],
+        diffSummary: "+ repaired parser",
+      });
+    } finally {
+      await endpoint.close();
+      await fs.rm(dir, { recursive: true, force: true });
+    }
   });
 
   it("rejects missing required arguments", async () => {
@@ -82,6 +145,47 @@ describe("subagent tool provider", () => {
     );
     await expect(tools.callTool("agent", { prompt: "p" })).rejects.toThrow(
       /description/,
+    );
+  });
+
+  it("exposes follow-up tools bound to the parent session", async () => {
+    const calls: unknown[][] = [];
+    const service = {
+      roles: () => [],
+      wait: async (...args: unknown[]) => {
+        calls.push(["wait", ...args]);
+        return [{ id: "a", status: "succeeded", answer: "x" }];
+      },
+      sendMessage: async (...args: unknown[]) => {
+        calls.push(["send", ...args]);
+        return { id: "a", status: "queued" };
+      },
+      cancel: async (...args: unknown[]) => {
+        calls.push(["cancel", ...args]);
+        return { id: "a", status: "cancelled" };
+      },
+    } as unknown as SubagentService;
+    const tools = createSubagentToolProvider(
+      service,
+      { sessionId: "s1", permissionMode: "auto" },
+      "/r",
+    );
+    expect((await tools.listTools()).map((tool) => tool.name)).toEqual([
+      "agent",
+      "send_message",
+      "wait_agents",
+      "cancel_agent",
+    ]);
+    await tools.callTool("wait_agents", { ids: ["a"] });
+    await tools.callTool("send_message", { to: "a", message: "more" });
+    await tools.callTool("cancel_agent", { id: "a" });
+    expect(calls).toEqual([
+      ["wait", "s1", ["a"], undefined],
+      ["send", "s1", "a", "more"],
+      ["cancel", "s1", "a"],
+    ]);
+    await expect(tools.callTool("wait_agents", { ids: [] })).rejects.toThrow(
+      /ids/,
     );
   });
 });

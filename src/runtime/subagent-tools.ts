@@ -61,9 +61,67 @@ export function createSubagentToolProvider(
             required: ["description", "prompt", "subagent_type"],
           },
         },
+        {
+          name: "send_message",
+          description:
+            "Send a follow-up message to one of your sub-agents. It continues in the same session; if it is still running, the message is queued as its next turn.",
+          parameters: {
+            type: "object",
+            properties: {
+              to: { type: "string", description: "agentId" },
+              message: { type: "string" },
+            },
+            required: ["to", "message"],
+          },
+        },
+        {
+          name: "wait_agents",
+          description:
+            "Wait for background sub-agents to finish and return their results. On timeout, returns their current status without stopping them.",
+          parameters: {
+            type: "object",
+            properties: {
+              ids: { type: "array", items: { type: "string" } },
+              timeout_ms: { type: "number" },
+            },
+            required: ["ids"],
+          },
+        },
+        {
+          name: "cancel_agent",
+          description: "Stop one of your running sub-agents.",
+          parameters: {
+            type: "object",
+            properties: { id: { type: "string" } },
+            required: ["id"],
+          },
+        },
       ];
     },
     async callTool(name, args) {
+      if (name === "send_message")
+        return reply(
+          await service.sendMessage(
+            parent.sessionId,
+            requireString(args, "to"),
+            requireString(args, "message"),
+          ),
+        );
+      if (name === "wait_agents") {
+        const ids = Array.isArray(args.ids)
+          ? args.ids.filter((id): id is string => typeof id === "string")
+          : [];
+        if (ids.length === 0) throw new Error("ids is required");
+        const timeout =
+          typeof args.timeout_ms === "number" && args.timeout_ms > 0
+            ? args.timeout_ms
+            : undefined;
+        return reply(await service.wait(parent.sessionId, ids, timeout));
+      }
+      if (name === "cancel_agent")
+        return reply(
+          await service.cancel(parent.sessionId, requireString(args, "id")),
+        );
       if (name !== "agent") throw new Error(`Tool is not available: ${name}`);
       const result = await service.spawn(parent, {
         description: requireString(args, "description"),
@@ -85,7 +143,14 @@ export function createSubagentToolProvider(
         string,
         unknown
       >;
-      return { agentId: id, ...rest };
+      return reply({ agentId: id, ...rest });
     },
+  };
+}
+
+function reply(payload: unknown) {
+  return {
+    content: [{ type: "text", text: JSON.stringify(payload) }],
+    structuredContent: payload,
   };
 }
