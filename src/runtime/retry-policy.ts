@@ -44,6 +44,8 @@ const TRANSIENT_PATTERNS = [
   /gateway timeout/i,
   /ECONNRESET|ECONNREFUSED|ETIMEDOUT|EAI_AGAIN|ENOTFOUND|EPIPE/,
   /socket hang up/i,
+  /stream (was )?interrupted/i,
+  /premature close/i,
   /network error/i,
   /fetch failed/i,
   /timed? ?out/i,

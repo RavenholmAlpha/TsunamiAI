@@ -766,17 +766,23 @@ export class VaultAdapter implements MemoryService {
     return this.services.scope.listActiveLeases(taskId);
   }
 
+  /**
+   * Record a run's final answer. Best effort: appendCommit is synchronous, so
+   * it is guarded here; a Vault failure must never fail a finished run. Sibling
+   * sub-agents share a task, so a stale snapshot is refreshed and retried once.
+   */
   appendResult(sessionId: string, summary: string, diff?: string): void {
     const context = this.contextBySession.get(sessionId);
-    if (!context || !this.services) return;
-    void Promise.resolve(
-      this.services.commit.appendCommit({
+    const services = this.services;
+    if (!context || !services) return;
+    const commit = () =>
+      services.commit.appendCommit({
         task_id: context.taskId,
         workspace_id: context.workspaceId,
         run_id: context.runId,
         agent_id: "tsunami-main",
         summary,
-        idempotency_key: `run-${sessionId}-${Date.now()}`,
+        idempotency_key: `run-${sessionId}-${context.runId}-result`,
         observed_snapshot_version: context.snapshotVersion,
         ...(diff
           ? {
@@ -790,8 +796,30 @@ export class VaultAdapter implements MemoryService {
               ],
             }
           : {}),
-      }),
-    ).catch(() => {});
+      });
+    try {
+      commit();
+      context.snapshotVersion += 1;
+    } catch (error) {
+      if (!isStaleSnapshot(error)) return;
+      try {
+        context.snapshotVersion = this.currentSnapshotVersion(context);
+        commit();
+        context.snapshotVersion += 1;
+      } catch {
+        /* preserve application result */
+      }
+    }
+  }
+
+  /** The task's live snapshot version, for retrying a stale commit. */
+  private currentSnapshotVersion(context: VaultRunContext): number {
+    const snapshot = this.services?.snapshot.getSnapshot({
+      task_id: context.taskId,
+      run_id: context.runId,
+      workspace_id: context.workspaceId,
+    }) as { snapshot_version?: number } | undefined;
+    return snapshot?.snapshot_version ?? context.snapshotVersion;
   }
 
   endSession(sessionId: string, status: string): void {
@@ -893,4 +921,12 @@ export class VaultAdapter implements MemoryService {
     if (sessionId) this.contextBySession.set(sessionId, context);
     return context;
   }
+}
+
+function isStaleSnapshot(error: unknown): boolean {
+  const code = (error as { code?: unknown } | null)?.code;
+  return (
+    code === "STALE_SNAPSHOT" ||
+    (error instanceof Error && /is stale \(current/.test(error.message))
+  );
 }

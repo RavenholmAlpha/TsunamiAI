@@ -293,6 +293,19 @@ export class AgentEngine {
         return;
       }
       const message = error instanceof Error ? error.message : String(error);
+      // A run already recorded as succeeded stays succeeded: a failing
+      // bookkeeping step after the answer must not flip it (sub-agent callers
+      // have already read the result as a success).
+      if (this.store.getRun(run.id)?.status === "succeeded") {
+        this.fire({
+          type: "run.post_success_error",
+          projectId: project.id,
+          sessionId,
+          runId: run.id,
+          payload: { error: message },
+        });
+        return;
+      }
       this.store.updateRun(run.id, "failed");
       this.store.setSessionStatus(sessionId, "failed");
       this.store.addMessage(sessionId, "assistant", message);
@@ -715,7 +728,7 @@ export class AgentEngine {
           message:
             attempt === 1
               ? firstMessage
-              : "The previous model request failed with a transient provider error before any tool ran. Continue the task from where you left off.",
+              : "The previous model request failed with a transient provider error. Tool results already recorded in this session are final; do not repeat them. Continue the task from where you left off.",
           images: attempt === 1 ? images : [],
           timeoutMs: 15 * 60_000,
           // Idle budget, not a total runtime cap: a long task keeps running
@@ -746,14 +759,12 @@ export class AgentEngine {
             usage: extractEngineUsage(allEvents),
             cancelled: false,
           };
-        // Retrying after a tool ran could replay its side effect, so only a
-        // failure in the model call itself is retried.
-        const ranTool = result.events.some(
-          (event) => event.type === "tool_execution_start",
-        );
+        // The Engine session is persisted, so a retry continues after the tool
+        // results already recorded instead of replaying them. Only a failure
+        // while a tool is still in flight is unsafe to retry.
         const signal = this.controllers.get(runId)?.signal;
         if (
-          ranTool ||
+          hasToolInFlight(result.events) ||
           attempt >= policy.maxAttempts ||
           signal?.aborted ||
           classifyProviderError(failure) !== "transient"
@@ -1085,6 +1096,24 @@ function engineContentText(value: unknown): string {
       )
       .join("");
   return value === undefined ? "" : String(value);
+}
+
+/** True when a tool started in these events has not reported its end. */
+export function hasToolInFlight(
+  events: readonly { type: string; toolCallId?: string }[],
+): boolean {
+  const open = new Set<string>();
+  let anonymous = 0;
+  for (const event of events) {
+    if (event.type === "tool_execution_start") {
+      if (event.toolCallId) open.add(event.toolCallId);
+      else anonymous += 1;
+    } else if (event.type === "tool_execution_end") {
+      if (event.toolCallId) open.delete(event.toolCallId);
+      else anonymous = Math.max(0, anonymous - 1);
+    }
+  }
+  return open.size > 0 || anonymous > 0;
 }
 
 function extractEngineFailure(

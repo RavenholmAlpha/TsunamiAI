@@ -65,3 +65,12 @@ describe("sleep", () => {
     await expect(pending).rejects.toThrow("aborted");
   });
 });
+
+describe("interrupted upstream streams", () => {
+  it("are transient", () => {
+    expect(
+      classifyProviderError("Upstream response stream was interrupted"),
+    ).toBe("transient");
+    expect(classifyProviderError("Premature close")).toBe("transient");
+  });
+});
