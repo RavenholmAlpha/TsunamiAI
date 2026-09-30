@@ -157,7 +157,8 @@ const FOCUSABLE =
 
 /**
  * Modal behavior for hand-built dialogs: moves focus inside on open, keeps Tab
- * within the dialog, closes on Escape, and returns focus to the opener.
+ * within the dialog, makes the background inert, closes on Escape, and returns
+ * focus to the opener. Mount the calling component only while the dialog is open.
  * Attach the returned ref to the element carrying role="dialog".
  */
 export function useModalDialog<T extends HTMLElement>(onClose: () => void) {
@@ -171,10 +172,25 @@ export function useModalDialog<T extends HTMLElement>(onClose: () => void) {
       document.activeElement instanceof HTMLElement
         ? document.activeElement
         : undefined;
+    const background = new Map<HTMLElement, boolean>();
+    for (
+      let branch: HTMLElement = dialog;
+      branch.parentElement && branch.parentElement !== document.documentElement;
+      branch = branch.parentElement
+    ) {
+      for (const sibling of branch.parentElement.children) {
+        if (sibling instanceof HTMLElement && sibling !== branch) {
+          background.set(sibling, sibling.inert);
+          sibling.inert = true;
+        }
+      }
+    }
     const focusables = () =>
       [...dialog.querySelectorAll<HTMLElement>(FOCUSABLE)].filter(
         (element) =>
-          element.offsetParent !== null || element === document.activeElement,
+          element.tabIndex >= 0 &&
+          !element.closest("[inert]") &&
+          (element.offsetParent !== null || element === document.activeElement),
       );
     const first =
       dialog.querySelector<HTMLElement>("[autofocus]") ??
@@ -184,6 +200,7 @@ export function useModalDialog<T extends HTMLElement>(onClose: () => void) {
       dialog;
     first.focus();
     const onKeyDown = (event: KeyboardEvent) => {
+      if (event.defaultPrevented) return;
       if (event.key === "Escape") {
         event.preventDefault();
         event.stopPropagation();
@@ -198,7 +215,10 @@ export function useModalDialog<T extends HTMLElement>(onClose: () => void) {
       }
       const head = items[0]!;
       const tail = items[items.length - 1]!;
-      if (event.shiftKey && document.activeElement === head) {
+      if (!items.includes(document.activeElement as HTMLElement)) {
+        event.preventDefault();
+        (event.shiftKey ? tail : head).focus();
+      } else if (event.shiftKey && document.activeElement === head) {
         event.preventDefault();
         tail.focus();
       } else if (!event.shiftKey && document.activeElement === tail) {
@@ -209,22 +229,14 @@ export function useModalDialog<T extends HTMLElement>(onClose: () => void) {
     dialog.addEventListener("keydown", onKeyDown);
     return () => {
       dialog.removeEventListener("keydown", onKeyDown);
+      for (const [element, inert] of background) element.inert = inert;
       if (opener?.isConnected) opener.focus();
     };
   }, []);
   return ref;
 }
 
-export function ConfirmDialog({
-  open,
-  title,
-  description,
-  confirmLabel = "Confirm",
-  cancelLabel = "Cancel",
-  onConfirm,
-  onCancel,
-  danger = false,
-}: {
+type ConfirmDialogProps = {
   open: boolean;
   title: ReactNode;
   description?: ReactNode;
@@ -233,12 +245,22 @@ export function ConfirmDialog({
   onConfirm: () => void;
   onCancel: () => void;
   danger?: boolean;
-}) {
-  const cancelRef = useRef<HTMLButtonElement>(null);
-  useEffect(() => {
-    if (open) cancelRef.current?.focus();
-  }, [open]);
-  if (!open) return null;
+};
+
+export function ConfirmDialog({ open, ...props }: ConfirmDialogProps) {
+  return open ? <OpenConfirmDialog {...props} /> : null;
+}
+
+function OpenConfirmDialog({
+  title,
+  description,
+  confirmLabel = "Confirm",
+  cancelLabel = "Cancel",
+  onConfirm,
+  onCancel,
+  danger = false,
+}: Omit<ConfirmDialogProps, "open">) {
+  const dialogRef = useModalDialog<HTMLElement>(onCancel);
   return (
     <div
       className="ui-dialog-backdrop"
@@ -248,17 +270,17 @@ export function ConfirmDialog({
       }}
     >
       <section
+        ref={dialogRef}
         className="ui-dialog"
         role="dialog"
+        tabIndex={-1}
         aria-modal="true"
         aria-labelledby="ui-dialog-title"
       >
         <h2 id="ui-dialog-title">{title}</h2>
         {description ? <p>{description}</p> : null}
         <div className="ui-dialog-actions">
-          <Button ref={cancelRef} onClick={onCancel}>
-            {cancelLabel}
-          </Button>
+          <Button onClick={onCancel}>{cancelLabel}</Button>
           <Button variant={danger ? "danger" : "primary"} onClick={onConfirm}>
             {confirmLabel}
           </Button>

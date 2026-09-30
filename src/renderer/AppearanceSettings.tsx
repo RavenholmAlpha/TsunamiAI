@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { ThemeMode } from "../shared/contracts.js";
+import { AppearanceThemeImportDialog } from "./appearanceImport.js";
 
 export interface AppearanceConfig {
   preset: string;
@@ -131,7 +132,8 @@ export function migrateAppearanceConfig(
   };
   for (const key of ["preset", "presetLight", "presetDark"] as const) {
     const id = next[key];
-    if (typeof id === "string" && presetIds[id]) next[key] = presetIds[id];
+    if (typeof id === "string" && Object.hasOwn(presetIds, id))
+      next[key] = presetIds[id]!;
   }
   for (const [key, oldValue] of [
     ...Object.entries(legacy),
@@ -828,6 +830,221 @@ function isValidHex(value: unknown): value is string {
   return typeof value === "string" && /^#[0-9a-f]{6}$/i.test(value);
 }
 
+export type AppearanceLanguage = "zh-CN" | "en-US";
+
+type AppearanceFieldRule = {
+  valid: (value: unknown) => boolean;
+  expected: string;
+};
+
+const appearanceFieldRules = new Map<
+  keyof AppearanceConfig,
+  AppearanceFieldRule
+>();
+const colorFields = new Set<keyof AppearanceConfig>([
+  "accent",
+  "bgLight",
+  "fgLight",
+  "bgDark",
+  "fgDark",
+  ...Object.values(paletteFieldMap.light),
+  ...Object.values(paletteFieldMap.dark),
+  ...Object.values(semanticFieldMap.light),
+  ...Object.values(semanticFieldMap.dark),
+  ...Object.values(syntaxFieldMap.light),
+  ...Object.values(syntaxFieldMap.dark),
+]);
+for (const key of colorFields) {
+  appearanceFieldRules.set(key, { valid: isValidHex, expected: "#RRGGBB" });
+}
+for (const key of [
+  "preset",
+  "presetLight",
+  "presetDark",
+  "uiFont",
+  "contentFont",
+  "codeFont",
+] as const) {
+  appearanceFieldRules.set(key, {
+    valid: (value) =>
+      typeof value === "string" &&
+      value.trim().length > 0 &&
+      !/["\u0000-\u001f]/.test(value),
+    expected: "non-empty string",
+  });
+}
+appearanceFieldRules.set("themeName", {
+  valid: (value) => typeof value === "string",
+  expected: "string",
+});
+for (const key of [
+  "uiFontWeight",
+  "contentFontWeight",
+  "codeFontWeight",
+] as const) {
+  appearanceFieldRules.set(key, {
+    valid: (value) =>
+      typeof value === "string" &&
+      (["normal", "bold", "bolder", "lighter"].includes(value) ||
+        (/^\d+(?:\.\d+)?$/.test(value) &&
+          Number(value) >= 1 &&
+          Number(value) <= 1000)),
+    expected: "1-1000 (string), normal, bold, bolder, lighter",
+  });
+}
+const numericRanges = {
+  contrast: [10, 90],
+  uiFontSize: [10, 24],
+  codeFontSize: [9, 24],
+  uiLineHeight: [1.1, 2],
+  contentLineHeight: [1.2, 2.2],
+  codeLineHeight: [1.1, 2],
+  uiLetterSpacing: [-0.5, 1.5],
+  contentLetterSpacing: [-0.5, 1.5],
+  codeLetterSpacing: [-0.5, 1.5],
+  shadowStrength: [0, 100],
+} as const;
+for (const key of Object.keys(numericRanges) as Array<
+  keyof typeof numericRanges
+>) {
+  const [min, max] = numericRanges[key];
+  appearanceFieldRules.set(key, {
+    valid: (value) =>
+      typeof value === "number" &&
+      Number.isFinite(value) &&
+      value >= min &&
+      value <= max,
+    expected: `${min}-${max}`,
+  });
+}
+const enumChoices = {
+  diffMarker: ["color", "symbols"],
+  density: ["compact", "comfortable", "spacious"],
+  cornerRadius: ["sharp", "small", "medium", "large"],
+  motion: ["full", "reduced", "off"],
+} as const;
+for (const key of Object.keys(enumChoices) as Array<keyof typeof enumChoices>) {
+  const choices: readonly string[] = enumChoices[key];
+  appearanceFieldRules.set(key, {
+    valid: (value) => typeof value === "string" && choices.includes(value),
+    expected: choices.join(", "),
+  });
+}
+appearanceFieldRules.set("codeLigatures", {
+  valid: (value) => typeof value === "boolean",
+  expected: "boolean",
+});
+
+function isAppearanceObject(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function appearanceFieldError(
+  key: string,
+  expected: string,
+  language: AppearanceLanguage,
+): Error {
+  return new Error(
+    language === "en-US"
+      ? `Invalid field "${key}". Expected: ${expected}.`
+      : `字段 "${key}" 无效，应为：${expected}。`,
+  );
+}
+
+function sanitizeAppearanceConfig(
+  value: unknown,
+  strict = false,
+  language: AppearanceLanguage = "zh-CN",
+  preserveAutomaticColors = false,
+): AppearanceConfig {
+  const next = { ...DEFAULT_APPEARANCE_CONFIG };
+  if (!isAppearanceObject(value)) return next;
+  // Live edits can delete optional colors to request a derived palette.
+  // Storage reads and partial imports retain the existing default-merge behavior.
+  if (preserveAutomaticColors) {
+    for (const key of colorFields) {
+      if (
+        !Object.hasOwn(value, key) &&
+        !["accent", "bgLight", "fgLight", "bgDark", "fgDark"].includes(key)
+      )
+        delete next[key];
+    }
+  }
+  for (const [key, fieldValue] of Object.entries(value)) {
+    const rule = appearanceFieldRules.get(key as keyof AppearanceConfig);
+    if (!rule) {
+      if (strict)
+        throw appearanceFieldError(
+          key,
+          "known AppearanceConfig field",
+          language,
+        );
+      continue;
+    }
+    if (rule.valid(fieldValue)) {
+      (next as unknown as Record<string, unknown>)[key] = fieldValue;
+    } else if (strict) {
+      throw appearanceFieldError(key, rule.expected, language);
+    }
+  }
+  return next;
+}
+
+/** Tolerant storage recovery. Legacy defaults migrate only at the read boundary. */
+export function normalizeAppearanceConfig(value: unknown): AppearanceConfig {
+  return migrateAppearanceConfig(sanitizeAppearanceConfig(value));
+}
+
+export interface AppearanceThemeImport {
+  config: AppearanceConfig;
+  theme?: ThemeMode;
+}
+
+/** Strict user import: invalid supplied fields throw; missing fields get defaults. */
+export function parseAppearanceThemeImport(
+  json: string,
+  language: AppearanceLanguage = "zh-CN",
+): AppearanceThemeImport {
+  let value: unknown;
+  try {
+    value = JSON.parse(json);
+  } catch {
+    throw new Error(
+      language === "en-US"
+        ? "Invalid JSON. Correct the JSON and try again."
+        : "JSON 格式无效，请修正后重试。",
+    );
+  }
+  const objectError = () =>
+    new Error(
+      language === "en-US"
+        ? "Expected a JSON config object or { theme, config }."
+        : "请输入 JSON 配置对象或 { theme, config }。",
+    );
+  if (!isAppearanceObject(value)) throw objectError();
+  const wrapped = Object.hasOwn(value, "config");
+  const config = wrapped ? value.config : value;
+  if (!isAppearanceObject(config) || Object.keys(config).length === 0)
+    throw objectError();
+  let theme: ThemeMode | undefined;
+  if (wrapped) {
+    for (const key of Object.keys(value)) {
+      if (key !== "config" && key !== "theme")
+        throw appearanceFieldError(key, "theme, config", language);
+    }
+    if (Object.hasOwn(value, "theme")) {
+      if (
+        value.theme !== "system" &&
+        value.theme !== "light" &&
+        value.theme !== "dark"
+      )
+        throw appearanceFieldError("theme", "system, light, dark", language);
+      theme = value.theme;
+    }
+  }
+  return { config: sanitizeAppearanceConfig(config, true, language), theme };
+}
+
 function getModeField(
   config: AppearanceConfig,
   mode: AppearancePaletteMode,
@@ -1018,6 +1235,7 @@ export function applyAppearanceToDom(
   themeMode: ThemeMode,
   config: AppearanceConfig,
 ) {
+  config = sanitizeAppearanceConfig(config, false, "zh-CN", true);
   const root = document.documentElement;
   const isDark =
     themeMode === "dark" ||
@@ -1565,17 +1783,21 @@ export function AppearanceSettingsView({
   onChangeConfig,
   section = "all",
   onOpenStudio,
+  language = "zh-CN",
 }: {
   theme: ThemeMode;
   setTheme: (theme: ThemeMode) => void;
   config: AppearanceConfig;
-  onChangeConfig: (newConfig: AppearanceConfig) => void;
+  onChangeConfig: (newConfig: AppearanceConfig) => void | Promise<void>;
   /** "basic" = theme/fonts/sizes, "studio" = theme editor, "all" = both. */
   section?: "basic" | "studio" | "all";
   /** Jumps to the Theme Studio tab (presets and colors live there). */
   onOpenStudio?: () => void;
+  /** Language for the JSON import UI; other settings keep their existing copy. */
+  language?: AppearanceLanguage;
 }) {
   const [activePicker, setActivePicker] = useState<string | null>(null);
+  const [importOpen, setImportOpen] = useState(false);
   const [copiedNotification, setCopiedNotification] = useState(false);
   const [savedThemes, setSavedThemes] = useState<
     Record<string, AppearanceConfig>
@@ -1584,7 +1806,14 @@ export function AppearanceSettingsView({
     try {
       const saved = window.localStorage.getItem("tsunami_saved_themes");
       const parsed = saved ? JSON.parse(saved) : {};
-      return parsed && typeof parsed === "object" ? parsed : {};
+      return isAppearanceObject(parsed)
+        ? Object.fromEntries(
+            Object.entries(parsed).map(([name, value]) => [
+              name,
+              normalizeAppearanceConfig(value),
+            ]),
+          )
+        : {};
     } catch {
       return {};
     }
@@ -1790,19 +2019,13 @@ export function AppearanceSettingsView({
   };
 
   const handleImportTheme = () => {
-    const pasted = window.prompt("请粘贴外观配置 JSON:");
-    if (!pasted) return;
-    try {
-      const parsed = JSON.parse(pasted);
-      if (parsed.config && typeof parsed.config === "object") {
-        onChangeConfig({ ...DEFAULT_APPEARANCE_CONFIG, ...parsed.config });
-        if (parsed.theme) setTheme(parsed.theme);
-      } else if (typeof parsed === "object") {
-        onChangeConfig({ ...DEFAULT_APPEARANCE_CONFIG, ...parsed });
-      }
-    } catch {
-      window.alert("导入失败：无效的 JSON 格式");
-    }
+    setImportOpen(true);
+  };
+
+  const importTheme = async (json: string) => {
+    const imported = parseAppearanceThemeImport(json, language);
+    await onChangeConfig(imported.config);
+    if (imported.theme) setTheme(imported.theme);
   };
 
   const paletteRows: Array<{
@@ -1934,7 +2157,7 @@ export function AppearanceSettingsView({
   const applySavedTheme = (name: string) => {
     const saved = savedThemes[name];
     if (!saved) return;
-    onChangeConfig({ ...DEFAULT_APPEARANCE_CONFIG, ...saved });
+    onChangeConfig(sanitizeAppearanceConfig(saved));
   };
 
   const removeSavedTheme = (name: string) => {
@@ -2517,7 +2740,7 @@ export function AppearanceSettingsView({
                   className="custom-action-btn"
                   onClick={handleImportTheme}
                 >
-                  导入
+                  {language === "en-US" ? "Import" : "导入"}
                 </button>
                 <button
                   type="button"
@@ -2949,6 +3172,13 @@ export function AppearanceSettingsView({
           </section>
           <ThemeStudioPreview mode={paletteMode} />
         </div>
+      )}
+      {importOpen && (
+        <AppearanceThemeImportDialog
+          language={language}
+          onClose={() => setImportOpen(false)}
+          onImport={importTheme}
+        />
       )}
     </div>
   );

@@ -1,4 +1,6 @@
+import { useState } from "react";
 import type { ScheduleSummary } from "../shared/contracts.js";
+import { GoalScheduleFormDialog } from "./GoalScheduleFormDialog.js";
 import { useConfirm } from "./ui/index.js";
 
 export function getDisabledScheduleActions(): readonly string[] {
@@ -34,9 +36,10 @@ export interface SchedulePanelCopy {
   deleteConfirm: (name: string) => string;
   scheduleName: string;
   template: string;
+  cancel?: string;
 }
 
-export const defaultSchedulePanelCopy: SchedulePanelCopy = {
+export const defaultSchedulePanelCopy = {
   ariaLabel: "Scheduler",
   title: "Automations",
   empty: "No scheduled runs.",
@@ -54,9 +57,10 @@ export const defaultSchedulePanelCopy: SchedulePanelCopy = {
   deleteConfirm: (name) => "Delete " + name + "?",
   scheduleName: "Schedule name",
   template: "Template",
-};
+  cancel: "Cancel",
+} satisfies SchedulePanelCopy;
 
-/** Scheduler surface. Edit/toggle/delete remain explicit until Host methods exist. */
+/** Scheduler mutations are routed through the Host request API. */
 export function SchedulePanel({
   schedules,
   onRun,
@@ -67,8 +71,9 @@ export function SchedulePanel({
 }: SchedulePanelProps) {
   const text = { ...defaultSchedulePanelCopy, ...labels, ...copy };
   const { confirm, dialog: confirmDialog } = useConfirm();
+  const [editing, setEditing] = useState<ScheduleSummary>();
   const mutate = async (
-    method: "updateSchedule" | "toggleSchedule" | "deleteSchedule",
+    method: "toggleSchedule" | "deleteSchedule",
     schedule: ScheduleSummary,
   ) => {
     if (!onRequest) return;
@@ -81,20 +86,9 @@ export function SchedulePanel({
     )
       return;
     const params =
-      method === "updateSchedule"
-        ? {
-            scheduleId: schedule.id,
-            name:
-              window.prompt(text.scheduleName, schedule.name)?.trim() ||
-              schedule.name,
-            template:
-              window.prompt(text.template, schedule.template)?.trim() ||
-              schedule.template,
-            intervalMs: schedule.intervalMs,
-          }
-        : method === "toggleSchedule"
-          ? { scheduleId: schedule.id, enabled: !schedule.enabled }
-          : { scheduleId: schedule.id };
+      method === "toggleSchedule"
+        ? { scheduleId: schedule.id, enabled: !schedule.enabled }
+        : { scheduleId: schedule.id };
     await onRequest(method, params);
     await onChanged?.();
   };
@@ -104,6 +98,35 @@ export function SchedulePanel({
       aria-label={text.ariaLabel}
     >
       {confirmDialog}
+      {editing && onRequest && (
+        <GoalScheduleFormDialog
+          title={text.edit}
+          cancelLabel={text.cancel ?? defaultSchedulePanelCopy.cancel}
+          fields={[
+            {
+              name: "name",
+              label: text.scheduleName,
+              value: editing.name,
+            },
+            {
+              name: "template",
+              label: text.template,
+              value: editing.template,
+              multiline: true,
+            },
+          ]}
+          onClose={() => setEditing(undefined)}
+          onSave={async (values) => {
+            await onRequest("updateSchedule", {
+              scheduleId: editing.id,
+              name: values.name,
+              template: values.template,
+              intervalMs: editing.intervalMs,
+            });
+            await onChanged?.();
+          }}
+        />
+      )}
       <div className="product-panel-head">
         <div>
           <span className="eyebrow">SCHEDULER</span>
@@ -135,13 +158,13 @@ export function SchedulePanel({
                 disabled={!schedule.enabled || !schedule.nextRunAt}
                 onClick={() => void onRun(schedule.id)}
               >
-                Run now
+                {text.runNow}
               </button>
               <button
                 disabled={!onRequest}
-                onClick={() => void mutate("updateSchedule", schedule)}
+                onClick={() => setEditing(schedule)}
               >
-                Edit
+                {text.edit}
               </button>
               <button
                 disabled={!onRequest}
@@ -154,7 +177,7 @@ export function SchedulePanel({
                 disabled={!onRequest}
                 onClick={() => void mutate("deleteSchedule", schedule)}
               >
-                Delete
+                {text.delete}
               </button>
             </div>
           </article>

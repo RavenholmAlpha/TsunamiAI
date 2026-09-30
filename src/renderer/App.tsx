@@ -59,7 +59,7 @@ import { ModelManagement } from "./ModelManagement";
 import { ModelPicker } from "./ModelPicker";
 import { applyMention, parseMentionQuery, rankFiles } from "./mentions";
 import {
-  createMessageSubmission,
+  createLockedMessageSubmission,
   type MessageSubmission,
   readMessageSubmissions,
   removeMessageSubmission,
@@ -1949,7 +1949,7 @@ export default function App() {
       );
       const submission =
         original ??
-        createMessageSubmission(window.localStorage, {
+        (await createLockedMessageSubmission({
           sessionId,
           projectId: target.projectId,
           prompt,
@@ -1959,7 +1959,7 @@ export default function App() {
           providerVersion: provider ? providerRevision(provider) : undefined,
           attachmentIds,
           clearInput,
-        });
+        }));
       setUnconfirmedSubmissions(readMessageSubmissions(window.localStorage));
       const accepted = await window.tsunami.request("enqueueMessage", {
         ...submission,
@@ -4136,7 +4136,10 @@ export default function App() {
                         <UnconfirmedSubmissionPanel
                           submission={
                             session
-                              ? unconfirmedSubmissions[session.id]
+                              ? Object.values(unconfirmedSubmissions).find(
+                                  (submission) =>
+                                    submission.sessionId === session.id,
+                                )
                               : undefined
                           }
                           language={language}

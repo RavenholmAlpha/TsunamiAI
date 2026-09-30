@@ -36,6 +36,12 @@ jobs:
       - name: Typecheck
         run: npm run typecheck
 
+      - name: Install regression browser
+        run: npx playwright install chromium
+
+      - name: Build frontend
+        run: npm run build:renderer && npm run build:preload
+
       - name: Build Vault bundle
         run: npm run build:vault && npm run build:vault-bundle
 

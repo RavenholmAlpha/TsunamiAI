@@ -453,6 +453,13 @@ export class RuntimeStore {
     });
   }
 
+  cancelMessageSubmission(input: QueuedMessageInput): QueuedMessage {
+    return this.db.transaction(() => {
+      this.enqueueMessage(input);
+      return this.cancelQueuedMessage(input.id);
+    })();
+  }
+
   retryQueuedMessage(id: string): QueuedMessage {
     const message = this.getQueuedMessage(id);
     if (!message) throw new Error("Queued message not found");

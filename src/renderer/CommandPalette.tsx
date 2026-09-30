@@ -1,6 +1,7 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import type { Language } from "../shared/contracts";
 import { filterSlashCommands, type SlashCommand } from "./slashCommands";
+import { useModalDialog } from "./ui/primitives";
 
 export type PaletteItem =
   | { kind: "command"; id: string; label: string; command: SlashCommand }
@@ -42,34 +43,32 @@ export function paletteItems(
   return items.slice(0, limit);
 }
 
-export function CommandPalette({
-  open,
-  onClose,
-  onPick,
-  sessions,
-  language,
-}: {
+type CommandPaletteProps = {
   open: boolean;
   onClose: () => void;
   onPick: (item: PaletteItem) => void;
   sessions: ReadonlyArray<{ id: string; title: string; projectId: string }>;
   language: Language;
-}) {
+};
+
+export function CommandPalette({ open, ...props }: CommandPaletteProps) {
+  return open ? <OpenCommandPalette {...props} /> : null;
+}
+
+function OpenCommandPalette({
+  onClose,
+  onPick,
+  sessions,
+  language,
+}: Omit<CommandPaletteProps, "open">) {
   const [query, setQuery] = useState("");
   const [index, setIndex] = useState(0);
-  const inputRef = useRef<HTMLInputElement>(null);
+  const dialogRef = useModalDialog<HTMLDivElement>(onClose);
   const items = useMemo(
     () => paletteItems(query, sessions, language),
     [query, sessions, language],
   );
-  useEffect(() => {
-    if (!open) return;
-    setQuery("");
-    setIndex(0);
-    requestAnimationFrame(() => inputRef.current?.focus());
-  }, [open]);
   useEffect(() => setIndex(0), [query]);
-  if (!open) return null;
   const active = items[Math.min(index, items.length - 1)];
   const pick = (item: PaletteItem | undefined) => {
     if (!item) return;
@@ -79,14 +78,15 @@ export function CommandPalette({
   return (
     <div className="palette-backdrop" onMouseDown={onClose}>
       <div
+        ref={dialogRef}
         className="palette"
         role="dialog"
+        tabIndex={-1}
         aria-modal="true"
         aria-label={language === "zh-CN" ? "命令面板" : "Command palette"}
         onMouseDown={(event) => event.stopPropagation()}
       >
         <input
-          ref={inputRef}
           value={query}
           role="combobox"
           aria-expanded="true"
@@ -99,10 +99,7 @@ export function CommandPalette({
           }
           onChange={(event) => setQuery(event.target.value)}
           onKeyDown={(event) => {
-            if (event.key === "Escape") {
-              event.preventDefault();
-              onClose();
-            } else if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+            if (event.key === "ArrowDown" || event.key === "ArrowUp") {
               event.preventDefault();
               if (items.length === 0) return;
               const delta = event.key === "ArrowDown" ? 1 : -1;

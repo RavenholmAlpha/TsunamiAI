@@ -795,7 +795,7 @@ export class RuntimeHost {
         if (!session || session.projectId !== stringParam(params, "projectId"))
           throw new Error("The selected project does not own this session");
         // A durable cancelled row also rejects a delayed original request.
-        this.store.enqueueMessage({
+        this.store.cancelMessageSubmission({
           id: stringParam(params, "id"),
           sessionId: session.id,
           prompt: stringParam(params, "prompt"),
