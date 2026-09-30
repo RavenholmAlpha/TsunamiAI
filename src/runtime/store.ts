@@ -13,6 +13,8 @@ import type {
   PermissionMode,
   Project,
   ProviderConfig,
+  QueuedMessage,
+  QueuedMessageInput,
   RunChange,
   RunEvent,
   RunSummary,
@@ -159,6 +161,14 @@ export class RuntimeStore {
         FOREIGN KEY (session_id) REFERENCES sessions(id) ON DELETE CASCADE
       );
       CREATE INDEX IF NOT EXISTS idx_runs_session ON runs(session_id, started_at DESC);
+      CREATE TABLE IF NOT EXISTS queued_messages (
+        id TEXT PRIMARY KEY, session_id TEXT NOT NULL, prompt TEXT NOT NULL,
+        config_json TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'queued',
+        run_id TEXT, error TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+        FOREIGN KEY (session_id) REFERENCES sessions(id) ON DELETE CASCADE
+      );
+      CREATE INDEX IF NOT EXISTS idx_queued_messages_session
+        ON queued_messages(session_id, status, created_at);
       CREATE TABLE IF NOT EXISTS run_changes (
         run_id TEXT NOT NULL, path TEXT NOT NULL, status TEXT NOT NULL,
         added INTEGER NOT NULL, removed INTEGER NOT NULL,
@@ -282,6 +292,10 @@ export class RuntimeStore {
         group_id TEXT NOT NULL, task_id TEXT NOT NULL, status TEXT NOT NULL,
         result_json TEXT, PRIMARY KEY (group_id, task_id)
       );
+      CREATE TABLE IF NOT EXISTS subagents (
+        id TEXT PRIMARY KEY, parent_session_id TEXT NOT NULL,
+        status TEXT NOT NULL, data TEXT NOT NULL, updated_at TEXT NOT NULL
+      );
     `);
     this.db
       .prepare(
@@ -322,6 +336,7 @@ export class RuntimeStore {
       ).map((row) => [row.key, row.value]),
     );
     const lastProject = values.get("lastProjectId");
+    const lastSession = values.get("lastSessionId");
     const lastProvider = values.get("lastProviderId");
     const vaultTools = values.get("vaultTools");
     const aiCommitMessages = values.get("aiCommitMessages");
@@ -331,6 +346,7 @@ export class RuntimeStore {
       permissionMode:
         (values.get("permissionMode") as PermissionMode | undefined) ?? "auto",
       ...(lastProject ? { lastProjectId: lastProject } : {}),
+      ...(lastSession ? { lastSessionId: lastSession } : {}),
       ...(lastProvider ? { lastProviderId: lastProvider } : {}),
       ...(vaultTools ? { vaultTools } : {}),
       ...(aiCommitMessages ? { aiCommitMessages } : {}),
@@ -343,6 +359,164 @@ export class RuntimeStore {
         "INSERT INTO settings(key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
       )
       .run(key, value);
+  }
+
+  enqueueMessage(input: QueuedMessageInput): QueuedMessage {
+    const session = this.getSession(input.sessionId);
+    if (!session) throw new Error("Session not found");
+    const existing = this.getQueuedMessage(input.id);
+    if (existing) {
+      if (
+        existing.sessionId !== input.sessionId ||
+        existing.prompt !== input.prompt ||
+        existing.mode !== input.mode ||
+        existing.permissionMode !== input.permissionMode ||
+        existing.providerId !== input.providerId ||
+        existing.providerVersion !== input.providerVersion ||
+        existing.goalId !== input.goalId ||
+        JSON.stringify(existing.attachmentIds) !==
+          JSON.stringify(input.attachmentIds)
+      )
+        throw new Error("Message ID conflicts with a different request");
+      return existing;
+    }
+    if (this.listQueuedMessages(input.sessionId).length >= 100)
+      throw new Error("This session already has 100 pending messages");
+    const now = new Date().toISOString();
+    const { id, sessionId, prompt, ...config } = input;
+    this.db
+      .prepare(
+        "INSERT INTO queued_messages(id,session_id,prompt,config_json,status,created_at,updated_at) VALUES (?,?,?,?,'queued',?,?)",
+      )
+      .run(id, sessionId, prompt, JSON.stringify(config), now, now);
+    return this.getQueuedMessage(id)!;
+  }
+
+  getQueuedMessage(id: string): QueuedMessage | undefined {
+    const row = this.db
+      .prepare(
+        "SELECT q.*,s.project_id FROM queued_messages q JOIN sessions s ON s.id=q.session_id WHERE q.id=?",
+      )
+      .get(id) as Record<string, unknown> | undefined;
+    return row ? this.toQueuedMessage(row) : undefined;
+  }
+
+  listQueuedMessages(sessionId?: string): QueuedMessage[] {
+    const rows = this.db
+      .prepare(
+        `SELECT q.*,s.project_id FROM queued_messages q JOIN sessions s ON s.id=q.session_id
+         WHERE q.status IN ('queued','dispatching','failed')${sessionId ? " AND q.session_id=?" : ""}
+         ORDER BY q.created_at,q.rowid`,
+      )
+      .all(...(sessionId ? [sessionId] : [])) as Record<string, unknown>[];
+    return rows.map((row) => this.toQueuedMessage(row));
+  }
+
+  updateQueuedMessage(
+    id: string,
+    patch: Partial<Pick<QueuedMessage, "status" | "runId" | "error">>,
+  ): QueuedMessage {
+    const current = this.getQueuedMessage(id);
+    if (!current) throw new Error("Queued message not found");
+    const next = { ...current, ...patch };
+    this.db
+      .prepare(
+        "UPDATE queued_messages SET status=?,run_id=?,error=?,updated_at=? WHERE id=?",
+      )
+      .run(
+        next.status,
+        next.runId ?? null,
+        next.error ?? null,
+        new Date().toISOString(),
+        id,
+      );
+    return this.getQueuedMessage(id)!;
+  }
+
+  claimNextQueuedMessage(sessionId: string): QueuedMessage | undefined {
+    return this.db.transaction(() => {
+      const next = this.listQueuedMessages(sessionId)[0];
+      if (!next || next.status !== "queued") return undefined;
+      return this.updateQueuedMessage(next.id, { status: "dispatching" });
+    })();
+  }
+
+  cancelQueuedMessage(id: string): QueuedMessage {
+    const message = this.getQueuedMessage(id);
+    if (!message) throw new Error("Queued message not found");
+    if (message.status === "cancelled") return message;
+    if (message.status !== "queued" && message.status !== "failed")
+      throw new Error("This message has already been dispatched");
+    return this.updateQueuedMessage(id, {
+      status: "cancelled",
+      error: undefined,
+    });
+  }
+
+  retryQueuedMessage(id: string): QueuedMessage {
+    const message = this.getQueuedMessage(id);
+    if (!message) throw new Error("Queued message not found");
+    if (message.status === "queued") return message;
+    if (message.status !== "failed")
+      throw new Error("Only failed messages can be retried");
+    return this.updateQueuedMessage(id, { status: "queued", error: undefined });
+  }
+
+  failPendingMessages(sessionId: string, reason: string): QueuedMessage[] {
+    return this.listQueuedMessages(sessionId)
+      .filter((message) => message.status === "queued")
+      .map((message) =>
+        this.updateQueuedMessage(message.id, {
+          status: "failed",
+          error: reason,
+        }),
+      );
+  }
+
+  recoverMessageQueue(): void {
+    for (const message of this.listQueuedMessages()) {
+      if (message.status === "dispatching") {
+        this.updateQueuedMessage(message.id, {
+          status: "failed",
+          error:
+            "Dispatch was interrupted. Review the session before retrying; it may have already started.",
+        });
+      }
+    }
+    for (const sessionId of new Set(
+      this.listQueuedMessages().map((message) => message.sessionId),
+    )) {
+      const latest = this.latestSessionRun(sessionId);
+      if (
+        latest &&
+        ["failed", "cancelled", "interrupted", "unknown"].includes(
+          latest.status,
+        )
+      )
+        this.failPendingMessages(
+          sessionId,
+          "The previous run did not finish successfully. Review the session before retrying.",
+        );
+    }
+  }
+
+  private toQueuedMessage(row: Record<string, unknown>): QueuedMessage {
+    const config = JSON.parse(String(row.config_json)) as Omit<
+      QueuedMessageInput,
+      "id" | "sessionId" | "prompt"
+    >;
+    return {
+      ...config,
+      id: String(row.id),
+      sessionId: String(row.session_id),
+      projectId: String(row.project_id),
+      prompt: String(row.prompt),
+      status: row.status as QueuedMessage["status"],
+      createdAt: String(row.created_at),
+      updatedAt: String(row.updated_at),
+      ...(row.run_id ? { runId: String(row.run_id) } : {}),
+      ...(row.error ? { error: String(row.error) } : {}),
+    };
   }
 
   listProjects(): Project[] {
@@ -1101,6 +1275,37 @@ export class RuntimeStore {
       .get(runId) as { session_id: string };
     this.setSessionStatus(row.session_id, "running");
     return true;
+  }
+
+  /** Upsert a model-launched sub-agent record (stored as JSON). */
+  saveSubagent(record: {
+    id: string;
+    parentSessionId: string;
+    status: string;
+  }): void {
+    this.db
+      .prepare(
+        `INSERT INTO subagents(id,parent_session_id,status,data,updated_at) VALUES (?,?,?,?,?)
+         ON CONFLICT(id) DO UPDATE SET status = excluded.status, data = excluded.data, updated_at = excluded.updated_at`,
+      )
+      .run(
+        record.id,
+        record.parentSessionId,
+        record.status,
+        JSON.stringify(record),
+        new Date().toISOString(),
+      );
+  }
+
+  listSubagents(filter?: { status?: string }): unknown[] {
+    const rows = (
+      filter?.status
+        ? this.db
+            .prepare("SELECT data FROM subagents WHERE status = ?")
+            .all(filter.status)
+        : this.db.prepare("SELECT data FROM subagents").all()
+    ) as Array<{ data: string }>;
+    return rows.map((row) => JSON.parse(row.data) as unknown);
   }
 
   saveAgentGroup(group: StoredAgentGroup): void {
@@ -2033,6 +2238,7 @@ export class RuntimeStore {
       messages: this.listMessages(),
       providers: this.listProviders(),
       runs: this.listRuns(),
+      queuedMessages: this.listQueuedMessages(),
       goals: this.listGoals(),
       schedules: this.listSchedules(),
       memories: [],

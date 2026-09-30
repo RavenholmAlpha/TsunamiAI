@@ -486,6 +486,8 @@ export class RuntimeHost {
     // results, interrupted ones resume, unknown ones are reported failed.
     try {
       this.coordinator.recover();
+      // Model-launched sub-agents: interrupted runs resume on the shared runner.
+      this.subagents.recover((runId) => this.subagentEngine().resume(runId));
     } catch (error) {
       this.emit({
         type: "multi_agent.recovery_failed",

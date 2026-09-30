@@ -87,6 +87,8 @@ const TERMINAL = new Set([
   "unknown",
 ]);
 const DIFF_BUDGET = 6_000;
+const UNCERTAIN =
+  "Sub-agent stopped during a tool call; its outcome is uncertain and it was not resumed";
 
 export interface SubagentServiceDeps {
   store: RuntimeStore;
@@ -235,6 +237,7 @@ export class SubagentService {
         background: input.run_in_background === true,
       };
       this.records.set(id, record);
+      this.deps.store.saveSubagent(record);
       this.deps.emit({
         type: "multi_agent.dispatched",
         projectId: project.id,
@@ -405,6 +408,7 @@ export class SubagentService {
     await this.git.removeWorktree(root, record.worktreePath, true);
     if (record.branch) await this.git.deleteBranch(root, record.branch);
     delete record.worktreePath;
+    this.deps.store.saveSubagent(record);
   }
 
   /** Cancel every running descendant of a session, deepest last. */
@@ -451,6 +455,7 @@ export class SubagentService {
     );
     record.runId = runId;
     record.status = "running";
+    this.deps.store.saveSubagent(record);
     const done = this.finish(record);
     this.completions.set(record.id, done);
     return done;
@@ -509,15 +514,40 @@ export class SubagentService {
     return depth;
   }
 
-  private async finish(record: SubagentRecord): Promise<SubagentResult> {
+  /**
+   * Re-adopt sub-agents that were running when the Host stopped. Interrupted
+   * runs resume; runs stopped mid-tool are failed rather than replayed.
+   */
+  recover(resume: (runId: string) => void): string[] {
+    const recovered: string[] = [];
+    for (const raw of this.deps.store.listSubagents({ status: "running" })) {
+      const record = raw as SubagentRecord;
+      if (this.records.has(record.id)) continue;
+      this.records.set(record.id, record);
+      const status = this.deps.store.getRun(record.runId)?.status;
+      if (status === "unknown") {
+        this.completions.set(record.id, this.finish(record, UNCERTAIN));
+      } else {
+        if (status === "interrupted") resume(record.runId);
+        this.completions.set(record.id, this.finish(record));
+      }
+      recovered.push(record.id);
+    }
+    return recovered;
+  }
+
+  private async finish(
+    record: SubagentRecord,
+    forcedError?: string,
+  ): Promise<SubagentResult> {
     const { store } = this.deps;
     const deadline = Date.now() + this.timeoutMs;
-    let status = store.getRun(record.runId)?.status;
+    let status = forcedError ? "failed" : store.getRun(record.runId)?.status;
     while (!TERMINAL.has(status ?? "") && Date.now() < deadline) {
       await new Promise((resolve) => setTimeout(resolve, this.pollIntervalMs));
       status = store.getRun(record.runId)?.status;
     }
-    let error: string | undefined;
+    let error: string | undefined = forcedError;
     if (!TERMINAL.has(status ?? "")) {
       await this.deps.runs.abort(record.runId).catch(() => undefined);
       record.status = "timed_out";
@@ -530,6 +560,7 @@ export class SubagentService {
             ? "cancelled"
             : "failed";
     }
+    store.saveSubagent(record);
     const answer =
       store
         .listMessages(record.sessionId)
@@ -562,7 +593,7 @@ export class SubagentService {
       const queue = this.notifications.get(record.parentSessionId) ?? [];
       queue.push({
         id: record.id,
-        text: `<subagent-notification agentId="${record.id}" status="${record.status}">\n${answer.slice(0, 2_000)}\n</subagent-notification>`,
+        text: `<subagent-notification agentId="${record.id}" status="${record.status}">\n${error ? `Error: ${error}\n` : ""}${answer.slice(0, 2_000)}\n</subagent-notification>`,
       });
       this.notifications.set(record.parentSessionId, queue);
       this.deps.emit({
