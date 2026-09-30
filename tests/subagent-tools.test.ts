@@ -175,6 +175,7 @@ describe("subagent tool provider", () => {
       "send_message",
       "wait_agents",
       "cancel_agent",
+      "merge_agent",
     ]);
     await tools.callTool("wait_agents", { ids: ["a"] });
     await tools.callTool("send_message", { to: "a", message: "more" });
@@ -187,5 +188,39 @@ describe("subagent tool provider", () => {
     await expect(tools.callTool("wait_agents", { ids: [] })).rejects.toThrow(
       /ids/,
     );
+  });
+
+  it("merge_agent asks the approver and denies without one", async () => {
+    const approvals: string[] = [];
+    const service = {
+      roles: () => [],
+      merge: async (
+        _parent: string,
+        _id: string,
+        approve: () => Promise<boolean>,
+      ) => ({ merged: await approve() }),
+      cancel: async (...args: unknown[]) => ({ args }),
+    } as unknown as SubagentService;
+    const parent = { sessionId: "s1", permissionMode: "auto" as const };
+    const withApprover = createSubagentToolProvider(
+      service,
+      parent,
+      "/r",
+      async (request) => {
+        approvals.push(request.tool);
+        return true;
+      },
+    );
+    expect(
+      await withApprover.callTool("merge_agent", { id: "a" }),
+    ).toMatchObject({ structuredContent: { merged: true } });
+    expect(approvals).toEqual(["merge_agent"]);
+    const withoutApprover = createSubagentToolProvider(service, parent, "/r");
+    expect(
+      await withoutApprover.callTool("merge_agent", { id: "a" }),
+    ).toMatchObject({ structuredContent: { merged: false } });
+    expect(
+      await withApprover.callTool("cancel_agent", { id: "a", discard: true }),
+    ).toMatchObject({ structuredContent: { args: ["s1", "a", true] } });
   });
 });
