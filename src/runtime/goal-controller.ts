@@ -3,10 +3,10 @@ import type { RuntimeStore } from "./store.js";
 
 export interface GoalRunProgress {
   progress: string;
-  evidence: string[];
-  tokens: number;
-  durationMs: number;
-  status: GoalRunSummary["status"];
+  evidence?: string[];
+  tokens?: number;
+  durationMs?: number;
+  status?: GoalRunSummary["status"];
 }
 
 export class GoalController {
@@ -28,7 +28,8 @@ export class GoalController {
   start(goalId: string): Goal {
     const current = this.require(goalId);
     if (current.status === "active") return current;
-    if (current.status !== "draft" && current.status !== "paused")
+    if (current.status === "paused") return this.resume(goalId);
+    if (current.status !== "draft")
       throw new Error(`Goal cannot start from ${current.status}`);
     this.noProgressByGoal.set(goalId, 0);
     return this.store.updateGoal(goalId, {
@@ -48,6 +49,25 @@ export class GoalController {
     if (current.status === "active") return current;
     if (current.status !== "paused")
       throw new Error(`Goal cannot resume from ${current.status}`);
+    const runs = this.store.listGoalRuns(goalId);
+    const tokens = runs.reduce((total, run) => total + run.tokens, 0);
+    const durationMs = runs.reduce((total, run) => total + run.durationMs, 0);
+    const exhausted =
+      Math.max(
+        current.continuationCount,
+        runs.filter((run) => run.status !== "active").length,
+      ) >= current.budget.steps
+        ? "Goal continuation budget exceeded"
+        : tokens > current.budget.tokens
+          ? "Goal token budget exceeded"
+          : durationMs > current.budget.timeMs
+            ? "Goal time budget exceeded"
+            : undefined;
+    if (exhausted)
+      return this.store.updateGoal(goalId, {
+        status: "budget_exceeded",
+        blockers: [...new Set([...current.blockers, exhausted])],
+      });
     this.noProgressByGoal.set(goalId, 0);
     return this.store.updateGoal(goalId, { status: "active" });
   }
@@ -124,7 +144,9 @@ export class GoalController {
         progress,
         continuationCount: nextCount,
       });
-    } else if (nextCount >= current.budget.steps) {
+    } else if (
+      Math.max(nextCount, this.consumedSteps(current)) >= current.budget.steps
+    ) {
       next = this.store.updateGoal(goalId, {
         status: "budget_exceeded",
         progress,
@@ -157,9 +179,15 @@ export class GoalController {
       throw new Error(
         `Goal must be active to attach a run (currently ${goal.status})`,
       );
+    if (this.consumedSteps(goal) >= goal.budget.steps) {
+      this.store.updateGoal(goalId, { status: "budget_exceeded" });
+      throw new Error("Goal continuation budget exceeded");
+    }
     const activeRuns = this.store
       .listGoalRuns(goalId)
       .filter((run) => run.status === "active");
+    if (this.consumedSteps(goal) + activeRuns.length >= goal.budget.steps)
+      throw new Error("Goal continuation budget is reserved by in-flight runs");
     if (activeRuns.length >= goal.budget.concurrency)
       throw new Error("Goal concurrency budget exceeded");
     const run = this.store.attachGoalRun(goalId, runId);
@@ -180,24 +208,46 @@ export class GoalController {
     const attached = this.store.getGoalRun(runId);
     if (!attached || attached.goalId !== goalId)
       throw new Error("Goal run is not attached to this goal");
-    if (goal.status !== "active")
-      throw new Error(
-        `Goal must be active to record a run (currently ${goal.status})`,
-      );
     const run = this.store.updateGoalRun(runId, {
-      status: progress.status,
-      tokens: Math.max(0, Math.floor(progress.tokens)),
-      durationMs: Math.max(0, Math.floor(progress.durationMs)),
+      // A late report or manual note must not reopen a completed run.
+      status:
+        attached.status === "active"
+          ? (progress.status ?? attached.status)
+          : attached.status,
+      tokens:
+        progress.tokens === undefined
+          ? attached.tokens
+          : Math.max(0, Math.floor(progress.tokens)),
+      durationMs:
+        progress.durationMs === undefined
+          ? attached.durationMs
+          : Math.max(0, Math.floor(progress.durationMs)),
       progress: progress.progress,
-      evidence: [...new Set(progress.evidence)],
+      evidence: [...new Set(progress.evidence ?? attached.evidence)],
     });
+    this.store.emit({
+      type: "goal.run.progress",
+      projectId: goal.projectId,
+      payload: {
+        goalId,
+        runId,
+        tokens: run.tokens,
+        durationMs: run.durationMs,
+        status: run.status,
+      },
+    });
+    const evidence = [...new Set([...goal.evidence, ...run.evidence])];
+    if (goal.status !== "active")
+      return this.store.updateGoal(goalId, {
+        progress: run.progress,
+        evidence,
+      });
     const allRuns = this.store.listGoalRuns(goalId);
     const totalTokens = allRuns.reduce((sum, item) => sum + item.tokens, 0);
     const totalDuration = allRuns.reduce(
       (sum, item) => sum + item.durationMs,
       0,
     );
-    const evidence = [...new Set([...goal.evidence, ...progress.evidence])];
     if (
       totalTokens > goal.budget.tokens ||
       totalDuration > goal.budget.timeMs
@@ -216,19 +266,55 @@ export class GoalController {
         ],
       });
     }
-    const next = this.tick(goalId, progress.progress, progress.evidence);
-    this.store.emit({
-      type: "goal.run.progress",
-      projectId: goal.projectId,
-      payload: {
-        goalId,
-        runId,
-        tokens: run.tokens,
-        durationMs: run.durationMs,
-        status: run.status,
-      },
-    });
-    return next;
+    // Durable run status deduplicates terminal callbacks even after a restart.
+    if (attached.status !== "active" || run.status === "active")
+      return this.store.updateGoal(goalId, {
+        progress: run.progress,
+        evidence,
+      });
+    return this.tick(goalId, run.progress, run.evidence);
+  }
+
+  recoverRuns(): void {
+    for (const goal of this.store.listGoals()) {
+      for (const attached of this.store.listGoalRuns(goal.id)) {
+        if (attached.status !== "active") continue;
+        const runtime = this.store.getRun(attached.runId);
+        if (
+          !runtime ||
+          ["queued", "running", "waiting"].includes(runtime.status)
+        )
+          continue;
+        const succeeded = runtime.status === "succeeded";
+        const progress =
+          attached.progress ||
+          `Recovered ${runtime.status} run; review the session before continuing.`;
+        if (succeeded) {
+          this.recordRunProgress(goal.id, attached.runId, {
+            status: "succeeded",
+            progress,
+            tokens: runtime.tokens,
+            durationMs: runtime.durationMs,
+          });
+        } else {
+          this.store.updateGoalRun(attached.runId, {
+            status: runtime.status === "cancelled" ? "cancelled" : "failed",
+            progress,
+            ...(runtime.tokens !== undefined ? { tokens: runtime.tokens } : {}),
+            ...(runtime.durationMs !== undefined
+              ? { durationMs: runtime.durationMs }
+              : {}),
+          });
+          const current = this.require(goal.id);
+          this.store.updateGoal(goal.id, {
+            ...(["active", "awaiting_approval"].includes(current.status)
+              ? { status: "paused" as const }
+              : {}),
+            blockers: [...new Set([...current.blockers, progress])],
+          });
+        }
+      }
+    }
   }
 
   private require(goalId: string): Goal {
@@ -237,5 +323,14 @@ export class GoalController {
       .find((candidate) => candidate.id === goalId);
     if (!goal) throw new Error("Goal not found");
     return goal;
+  }
+
+  private consumedSteps(goal: Goal): number {
+    // Terminal rows are durable and unique by run ID, including paused finishes.
+    return Math.max(
+      goal.continuationCount,
+      this.store.listGoalRuns(goal.id).filter((run) => run.status !== "active")
+        .length,
+    );
   }
 }

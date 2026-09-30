@@ -34,6 +34,8 @@ export function ModelPicker({
   const [query, setQuery] = useState("");
   const [highlighted, setHighlighted] = useState(0);
   const rootRef = useRef<HTMLDivElement>(null);
+  const triggerRef = useRef<HTMLButtonElement>(null);
+  const composingRef = useRef(false);
   const optionRefs = useRef(new Map<string, HTMLButtonElement>());
   const enabled = useMemo(
     () => providers.filter((provider) => provider.enabled),
@@ -43,12 +45,20 @@ export function ModelPicker({
     enabled.find((provider) => provider.id === activeId) ?? enabled[0];
 
   useEffect(() => {
-    if (!open) return;
+    if (!open) {
+      composingRef.current = false;
+      return;
+    }
     const onPointer = (event: MouseEvent) => {
       if (!rootRef.current?.contains(event.target as Node)) setOpen(false);
     };
     const onKey = (event: KeyboardEvent) => {
-      if (event.key === "Escape") setOpen(false);
+      if (event.key === "Escape" && !event.defaultPrevented) {
+        event.preventDefault();
+        event.stopPropagation();
+        setOpen(false);
+        triggerRef.current?.focus();
+      }
     };
     document.addEventListener("mousedown", onPointer);
     document.addEventListener("keydown", onKey);
@@ -93,10 +103,6 @@ export function ModelPicker({
   };
 
   const handleKey = (event: React.KeyboardEvent) => {
-    if (event.key === "Escape") {
-      setOpen(false);
-      return;
-    }
     if (
       event.key === "ArrowDown" ||
       event.key === "ArrowUp" ||
@@ -113,15 +119,33 @@ export function ModelPicker({
       );
       return;
     }
-    if (event.key === "Enter" && filtered[highlighted]) {
+    if (
+      event.key === "Enter" &&
+      !composingRef.current &&
+      !event.nativeEvent.isComposing &&
+      event.nativeEvent.keyCode !== 229 &&
+      filtered[highlighted]
+    ) {
       event.preventDefault();
       choose(filtered[highlighted].id);
     }
   };
 
   return (
-    <div className="model-picker" ref={rootRef}>
+    <div
+      className="model-picker"
+      ref={rootRef}
+      onKeyDownCapture={(event) => {
+        if (!open || event.key !== "Escape" || event.defaultPrevented) return;
+        // Consume Escape before an enclosing dialog's native bubble listener.
+        event.preventDefault();
+        event.stopPropagation();
+        setOpen(false);
+        triggerRef.current?.focus();
+      }}
+    >
       <button
+        ref={triggerRef}
         type="button"
         className="model-picker-trigger"
         aria-haspopup="listbox"
@@ -150,6 +174,12 @@ export function ModelPicker({
           <input
             type="search"
             autoFocus
+            onCompositionStart={() => {
+              composingRef.current = true;
+            }}
+            onCompositionEnd={() => {
+              composingRef.current = false;
+            }}
             value={query}
             onChange={(event) => {
               setQuery(event.target.value);

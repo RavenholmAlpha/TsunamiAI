@@ -28,12 +28,13 @@ import {
   isContextMode,
   isRunnableContextMode,
 } from "../shared/contracts.js";
+import { providerRevision } from "../shared/provider-revision.js";
 import {
   type AppearanceConfig,
   AppearanceSettingsView,
   applyAppearanceToDom,
   DEFAULT_APPEARANCE_CONFIG,
-  migrateAppearanceConfig,
+  normalizeAppearanceConfig,
 } from "./AppearanceSettings";
 import { AppIcon } from "./AppIcons";
 import type { ArtifactPanelCopy } from "./ArtifactPanel";
@@ -53,15 +54,23 @@ import { parseGitStatus } from "./gitUtils";
 import { MarkdownMessage } from "./MarkdownMessage";
 import { McpSettings, type McpSettingsCopy } from "./McpSettings";
 import { MemoryPanel, type MemoryPanelCopy } from "./MemoryPanel";
+import { MessageQueuePanel } from "./MessageQueuePanel";
 import { ModelManagement } from "./ModelManagement";
 import { ModelPicker } from "./ModelPicker";
 import { applyMention, parseMentionQuery, rankFiles } from "./mentions";
+import {
+  createLockedMessageSubmission,
+  type MessageSubmission,
+  readMessageSubmissions,
+  removeMessageSubmission,
+} from "./messageSubmissions";
 import { INITIAL_WINDOW, WINDOW_PAGE, windowMessages } from "./messageWindow";
 import { PullRequestPanel } from "./PullRequestPanel";
 import { RightDock } from "./RightDock";
 import type { DockPanelId } from "./rightDockState";
 import { SchedulePanel, type SchedulePanelCopy } from "./SchedulePanel";
 import { DiffViewer, SourceControlView } from "./SourceControlView";
+import { useSessionDrafts } from "./sessionDrafts";
 import {
   completeSlashInput,
   filterSlashCommands,
@@ -77,6 +86,7 @@ import {
 import { TerminalPanel } from "./TerminalPanel";
 import { TickScrollbar } from "./TickScrollbar";
 import { parseToolCall, type ToolCallView } from "./toolCards";
+import { UnconfirmedSubmissionPanel } from "./UnconfirmedSubmissionPanel";
 import { ConfirmDialog, useConfirm, useModalDialog } from "./ui";
 import { ContextMenu, type ContextMenuItem } from "./ui/ContextMenu";
 import { VaultGraphPanel, type VaultGraphPanelCopy } from "./VaultGraphPanel";
@@ -85,6 +95,7 @@ import {
   type WorkstationPanelCopy,
 } from "./WorkstationPanel";
 import { WorktreePanel } from "./WorktreePanel";
+import { resolveWorkspaceSelection } from "./workspaceState";
 
 const copy = {
   "zh-CN": {
@@ -654,6 +665,7 @@ export const localizedPanelCopy: Record<Language, LocalizedPanelCopy> = {
       unsupported: "后台不开放任意浏览器脚本，仅支持类型化操作。",
     },
     schedule: {
+      cancel: "取消",
       ariaLabel: "定时任务",
       title: "定时任务",
       empty: "暂无定时运行。",
@@ -821,6 +833,7 @@ export const localizedPanelCopy: Record<Language, LocalizedPanelCopy> = {
         "Arbitrary browser script execution is not exposed by the Host; this panel supports typed actions only.",
     },
     schedule: {
+      cancel: "Cancel",
       ariaLabel: "Scheduler",
       title: "Scheduled runs",
       empty: "No scheduled runs.",
@@ -1006,10 +1019,7 @@ export default function App() {
       try {
         const saved = localStorage.getItem("tsunami_appearance_config");
         if (saved) {
-          return migrateAppearanceConfig({
-            ...DEFAULT_APPEARANCE_CONFIG,
-            ...JSON.parse(saved),
-          });
+          return normalizeAppearanceConfig(JSON.parse(saved));
         }
       } catch {
         // ignore
@@ -1023,6 +1033,26 @@ export default function App() {
   >("appearance");
   const [selectedProject, setSelectedProject] = useState<string>();
   const [selectedSession, setSelectedSession] = useState<string>();
+  const selectionRef = useRef({
+    projectId: selectedProject,
+    sessionId: selectedSession,
+  });
+  selectionRef.current = {
+    projectId: selectedProject,
+    sessionId: selectedSession,
+  };
+  const workspaceSelection = resolveWorkspaceSelection(
+    snapshot,
+    selectionRef.current,
+  );
+  const { input, setInput, attachedFiles, setAttachedFiles, acceptSubmission } =
+    useSessionDrafts(workspaceSelection.sessionId, () =>
+      setError(
+        language === "zh-CN"
+          ? "无法保存或恢复草稿，请检查本地存储空间。"
+          : "Could not save or restore the draft. Check local storage space.",
+      ),
+    );
   const [mode, setMode] = useState<AgentMode>("execute");
   // Below 800px the sidebar is an overlay (styles.css), so it starts closed
   // there and must not cover the composer on first paint.
@@ -1081,6 +1111,10 @@ export default function App() {
   );
   const [isMaximized, setIsMaximized] = useState(false);
   const [isSending, setIsSending] = useState(false);
+  const [unconfirmedSubmissions, setUnconfirmedSubmissions] = useState(() =>
+    readMessageSubmissions(window.localStorage),
+  );
+  const inFlightSubmissions = useRef(new Set<string>());
   const [runningSessionIds, setRunningSessionIds] = useState<Set<string>>(
     () => new Set(),
   );
@@ -1091,7 +1125,6 @@ export default function App() {
   const [newSessionContextMode, setNewSessionContextMode] =
     useState<ContextMode>("native");
   const [permission, setPermission] = useState<PermissionMode>("auto");
-  const [input, setInput] = useState("");
   const [rightPanel, setRightPanel] = useState<DockPanelId | undefined>(() => {
     try {
       const saved = localStorage.getItem("tsunami_right_dock_panel");
@@ -1149,7 +1182,6 @@ export default function App() {
   const [error, setError] = useState<string>();
   const [approvalQueue, setApprovalQueue] = useState<readonly RunEvent[]>([]);
   const approval = approvalQueue[0];
-  const [attachedFiles, setAttachedFiles] = useState<ComposerAttachment[]>([]);
   const previewUrls = useRef(new Set<string>());
   useEffect(
     () => () => {
@@ -1158,11 +1190,6 @@ export default function App() {
     },
     [],
   );
-  useEffect(() => {
-    for (const url of previewUrls.current) URL.revokeObjectURL(url);
-    previewUrls.current.clear();
-    setAttachedFiles([]);
-  }, [selectedSession]);
   const [promptHistory, setPromptHistory] = useState<readonly string[]>(() => {
     try {
       const raw = JSON.parse(
@@ -1175,14 +1202,6 @@ export default function App() {
       return [];
     }
   });
-  /** Follow-ups typed while a run is active, sent in order once it ends. */
-  const [queuedPrompts, setQueuedPrompts] = useState<
-    ReadonlyArray<{
-      sessionId: string;
-      prompt: string;
-      attachmentIds: string[];
-    }>
-  >([]);
   const [activeProviderId, setActiveProviderId] = useState<string>();
   /** Every known ChatGPT account, keyed by credentialRef. */
   const [oauthStatuses, setOauthStatuses] = useState<
@@ -1261,6 +1280,23 @@ export default function App() {
     try {
       const value = (await window.tsunami.request("snapshot")) as AppSnapshot;
       setSnapshot(value);
+      for (const submission of Object.values(
+        readMessageSubmissions(window.localStorage),
+      )) {
+        try {
+          const accepted = await window.tsunami.request("getQueuedMessage", {
+            id: submission.id,
+          });
+          if (accepted) {
+            if ((accepted as { status: string }).status !== "cancelled")
+              acceptSubmission(submission);
+            removeMessageSubmission(window.localStorage, submission);
+          }
+        } catch {
+          // An unavailable Host leaves the request ID intact for explicit retry.
+        }
+      }
+      setUnconfirmedSubmissions(readMessageSubmissions(window.localStorage));
       // Each ChatGPT account owns its own credentialRef, so status is polled
       // per ref instead of once for a single implicit account.
       const codexRefs = new Set<string>([DEFAULT_CODEX_CREDENTIAL_REF]);
@@ -1295,11 +1331,9 @@ export default function App() {
       setLanguage(value.settings.language);
       setTheme(value.settings.theme);
       setPermission(value.settings.permissionMode);
-      setSelectedProject(
-        (current) =>
-          current ?? value.settings.lastProjectId ?? value.projects[0]?.id,
-      );
-      setSelectedSession((current) => current ?? value.sessions[0]?.id);
+      const selection = resolveWorkspaceSelection(value, selectionRef.current);
+      setSelectedProject(selection.projectId);
+      setSelectedSession(selection.sessionId);
       setActiveProviderId((current) => {
         if (
           current &&
@@ -1316,7 +1350,7 @@ export default function App() {
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : String(reason));
     }
-  }, []);
+  }, [acceptSubmission]);
   useEffect(() => {
     void window.tsunami?.isWindowMaximized?.().then((max) => {
       if (typeof max === "boolean") setIsMaximized(max);
@@ -1416,6 +1450,7 @@ export default function App() {
           "session.updated",
           "provider.updated",
           "goal.updated",
+          "message.queue.updated",
         ].includes(event.type)
       ) {
         if (
@@ -1485,6 +1520,7 @@ export default function App() {
     document.documentElement.dataset.themeMode = theme;
     document.documentElement.style.colorScheme = isDark ? "dark" : "light";
     try {
+      applyAppearanceToDom(theme, appearanceConfig);
       localStorage.setItem(
         "tsunami_appearance_config",
         JSON.stringify(appearanceConfig),
@@ -1492,7 +1528,6 @@ export default function App() {
     } catch {
       // ignore
     }
-    applyAppearanceToDom(theme, appearanceConfig);
   }, [theme, appearanceConfig]);
   useEffect(() => {
     if (theme !== "system") return;
@@ -1525,7 +1560,7 @@ export default function App() {
   }, [language, permission, theme]);
 
   const project = snapshot?.projects.find(
-    (item) => item.id === selectedProject,
+    (item) => item.id === workspaceSelection.projectId,
   );
 
   const refreshGitStatus = useCallback(async () => {
@@ -1594,13 +1629,27 @@ export default function App() {
   );
   const sessions = useMemo(
     () =>
-      snapshot?.sessions.filter((item) => item.projectId === selectedProject) ??
-      [],
-    [snapshot?.sessions, selectedProject],
+      snapshot?.sessions.filter((item) => item.projectId === project?.id) ?? [],
+    [snapshot?.sessions, project?.id],
   );
-  const session =
-    snapshot?.sessions.find((item) => item.id === selectedSession) ??
-    sessions[0];
+  const session = sessions.find(
+    (item) => item.id === workspaceSelection.sessionId,
+  );
+  useEffect(() => {
+    if (!project || !session || standaloneSessionId) return;
+    void Promise.all([
+      window.tsunami.request("setSetting", {
+        key: "lastProjectId",
+        value: project.id,
+      }),
+      window.tsunami.request("setSetting", {
+        key: "lastSessionId",
+        value: session.id,
+      }),
+    ]).catch((reason) =>
+      setError(reason instanceof Error ? reason.message : String(reason)),
+    );
+  }, [project?.id, session?.id, standaloneSessionId]);
   /* Context mode of the active session, shown next to the agent mode. */
   const currentContextMode: ContextMode = isContextMode(session?.contextMode)
     ? session.contextMode
@@ -1621,21 +1670,15 @@ export default function App() {
       ["queued", "running", "waiting"].includes(run.status),
   );
   const isAgentRunning = Boolean(
-    isSending ||
+    (isSending && session && inFlightSubmissions.current.has(session.id)) ||
       currentRun ||
       (session &&
         (session.status === "running" || session.status === "waiting")) ||
       (session && runningSessionIds.has(session.id)),
   );
-  // Drain queued follow-ups one at a time once the session goes idle.
-  useEffect(() => {
-    if (isAgentRunning || !session) return;
-    const next = queuedPrompts.find((item) => item.sessionId === session.id);
-    if (!next) return;
-    setQueuedPrompts((current) => current.filter((item) => item !== next));
-    void dispatchPrompt(next.sessionId, next.prompt, next.attachmentIds);
-    // dispatchPrompt is recreated every render; the queue and run state drive this.
-  }, [isAgentRunning, session?.id, queuedPrompts]);
+  const queuedMessages = (snapshot?.queuedMessages ?? []).filter(
+    (item) => item.sessionId === session?.id,
+  );
   const sessionEvents = events
     .filter((event) => {
       if (!session?.id) return false;
@@ -1878,15 +1921,6 @@ export default function App() {
         : "Please inspect the attached image.");
     const attachmentIds = attachedFiles.map((file) => file.id);
     rememberPrompt(prompt);
-    if (isAgentRunning) {
-      setQueuedPrompts((current) => [
-        ...current,
-        { sessionId: session.id, prompt, attachmentIds },
-      ]);
-      setInput("");
-      clearComposerAttachments();
-      return;
-    }
     await dispatchPrompt(session.id, prompt, attachmentIds);
   }
 
@@ -1895,47 +1929,57 @@ export default function App() {
     prompt: string,
     attachmentIds: string[] = [],
     clearInput = true,
+    original?: MessageSubmission,
   ): Promise<boolean> {
+    if (inFlightSubmissions.current.has(sessionId)) return false;
+    const target = snapshot?.sessions.find((item) => item.id === sessionId);
+    if (!target || target.projectId !== project?.id) {
+      setError(
+        language === "zh-CN"
+          ? "项目与会话不匹配，请重新选择会话后发送。"
+          : "The project and session do not match. Select the session again.",
+      );
+      return false;
+    }
+    inFlightSubmissions.current.add(sessionId);
     setIsSending(true);
     try {
-      await window.tsunami.request("sendMessage", {
-        sessionId,
-        prompt,
-        mode,
-        permissionMode: permission,
-        providerId: activeProviderId,
-        attachmentIds,
+      const provider = snapshot?.providers.find(
+        (item) => item.id === activeProviderId,
+      );
+      const submission =
+        original ??
+        (await createLockedMessageSubmission({
+          sessionId,
+          projectId: target.projectId,
+          prompt,
+          mode,
+          permissionMode: permission,
+          providerId: activeProviderId,
+          providerVersion: provider ? providerRevision(provider) : undefined,
+          attachmentIds,
+          clearInput,
+        }));
+      setUnconfirmedSubmissions(readMessageSubmissions(window.localStorage));
+      const accepted = await window.tsunami.request("enqueueMessage", {
+        ...submission,
       });
-      if (clearInput)
-        setInput((current) => (current.trim() === prompt ? "" : current));
-      if (attachmentIds.length) {
-        setAttachedFiles((current) => {
-          for (const file of current)
-            if (attachmentIds.includes(file.id)) {
-              URL.revokeObjectURL(file.previewUrl);
-              previewUrls.current.delete(file.previewUrl);
-            }
-          return current.filter((file) => !attachmentIds.includes(file.id));
-        });
-      }
+      if ((accepted as { status?: string })?.status !== "cancelled")
+        acceptSubmission(submission);
+      removeMessageSubmission(window.localStorage, submission);
+      setUnconfirmedSubmissions(readMessageSubmissions(window.localStorage));
       await refresh();
       return true;
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : String(reason));
       return false;
     } finally {
-      setIsSending(false);
+      inFlightSubmissions.current.delete(sessionId);
+      setIsSending(inFlightSubmissions.current.size > 0);
     }
   }
   async function sendDockPrompt(prompt: string): Promise<boolean> {
     if (!session) return false;
-    if (isAgentRunning) {
-      setQueuedPrompts((current) => [
-        ...current,
-        { sessionId: session.id, prompt, attachmentIds: [] },
-      ]);
-      return true;
-    }
     return dispatchPrompt(session.id, prompt, [], false);
   }
   async function saveProvider(data: Record<string, unknown>): Promise<void> {
@@ -2300,14 +2344,6 @@ export default function App() {
         setError(reason instanceof Error ? reason.message : String(reason));
       }
     }
-  }
-
-  function clearComposerAttachments(): void {
-    for (const file of attachedFiles) {
-      URL.revokeObjectURL(file.previewUrl);
-      previewUrls.current.delete(file.previewUrl);
-    }
-    setAttachedFiles([]);
   }
 
   function removeComposerAttachment(id: string): void {
@@ -4089,6 +4125,49 @@ export default function App() {
                               );
                             })()}
                         </div>
+                        <MessageQueuePanel
+                          messages={queuedMessages}
+                          language={language}
+                          onAction={async (method, id) => {
+                            await window.tsunami.request(method, { id });
+                            await refresh();
+                          }}
+                        />
+                        <UnconfirmedSubmissionPanel
+                          submission={
+                            session
+                              ? Object.values(unconfirmedSubmissions).find(
+                                  (submission) =>
+                                    submission.sessionId === session.id,
+                                )
+                              : undefined
+                          }
+                          language={language}
+                          disabled={isSending}
+                          onRetry={async (submission) => {
+                            await dispatchPrompt(
+                              submission.sessionId,
+                              submission.prompt,
+                              submission.attachmentIds,
+                              submission.clearInput,
+                              submission,
+                            );
+                          }}
+                          onCancel={async (submission) => {
+                            await window.tsunami.request(
+                              "cancelQueuedMessage",
+                              { ...submission },
+                            );
+                            removeMessageSubmission(
+                              window.localStorage,
+                              submission,
+                            );
+                            setUnconfirmedSubmissions(
+                              readMessageSubmissions(window.localStorage),
+                            );
+                            await refresh();
+                          }}
+                        />
                         <Composer
                           input={input}
                           setInput={setInput}
@@ -4124,8 +4203,10 @@ export default function App() {
                           projectId={project?.id}
                           onImages={(files) => void attachImages(files)}
                           queuedCount={
-                            queuedPrompts.filter(
-                              (item) => item.sessionId === session?.id,
+                            queuedMessages.filter(
+                              (item) =>
+                                item.status === "queued" ||
+                                item.status === "dispatching",
                             ).length
                           }
                         />
@@ -5420,7 +5501,28 @@ function Composer({
               aria-label={t.composerAdvanced}
             >
               <div className="toolbar-left">
-                <button className="tool-button" type="button">
+                <button
+                  className="tool-button"
+                  type="button"
+                  onClick={() => {
+                    const start =
+                      textareaRef.current?.selectionStart ?? input.length;
+                    const end = textareaRef.current?.selectionEnd ?? start;
+                    const before = input.slice(0, start);
+                    const prefix = before && !/\s$/.test(before) ? " @" : "@";
+                    const next = `${before}${prefix}${input.slice(end)}`;
+                    const nextCaret = before.length + prefix.length;
+                    setInput(next);
+                    setCaret(nextCaret);
+                    requestAnimationFrame(() => {
+                      textareaRef.current?.focus();
+                      textareaRef.current?.setSelectionRange(
+                        nextCaret,
+                        nextCaret,
+                      );
+                    });
+                  }}
+                >
                   @ {t.files}
                 </button>
                 <span className="toolbar-separator" />
@@ -6167,6 +6269,7 @@ function AuxiliaryView({
 
         {currentSettingsTab === "appearance" && (
           <AppearanceSettingsView
+            language={language}
             theme={theme}
             setTheme={setTheme}
             config={appearanceConfig}
@@ -6180,6 +6283,7 @@ function AuxiliaryView({
 
         {currentSettingsTab === "theme" && (
           <AppearanceSettingsView
+            language={language}
             theme={theme}
             setTheme={setTheme}
             config={appearanceConfig}
@@ -6605,6 +6709,12 @@ function AuxiliaryView({
             })
           }
           onChanged={onRefresh}
+          onMergeAgent={(parentSessionId, agentId) =>
+            window.tsunami.request("mergeAgent", { parentSessionId, agentId })
+          }
+          onDiscardAgent={(parentSessionId, agentId) =>
+            window.tsunami.request("discardAgent", { parentSessionId, agentId })
+          }
           subscribe={subscribeHostEvents}
         />
       </div>

@@ -33,6 +33,36 @@ const MAX_BODY_BYTES = 4 * 1024 * 1024;
  * connections for the lifetime of one run. It binds to 127.0.0.1 only and
  * rejects any request without the per-run bearer token.
  */
+/** One provider over several; calls route by tool name, first listing wins. */
+export function composeToolProviders(
+  ...providers: (McpAgentToolProvider | undefined)[]
+): McpAgentToolProvider | undefined {
+  const present = providers.filter((p): p is McpAgentToolProvider =>
+    Boolean(p),
+  );
+  if (present.length === 0) return undefined;
+  const owner = new Map<string, McpAgentToolProvider>();
+  return {
+    async listTools(signal) {
+      owner.clear();
+      const all: McpAgentTool[] = [];
+      for (const provider of present)
+        for (const tool of await provider.listTools(signal))
+          if (!owner.has(tool.name)) {
+            owner.set(tool.name, provider);
+            all.push(tool);
+          }
+      return all;
+    },
+    callTool(name, args, signal) {
+      const provider = owner.get(name);
+      if (!provider)
+        return Promise.reject(new Error(`Tool is not available: ${name}`));
+      return provider.callTool(name, args, signal);
+    },
+  };
+}
+
 export async function startMcpToolEndpoint(
   provider: McpAgentToolProvider,
   signal?: AbortSignal,

@@ -166,4 +166,49 @@ describe("MultiAgentCoordinator", () => {
       vault.close();
     }
   });
+
+  it("keeps workers of concurrent batches with the same task id apart", async () => {
+    const root = await fs.mkdtemp(
+      path.join(os.tmpdir(), "tsunami-multi-agent-batches-"),
+    );
+    roots.push(root);
+    const repo = path.join(root, "repo");
+    await fs.mkdir(repo, { recursive: true });
+    await git(repo, ["init", "-q"]);
+    await git(repo, ["config", "user.email", "tsunami@example.invalid"]);
+    await git(repo, ["config", "user.name", "TSUNAMI fixture"]);
+    await fs.writeFile(path.join(repo, "README.md"), "fixture\n", "utf8");
+    await git(repo, ["add", "README.md"]);
+    await git(repo, ["commit", "-qm", "initial"]);
+    const dataDir = path.join(root, "data");
+    const store = new RuntimeStore(dataDir);
+    const parent = store.createProject({ rootPath: repo, name: "Parent" });
+    const vault = new VaultAdapter(dataDir);
+    const coordinator = new MultiAgentCoordinator(
+      store,
+      new SecretStore(dataDir),
+      vault,
+      new SkillsManager(store, dataDir),
+      dataDir,
+      () => undefined,
+    );
+    try {
+      const [[a], [b]] = await Promise.all([
+        coordinator.run(parent.id, [{ id: "t", title: "A", prompt: "a" }]),
+        coordinator.run(parent.id, [{ id: "t", title: "B", prompt: "b" }]),
+      ]);
+      const pathA = a?.worktreePath ?? "";
+      const pathB = b?.worktreePath ?? "";
+      expect(pathA).toBeTruthy();
+      expect(pathB).toBeTruthy();
+      expect(pathA).not.toBe(pathB);
+      expect(pathA).toContain(path.join("worktrees", parent.id));
+      // Both worktrees were really created; neither batch lost its workspace.
+      expect(await fs.stat(pathA)).toBeTruthy();
+      expect(await fs.stat(pathB)).toBeTruthy();
+    } finally {
+      store.close();
+      vault.close();
+    }
+  });
 });

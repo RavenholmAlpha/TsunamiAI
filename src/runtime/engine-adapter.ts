@@ -90,6 +90,8 @@ export interface EngineAdapterOptions {
    * extension blocks any mutating call that slips through.
    */
   readOnlyTools?: boolean;
+  /** Role allowlist, enforced independently of approval mode and read-only policy. */
+  allowedTools?: readonly string[];
   /** Additional system prompt text appended to Engine's built-in prompt. */
   systemPrompt?: string;
   /** Skill directories that Engine should load into its system prompt. */
@@ -333,7 +335,9 @@ export class EngineAdapter {
   private stdoutBuffer = "";
   private process: ChildProcessWithoutNullStreams | undefined;
   private processExit: Promise<EngineProcessExitEvent> | undefined;
-  private resolveProcessExit: ((event: EngineProcessExitEvent) => void) | undefined;
+  private resolveProcessExit:
+    | ((event: EngineProcessExitEvent) => void)
+    | undefined;
   private activeRun: ActiveRun | undefined;
   private sequence = 0;
   private disposed = false;
@@ -706,6 +710,7 @@ export class EngineAdapter {
           !this.options.readOnlyTools &&
           (this.options.includeCompatibilityTools ?? false),
         readOnly: this.options.readOnlyTools ?? false,
+        allowedTools: this.options.allowedTools,
         ...(this.options.model.protocol !== "openai-codex" &&
         this.options.model.apiKey !== undefined
           ? { apiKeyProviderId: this.providerId() }
@@ -941,8 +946,9 @@ export class EngineAdapter {
   private createActiveRun(
     onEvent?: (event: EngineAdapterEvent) => void,
   ): ActiveRun {
-    let resolveSettled: (event: EngineAdapterEvent | EngineProcessExitEvent) => void =
-      () => {};
+    let resolveSettled: (
+      event: EngineAdapterEvent | EngineProcessExitEvent,
+    ) => void = () => {};
     const settled = new Promise<EngineAdapterEvent | EngineProcessExitEvent>(
       (resolvePromise) => {
         resolveSettled = resolvePromise;
@@ -1016,7 +1022,9 @@ export class EngineAdapter {
     const detectedError = error ?? extractEngineRunError(run.events);
     const agentEnd = [...run.events]
       .reverse()
-      .find((event): event is EngineAgentEndEvent => event.type === "agent_end");
+      .find(
+        (event): event is EngineAgentEndEvent => event.type === "agent_end",
+      );
     return {
       available: this.availability.available,
       accepted: detectedError ? false : accepted,
@@ -1127,7 +1135,9 @@ export class EngineAdapter {
     if (event.type === "agent_settled") this.activeRun?.resolveSettled(event);
   }
 
-  private async handleExtensionUiRequest(request: EngineJsonRecord): Promise<void> {
+  private async handleExtensionUiRequest(
+    request: EngineJsonRecord,
+  ): Promise<void> {
     if (typeof request.id !== "string") return;
     if (request.method !== "confirm") {
       if (request.method === "notify") {
@@ -1285,7 +1295,8 @@ function extractAssistantText(events: readonly EngineAdapterEvent[]): string {
   }
   return events
     .filter(
-      (event): event is EngineMessageUpdateEvent => event.type === "message_update",
+      (event): event is EngineMessageUpdateEvent =>
+        event.type === "message_update",
     )
     .map((event) => event.assistantMessageEvent)
     .filter(
@@ -1364,6 +1375,7 @@ interface PermissionExtensionOptions {
   includeCompatibilityTools: boolean;
   mutatingVaultTools: readonly string[];
   readOnly?: boolean;
+  allowedTools?: readonly string[];
   /**
    * Provider whose API key arrives in TSUNAMI_ENGINE_API_KEY. The extension moves
    * the key into the provider registration and removes it from process.env,
@@ -1397,6 +1409,7 @@ const ROOT = ${root};
 const MODE = ${mode};
 const VAULT_MUTATIONS = ${vaultMutations};
 const READ_ONLY_TOOLS = ${readOnlyTools};
+const ALLOWED_TOOLS = ${JSON.stringify(options.allowedTools ?? null)};
 const API_KEY_PROVIDER = ${JSON.stringify(options.apiKeyProviderId ?? null)};
 // Captured once at load, then scrubbed: tool subprocesses copy process.env.
 const API_KEY = process.env[${JSON.stringify(API_KEY_ENV)}];
@@ -1455,8 +1468,17 @@ export default function tsunamiPermissionExtension(engine) {
   if (API_KEY_PROVIDER && typeof API_KEY === "string") {
     engine.registerProvider(API_KEY_PROVIDER, { apiKey: escapeConfigLiteral(API_KEY) });
   }
+  if (ALLOWED_TOOLS) {
+    engine.on("session_start", () => {
+      engine.setActiveTools(engine.getActiveTools().filter((name) =>
+        ALLOWED_TOOLS.includes(name) && (!READ_ONLY_TOOLS || READ_ONLY_TOOLS.includes(name))));
+    });
+  }
   engine.on("tool_call", async (event, ctx) => {
     const current = decision(event);
+    if (ALLOWED_TOOLS && !ALLOWED_TOOLS.includes(current.name)) {
+      return { block: true, reason: "The sub-agent role does not allow " + current.name + "." };
+    }
     if (READ_ONLY_TOOLS && !READ_ONLY_TOOLS.includes(current.name)) {
       return { block: true, reason: "Plan mode is read-only; " + current.name + " is not available until the plan is executed." };
     }

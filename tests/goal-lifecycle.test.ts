@@ -89,4 +89,102 @@ describe("GoalController lifecycle", () => {
     expect(() => controller.resume(goalId)).toThrow(/completed/i);
     store.close();
   });
+
+  it.each(["paused", "cancelled"] as const)(
+    "persists a late terminal report for a %s goal and frees concurrency",
+    async (status) => {
+      const { root, store, controller, goalId } = await fixture();
+      try {
+        controller.start(goalId);
+        controller.attachRun(goalId, "run_late");
+        if (status === "paused") controller.pause(goalId);
+        else controller.cancel(goalId);
+        controller.recordRunProgress(goalId, "run_late", {
+          progress: "late final result",
+          tokens: 37,
+          durationMs: 123,
+          evidence: ["verified output"],
+          status: "succeeded",
+        });
+      } finally {
+        store.close();
+      }
+
+      const reopened = new RuntimeStore(root);
+      try {
+        const recovered = new GoalController(reopened);
+        const run = reopened.getGoalRun("run_late");
+        expect(run).toMatchObject({
+          status: "succeeded",
+          tokens: 37,
+          durationMs: 123,
+          evidence: ["verified output"],
+        });
+        expect(run?.endedAt).toBeTruthy();
+        expect(
+          reopened.listGoals().find((goal) => goal.id === goalId),
+        ).toMatchObject({ status, continuationCount: 0 });
+        expect(
+          reopened
+            .listEvents(0, 100_000)
+            .filter((event) => event.type === "goal.tick"),
+        ).toHaveLength(0);
+        if (status === "paused") {
+          recovered.resume(goalId);
+          expect(recovered.attachRun(goalId, "run_next").status).toBe("active");
+        } else {
+          expect(() => recovered.attachRun(goalId, "run_next")).toThrow(
+            /active/i,
+          );
+        }
+      } finally {
+        reopened.close();
+      }
+    },
+  );
+
+  it("deduplicates terminal ticks across restarts and retains endedAt on manual edits", async () => {
+    const { root, store, controller, goalId } = await fixture();
+    const final = {
+      progress: "tests passed",
+      tokens: 37,
+      durationMs: 123,
+      evidence: ["verified output"],
+      status: "succeeded" as const,
+    };
+    let endedAt: string | undefined;
+    try {
+      controller.start(goalId);
+      controller.attachRun(goalId, "run_complete");
+      controller.recordRunProgress(goalId, "run_complete", final);
+      endedAt = store.getGoalRun("run_complete")?.endedAt;
+    } finally {
+      store.close();
+    }
+
+    const reopened = new RuntimeStore(root);
+    try {
+      const recovered = new GoalController(reopened);
+      recovered.recordRunProgress(goalId, "run_complete", final);
+      const goal = recovered.recordRunProgress(goalId, "run_complete", {
+        progress: "reviewed manually",
+      });
+      expect(goal).toMatchObject({ status: "active", continuationCount: 1 });
+      expect(reopened.getGoalRun("run_complete")).toMatchObject({
+        status: "succeeded",
+        progress: "reviewed manually",
+        tokens: 37,
+        durationMs: 123,
+        evidence: ["verified output"],
+        endedAt,
+      });
+      expect(
+        reopened
+          .listEvents(0, 100_000)
+          .filter((event) => event.type === "goal.tick"),
+      ).toHaveLength(1);
+    } finally {
+      reopened.close();
+    }
+  });
 });

@@ -8,8 +8,14 @@ import type {
   Session,
 } from "../shared/contracts.js";
 import type { ImageBlock } from "./attachments.js";
+import {
+  EngineAdapter,
+  type EngineAdapterEvent,
+  type EngineToolExecutionEvent,
+} from "./engine-adapter.js";
 import { captureRunBaseline, collectRunChanges, GitService } from "./git.js";
 import {
+  composeToolProviders,
   type McpAgentToolProvider,
   startMcpToolEndpoint,
 } from "./mcp-tool-source.js";
@@ -18,11 +24,6 @@ import {
   CodexOAuthBridge,
   type OAuthCredential,
 } from "./oauth-bridge.js";
-import {
-  EngineAdapter,
-  type EngineAdapterEvent,
-  type EngineToolExecutionEvent,
-} from "./engine-adapter.js";
 import {
   backoffDelayMs,
   classifyProviderError,
@@ -35,6 +36,8 @@ import type { SecretStore } from "./secrets.js";
 import type { SkillsManager } from "./skills.js";
 import type { SmoothContextController } from "./smooth-context.js";
 import type { RuntimeStore } from "./store.js";
+import type { SubagentService } from "./subagent-service.js";
+import { createSubagentToolProvider } from "./subagent-tools.js";
 import { buildSystemPrompt } from "./system-prompt.js";
 import { findVaultEntrypoint, type VaultAdapter } from "./vault-adapter.js";
 import {
@@ -45,6 +48,12 @@ import {
 import { parentProjectIdFromRoot } from "./workstations.js";
 
 export type AgentEventSink = (event: RunEvent) => void;
+/** Per-run restrictions layered on top of the mode, e.g. for sub-agents. */
+export interface RunOverrides {
+  readOnly?: boolean;
+  allowedTools?: readonly string[];
+}
+
 export interface ApprovalRequest {
   tool: string;
   args: Record<string, unknown>;
@@ -53,6 +62,7 @@ export interface ApprovalRequest {
 
 export class AgentEngine {
   private readonly controllers = new Map<string, AbortController>();
+  private readonly runOverrides = new Map<string, RunOverrides>();
   private readonly adapters = new Map<string, EngineAdapter>();
   private readonly executions = new Map<string, Promise<void>>();
   private readonly cancelledRuns = new Set<string>();
@@ -63,6 +73,7 @@ export class AgentEngine {
   >();
   private readonly oauth: CodexOAuthBridge;
   private mcpTools?: McpAgentToolProvider;
+  private subagents?: SubagentService;
   /** Backoff for transient provider failures; tests shorten the delays. */
   retryPolicy: RetryPolicy = DEFAULT_RETRY_POLICY;
   private readonly git = new GitService();
@@ -95,6 +106,11 @@ export class AgentEngine {
     this.mcpTools = provider;
   }
 
+  /** Offer model-facing sub-agent tools on later runs. */
+  setSubagents(service: SubagentService | undefined): void {
+    this.subagents = service;
+  }
+
   start(
     sessionId: string,
     prompt: string,
@@ -102,6 +118,7 @@ export class AgentEngine {
     permissionMode: PermissionMode,
     providerId?: string,
     attachments?: { images: ImageBlock[]; attachmentIds: string[] },
+    overrides?: RunOverrides,
   ): RunSummary {
     const session = this.store.getSession(sessionId);
     if (!session) throw new Error("Session not found");
@@ -134,6 +151,7 @@ export class AgentEngine {
       permissionMode,
       ...(provider ? { providerId: provider.id } : {}),
     });
+    this.runOverrides.set(run.id, overrides ?? {});
     return this.launch(
       run,
       session,
@@ -290,6 +308,7 @@ export class AgentEngine {
     void execution.finally(() => {
       this.executions.delete(run.id);
       this.changeFinalizers.delete(run.id);
+      this.runOverrides.delete(run.id);
     });
     return run;
   }
@@ -310,6 +329,8 @@ export class AgentEngine {
     const execution = this.executions.get(runId);
     this.store.updateRun(runId, "cancelled");
     this.fire({ type: "run.cancelled", runId, payload: {} });
+    // A cancelled parent must not leave its sub-agents running unobserved.
+    void this.subagents?.cancelChildren(run.sessionId);
     await adapter?.abort(timeoutMs).catch(() => undefined);
     if (execution)
       await Promise.race([
@@ -559,15 +580,32 @@ export class AgentEngine {
     } else {
       apiKey = rawCredential;
     }
+    // Plan mode and read-only sub-agents inspect the code; they never write.
+    const overrides = this.runOverrides.get(runId);
+    const readOnly = mode === "plan" || overrides?.readOnly === true;
     // MCP tools are unavailable in plan mode; a failed listing never blocks
     // the run, it only leaves the agent without MCP tools.
-    const mcpEndpoint =
-      this.mcpTools && mode !== "plan"
-        ? await startMcpToolEndpoint(
+    const toolProvider =
+      mode === "plan"
+        ? undefined
+        : composeToolProviders(
             this.mcpTools,
-            this.controllers.get(runId)?.signal,
-          ).catch(() => undefined)
-        : undefined;
+            this.subagents
+              ? createSubagentToolProvider(
+                  this.subagents,
+                  { sessionId: session.id, permissionMode },
+                  cwd,
+                  (request) =>
+                    this.approval({ ...request, runId, sessionId: session.id }),
+                )
+              : undefined,
+          );
+    const mcpEndpoint = toolProvider
+      ? await startMcpToolEndpoint(
+          toolProvider,
+          this.controllers.get(runId)?.signal,
+        ).catch(() => undefined)
+      : undefined;
     const adapter = new EngineAdapter({
       projectRoot: cwd,
       ...(mcpEndpoint
@@ -608,9 +646,9 @@ export class AgentEngine {
       approveProject: true,
       persistSession: true,
       permissionMode,
-      // Plan mode inspects the code with read-only tools; it never writes.
-      readOnlyTools: mode === "plan",
-      includeCompatibilityTools: mode !== "plan",
+      readOnlyTools: readOnly,
+      allowedTools: overrides?.allowedTools,
+      includeCompatibilityTools: !readOnly,
       vaultTools: (() => {
         const context = this.vault.getSessionContext(session.id);
         const bundlePath = findVaultEntrypoint(this.dataDir, {
@@ -668,11 +706,15 @@ export class AgentEngine {
     try {
       const policy = this.retryPolicy;
       const allEvents: EngineAdapterEvent[] = [];
+      // Background sub-agents that finished since the last turn report here.
+      const notes = this.subagents?.drainNotifications(session.id) ?? [];
+      const firstMessage =
+        notes.length > 0 ? [...notes, prompt].join("\n\n") : prompt;
       for (let attempt = 1; ; attempt += 1) {
         const result = await adapter.run({
           message:
             attempt === 1
-              ? prompt
+              ? firstMessage
               : "The previous model request failed with a transient provider error before any tool ran. Continue the task from where you left off.",
           images: attempt === 1 ? images : [],
           timeoutMs: 15 * 60_000,
@@ -902,7 +944,9 @@ export class AgentEngine {
   }
 }
 
-export function extractEngineTokens(events: readonly EngineAdapterEvent[]): number {
+export function extractEngineTokens(
+  events: readonly EngineAdapterEvent[],
+): number {
   const messageTotals: number[] = [];
   let lastUsage = 0;
   for (const event of events) {
@@ -964,7 +1008,9 @@ export interface ModelPricing {
  * message_end usage is summed, so streamed partial usage is not double
  * counted across a tool loop.
  */
-export function extractEngineUsage(events: readonly EngineAdapterEvent[]): RunUsage {
+export function extractEngineUsage(
+  events: readonly EngineAdapterEvent[],
+): RunUsage {
   const usage: RunUsage = {
     input: 0,
     output: 0,

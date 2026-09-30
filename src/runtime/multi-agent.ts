@@ -33,7 +33,7 @@ export interface AgentTaskResult {
   verified?: boolean;
 }
 
-interface CoordinatorEvent {
+export interface CoordinatorEvent {
   type: string;
   projectId?: string;
   sessionId?: string;
@@ -57,6 +57,8 @@ interface CoordinatorOptions {
   runTimeoutMs?: number;
   /** Maximum sub-agent nesting below a top-level session (default 2). */
   maxDepth?: number;
+  /** How often a worker's run status is re-read (default 50ms). */
+  pollIntervalMs?: number;
   /**
    * Resolves a worker's permission request. Without one, every request is
    * denied: a worker must never be granted more than the human approved.
@@ -132,6 +134,7 @@ export class MultiAgentCoordinator {
       ),
       runTimeoutMs: Math.max(1_000, options.runTimeoutMs ?? 15 * 60_000),
       maxDepth: Math.max(1, Math.floor(options.maxDepth ?? 2)),
+      pollIntervalMs: Math.max(1, options.pollIntervalMs ?? 50),
     };
     this.approval = options.approval ?? (async () => false);
   }
@@ -192,8 +195,9 @@ export class MultiAgentCoordinator {
         result ? { ...result, diff: undefined } : undefined,
       );
     const track = (task: AgentTaskSpec, worker: WorkerRecord) => {
-      this.workers.set(task.id, worker);
-      batchWorkers.add(task.id);
+      const key = workerKey(batchId, task.id);
+      this.workers.set(key, worker);
+      batchWorkers.add(key);
       states.set(task.id, "running");
       records.set(task.id, worker.result);
       persist(task.id, "running", worker.result);
@@ -494,14 +498,49 @@ export class MultiAgentCoordinator {
     return true;
   }
 
-  async review(taskId: string): Promise<AgentTaskResult> {
-    const worker = this.workers.get(taskId);
+  async review(batchId: string, taskId: string): Promise<AgentTaskResult> {
+    const worker = this.workers.get(workerKey(batchId, taskId));
     if (!worker) throw new Error("Task not found");
     const diff = await this.git.diff(worker.result.worktreePath);
     return {
       ...worker.result,
       diff: diff.ok ? diff.stdout : diff.stderr,
       verified: diff.ok && worker.result.status === "succeeded",
+    };
+  }
+
+  /**
+   * Create an isolated git worktree plus the child project that owns it.
+   * The batch is part of the path and branch: two batches may reuse a task id.
+   */
+  async createWorkspace(
+    parentProjectId: string,
+    batchId: string,
+    taskId: string,
+    title: string,
+    permissionMode: PermissionMode,
+    branch?: string,
+  ): Promise<{ projectId: string; worktreePath: string; branch: string }> {
+    const parent = this.store
+      .listProjects()
+      .find((project) => project.id === parentProjectId);
+    if (!parent) throw new Error("Project not found");
+    const branchName =
+      branch ?? `tsunami-${safeName(batchId)}-${safeName(taskId)}`;
+    const worktree = await this.git.createWorktree(
+      parent.rootPath,
+      path.join(this.dataDir, "worktrees", parent.id, batchId, taskId),
+      branchName,
+    );
+    const childProject = this.store.createProject({
+      rootPath: worktree.path,
+      name: `${parent.name} · ${title}`,
+      permissionMode,
+    });
+    return {
+      projectId: childProject.id,
+      worktreePath: worktree.path,
+      branch: branchName,
     };
   }
 
@@ -513,10 +552,12 @@ export class MultiAgentCoordinator {
     batchId: string,
     parentSessionId?: string,
   ): Promise<WorkerRecord> {
+    // Batch in the path and branch: two batches may reuse a task id.
     const worktreePath = path.join(
       this.dataDir,
       "worktrees",
       parent.id,
+      batchId,
       task.id,
     );
     const resultBase = {
@@ -527,16 +568,16 @@ export class MultiAgentCoordinator {
       worktreePath,
     };
     try {
-      const worktree = await this.git.createWorktree(
-        parent.rootPath,
-        worktreePath,
-        task.branch ?? `tsunami-${safeName(task.id)}`,
-      );
-      const childProject = this.store.createProject({
-        rootPath: worktree.path,
-        name: `${parent.name} · ${task.title}`,
+      const workspace = await this.createWorkspace(
+        parent.id,
+        batchId,
+        task.id,
+        task.title,
         permissionMode,
-      });
+        task.branch,
+      );
+      const worktree = { path: workspace.worktreePath };
+      const childProject = { id: workspace.projectId };
       const session = this.store.createSession(
         childProject.id,
         task.title,
@@ -635,8 +676,16 @@ export class MultiAgentCoordinator {
         )
       )
         return run.status;
-      await new Promise((resolve) => setTimeout(resolve, 50));
+      await new Promise((resolve) =>
+        setTimeout(resolve, this.options.pollIntervalMs),
+      );
     }
+    // A timed-out worker must not keep running unobserved.
+    const worker = [...this.workers.values()].find(
+      (candidate) => candidate.result.runId === runId,
+    );
+    await worker?.engine?.abort(runId).catch(() => undefined);
+    if (worker) worker.result.error = "Sub-agent timed out";
     return "unknown";
   }
 
@@ -731,6 +780,10 @@ export class MultiAgentCoordinator {
     };
     for (const task of tasks) visit(task.id);
   }
+}
+
+function workerKey(batchId: string, taskId: string): string {
+  return `${batchId}:${taskId}`;
 }
 
 function safeName(value: string): string {
