@@ -362,6 +362,17 @@ export class RuntimeHost {
     this.diagnostics = new DiagnosticsService(path.join(dataDir, "logs"));
   }
 
+  /** The dock addresses sub-agents by child session; the goal panel by agentId. */
+  private subagentIdParam(params: Record<string, unknown>): string {
+    const agentId = optionalString(params, "agentId");
+    if (agentId) return agentId;
+    const record = this.subagents.forSession(
+      stringParam(params, "childSessionId"),
+    );
+    if (!record) throw new Error("Sub-agent not found");
+    return record.id;
+  }
+
   /** One shared engine runs every sub-agent; built on first use. */
   private subagentEngine(): AgentEngine {
     if (!this.subagentRunner) {
@@ -1328,13 +1339,13 @@ export class RuntimeHost {
     if (method === "mergeAgent")
       return this.subagents.merge(
         stringParam(params, "parentSessionId"),
-        stringParam(params, "agentId"),
+        this.subagentIdParam(params),
         async () => true,
       );
     if (method === "discardAgent")
       return this.subagents.cancel(
         stringParam(params, "parentSessionId"),
-        stringParam(params, "agentId"),
+        this.subagentIdParam(params),
         true,
       );
     if (method === "pickProject") return undefined;

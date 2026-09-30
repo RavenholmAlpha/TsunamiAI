@@ -2817,6 +2817,8 @@ export default function App() {
                         snapshot?.sessions.filter(
                           (s) =>
                             s.projectId === item.id &&
+                            // Sub-agent sessions live in their parent's dock panel.
+                            !s.parentSessionId &&
                             Boolean(s.archived) === showArchived &&
                             (!query ||
                               getSessionDisplayTitle(s, snapshot?.messages, "")
@@ -4231,6 +4233,7 @@ export default function App() {
                 subscribe={subscribeHostEvents}
                 onChatSend={sendDockPrompt}
                 chatDisabled={!session || !snapshot?.providers.length}
+                onOpenSession={(childId) => setSelectedSession(childId)}
               />
             </div>
           )}

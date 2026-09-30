@@ -68,4 +68,42 @@ describe("right workspace dock", () => {
     expect(html).toContain('aria-label="Side chat message"');
     expect(html).toContain('aria-label="Send side chat message"');
   });
+
+  it("lists only the current conversation's sub-agents", () => {
+    const snapshot = {
+      sessions: [
+        { id: "parent", projectId: "p", title: "Parent" },
+        { id: "c1", projectId: "p", title: "Mine", parentSessionId: "parent" },
+        { id: "c2", projectId: "p", title: "Other", parentSessionId: "x" },
+      ],
+      runs: [
+        {
+          id: "r1",
+          sessionId: "c1",
+          status: "succeeded",
+          startedAt: new Date(0).toISOString(),
+        },
+      ],
+    } as unknown as AppSnapshot;
+    const html = renderToStaticMarkup(
+      <RightDock
+        activePanel="agents"
+        onPanelChange={() => {}}
+        onClose={() => {}}
+        width={380}
+        onWidthChange={() => {}}
+        isNarrow={false}
+        projectId="p"
+        sessionId="parent"
+        snapshot={snapshot}
+        language="en-US"
+        request={request}
+        subscribe={subscribe}
+      />,
+    );
+    expect(html).toContain('aria-label="Sub-agents"');
+    expect(html).toContain("Mine");
+    expect(html).not.toContain("Other");
+    expect(html).toContain("Merge");
+  });
 });

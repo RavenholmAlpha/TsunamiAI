@@ -10,6 +10,7 @@ export type AppIconName =
   | "runs"
   | "artifacts"
   | "gitBranch"
+  | "agents"
   | "calendarClock"
   | "brain"
   | "terminal"
@@ -67,6 +68,16 @@ const iconPaths: Record<AppIconName, ReactNode> = {
     <>
       <path d="m12 3 8 4.5v9L12 21l-8-4.5v-9z" />
       <path d="m4.3 7.7 7.7 4.4 7.7-4.4M12 12.1V21" />
+    </>
+  ),
+  // Lucide "network".
+  agents: (
+    <>
+      <rect x="16" y="16" width="6" height="6" rx="1" />
+      <rect x="2" y="16" width="6" height="6" rx="1" />
+      <rect x="9" y="2" width="6" height="6" rx="1" />
+      <path d="M5 16v-3a1 1 0 0 1 1-1h12a1 1 0 0 1 1 1v3" />
+      <path d="M12 12V8" />
     </>
   ),
   gitBranch: (

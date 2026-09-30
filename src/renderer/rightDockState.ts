@@ -5,6 +5,7 @@ export const DOCK_PANEL_ORDER = [
   "browser",
   "changes",
   "runs",
+  "agents",
   "artifacts",
 ] as const;
 
@@ -38,6 +39,7 @@ export function dockPanelLabel(
       browser: "浏览器",
       changes: "变更",
       runs: "运行详情",
+      agents: "子代理",
       artifacts: "附件",
     }[panel];
   }
@@ -48,6 +50,7 @@ export function dockPanelLabel(
     browser: "Browser",
     changes: "Changes",
     runs: "Run details",
+    agents: "Sub-agents",
     artifacts: "Attachments",
   }[panel];
 }

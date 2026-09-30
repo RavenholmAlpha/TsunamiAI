@@ -48,6 +48,8 @@ export interface RightDockProps {
   chatDisabled?: boolean;
   changesContent?: ReactNode;
   runsContent?: ReactNode;
+  /** Open a sub-agent's child session in the main view. */
+  onOpenSession?: (sessionId: string) => void;
 }
 
 const ICONS: Record<DockPanelId, AppIconName> = {
@@ -57,6 +59,7 @@ const ICONS: Record<DockPanelId, AppIconName> = {
   browser: "browser",
   changes: "changes",
   runs: "runs",
+  agents: "agents",
   artifacts: "artifacts",
 };
 
@@ -279,6 +282,114 @@ function RunsPanel({
   );
 }
 
+/**
+ * Sub-agents launched by the current conversation. Child sessions are hidden
+ * from the project tree, so this is where the user reaches them.
+ */
+export function AgentsPanel({
+  sessionId,
+  snapshot,
+  language,
+  request,
+  onOpenSession,
+}: {
+  sessionId?: string;
+  snapshot?: AppSnapshot;
+  language: Language;
+  request: DockRequest;
+  onOpenSession?: (sessionId: string) => void;
+}) {
+  const zh = language === "zh-CN";
+  const [busy, setBusy] = useState<string>();
+  const [error, setError] = useState<string>();
+  const children = (snapshot?.sessions ?? []).filter(
+    (item) => sessionId && item.parentSessionId === sessionId,
+  );
+  const latestRun = (childId: string) =>
+    (snapshot?.runs ?? [])
+      .filter((run) => run.sessionId === childId)
+      .sort((a, b) => b.startedAt.localeCompare(a.startedAt))[0];
+  const act = async (
+    method: "mergeAgent" | "discardAgent",
+    childId: string,
+  ) => {
+    if (!sessionId) return;
+    // Host addresses sub-agents by agentId; the child session maps to it there.
+    setBusy(childId);
+    setError(undefined);
+    try {
+      const result = (await request(method, {
+        parentSessionId: sessionId,
+        childSessionId: childId,
+      })) as { merged?: boolean; reason?: string; conflicts?: string[] };
+      if (result?.merged === false)
+        setError(
+          [result.reason, ...(result.conflicts ?? [])]
+            .filter(Boolean)
+            .join(" · "),
+        );
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : String(caught));
+    } finally {
+      setBusy(undefined);
+    }
+  };
+  return (
+    <div className="panel-list dock-panel-body">
+      {error && (
+        <p className="multi-agent-error" role="alert">
+          {error}
+        </p>
+      )}
+      {children.map((child) => {
+        const run = latestRun(child.id);
+        const status = run?.status ?? "queued";
+        const finished = !["queued", "running", "waiting"].includes(status);
+        return (
+          <div className="run-card" key={child.id}>
+            <span className={`status-pill ${status}`} />
+            <div>
+              <button
+                type="button"
+                className="link-button"
+                onClick={() => onOpenSession?.(child.id)}
+              >
+                <strong>{child.title}</strong>
+              </button>
+              <small>{status}</small>
+            </div>
+            {finished && (
+              <div className="run-card-actions">
+                {status === "succeeded" && (
+                  <button
+                    type="button"
+                    disabled={busy === child.id}
+                    onClick={() => void act("mergeAgent", child.id)}
+                  >
+                    {zh ? "合并" : "Merge"}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  disabled={busy === child.id}
+                  onClick={() => void act("discardAgent", child.id)}
+                >
+                  {zh ? "丢弃" : "Discard"}
+                </button>
+              </div>
+            )}
+          </div>
+        );
+      })}
+      {children.length === 0 && (
+        <div className="dock-empty-state">
+          {zh ? "这个对话还没有子代理" : "No sub-agents in this conversation"}
+        </div>
+      )}
+    </div>
+  );
+}
+
 export function RightDock({
   activePanel,
   onPanelChange,
@@ -298,6 +409,7 @@ export function RightDock({
   chatDisabled,
   changesContent,
   runsContent,
+  onOpenSession,
 }: RightDockProps) {
   const handleResizeStart = useCallback(
     (event: ReactPointerEvent<HTMLButtonElement>) => {
@@ -381,6 +493,16 @@ export function RightDock({
             request={request}
           />
         )
+      );
+    if (activePanel === "agents")
+      return (
+        <AgentsPanel
+          sessionId={sessionId}
+          snapshot={snapshot}
+          language={language}
+          request={request}
+          onOpenSession={onOpenSession}
+        />
       );
     if (activePanel === "runs")
       return (
