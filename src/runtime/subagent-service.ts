@@ -580,6 +580,8 @@ export class SubagentService {
         agentId: record.id,
         status: record.status,
         parentSessionId: record.parentSessionId,
+        ...(diffSummary ? { diffSummary } : {}),
+        ...(error ? { error } : {}),
       },
     });
     const result: SubagentResult = {

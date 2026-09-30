@@ -5,6 +5,10 @@ import type {
   PermissionMode,
   RunEvent,
 } from "../shared/contracts.js";
+import {
+  type GoalScheduleDialogField,
+  GoalScheduleFormDialog,
+} from "./GoalScheduleFormDialog.js";
 
 export type MultiAgentTaskStatus =
   | "pending"
@@ -155,6 +159,82 @@ export function reduceMultiAgentBatches(
   return batches.map((item, position) => (position === index ? next : item));
 }
 
+export interface SubagentView {
+  agentId: string;
+  role: string;
+  parentSessionId: string;
+  status: string;
+  worktreePath?: string;
+  diffSummary?: string;
+  error?: string;
+}
+
+/**
+ * Fold model-launched sub-agent events (keyed by agentId, no batchId) into a
+ * list. Pure so it can be tested without a renderer.
+ */
+export function reduceSubagents(
+  list: SubagentView[],
+  event: RunEvent,
+): SubagentView[] {
+  const payload = event.payload;
+  const agentId =
+    typeof payload.agentId === "string" ? payload.agentId : undefined;
+  if (!agentId || !event.type.startsWith("multi_agent.")) return list;
+  if (event.type === "multi_agent.dispatched") {
+    if (list.some((item) => item.agentId === agentId)) return list;
+    return [
+      ...list,
+      {
+        agentId,
+        role: typeof payload.role === "string" ? payload.role : "",
+        parentSessionId:
+          typeof payload.parentSessionId === "string"
+            ? payload.parentSessionId
+            : "",
+        ...(typeof payload.worktreePath === "string"
+          ? { worktreePath: payload.worktreePath }
+          : {}),
+        status: "running",
+      },
+    ];
+  }
+  const index = list.findIndex((item) => item.agentId === agentId);
+  if (index < 0) return list;
+  const current = list[index] as SubagentView;
+  let next: SubagentView;
+  switch (event.type) {
+    case "multi_agent.completed":
+    case "multi_agent.failed":
+      next = {
+        ...current,
+        status:
+          typeof payload.status === "string"
+            ? payload.status
+            : event.type === "multi_agent.completed"
+              ? "succeeded"
+              : "failed",
+        ...(typeof payload.diffSummary === "string"
+          ? { diffSummary: payload.diffSummary }
+          : {}),
+        ...(typeof payload.error === "string" ? { error: payload.error } : {}),
+      };
+      break;
+    case "multi_agent.merged":
+    case "multi_agent.discarded": {
+      const { worktreePath: _removed, ...rest } = current;
+      next = {
+        ...rest,
+        status: event.type === "multi_agent.merged" ? "merged" : "discarded",
+      };
+      break;
+    }
+    default:
+      return list;
+  }
+  return list.map((item, position) => (position === index ? next : item));
+}
+
 export type GoalRequest = (
   method:
     | "startGoal"
@@ -189,6 +269,12 @@ export interface GoalPanelProps {
     permissionMode: PermissionMode,
   ) => Promise<unknown>;
   onChanged?: () => Promise<void>;
+  /** Merge or discard a model-launched worker; the click is the approval. */
+  onMergeAgent?: (parentSessionId: string, agentId: string) => Promise<unknown>;
+  onDiscardAgent?: (
+    parentSessionId: string,
+    agentId: string,
+  ) => Promise<unknown>;
   /** Subscribe to Host events; returns an unsubscribe function. */
   subscribe?: (listener: (event: RunEvent) => void) => () => void;
   labels?: Partial<GoalPanelCopy>;
@@ -221,6 +307,9 @@ export interface GoalPanelCopy {
   verified: string;
   noChanges: string;
   taskStatus: Record<MultiAgentTaskStatus, string>;
+  subagents?: string;
+  mergeAgent?: string;
+  discardAgent?: string;
 }
 
 export const defaultGoalPanelCopy: GoalPanelCopy = {
@@ -249,6 +338,9 @@ export const defaultGoalPanelCopy: GoalPanelCopy = {
   batchDone: "Finished",
   verified: "Verified",
   noChanges: "No changes",
+  subagents: "Sub-agents",
+  mergeAgent: "Merge",
+  discardAgent: "Discard",
   taskStatus: {
     pending: "Pending",
     running: "Running",
@@ -269,18 +361,47 @@ export function GoalPanel({
   onRequest,
   onMultiAgent,
   onChanged,
+  onMergeAgent,
+  onDiscardAgent,
   subscribe,
   labels,
   copy,
 }: GoalPanelProps) {
   const text = { ...defaultGoalPanelCopy, ...labels, ...copy };
   const [batches, setBatches] = useState<MultiAgentBatchView[]>([]);
+  const [subagents, setSubagents] = useState<SubagentView[]>([]);
+  const [subagentBusy, setSubagentBusy] = useState<string>();
+  const [agentError, setAgentError] = useState<string>();
   useEffect(() => {
     if (!subscribe) return;
-    return subscribe((event) =>
-      setBatches((current) => reduceMultiAgentBatches(current, event)),
-    );
+    return subscribe((event) => {
+      setBatches((current) => reduceMultiAgentBatches(current, event));
+      setSubagents((current) => reduceSubagents(current, event));
+    });
   }, [subscribe]);
+  const agentAction = async (
+    action: typeof onMergeAgent,
+    agent: SubagentView,
+  ) => {
+    if (!action) return;
+    setSubagentBusy(agent.agentId);
+    setAgentError(undefined);
+    try {
+      const result = (await action(agent.parentSessionId, agent.agentId)) as
+        | { merged?: boolean; reason?: string; conflicts?: string[] }
+        | undefined;
+      if (result && result.merged === false)
+        setAgentError(
+          [result.reason, ...(result.conflicts ?? [])]
+            .filter(Boolean)
+            .join(" · "),
+        );
+    } catch (error) {
+      setAgentError(error instanceof Error ? error.message : String(error));
+    } finally {
+      setSubagentBusy(undefined);
+    }
+  };
   const [loadedRuns, setLoadedRuns] =
     useState<Record<string, GoalRunSummary[]>>(runs);
   useEffect(() => {
@@ -312,6 +433,12 @@ export function GoalPanel({
     await onRequest(method, { goalId, ...extra });
     await onChanged?.();
   };
+  const [form, setForm] = useState<{
+    method: "goalEvidence" | "attachGoalRun" | "recordGoalRunProgress";
+    goalId: string;
+    title: string;
+    fields: GoalScheduleDialogField[];
+  }>();
   const [tasksText, setTasksText] = useState("");
   const [agentBusy, setAgentBusy] = useState(false);
   const [agentResult, setAgentResult] = useState<string>();
@@ -359,6 +486,15 @@ export function GoalPanel({
   };
   return (
     <section className="product-panel goal-panel" aria-label={text.ariaLabel}>
+      {form && (
+        <GoalScheduleFormDialog
+          title={form.title}
+          cancelLabel={text.cancel}
+          fields={form.fields}
+          onClose={() => setForm(undefined)}
+          onSave={(values) => act(form.method, form.goalId, values)}
+        />
+      )}
       <div className="product-panel-head">
         <div>
           <span className="eyebrow">GOALS</span>
@@ -397,45 +533,53 @@ export function GoalPanel({
                 )}
                 {(goal.status === "active" || goal.status === "paused") && (
                   <button
-                    onClick={() => {
-                      const evidence = window.prompt(text.evidence);
-                      if (evidence?.trim())
-                        void act("goalEvidence", goal.id, {
-                          evidence: evidence.trim(),
-                        });
-                    }}
+                    onClick={() =>
+                      setForm({
+                        method: "goalEvidence",
+                        goalId: goal.id,
+                        title: text.addEvidence,
+                        fields: [{ name: "evidence", label: text.evidence }],
+                      })
+                    }
                   >
                     {text.addEvidence}
                   </button>
                 )}
                 {goal.status === "active" && (
                   <button
-                    onClick={() => {
-                      const runId = window.prompt(text.runId);
-                      if (runId?.trim())
-                        void act("attachGoalRun", goal.id, {
-                          runId: runId.trim(),
-                        });
-                    }}
+                    onClick={() =>
+                      setForm({
+                        method: "attachGoalRun",
+                        goalId: goal.id,
+                        title: text.attachRun,
+                        fields: [{ name: "runId", label: text.runId }],
+                      })
+                    }
                   >
                     {text.attachRun}
                   </button>
                 )}
                 {goal.status === "active" && goalRuns.length > 0 && (
                   <button
-                    onClick={() => {
-                      const runId = window.prompt(
-                        text.runId,
-                        goalRuns[0]?.runId,
-                      );
-                      const progress = window.prompt(text.progress);
-                      if (runId?.trim() && progress?.trim())
-                        void act("recordGoalRunProgress", goal.id, {
-                          runId: runId.trim(),
-                          progress: progress.trim(),
-                          status: "active",
-                        });
-                    }}
+                    onClick={() =>
+                      setForm({
+                        method: "recordGoalRunProgress",
+                        goalId: goal.id,
+                        title: text.recordProgress,
+                        fields: [
+                          {
+                            name: "runId",
+                            label: text.runId,
+                            value: goalRuns[0]?.runId,
+                          },
+                          {
+                            name: "progress",
+                            label: text.progress,
+                            multiline: true,
+                          },
+                        ],
+                      })
+                    }
                   >
                     {text.recordProgress}
                   </button>
@@ -546,6 +690,74 @@ export function GoalPanel({
             </section>
           ))}
         </div>
+      )}
+      {subagents.length > 0 && (
+        <section className="multi-agent-batch" aria-label={text.subagents}>
+          <header>
+            <strong>{text.subagents}</strong>
+          </header>
+          {agentError && (
+            <p className="multi-agent-error" role="alert">
+              {agentError}
+            </p>
+          )}
+          <ul aria-live="polite">
+            {subagents.map((agent) => {
+              const mergeable =
+                agent.status === "succeeded" && Boolean(agent.worktreePath);
+              const busy = subagentBusy === agent.agentId;
+              return (
+                <li key={agent.agentId} className="multi-agent-task">
+                  <span className={`multi-agent-status ${agent.status}`}>
+                    {agent.status}
+                  </span>
+                  <span
+                    className="multi-agent-task-title"
+                    title={agent.agentId}
+                  >
+                    {agent.role} · {agent.agentId}
+                  </span>
+                  {agent.diffSummary !== undefined && (
+                    <small>
+                      {summarizeDiff(agent.diffSummary) || text.noChanges}
+                    </small>
+                  )}
+                  {agent.worktreePath && (
+                    <code
+                      className="multi-agent-worktree"
+                      title={agent.worktreePath}
+                    >
+                      {agent.worktreePath}
+                    </code>
+                  )}
+                  {agent.error && (
+                    <small className="multi-agent-error">{agent.error}</small>
+                  )}
+                  {mergeable && onMergeAgent && (
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => void agentAction(onMergeAgent, agent)}
+                    >
+                      {text.mergeAgent}
+                    </button>
+                  )}
+                  {agent.worktreePath &&
+                    agent.status !== "running" &&
+                    onDiscardAgent && (
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() => void agentAction(onDiscardAgent, agent)}
+                      >
+                        {text.discardAgent}
+                      </button>
+                    )}
+                </li>
+              );
+            })}
+          </ul>
+        </section>
       )}
     </section>
   );
