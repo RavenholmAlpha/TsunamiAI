@@ -595,6 +595,8 @@ export class AgentEngine {
                   this.subagents,
                   { sessionId: session.id, permissionMode },
                   cwd,
+                  (request) =>
+                    this.approval({ ...request, runId, sessionId: session.id }),
                 )
               : undefined,
           );

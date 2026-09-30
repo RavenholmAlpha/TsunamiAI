@@ -368,6 +368,27 @@ export interface RunSummary {
   changes?: RunChange[];
 }
 
+export interface QueuedMessageInput {
+  id: string;
+  sessionId: string;
+  prompt: string;
+  mode: AgentMode;
+  permissionMode: PermissionMode;
+  providerId?: string;
+  providerVersion?: string;
+  goalId?: string;
+  attachmentIds: string[];
+}
+
+export interface QueuedMessage extends QueuedMessageInput {
+  projectId: string;
+  status: "queued" | "dispatching" | "sent" | "failed" | "cancelled";
+  createdAt: string;
+  updatedAt: string;
+  runId?: string;
+  error?: string;
+}
+
 export interface RunChange {
   path: string;
   status: "modified" | "added" | "deleted" | "untracked";
@@ -400,6 +421,7 @@ export interface AppSnapshot {
   messages: Message[];
   providers: ProviderConfig[];
   runs: RunSummary[];
+  queuedMessages?: QueuedMessage[];
   goals: Goal[];
   schedules: ScheduleSummary[];
   memories: MemorySummary[];
@@ -411,6 +433,7 @@ export interface AppSnapshot {
     language: Language;
     theme: ThemeMode;
     lastProjectId?: string;
+    lastSessionId?: string;
     lastProviderId?: string;
     permissionMode: PermissionMode;
     /** JSON-backed configuration for agent-facing VAULT tools. */
@@ -471,6 +494,10 @@ export type HostMethod =
   | "forkSession"
   | "setSessionContextMode"
   | "sendMessage"
+  | "enqueueMessage"
+  | "getQueuedMessage"
+  | "cancelQueuedMessage"
+  | "retryQueuedMessage"
   | "abortRun"
   | "approve"
   | "saveProvider"
@@ -570,6 +597,8 @@ export type HostMethod =
   | "recordGoalRunProgress"
   | "listGoalRuns"
   | "runMultiAgent"
+  | "mergeAgent"
+  | "discardAgent"
   | "resumeRun"
   | "hostStatus"
   | "runtimeStats"

@@ -1,4 +1,5 @@
 import type { PermissionMode } from "../shared/contracts.js";
+import type { ApprovalRequest } from "./agent-engine.js";
 import type { McpAgentToolProvider } from "./mcp-tool-source.js";
 import type { ParentContext, SubagentService } from "./subagent-service.js";
 
@@ -22,6 +23,7 @@ export function createSubagentToolProvider(
   service: SubagentService,
   parent: ParentContext,
   projectRoot: string,
+  approve?: (request: ApprovalRequest) => Promise<boolean>,
 ): McpAgentToolProvider {
   return {
     async listTools() {
@@ -89,10 +91,24 @@ export function createSubagentToolProvider(
         },
         {
           name: "cancel_agent",
-          description: "Stop one of your running sub-agents.",
+          description:
+            "Stop one of your running sub-agents. With discard: true, also delete its worktree and branch.",
           parameters: {
             type: "object",
-            properties: { id: { type: "string" } },
+            properties: {
+              id: { type: "string" },
+              discard: { type: "boolean" },
+            },
+            required: ["id"],
+          },
+        },
+        {
+          name: "merge_agent",
+          description:
+            "Merge a finished worktree sub-agent's changes into your working tree. Requires a clean working tree; on conflict the merge is aborted and the conflicting files are returned. Needs user approval.",
+          parameters: {
+            type: "object",
+            properties: { id: { type: "string", description: "agentId" } },
             required: ["id"],
           },
         },
@@ -118,10 +134,29 @@ export function createSubagentToolProvider(
             : undefined;
         return reply(await service.wait(parent.sessionId, ids, timeout));
       }
-      if (name === "cancel_agent")
+      if (name === "cancel_agent") {
+        const id = requireString(args, "id");
         return reply(
-          await service.cancel(parent.sessionId, requireString(args, "id")),
+          args.discard === true
+            ? await service.cancel(parent.sessionId, id, true)
+            : await service.cancel(parent.sessionId, id),
         );
+      }
+      if (name === "merge_agent") {
+        const id = requireString(args, "id");
+        // Default deny: without an approver nothing is merged.
+        return reply(
+          await service.merge(parent.sessionId, id, () =>
+            approve
+              ? approve({
+                  tool: "merge_agent",
+                  args: { id },
+                  risk: "Merges a sub-agent branch into the working tree.",
+                })
+              : Promise.resolve(false),
+          ),
+        );
+      }
       if (name !== "agent") throw new Error(`Tool is not available: ${name}`);
       const result = await service.spawn(parent, {
         description: requireString(args, "description"),

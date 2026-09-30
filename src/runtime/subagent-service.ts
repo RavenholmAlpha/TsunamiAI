@@ -306,12 +306,105 @@ export class SubagentService {
     return queue.map((note) => note.text);
   }
 
-  async cancel(parentSessionId: string, id: string): Promise<SubagentRecord> {
+  async cancel(
+    parentSessionId: string,
+    id: string,
+    discard = false,
+  ): Promise<SubagentRecord> {
     const record = this.owned(parentSessionId, id);
     if (record.status === "running")
       await this.deps.runs.abort(record.runId).catch(() => undefined);
     await this.completions.get(id)?.catch(() => undefined);
+    if (discard && record.worktreePath) {
+      await this.removeWorkspace(parentSessionId, record);
+      this.deps.emit({
+        type: "multi_agent.discarded",
+        sessionId: record.sessionId,
+        payload: { agentId: id, parentSessionId },
+      });
+    }
     return record;
+  }
+
+  /**
+   * Merge a worker's branch into the parent's working tree. The parent tree
+   * must be clean; a conflict aborts the merge and reports the files.
+   */
+  async merge(
+    parentSessionId: string,
+    id: string,
+    approve: () => Promise<boolean>,
+  ): Promise<
+    | { merged: true; commit: string }
+    | { merged: false; reason: string; conflicts?: string[] }
+  > {
+    const record = this.owned(parentSessionId, id);
+    if (!record.worktreePath || !record.branch)
+      return { merged: false, reason: "Only worktree agents can be merged" };
+    if (record.status === "running")
+      return { merged: false, reason: "Sub-agent is still running" };
+    const root = this.projectRootOf(parentSessionId);
+    if (!(await this.git.isClean(root)))
+      return {
+        merged: false,
+        reason:
+          "Parent working tree has uncommitted changes; commit or stash them first",
+      };
+    // The worker leaves its edits uncommitted; commit them on its branch.
+    if (!(await this.git.isClean(record.worktreePath))) {
+      await this.git.run(record.worktreePath, ["add", "-A"]);
+      const commit = await this.git.run(record.worktreePath, [
+        "commit",
+        "-qm",
+        `tsunami: ${record.description}`,
+      ]);
+      if (!commit.ok)
+        return {
+          merged: false,
+          reason: commit.stderr.trim() || "Could not commit worker changes",
+        };
+    }
+    if (!(await approve()))
+      return { merged: false, reason: "Merge was denied" };
+    const out = await this.git.merge(root, record.branch);
+    if (!out.ok)
+      return {
+        merged: false,
+        reason: out.conflicts.length
+          ? "Merge conflict; the merge was aborted"
+          : out.error || "Merge failed",
+        conflicts: out.conflicts,
+      };
+    const head = (
+      await this.git.run(root, ["rev-parse", "HEAD"])
+    ).stdout.trim();
+    await this.removeWorkspace(parentSessionId, record);
+    this.deps.emit({
+      type: "multi_agent.merged",
+      sessionId: record.sessionId,
+      payload: { agentId: id, parentSessionId, commit: head },
+    });
+    return { merged: true, commit: head };
+  }
+
+  private projectRootOf(sessionId: string): string {
+    const session = this.deps.store.getSession(sessionId);
+    const project = this.deps.store
+      .listProjects()
+      .find((candidate) => candidate.id === session?.projectId);
+    if (!project) throw new Error("Project not found");
+    return project.rootPath;
+  }
+
+  private async removeWorkspace(
+    parentSessionId: string,
+    record: SubagentRecord,
+  ): Promise<void> {
+    if (!record.worktreePath) return;
+    const root = this.projectRootOf(parentSessionId);
+    await this.git.removeWorktree(root, record.worktreePath, true);
+    if (record.branch) await this.git.deleteBranch(root, record.branch);
+    delete record.worktreePath;
   }
 
   /** Cancel every running descendant of a session, deepest last. */

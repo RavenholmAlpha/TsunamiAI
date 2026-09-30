@@ -12,6 +12,7 @@ import type {
   ProjectTreeEntry,
   ProviderConfig,
   ProviderQuotaInfo,
+  QueuedMessage,
   RunEvent,
   SessionMetaPatch,
 } from "../shared/contracts.js";
@@ -20,6 +21,7 @@ import {
   type ContextMode,
   isRunnableContextMode,
 } from "../shared/contracts.js";
+import { providerRevision } from "../shared/provider-revision.js";
 import { AgentEngine, type ApprovalRequest } from "./agent-engine.js";
 import { AttachmentService, resolveMessageImages } from "./attachments.js";
 import { type BrowserActionInput, BrowserManager } from "./browser.js";
@@ -91,6 +93,10 @@ const HOST_METHODS = [
   "forkSession",
   "setSessionContextMode",
   "sendMessage",
+  "enqueueMessage",
+  "getQueuedMessage",
+  "cancelQueuedMessage",
+  "retryQueuedMessage",
   "abortRun",
   "approve",
   "saveProvider",
@@ -287,11 +293,13 @@ export class RuntimeHost {
     Promise<SmoothContextController>
   >();
   private readonly claimingSessions = new Set<string>();
+  private readonly queueDrains = new Map<string, Promise<void>>();
   private server?: net.Server;
   private scheduler?: NodeJS.Timeout;
   private heartbeat?: NodeJS.Timeout;
   private info?: HostInfo;
   private started = false;
+  private stopping = false;
 
   constructor(
     readonly dataDir: string,
@@ -332,8 +340,9 @@ export class RuntimeHost {
       dataDir,
       coordinator: this.coordinator,
       runs: {
-        start: (sessionId, prompt, permissionMode, overrides, providerId) => ({
-          runId: this.subagentEngine().start(
+        start: (sessionId, prompt, permissionMode, overrides, providerId) => {
+          const engine = this.subagentEngine();
+          const run = engine.start(
             sessionId,
             prompt,
             "execute",
@@ -341,8 +350,10 @@ export class RuntimeHost {
             providerId,
             undefined,
             overrides,
-          ).id,
-        }),
+          );
+          this.activeAgents.set(run.id, engine);
+          return { runId: run.id };
+        },
         abort: (runId) => this.subagentEngine().abort(runId),
       },
       emit: (event) => this.emit(event),
@@ -360,7 +371,20 @@ export class RuntimeHost {
         this.vault,
         this.skills,
         (input) => this.requestApproval(input),
-        (event) => this.broadcast(event),
+        (event) => {
+          this.broadcast(event);
+          if (
+            event.runId &&
+            [
+              "run.finished",
+              "run.failed",
+              "run.cancelled",
+              "run.interrupted",
+              "run.unknown",
+            ].includes(event.type)
+          )
+            this.activeAgents.delete(event.runId);
+        },
         this.dataDir,
         this.oauth,
       );
@@ -391,6 +415,7 @@ export class RuntimeHost {
 
   async start(): Promise<HostInfo> {
     if (this.started && this.info) return this.info;
+    this.stopping = false;
     const endpoint = endpointFor(this.dataDir);
     const token = crypto.randomBytes(32).toString("hex");
     await fs.mkdir(this.dataDir, { recursive: true });
@@ -440,6 +465,7 @@ export class RuntimeHost {
     );
     const vault = this.vault.initialize();
     const recoveredRuns = this.store.recoverStaleRunsDetailed();
+    this.goals.recoverRuns();
     for (const recovered of recoveredRuns)
       this.emit({
         type:
@@ -453,6 +479,7 @@ export class RuntimeHost {
           recoveryStatus: recovered.status,
         },
       });
+    this.store.recoverMessageQueue();
     await this.skills.discover();
     await this.mcp.reconnectPersisted();
     // Multi-agent batches survive a restart: finished workers keep their
@@ -479,15 +506,21 @@ export class RuntimeHost {
       payload: { pid: process.pid, vault: vault.message },
     });
     this.started = true;
+    for (const sessionId of new Set(
+      this.store.listQueuedMessages().map((message) => message.sessionId),
+    ))
+      void this.drainMessageQueue(sessionId);
     return this.info;
   }
 
   async stop(): Promise<void> {
+    this.stopping = true;
     this.oauth.cancelLogin();
     if (this.scheduler) clearInterval(this.scheduler);
     if (this.heartbeat) clearInterval(this.heartbeat);
     this.scheduler = undefined;
     this.heartbeat = undefined;
+    await Promise.allSettled([...this.queueDrains.values()]);
     await Promise.all(
       [...this.activeAgents].map(([runId, engine]) => engine.abort(runId)),
     );
@@ -747,6 +780,45 @@ export class RuntimeHost {
         stringParam(params, "contextMode") as ContextMode,
       );
     if (method === "sendMessage") return this.sendMessage(params);
+    if (method === "enqueueMessage") return this.enqueueMessage(params);
+    if (method === "getQueuedMessage")
+      return this.store.getQueuedMessage(stringParam(params, "id"));
+    if (method === "cancelQueuedMessage") {
+      if (
+        !this.store.getQueuedMessage(stringParam(params, "id")) &&
+        params.sessionId
+      ) {
+        validateParams("enqueueMessage", params);
+        const session = this.store.getSession(stringParam(params, "sessionId"));
+        if (!session || session.projectId !== stringParam(params, "projectId"))
+          throw new Error("The selected project does not own this session");
+        // A durable cancelled row also rejects a delayed original request.
+        this.store.enqueueMessage({
+          id: stringParam(params, "id"),
+          sessionId: session.id,
+          prompt: stringParam(params, "prompt"),
+          mode: stringParam(params, "mode") as AgentMode,
+          permissionMode: stringParam(
+            params,
+            "permissionMode",
+          ) as PermissionMode,
+          providerId: optionalString(params, "providerId"),
+          providerVersion: optionalString(params, "providerVersion"),
+          goalId: optionalString(params, "goalId"),
+          attachmentIds: (params.attachmentIds as string[] | undefined) ?? [],
+        });
+      }
+      const message = this.store.cancelQueuedMessage(stringParam(params, "id"));
+      this.emitQueueChange(message);
+      void this.drainMessageQueue(message.sessionId);
+      return message;
+    }
+    if (method === "retryQueuedMessage") {
+      const message = this.store.retryQueuedMessage(stringParam(params, "id"));
+      this.emitQueueChange(message);
+      void this.drainMessageQueue(message.sessionId);
+      return message;
+    }
     if (method === "abortRun") {
       await this.abort(stringParam(params, "runId"));
       return { ok: true };
@@ -951,6 +1023,7 @@ export class RuntimeHost {
           "theme",
           "permissionMode",
           "lastProjectId",
+          "lastSessionId",
           "lastProviderId",
           "vaultTools",
           "aiCommitMessages",
@@ -1218,17 +1291,18 @@ export class RuntimeHost {
             ? params.evidence.filter(
                 (value): value is string => typeof value === "string",
               )
-            : [],
-          tokens: typeof params.tokens === "number" ? params.tokens : 0,
+            : undefined,
+          tokens: typeof params.tokens === "number" ? params.tokens : undefined,
           durationMs:
-            typeof params.durationMs === "number" ? params.durationMs : 0,
-          status:
-            (optionalString(params, "status") as
-              | "active"
-              | "succeeded"
-              | "failed"
-              | "cancelled"
-              | undefined) ?? "active",
+            typeof params.durationMs === "number"
+              ? params.durationMs
+              : undefined,
+          status: optionalString(params, "status") as
+            | "active"
+            | "succeeded"
+            | "failed"
+            | "cancelled"
+            | undefined,
         },
       );
     if (method === "listGoalRuns")
@@ -1247,6 +1321,19 @@ export class RuntimeHost {
           | PermissionMode
           | undefined) ?? "auto",
         optionalString(params, "parentSessionId"),
+      );
+    // The user clicked merge/discard in the UI; that click is the approval.
+    if (method === "mergeAgent")
+      return this.subagents.merge(
+        stringParam(params, "parentSessionId"),
+        stringParam(params, "agentId"),
+        async () => true,
+      );
+    if (method === "discardAgent")
+      return this.subagents.cancel(
+        stringParam(params, "parentSessionId"),
+        stringParam(params, "agentId"),
+        true,
       );
     if (method === "pickProject") return undefined;
     throw new Error(`Unsupported host method: ${method}`);
@@ -1308,6 +1395,10 @@ export class RuntimeHost {
     const sessionId = stringParam(params, "sessionId");
     const session = this.store.getSession(sessionId);
     if (!session) throw new Error("Session not found");
+    if (this.stopping) throw new Error("Runtime Host is stopping");
+    const expectedProject = optionalString(params, "projectId");
+    if (expectedProject && expectedProject !== session.projectId)
+      throw new Error("The selected project does not own this session");
     if (this.claimingSessions.has(sessionId))
       throw new Error("This session is already preparing a run");
     this.claimingSessions.add(sessionId);
@@ -1356,9 +1447,11 @@ export class RuntimeHost {
         const goal = this.store.listGoals().find((item) => item.id === goalId);
         if (!goal || goal.projectId !== session.projectId)
           throw new Error("Goal is not part of this project");
-        if (goal.status === "draft" || goal.status === "paused")
-          this.goals.start(goalId);
-        else if (goal.status !== "active")
+        if (goal.status === "draft" || goal.status === "paused") {
+          const started = this.goals.start(goalId);
+          if (started.status !== "active")
+            throw new Error(`Goal cannot run from ${started.status}`);
+        } else if (goal.status !== "active")
           throw new Error(`Goal cannot run from ${goal.status}`);
       }
       const smooth =
@@ -1410,15 +1503,15 @@ export class RuntimeHost {
               .then(() =>
                 this.goals.recordRunProgress(goalId!, event.runId!, {
                   progress: text,
-                  evidence: status === "succeeded" && text ? [text] : [],
+                  evidence: status === "succeeded" && text ? [text] : undefined,
                   tokens:
                     typeof event.payload.tokens === "number"
                       ? event.payload.tokens
-                      : 0,
+                      : undefined,
                   durationMs:
                     typeof event.payload.durationMs === "number"
                       ? event.payload.durationMs
-                      : 0,
+                      : undefined,
                   status,
                 }),
               )
@@ -1442,6 +1535,19 @@ export class RuntimeHost {
       );
       engine.setMcpTools(this.mcpAgentTools());
       engine.setSubagents(this.subagents);
+      if (this.stopping) throw new Error("Runtime Host is stopping");
+      const expectedVersion = optionalString(params, "providerVersion");
+      const currentProvider = this.store
+        .listProviders()
+        .find((item) => item.id === provider?.id);
+      if (
+        expectedVersion &&
+        (!currentProvider ||
+          expectedVersion !== providerRevision(currentProvider))
+      )
+        throw new Error(
+          "The model configuration changed while preparing this task.",
+        );
       const run = engine.start(
         sessionId,
         prompt,
@@ -1462,6 +1568,129 @@ export class RuntimeHost {
       return { runId: run.id };
     } finally {
       this.claimingSessions.delete(sessionId);
+    }
+  }
+
+  private enqueueMessage(params: Record<string, unknown>): QueuedMessage {
+    if (this.stopping) throw new Error("Runtime Host is stopping");
+    const sessionId = stringParam(params, "sessionId");
+    const session = this.store.getSession(sessionId);
+    if (!session) throw new Error("Session not found");
+    const projectId = optionalString(params, "projectId");
+    if (projectId && projectId !== session.projectId)
+      throw new Error("The selected project does not own this session");
+    const id = stringParam(params, "id");
+    const existing = this.store.getQueuedMessage(id);
+    const providerId =
+      optionalString(params, "providerId") ??
+      existing?.providerId ??
+      this.store.listProviders().find((provider) => provider.enabled)?.id;
+    const provider = this.store
+      .listProviders()
+      .find((item) => item.id === providerId);
+    const currentVersion = provider ? providerRevision(provider) : undefined;
+    const requestedVersion =
+      optionalString(params, "providerVersion") ??
+      (existing ? existing.providerVersion : currentVersion);
+    if (!existing && requestedVersion !== currentVersion)
+      throw new Error(
+        "The model configuration changed. Review the saved submission before retrying.",
+      );
+    if (
+      !existing &&
+      !this.store
+        .listProviders()
+        .some((provider) => provider.id === providerId && provider.enabled)
+    )
+      throw new Error("Select an enabled model before sending a message");
+    const message = this.store.enqueueMessage({
+      id,
+      sessionId,
+      prompt: stringParam(params, "prompt"),
+      mode:
+        (optionalString(params, "mode") as AgentMode | undefined) ?? "execute",
+      permissionMode:
+        (optionalString(params, "permissionMode") as
+          | PermissionMode
+          | undefined) ?? this.store.getSettings().permissionMode,
+      providerId,
+      providerVersion: requestedVersion,
+      ...(optionalString(params, "goalId")
+        ? { goalId: optionalString(params, "goalId") }
+        : {}),
+      attachmentIds: (params.attachmentIds as string[] | undefined) ?? [],
+    });
+    this.emitQueueChange(message);
+    void this.drainMessageQueue(sessionId);
+    return message;
+  }
+
+  private emitQueueChange(message: QueuedMessage): void {
+    this.emit({
+      type: "message.queue.updated",
+      projectId: message.projectId,
+      sessionId: message.sessionId,
+      payload: { id: message.id, status: message.status },
+    });
+  }
+
+  private drainMessageQueue(sessionId: string): Promise<void> {
+    const current = this.queueDrains.get(sessionId);
+    if (current) return current;
+    const drain = this.dispatchNextQueuedMessage(sessionId).finally(() => {
+      this.queueDrains.delete(sessionId);
+    });
+    this.queueDrains.set(sessionId, drain);
+    return drain;
+  }
+
+  private async dispatchNextQueuedMessage(sessionId: string): Promise<void> {
+    if (
+      !this.started ||
+      this.stopping ||
+      this.claimingSessions.has(sessionId) ||
+      this.store.hasActiveSessionRun(sessionId)
+    )
+      return;
+    const message = this.store.claimNextQueuedMessage(sessionId);
+    if (!message) return;
+    this.emitQueueChange(message);
+    try {
+      const provider = this.store
+        .listProviders()
+        .find((item) => item.id === message.providerId);
+      if (
+        message.providerVersion &&
+        (!provider || message.providerVersion !== providerRevision(provider))
+      )
+        throw new Error(
+          "The model configuration changed after this task was queued. Cancel it and submit a new task after reviewing the model.",
+        );
+      const { runId } = await this.sendMessage({
+        sessionId,
+        projectId: message.projectId,
+        prompt: message.prompt,
+        mode: message.mode,
+        permissionMode: message.permissionMode,
+        providerId: message.providerId,
+        providerVersion: message.providerVersion,
+        goalId: message.goalId,
+        attachmentIds: message.attachmentIds,
+      });
+      this.emitQueueChange(
+        this.store.updateQueuedMessage(message.id, {
+          status: "sent",
+          runId,
+          error: undefined,
+        }),
+      );
+    } catch (reason) {
+      this.emitQueueChange(
+        this.store.updateQueuedMessage(message.id, {
+          status: "failed",
+          error: reason instanceof Error ? reason.message : String(reason),
+        }),
+      );
     }
   }
 
@@ -3200,6 +3429,31 @@ export class RuntimeHost {
     const line = JSON.stringify({ event }) + "\n";
     for (const socket of this.sockets)
       if (!socket.destroyed) socket.write(line);
+    if (
+      event.runId &&
+      [
+        "run.finished",
+        "run.failed",
+        "run.cancelled",
+        "run.interrupted",
+        "run.unknown",
+      ].includes(event.type)
+    ) {
+      const sessionId =
+        event.sessionId ?? this.store.getRun(event.runId)?.sessionId;
+      if (!sessionId) return;
+      if (event.type !== "run.finished") {
+        for (const message of this.store.failPendingMessages(
+          sessionId,
+          "The previous run did not finish successfully. Review the session before retrying.",
+        ))
+          this.emitQueueChange(message);
+      } else {
+        setImmediate(() => {
+          void this.drainMessageQueue(sessionId);
+        });
+      }
+    }
   }
   private write(socket: Socket, response: HostResponse): void {
     if (!socket.destroyed) socket.write(`${JSON.stringify(response)}\n`);
@@ -3510,9 +3764,14 @@ function validateParams(
       if (!CONTEXT_MODES.includes(params.contextMode as ContextMode))
         throw new Error("Invalid parameter: contextMode");
       return;
+    case "enqueueMessage":
     case "sendMessage":
+      if (method === "enqueueMessage") requireString("id");
       requireString("sessionId");
       requireString("prompt");
+      if (params.projectId !== undefined) requireString("projectId");
+      for (const key of ["providerId", "providerVersion", "goalId"])
+        if (params[key] !== undefined) requireString(key);
       optionalEnum("mode", ["plan", "execute", "goal"]);
       optionalEnum("permissionMode", ["ask", "auto", "full", "yolo"]);
       if (
@@ -3524,6 +3783,11 @@ function validateParams(
           ))
       )
         throw new Error("Invalid parameter: attachmentIds");
+      return;
+    case "cancelQueuedMessage":
+    case "getQueuedMessage":
+    case "retryQueuedMessage":
+      requireString("id");
       return;
     case "abortRun":
       requireString("runId");

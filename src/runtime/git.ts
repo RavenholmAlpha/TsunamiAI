@@ -234,6 +234,39 @@ export class GitService {
     };
   }
 
+  async isClean(cwd: string): Promise<boolean> {
+    const result = await this.run(cwd, ["status", "--porcelain"]);
+    return result.ok && result.stdout.trim() === "";
+  }
+
+  /** Merge a branch; on conflict the merge is aborted and files reported. */
+  async merge(
+    cwd: string,
+    branch: string,
+  ): Promise<{ ok: true } | { ok: false; conflicts: string[]; error: string }> {
+    const result = await this.run(
+      cwd,
+      ["merge", "--no-ff", "--no-edit", branch],
+      120_000,
+    );
+    if (result.ok) return { ok: true };
+    const unmerged = await this.run(cwd, [
+      "diff",
+      "--name-only",
+      "--diff-filter=U",
+    ]);
+    await this.run(cwd, ["merge", "--abort"]);
+    return {
+      ok: false,
+      conflicts: unmerged.stdout.split(/\r?\n/).filter(Boolean),
+      error: result.stderr.trim(),
+    };
+  }
+
+  async deleteBranch(cwd: string, branch: string): Promise<GitResult> {
+    return this.run(cwd, ["branch", "-D", branch]);
+  }
+
   async removeWorktree(
     cwd: string,
     targetPath: string,
