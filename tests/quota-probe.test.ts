@@ -1,8 +1,12 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { fetchProviderQuota } from "../src/runtime/quota.js";
 import { SecretStore } from "../src/runtime/secrets.js";
 import type { RuntimeStore } from "../src/runtime/store.js";
 import type { ProviderConfig } from "../src/shared/contracts.js";
+
+beforeEach(() => {
+  vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("offline fixture"));
+});
 
 afterEach(() => {
   vi.restoreAllMocks();

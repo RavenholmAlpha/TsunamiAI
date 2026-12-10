@@ -133,10 +133,12 @@ describe("system prompt", () => {
 
   it("describes the editing tools only when they are registered", () => {
     const execute = buildSystemPrompt({ cwd: "C:/w", mode: "execute" });
-    expect(execute).toContain("write_file");
-    expect(execute).toContain("git_diff");
+    expect(execute).toContain("Prefer edit");
+    expect(execute).toContain("git diff");
+    expect(execute).not.toContain("write_file");
+    expect(execute).not.toContain("run_command");
     const plan = buildSystemPrompt({ cwd: "C:/w", mode: "plan" });
-    expect(plan).not.toContain("write_file");
+    expect(plan).not.toContain("Prefer edit");
     expect(plan).toMatch(/Do not modify files/i);
   });
 

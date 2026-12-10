@@ -3,7 +3,8 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { AgentEngine } from "../src/runtime/agent-engine.js";
 import { MultiAgentCoordinator } from "../src/runtime/multi-agent.js";
 import { SecretStore } from "../src/runtime/secrets.js";
 import { SkillsManager } from "../src/runtime/skills.js";
@@ -13,6 +14,7 @@ import { VaultAdapter } from "../src/runtime/vault-adapter.js";
 const run = promisify(execFile);
 const roots: string[] = [];
 afterEach(async () => {
+  vi.restoreAllMocks();
   for (const root of roots.splice(0))
     await fs.rm(root, { recursive: true, force: true, maxRetries: 5 });
 });
@@ -75,6 +77,35 @@ describe("MultiAgentCoordinator", () => {
             event.type !== "multi_agent.completed",
         ),
       ).toBe(true);
+      vi.spyOn(AgentEngine.prototype, "start").mockImplementation(
+        (sessionId) => {
+          const run = store.createRun(sessionId, "fixture", "fixture");
+          store.updateRun(run.id, "succeeded");
+          return run;
+        },
+      );
+      const completed = await coordinator.run(parent.id, [
+        { id: "unchecked", title: "Unchecked", prompt: "fixture" },
+      ]);
+      expect(completed[0]).toMatchObject({
+        status: "succeeded",
+        verified: false,
+        diffAvailable: true,
+      });
+      const completion = events.find(
+        (event) =>
+          event.type === "multi_agent.completed" &&
+          event.payload.taskId === "unchecked",
+      );
+      expect(completion?.payload).toMatchObject({
+        verified: false,
+        diffAvailable: true,
+      });
+      const reviewed = await coordinator.review(
+        String(completion?.payload.batchId),
+        "unchecked",
+      );
+      expect(reviewed).toMatchObject({ verified: false, diffAvailable: true });
     } finally {
       store.close();
       vault.close();

@@ -13,7 +13,13 @@ import {
   type EngineAdapterEvent,
   type EngineToolExecutionEvent,
 } from "./engine-adapter.js";
+import {
+  resolveExecutionConfig,
+  validateExecutionConfig,
+} from "./execution-config.js";
 import { captureRunBaseline, collectRunChanges, GitService } from "./git.js";
+import { sessionGoalId, startBudgetProxy } from "./goal-budget.js";
+import { getInteractions } from "./interactions.js";
 import {
   composeToolProviders,
   type McpAgentToolProvider,
@@ -35,7 +41,7 @@ import {
 import type { SecretStore } from "./secrets.js";
 import type { SkillsManager } from "./skills.js";
 import type { SmoothContextController } from "./smooth-context.js";
-import type { RuntimeStore } from "./store.js";
+import { canonicalToolArgs, type RuntimeStore } from "./store.js";
 import type { SubagentService } from "./subagent-service.js";
 import { createSubagentToolProvider } from "./subagent-tools.js";
 import { buildSystemPrompt } from "./system-prompt.js";
@@ -61,6 +67,95 @@ export interface ApprovalRequest {
 }
 
 export class AgentEngine {
+  private static readonly owners = new WeakMap<
+    RuntimeStore,
+    Set<AgentEngine>
+  >();
+  private static readonly closing = new WeakSet<RuntimeStore>();
+  private readonly aborts = new Map<string, Promise<void>>();
+  private readonly settlementErrors: unknown[] = [];
+
+  static stopAdmission(store: RuntimeStore): void {
+    AgentEngine.closing.add(store);
+  }
+  static async drainStore(store: RuntimeStore): Promise<void> {
+    AgentEngine.stopAdmission(store);
+    const errors: unknown[] = [];
+    while (AgentEngine.owners.get(store)?.size) {
+      const engines = [...AgentEngine.owners.get(store)!];
+      const results = await Promise.allSettled(
+        engines.map((engine) => engine.shutdown()),
+      );
+      for (const result of results)
+        if (result.status === "rejected") errors.push(result.reason);
+    }
+    if (errors.length)
+      throw new AggregateError(errors, "Agent execution cleanup failed");
+  }
+
+  async settled(): Promise<void> {
+    await Promise.allSettled([
+      ...this.executions.values(),
+      ...this.aborts.values(),
+    ]);
+    if (this.settlementErrors.length)
+      throw new AggregateError(
+        this.settlementErrors,
+        "Run finalization failed",
+      );
+  }
+
+  private async shutdown(): Promise<void> {
+    try {
+      const results = await Promise.allSettled(
+        [...this.executions.keys()].map((id) => this.abort(id)),
+      );
+      await this.settled();
+      const failures = results.filter(
+        (result): result is PromiseRejectedResult =>
+          result.status === "rejected",
+      );
+      if (failures.length)
+        throw new AggregateError(
+          failures.map((result) => result.reason),
+          "Cancellation failed",
+        );
+    } finally {
+      AgentEngine.owners.get(this.store)?.delete(this);
+    }
+  }
+
+  private releaseOwnership(): void {
+    if (
+      this.executions.size ||
+      this.aborts.size ||
+      this.settlementErrors.length
+    )
+      return;
+    AgentEngine.owners.get(this.store)?.delete(this);
+  }
+  private readonly executionVersions = new Map<string, string | undefined>();
+  private readonly toolStarts = new Map<
+    string,
+    {
+      args: Record<string, unknown>;
+      tool: string;
+      startedAt: string;
+      digest: Promise<string | undefined>;
+      executionBaseline?: string;
+    }
+  >();
+  private readonly toolEvidenceTasks = new Set<Promise<void>>();
+  private readonly toolEvidenceErrors: unknown[] = [];
+  private async drainToolEvidence(): Promise<void> {
+    while (this.toolEvidenceTasks.size)
+      await Promise.allSettled([...this.toolEvidenceTasks]);
+    if (this.toolEvidenceErrors.length)
+      throw new AggregateError(
+        this.toolEvidenceErrors,
+        "Tool evidence persistence failed",
+      );
+  }
   private readonly controllers = new Map<string, AbortController>();
   private readonly runOverrides = new Map<string, RunOverrides>();
   private readonly adapters = new Map<string, EngineAdapter>();
@@ -120,12 +215,21 @@ export class AgentEngine {
     attachments?: { images: ImageBlock[]; attachmentIds: string[] },
     overrides?: RunOverrides,
   ): RunSummary {
+    if (AgentEngine.closing.has(this.store))
+      throw new Error("Runtime Host is stopping");
     const session = this.store.getSession(sessionId);
     if (!session) throw new Error("Session not found");
     const project = this.store
       .listProjects()
       .find((candidate) => candidate.id === session.projectId);
     if (!project) throw new Error("Project not found");
+    const effectiveConfig = resolveExecutionConfig(this.store, project.id, {
+      permissionMode,
+      providerId,
+      parentSessionId: session.parentSessionId,
+    });
+    permissionMode = effectiveConfig.permissionMode;
+    providerId = effectiveConfig.providerId;
     const providers = this.store.listProviders();
     const provider = providerId
       ? providers.find(
@@ -147,6 +251,7 @@ export class AgentEngine {
       userMessage.id,
     );
     this.store.setRunConfig(run.id, {
+      effectiveConfig,
       mode,
       permissionMode,
       ...(provider ? { providerId: provider.id } : {}),
@@ -174,16 +279,26 @@ export class AgentEngine {
     runId: string,
     options: { allowUnknown?: boolean; note?: string } = {},
   ): RunSummary {
+    if (AgentEngine.closing.has(this.store))
+      throw new Error("Runtime Host is stopping");
     const previous = this.store.getRun(runId);
     if (!previous) throw new Error("Run not found");
     const config = this.store.getRunConfig(runId);
     if (!config) throw new Error("Run has no saved launch config to resume");
+    if (config.effectiveConfig)
+      validateExecutionConfig(this.store, config.effectiveConfig);
     const session = this.store.getSession(previous.sessionId);
     if (!session) throw new Error("Session not found");
     const project = this.store
       .listProjects()
       .find((candidate) => candidate.id === session.projectId);
     if (!project) throw new Error("Project not found");
+    const effectiveConfig = resolveExecutionConfig(this.store, project.id, {
+      permissionMode: config.permissionMode,
+      providerId: config.providerId,
+      executionMode: config.effectiveConfig?.executionMode,
+      parentSessionId: session.parentSessionId,
+    });
     const provider = this.store
       .listProviders()
       .find(
@@ -194,6 +309,11 @@ export class AgentEngine {
     if (!provider) throw new Error("The run's model provider is unavailable");
     if (!this.store.reopenRun(runId, options.allowUnknown === true))
       throw new Error(`Run cannot be resumed from status ${previous.status}`);
+    this.store.setRunConfig(runId, {
+      ...config,
+      permissionMode: effectiveConfig.permissionMode,
+      effectiveConfig,
+    });
     const run = this.store.getRun(runId) as RunSummary;
     const prompt = [
       "The previous run of this task was interrupted (the host stopped before it finished).",
@@ -216,7 +336,7 @@ export class AgentEngine {
       project,
       prompt,
       config.mode as AgentMode,
-      config.permissionMode,
+      effectiveConfig.permissionMode,
       provider,
       [],
     );
@@ -232,6 +352,9 @@ export class AgentEngine {
     provider: ProviderConfig | undefined,
     images: ImageBlock[],
   ): RunSummary {
+    const owners = AgentEngine.owners.get(this.store) ?? new Set<AgentEngine>();
+    owners.add(this);
+    AgentEngine.owners.set(this.store, owners);
     const sessionId = session.id;
     // A resumed run reuses its id; stop ignoring events from its earlier end.
     const ignored = this.ignoredRuns.get(run.id);
@@ -283,7 +406,14 @@ export class AgentEngine {
       finishChanges,
       images,
     ).catch(async (error) => {
-      await finishChanges().catch(() => undefined);
+      await finishChanges();
+      if (
+        error &&
+        typeof error === "object" &&
+        "code" in error &&
+        error.code === "RUN_FINALIZATION_FAILED"
+      )
+        throw error;
       if (this.cancelledRuns.has(run.id)) {
         this.store.updateRun(run.id, "cancelled");
         this.store.setSessionStatus(sessionId, "cancelled");
@@ -318,24 +448,49 @@ export class AgentEngine {
       });
     });
     this.executions.set(run.id, execution);
-    void execution.finally(() => {
+    const finish = () => {
       this.executions.delete(run.id);
       this.changeFinalizers.delete(run.id);
       this.runOverrides.delete(run.id);
+      this.executionVersions.delete(run.id);
+      this.releaseOwnership();
+    };
+    void execution.then(finish, (error) => {
+      if (!this.settlementErrors.includes(error))
+        this.settlementErrors.push(error);
+      finish();
     });
     return run;
   }
 
-  async abort(runId: string, timeoutMs = 2_000): Promise<void> {
-    if (this.cancelledRuns.has(runId)) return;
+  abort(runId: string, timeoutMs = 1_000): Promise<void> {
+    const pending = this.aborts.get(runId);
+    if (pending) return pending;
+    const task = this.cancelAndJoin(runId, timeoutMs);
+    this.aborts.set(runId, task);
+    const finish = () => {
+      this.aborts.delete(runId);
+      this.releaseOwnership();
+    };
+    void task.then(finish, (error) => {
+      if (!this.settlementErrors.includes(error))
+        this.settlementErrors.push(error);
+      finish();
+    });
+    return task;
+  }
+
+  private async cancelAndJoin(runId: string, timeoutMs: number): Promise<void> {
     const run = this.store.getRun(runId);
     if (
       !run ||
       ["succeeded", "failed", "cancelled", "interrupted", "unknown"].includes(
         run.status,
       )
-    )
+    ) {
+      await this.executions.get(runId);
       return;
+    }
     this.cancelledRuns.add(runId);
     this.controllers.get(runId)?.abort();
     const adapter = this.adapters.get(runId);
@@ -343,16 +498,12 @@ export class AgentEngine {
     this.store.updateRun(runId, "cancelled");
     this.fire({ type: "run.cancelled", runId, payload: {} });
     // A cancelled parent must not leave its sub-agents running unobserved.
-    void this.subagents?.cancelChildren(run.sessionId);
-    await adapter?.abort(timeoutMs).catch(() => undefined);
-    if (execution)
-      await Promise.race([
-        execution,
-        new Promise<void>((resolve) => setTimeout(resolve, timeoutMs)),
-      ]);
-    await this.changeFinalizers
-      .get(runId)?.()
-      .catch(() => undefined);
+    await Promise.all([
+      this.subagents?.cancelChildren(run.sessionId),
+      adapter?.abort(timeoutMs),
+    ]);
+    await execution;
+    await this.changeFinalizers.get(runId)?.();
   }
 
   private async execute(
@@ -368,7 +519,7 @@ export class AgentEngine {
     finishChanges: () => Promise<void>,
     images: ImageBlock[],
   ): Promise<void> {
-    await baseline;
+    this.executionVersions.set(run.id, await baseline);
     if (!provider)
       throw new Error(
         "No model configured. Add an API key provider or a local fixture provider in Settings.",
@@ -418,11 +569,12 @@ export class AgentEngine {
     // absolute location) from skillPaths, so TSUNAMI no longer repeats a
     // path-less list the agent could not act on.
     const rules = await loadRules(cwd);
+    const toolsEnabled = provider.capabilities.tools && mode !== "plan";
     const systemPrompt = buildSystemPrompt({
       cwd,
       mode,
       rules,
-      editingTools: mode !== "plan",
+      editingTools: toolsEnabled,
     });
     if (session.contextMode === "smooth") {
       if (!this.smooth || !provider.contextWindow)
@@ -474,6 +626,17 @@ export class AgentEngine {
           sessionId: session.id,
           runId: run.id,
           payload: { ref: checkpoint.ref, commit: checkpoint.commit },
+        });
+      if (checkpoint?.filtersBypassed)
+        this.fire({
+          type: "git.snapshot.filters_bypassed",
+          projectId,
+          sessionId: session.id,
+          runId: run.id,
+          payload: {
+            reason:
+              "Raw-byte checkpoint capture and restore bypass configured Git clean/process/smudge filters.",
+          },
         });
     }
     const engineResult = await this.runWithPi(
@@ -599,7 +762,7 @@ export class AgentEngine {
     // MCP tools are unavailable in plan mode; a failed listing never blocks
     // the run, it only leaves the agent without MCP tools.
     const toolProvider =
-      mode === "plan"
+      !provider.capabilities.tools || mode === "plan"
         ? undefined
         : composeToolProviders(
             this.mcpTools,
@@ -617,7 +780,32 @@ export class AgentEngine {
       ? await startMcpToolEndpoint(
           toolProvider,
           this.controllers.get(runId)?.signal,
-        ).catch(() => undefined)
+        ).catch((error: unknown) => {
+          this.fire({
+            type: "mcp.tools.unavailable",
+            projectId,
+            sessionId: session.id,
+            runId,
+            payload: {
+              reason: "tool declarations unavailable",
+              error:
+                error instanceof Error
+                  ? error.message
+                  : "Unknown MCP discovery error",
+            },
+          });
+          return undefined;
+        })
+      : undefined;
+    const goalId = sessionGoalId(this.store, session.id);
+    const budgetProxy = goalId
+      ? await startBudgetProxy(
+          this.store,
+          goalId,
+          runId,
+          provider,
+          this.controllers.get(runId)!.signal,
+        )
       : undefined;
     const adapter = new EngineAdapter({
       projectRoot: cwd,
@@ -632,7 +820,7 @@ export class AgentEngine {
         : {}),
       model: {
         protocol: provider.protocol,
-        baseUrl: provider.baseUrl,
+        baseUrl: budgetProxy?.baseUrl ?? provider.baseUrl,
         modelId: provider.modelId,
         ...(provider.contextWindow
           ? { contextWindow: provider.contextWindow }
@@ -659,9 +847,10 @@ export class AgentEngine {
       approveProject: true,
       persistSession: true,
       permissionMode,
+      enableTools: provider.capabilities.tools,
       readOnlyTools: readOnly,
       allowedTools: overrides?.allowedTools,
-      includeCompatibilityTools: !readOnly,
+      includeCompatibilityTools: provider.capabilities.tools && !readOnly,
       vaultTools: (() => {
         const context = this.vault.getSessionContext(session.id);
         const bundlePath = findVaultEntrypoint(this.dataDir, {
@@ -685,6 +874,23 @@ export class AgentEngine {
         .filter(Boolean)
         .join("\n\n"),
       skillPaths,
+      onInteractionRequest: async (input) => {
+        this.store.updateRun(runId, "waiting");
+        this.store.setSessionStatus(session.id, "waiting");
+        try {
+          return await getInteractions(this.store).request(
+            session.id,
+            runId,
+            input,
+            this.controllers.get(runId)!.signal,
+          );
+        } finally {
+          if (!this.controllers.get(runId)?.signal.aborted) {
+            this.store.updateRun(runId, "running");
+            this.store.setSessionStatus(session.id, "running");
+          }
+        }
+      },
       onPermissionRequest: async (input) => {
         this.store.setSessionStatus(session.id, "waiting");
         this.store.updateRun(runId, "waiting");
@@ -724,6 +930,7 @@ export class AgentEngine {
       const firstMessage =
         notes.length > 0 ? [...notes, prompt].join("\n\n") : prompt;
       for (let attempt = 1; ; attempt += 1) {
+        budgetProxy?.setAttempt(attempt);
         const result = await adapter.run({
           message:
             attempt === 1
@@ -738,6 +945,7 @@ export class AgentEngine {
           onEvent: (event) =>
             this.mapEngineEvent(event, projectId, session.id, runId),
         });
+        await this.drainToolEvidence();
         allEvents.push(...result.events);
         if (result.cancelled)
           return {
@@ -805,9 +1013,25 @@ export class AgentEngine {
             await oauthBridge.syncCredential(updated, oauthCredential.refresh);
         }
       } finally {
-        await adapter.dispose();
-        await mcpEndpoint?.close();
+        const cleanup = await Promise.allSettled([
+          this.drainToolEvidence(),
+          adapter.dispose(),
+          budgetProxy?.dispose(),
+          mcpEndpoint?.close(),
+        ]);
         this.adapters.delete(runId);
+        const failures = cleanup.filter(
+          (result): result is PromiseRejectedResult =>
+            result.status === "rejected",
+        );
+        if (failures.length)
+          throw Object.assign(
+            new AggregateError(
+              failures.map((result) => result.reason),
+              "Run resource finalization failed",
+            ),
+            { code: "RUN_FINALIZATION_FAILED" },
+          );
       }
     }
   }
@@ -839,7 +1063,30 @@ export class AgentEngine {
     ) {
       const toolEvent = event as EngineToolExecutionEvent;
       const tool = toolEvent.toolName ?? "engine.tool";
+      const evidenceKey = runId + ":" + toolEvent.toolCallId;
       if (toolEvent.type === "tool_execution_start") {
+        const root =
+          this.store.getRunConfig(runId)?.effectiveConfig?.projectRoot;
+        if (
+          root &&
+          toolEvent.toolCallId &&
+          toolEvent.args &&
+          !this.toolStarts.has(evidenceKey)
+        ) {
+          this.toolStarts.set(evidenceKey, {
+            tool,
+            args: JSON.parse(canonicalToolArgs(toolEvent.args)),
+            startedAt: new Date().toISOString(),
+            executionBaseline: this.executionVersions.get(runId),
+            digest: this.git.worktreeTree(root).then(
+              (digest) => digest,
+              (error) => {
+                this.toolEvidenceErrors.push(error);
+                return undefined;
+              },
+            ),
+          });
+        }
         this.store.addMessage(
           sessionId,
           "assistant",
@@ -902,7 +1149,7 @@ export class AgentEngine {
           },
         });
       }
-      this.fire({
+      const durable = this.fire({
         type: `engine.${toolEvent.type}`,
         projectId,
         sessionId,
@@ -915,6 +1162,53 @@ export class AgentEngine {
           isError: toolEvent.isError,
         },
       });
+      if (
+        toolEvent.type === "tool_execution_end" &&
+        durable &&
+        toolEvent.toolCallId
+      ) {
+        const start = this.toolStarts.get(evidenceKey);
+        const root =
+          this.store.getRunConfig(runId)?.effectiveConfig?.projectRoot;
+        const endDigest = root
+          ? this.git.worktreeTree(root)
+          : Promise.resolve(undefined);
+        const result = toolEvent.result as
+          | { details?: { exitCode?: unknown; killed?: unknown } }
+          | undefined;
+        const task = (async () => {
+          const [before, after] = await Promise.all([start?.digest, endDigest]);
+          const versionKnown =
+            before && before === after && before === start?.executionBaseline;
+          this.store.saveTrustedToolExecution({
+            runId,
+            sessionId,
+            toolCallId: toolEvent.toolCallId!,
+            tool: start?.tool ?? tool,
+            args: start?.args ?? {},
+            command:
+              typeof start?.args.command === "string" ? start.args.command : "",
+            startedAt: start?.startedAt ?? durable.timestamp,
+            endedAt: durable.timestamp,
+            outputRef: durable.eventId,
+            exitCode: Number.isSafeInteger(result?.details?.exitCode)
+              ? Number(result!.details!.exitCode)
+              : null,
+            isError:
+              toolEvent.isError === true || result?.details?.killed === true,
+            versionStatus: versionKnown ? "known" : "unverified",
+            ...(versionKnown ? { worktreeDigest: after } : {}),
+          });
+        })();
+        this.toolEvidenceTasks.add(task);
+        void task.then(
+          () => this.toolEvidenceTasks.delete(task),
+          (error) => {
+            this.toolEvidenceTasks.delete(task);
+            this.toolEvidenceErrors.push(error);
+          },
+        );
+      }
       return;
     }
     this.fire({
@@ -931,9 +1225,10 @@ export class AgentEngine {
       RunEvent,
       "eventId" | "sequence" | "timestamp" | "schemaVersion"
     >,
-  ): void {
+  ): RunEvent | undefined {
     if (input.runId && this.ignoredRuns.has(input.runId)) return;
-    this.emit(this.store.emit(input));
+    const event = this.store.emit(input);
+    this.emit(event);
     if (
       input.runId &&
       [
@@ -952,6 +1247,7 @@ export class AgentEngine {
       cleanup.unref?.();
       this.ignoredRuns.set(input.runId, cleanup);
     }
+    return event;
   }
 }
 

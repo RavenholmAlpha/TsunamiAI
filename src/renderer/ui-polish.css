@@ -1,0 +1,3632 @@
+/* ============================================================================
+   TSUNAMI Mature UI Design System Layer (v2 — Soft Spatial Elevation)
+   Replaces harsh 1px grid lines and boxy containers with:
+   - Translucent hairline borders (soft in light, subtle luminous in dark)
+   - Spatial shell vs. inset rounded workspace canvas hierarchy
+   - Soft multi-layered ambient shadows & recessed pill segmented controls
+   - Custom tactile Slider, Switch, Checkbox, and Portaled popovers
+   - Coherent spring/decelerate motion grammar
+   ============================================================================ */
+
+/* ─── 1. Unified Design Tokens ────────────────────────────────────────────── */
+:root {
+  /* Strict, gap-free Z-Index ladder */
+  --z-base: 1;
+  --z-sticky: 20;
+  --z-dock: 80;
+  --z-drawer-backdrop: 105;
+  --z-drawer: 110;
+  --z-titlebar: 200;
+  --z-float: 300;
+  --z-popover: 1000;
+  --z-dialog: 1200;
+  --z-select: 1300;
+  --z-context-menu: 1400;
+  --z-toast: 2000;
+
+  /* Consistent control height scale (responds to data-density) */
+  --ctrl-xs: 24px;
+  --ctrl-sm: 28px;
+  --ctrl-md: 32px;
+  --control-h: var(--ctrl-sm);
+
+  /* Fallback radii — overridden live by Theme Studio's applyAppearanceToDom */
+  --radius-sm: 6px;
+  --radius-md: 8px;
+  --radius-lg: 12px;
+  --radius-xs: max(0px, calc(var(--radius-sm) - 2px));
+  --radius-xl: calc(var(--radius-lg) + 4px);
+  --radius: var(--radius-md);
+
+  /* Unified motion grammar */
+  --motion-instant: 90ms;
+  --motion-fast: 150ms;
+  --motion-base: 220ms;
+  --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+  --ease-in-out: cubic-bezier(0.4, 0, 0.2, 1);
+  --ease-spring: cubic-bezier(0.34, 1.4, 0.64, 1);
+  --ease: var(--ease-out);
+  --dur-fast: var(--motion-fast);
+  --dur-base: var(--motion-base);
+
+  /* Theme-reactive structural tokens (100% driven by Theme Studio live vars) */
+  --hairline: color-mix(in srgb, var(--line) 72%, transparent);
+  --hairline-strong: var(--line);
+  --hairline-hover: var(--line-strong);
+  --shell-bg: var(--sidebar, var(--bg));
+  --canvas-bg: var(--bg);
+  --recessed-bg: color-mix(in srgb, var(--surface-2) 78%, var(--bg));
+  --recessed-hover: var(
+    --hover,
+    color-mix(in srgb, var(--surface-3) 80%, transparent)
+  );
+  --focus-halo: color-mix(
+    in srgb,
+    var(--focus-ring, var(--accent)) 22%,
+    transparent
+  );
+
+  /* Surface elevation & backdrop scrim (derived from Theme Studio tokens) */
+  --surface-elevated: var(--surface);
+  --surface-floating: var(--surface);
+  --shadow-canvas: 0 1px 3px rgba(15, 23, 42, 0.04), 0 0 0 1px var(--hairline);
+  --shadow-xs: 0 1px 2px rgba(15, 23, 42, 0.05), 0 0 0 1px var(--hairline);
+  --shadow-sm:
+    0 2px 8px -2px rgba(15, 23, 42, 0.06), 0 1px 2px rgba(15, 23, 42, 0.03), 0 0
+    0 1px var(--hairline);
+  --shadow-md:
+    0 12px 32px -6px rgba(15, 23, 42, 0.12), 0 3px 8px -2px
+    rgba(15, 23, 42, 0.05), 0 0 0 1px var(--hairline-strong);
+  --shadow-lg:
+    0 24px 56px -12px rgba(15, 23, 42, 0.18), 0 6px 16px -4px
+    rgba(15, 23, 42, 0.07), 0 0 0 1px var(--hairline-strong);
+  --shadow: var(--shadow-md);
+  --backdrop-scrim: color-mix(in srgb, var(--bg) 24%, rgba(0, 0, 0, 0.28));
+}
+
+:root[data-density="compact"] {
+  --ctrl-xs: 22px;
+  --ctrl-sm: 26px;
+  --ctrl-md: 30px;
+}
+
+:root[data-density="spacious"] {
+  --ctrl-xs: 26px;
+  --ctrl-sm: 30px;
+  --ctrl-md: 36px;
+}
+
+:root[data-theme="dark"] {
+  /* Dark surfaces stay 100% reactive to Theme Studio's --bg/--sidebar/--surface/--surface-2/--line */
+  --surface-floating: color-mix(in srgb, var(--surface-2) 65%, var(--surface));
+  --backdrop-scrim: rgba(0, 0, 0, 0.52);
+}
+
+/* ─── 2. Consolidated Motion Keyframes ────────────────────────────────────── */
+@keyframes ui-backdrop-in {
+  from {
+    opacity: 0;
+  }
+
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes ui-dialog-in {
+  from {
+    opacity: 0;
+    transform: translateY(8px) scale(0.975);
+  }
+
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes ui-popover-down {
+  from {
+    opacity: 0;
+    transform: translateY(-4px) scale(0.985);
+  }
+
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes ui-popover-up {
+  from {
+    opacity: 0;
+    transform: translateY(4px) scale(0.985);
+  }
+
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes ui-reveal-down {
+  from {
+    opacity: 0;
+    transform: translateY(-3px);
+  }
+
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+/* ─── 3. Spatial Shell vs. Inset Workspace Canvas ─────────────────────────── */
+.window-frame,
+.app-shell {
+  background: var(--shell-bg);
+}
+
+/* Desktop inset canvas: softens the entire app into shell + floating rounded workspace */
+@media (min-width: 801px) {
+  .app-shell {
+    gap: 0;
+    padding-bottom: 6px;
+  }
+
+  .app-shell .main-area {
+    margin: 2px 0 0 2px;
+    border-radius: var(--radius-lg);
+    background: var(--canvas-bg);
+    box-shadow: var(--shadow-canvas);
+    overflow: hidden;
+  }
+
+  .app-shell.sidebar-collapsed .sidebar.sidebar-rail-only {
+    display: flex;
+    width: 48px !important;
+    min-width: 48px !important;
+    max-width: 48px !important;
+  }
+}
+
+/* ─── 4. Titlebar & Soft Recessed Command Trigger ─────────────────────────── */
+.custom-titlebar {
+  z-index: var(--z-titlebar);
+  height: 38px;
+  background: var(--shell-bg);
+  border-bottom: 0;
+}
+
+.titlebar-left {
+  padding-left: 11px;
+  gap: 9px;
+}
+
+.titlebar-brand {
+  font-size: 11.5px;
+  letter-spacing: 0.14em;
+  opacity: 0.92;
+}
+
+.titlebar-btn {
+  border-radius: var(--radius-sm);
+  transition:
+    background-color var(--motion-instant) var(--ease-out),
+    color var(--motion-instant) var(--ease-out),
+    transform var(--motion-instant) var(--ease-out);
+}
+
+.titlebar-btn:hover {
+  background: var(--recessed-hover);
+  color: var(--text);
+}
+
+.titlebar-btn:active {
+  transform: scale(0.94);
+}
+
+.titlebar-command-trigger {
+  -webkit-app-region: no-drag;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  height: 26px;
+  min-width: 0;
+  max-width: min(440px, 50vw);
+  padding: 0 6px 0 11px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm);
+  background: var(--recessed-bg);
+  color: var(--muted);
+  font-size: 11.5px;
+  cursor: pointer;
+  transition:
+    background-color var(--motion-fast) var(--ease-out),
+    border-color var(--motion-fast) var(--ease-out),
+    color var(--motion-fast) var(--ease-out),
+    box-shadow var(--motion-fast) var(--ease-out);
+}
+
+.titlebar-command-trigger:hover {
+  background: var(--surface);
+  border-color: var(--hairline-strong);
+  color: var(--text);
+  box-shadow: var(--shadow-xs);
+}
+
+.titlebar-command-trigger:active {
+  transform: scale(0.99);
+}
+
+.titlebar-command-trigger .titlebar-title-text {
+  flex: 1 1 auto;
+  min-width: 0;
+  max-width: 340px;
+  font-weight: 500;
+}
+
+.titlebar-command-kbd {
+  flex: none;
+  padding: 0 5px;
+  border: 1px solid var(--hairline);
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--surface) 70%, transparent);
+  color: var(--soft);
+  font-family: var(--font-mono, ui-monospace, monospace);
+  font-size: 10px;
+  line-height: 16px;
+}
+
+@media (max-width: 800px) {
+  .titlebar-command-kbd {
+    display: none;
+  }
+
+  .titlebar-command-trigger {
+    max-width: 44vw;
+    padding-inline: 8px;
+  }
+}
+
+/* ─── 5. Soft Sidebar, Symmetrical Dual Rails & Refined Session Tree ──────── */
+.sidebar {
+  background: var(--shell-bg);
+  transition: width var(--motion-base) var(--ease-out);
+}
+
+.app-shell.is-resizing .sidebar {
+  transition: none;
+}
+
+.sidebar-resizer::after {
+  background: transparent;
+}
+
+.sidebar-resizer:hover::after,
+.sidebar-resizer.resizing::after {
+  background: color-mix(in srgb, var(--accent) 70%, transparent);
+}
+
+/* Left Activity Bar */
+.activity-bar {
+  width: 48px;
+  min-width: 48px;
+  padding: 6px 0 8px;
+  background: transparent;
+  border-right: 1px solid var(--hairline);
+}
+
+.activity-bar-group {
+  gap: 5px;
+}
+
+.activity-bar-btn {
+  width: 34px;
+  height: 34px;
+  border-radius: var(--radius-md);
+  color: var(--muted);
+  transition:
+    color var(--motion-fast) var(--ease-out),
+    background-color var(--motion-fast) var(--ease-out),
+    box-shadow var(--motion-fast) var(--ease-out),
+    transform var(--motion-instant) var(--ease-out);
+}
+
+.activity-bar-btn:hover {
+  color: var(--text);
+  background: var(--recessed-hover);
+}
+
+.activity-bar-btn:active {
+  transform: scale(0.94);
+}
+
+.activity-bar-btn.active {
+  color: var(--accent-strong);
+  background: var(--accent-soft);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 22%, transparent);
+}
+
+.activity-bar-btn.active::before {
+  left: -4px;
+  top: 9px;
+  bottom: 9px;
+  width: 3px;
+  border-radius: 999px;
+  background: var(--accent);
+}
+
+/* Sidebar content pane — softer search, project rows & session items */
+.sidebar-pane {
+  padding: 6px 8px 8px;
+}
+
+.sidebar-pane .project-section-header {
+  padding: 2px 4px 6px;
+}
+
+.sidebar-pane .session-search {
+  min-height: 30px;
+  padding: 0 10px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm);
+  background: var(--recessed-bg);
+  font-size: 12px;
+  transition:
+    background-color var(--motion-fast) var(--ease-out),
+    border-color var(--motion-fast) var(--ease-out),
+    box-shadow var(--motion-fast) var(--ease-out);
+}
+
+.sidebar-pane .session-search:hover {
+  background: var(--recessed-hover);
+}
+
+.sidebar-pane .session-search:focus {
+  background: var(--surface);
+  border-color: color-mix(in srgb, var(--focus-ring, var(--accent)) 72%, transparent);
+  box-shadow: 0 0 0 3px var(--focus-halo);
+  outline: none;
+}
+
+.sidebar-pane .session-archive-toggle {
+  border-radius: var(--radius-sm);
+  border-color: transparent;
+  background: transparent;
+  color: var(--muted);
+  font-size: 11.5px;
+  padding: 4px 6px;
+}
+
+.sidebar-pane .session-archive-toggle:hover {
+  background: var(--recessed-bg);
+  color: var(--text);
+}
+
+.sidebar-pane .project-tree-row,
+.sidebar-pane .project-row {
+  border-radius: var(--radius-sm);
+  border-color: transparent;
+}
+
+.sidebar-pane .project-tree-row.active,
+.sidebar-pane .project-row.active {
+  background: color-mix(in srgb, var(--accent-soft) 68%, transparent);
+}
+
+.sidebar-pane .session-item {
+  border-radius: var(--radius-sm);
+  border: 1px solid transparent;
+  transition:
+    background-color var(--motion-fast) var(--ease-out),
+    color var(--motion-fast) var(--ease-out),
+    border-color var(--motion-fast) var(--ease-out);
+}
+
+.sidebar-pane .session-item:hover {
+  background: var(--recessed-bg);
+}
+
+.sidebar-pane .session-item.active {
+  background: var(--surface);
+  border-color: var(--hairline);
+  box-shadow: var(--shadow-xs);
+  color: var(--text);
+}
+
+:root[data-theme="dark"] .sidebar-pane .session-item.active {
+  background: var(--surface-2);
+  border-color: var(--hairline-strong);
+  box-shadow: none;
+}
+
+/* Right Dock — symmetrical soft rail & floating rounded panel */
+.right-dock {
+  flex: 0 0 48px;
+  min-width: 48px;
+  z-index: var(--z-dock);
+  border-left: 0;
+  background: var(--shell-bg);
+  transition: flex-basis var(--motion-base) var(--ease-out);
+}
+
+.right-dock.open {
+  flex-basis: calc(var(--right-dock-width, 380px) + 54px);
+}
+
+.right-dock.is-resizing,
+.right-dock.narrow {
+  transition: none;
+}
+
+.right-dock-rail {
+  flex: 0 0 48px;
+  width: 48px;
+  padding: 6px 0 8px;
+  gap: 5px;
+  background: transparent;
+  border-right: 0;
+}
+
+.right-dock-button {
+  position: relative;
+  width: 34px;
+  height: 34px;
+  border: 0;
+  border-radius: var(--radius-md);
+  color: var(--muted);
+  transition:
+    color var(--motion-fast) var(--ease-out),
+    background-color var(--motion-fast) var(--ease-out),
+    box-shadow var(--motion-fast) var(--ease-out),
+    transform var(--motion-instant) var(--ease-out);
+}
+
+.right-dock-button:hover {
+  border-color: transparent;
+  background: var(--recessed-hover);
+  color: var(--text);
+}
+
+.right-dock-button:active {
+  transform: scale(0.94);
+}
+
+.app-shell .right-dock-button.active {
+  border-color: transparent;
+  background: var(--accent-soft);
+  color: var(--accent-strong);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 22%, transparent);
+}
+
+.app-shell .right-dock-button.active::after {
+  content: "";
+  position: absolute;
+  right: -4px;
+  top: 9px;
+  bottom: 9px;
+  width: 3px;
+  border-radius: 999px;
+  background: var(--accent);
+}
+
+.right-dock-panel {
+  margin: 2px 6px 0 0;
+  border-radius: var(--radius-lg);
+  background: var(--canvas-bg);
+  box-shadow: var(--shadow-canvas);
+  overflow: hidden;
+  animation: ui-reveal-down var(--motion-fast) var(--ease-out);
+}
+
+.right-dock.narrow .right-dock-panel {
+  margin: 0;
+  border-radius: 0;
+  box-shadow: none;
+}
+
+.right-dock-header {
+  flex: 0 0 42px;
+  padding: 0 10px 0 14px;
+  border-bottom: 1px solid var(--hairline);
+  background: transparent;
+}
+
+.right-dock-header strong {
+  font-size: 13px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+}
+
+.right-dock-resize {
+  transition: background-color var(--motion-fast) var(--ease-out);
+}
+
+.right-dock-resize::after {
+  content: "";
+  position: absolute;
+  top: 50%;
+  left: 2px;
+  width: 2px;
+  height: 32px;
+  border-radius: 999px;
+  background: transparent;
+  transform: translateY(-50%);
+  transition: background-color var(--motion-fast) var(--ease-out);
+}
+
+.right-dock-resize:hover,
+.right-dock-resize:focus-visible {
+  background: transparent;
+}
+
+.right-dock-resize:hover::after,
+.right-dock-resize:focus-visible::after {
+  background: var(--accent);
+}
+
+/* Soften dock internal cards and borders */
+.right-dock .dock-chat-overview {
+  border-bottom: 1px solid var(--hairline);
+  background: transparent;
+}
+
+.right-dock .dock-chat-composer {
+  border-top: 1px solid var(--hairline);
+  background: transparent;
+}
+
+/* ─── 6. Soft Workspace Topbar, Sliding Nav & Quiet Policy Strip ──────────── */
+.topbar,
+.topbar.topbar-workspace,
+.topbar.topbar-goals,
+.topbar.topbar-settings {
+  height: 48px;
+  padding: 0 18px 0 22px;
+  gap: 14px;
+  border-bottom: 1px solid var(--hairline);
+  background: transparent;
+}
+
+.topbar-back-btn {
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm);
+  background: var(--recessed-bg);
+  transition:
+    background-color var(--motion-fast) var(--ease-out),
+    color var(--motion-fast) var(--ease-out),
+    border-color var(--motion-fast) var(--ease-out);
+}
+
+.topbar-back-btn:hover {
+  background: var(--recessed-hover);
+  border-color: var(--hairline);
+}
+
+/* Soft recessed pill groove — zero hard outer box border */
+.app-shell .task-workflow {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 3px;
+  border: 0;
+  border-radius: var(--radius-md);
+  background: var(--recessed-bg);
+}
+
+.task-workflow-indicator {
+  position: absolute;
+  top: 3px;
+  left: 0;
+  bottom: 3px;
+  border-radius: calc(var(--radius-md) - 3px);
+  background: var(--surface-elevated);
+  box-shadow: var(--shadow-xs);
+  pointer-events: none;
+  z-index: 0;
+  transition:
+    transform var(--motion-base) var(--ease-out),
+    width var(--motion-base) var(--ease-out);
+}
+
+.app-shell .task-workflow button {
+  position: relative;
+  z-index: 1;
+  min-height: 26px;
+  padding: 0 11px;
+  border-radius: calc(var(--radius-md) - 3px);
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 500;
+  transition:
+    color var(--motion-fast) var(--ease-out),
+    background-color var(--motion-fast) var(--ease-out);
+}
+
+.app-shell .task-workflow.has-indicator button[aria-current="page"] {
+  background: transparent;
+  box-shadow: none;
+  color: var(--accent-strong);
+  font-weight: 600;
+}
+
+.app-shell .task-workflow:not(.has-indicator) button[aria-current="page"] {
+  background: var(--surface-elevated);
+  box-shadow: var(--shadow-xs);
+  color: var(--accent-strong);
+  font-weight: 600;
+}
+
+.app-shell .task-workflow button:hover:not([aria-current="page"]) {
+  background: transparent;
+  color: var(--text);
+}
+
+/* Conversation header & quiet policy strip (borderless soft pills) */
+.app-shell .conversation-header {
+  align-items: center;
+  padding: 12px 26px 6px;
+}
+
+.app-shell .conversation-header h1 {
+  font-size: 16px;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+}
+
+.app-shell .conversation-header p {
+  font-size: 11.5px;
+  color: var(--muted);
+}
+
+.app-shell .execution-policy.compact {
+  padding: 2px 26px 10px;
+  gap: 4px;
+  border-bottom: 1px solid var(--hairline);
+}
+
+.app-shell .execution-policy.compact .policy-chip {
+  padding: 2px 8px;
+  border: 0;
+  border-radius: var(--radius-xs);
+  background: var(--recessed-bg);
+  color: var(--text);
+  font-size: 11px;
+}
+
+.app-shell .execution-policy.compact .policy-chip-key {
+  color: var(--muted);
+  font-weight: 500;
+}
+
+.app-shell .execution-policy.compact .policy-chip-select {
+  padding-right: 4px;
+}
+
+.app-shell .execution-policy.compact .policy-disclosure>summary {
+  padding: 2px 8px;
+  border: 0;
+  border-radius: var(--radius-xs);
+  background: var(--recessed-bg);
+  color: var(--muted);
+  transition:
+    background-color var(--motion-fast) var(--ease-out),
+    color var(--motion-fast) var(--ease-out);
+}
+
+.app-shell .execution-policy.compact .policy-disclosure>summary:hover {
+  background: var(--recessed-hover);
+  color: var(--text);
+}
+
+.app-shell .execution-policy.compact .policy-disclosure[open]>summary {
+  background: var(--accent-soft);
+  color: var(--accent-strong);
+}
+
+.app-shell .execution-policy.compact .policy-panel {
+  z-index: var(--z-popover);
+  border: 0;
+  border-radius: var(--radius-lg);
+  background: var(--surface-floating);
+  box-shadow: var(--shadow-md);
+  animation: ui-popover-down var(--motion-fast) var(--ease-out);
+}
+
+/* Soften alert/error banners */
+.main-area>.error-banner {
+  border: 1px solid color-mix(in srgb, var(--danger) 24%, transparent);
+  border-radius: var(--radius-md);
+  background: color-mix(in srgb, var(--danger) 7%, var(--surface-elevated));
+}
+
+/* ─── 7. Unified Button, IconButton & Form Field Geometry ─────────────────── */
+.ui-button,
+.primary-button,
+.secondary-button,
+.settings-primary-action,
+.settings-secondary-action,
+.settings-danger-action {
+  min-height: var(--ctrl-md);
+  border-radius: var(--radius-sm);
+  font-weight: 600;
+  transition:
+    background-color var(--motion-fast) var(--ease-out),
+    border-color var(--motion-fast) var(--ease-out),
+    color var(--motion-fast) var(--ease-out),
+    box-shadow var(--motion-fast) var(--ease-out),
+    transform var(--motion-instant) var(--ease-out);
+}
+
+.ui-button-xs {
+  min-height: var(--ctrl-xs);
+  padding-inline: 8px;
+  border-radius: var(--radius-xs);
+  font-size: 11px;
+}
+
+.ui-button-sm {
+  min-height: var(--ctrl-sm);
+  padding-inline: 10px;
+  border-radius: var(--radius-sm);
+  font-size: 12px;
+}
+
+.ui-button-md {
+  min-height: var(--ctrl-md);
+  padding-inline: 13px;
+  border-radius: var(--radius-sm);
+  font-size: 12.5px;
+}
+
+.ui-button-secondary,
+.secondary-button,
+.settings-secondary-action {
+  border-color: var(--hairline-strong);
+  background: var(--surface-elevated);
+}
+
+.ui-button-secondary:hover,
+.secondary-button:hover,
+.settings-secondary-action:hover {
+  border-color: var(--hairline-hover);
+  background: var(--surface);
+}
+
+.ui-button-primary,
+.primary-button,
+.settings-primary-action {
+  box-shadow: 0 2px 6px -1px color-mix(in srgb, var(--accent) 34%, transparent);
+}
+
+.ui-button:active:not(:disabled),
+.primary-button:active:not(:disabled),
+.secondary-button:active:not(:disabled),
+.settings-primary-action:active:not(:disabled),
+.settings-secondary-action:active:not(:disabled),
+.settings-danger-action:active:not(:disabled),
+.send-button:active:not(:disabled),
+.ui-icon-button:active:not(:disabled),
+.quick-start-card:active:not(:disabled) {
+  transform: scale(0.975);
+}
+
+.ui-button:disabled,
+.primary-button:disabled,
+.secondary-button:disabled {
+  box-shadow: none;
+}
+
+.ui-icon-button {
+  border-color: transparent;
+  transition:
+    background-color var(--motion-fast) var(--ease-out),
+    border-color var(--motion-fast) var(--ease-out),
+    color var(--motion-fast) var(--ease-out),
+    transform var(--motion-instant) var(--ease-out);
+}
+
+.ui-icon-button:hover {
+  border-color: transparent;
+  background: var(--recessed-hover);
+}
+
+.ui-icon-button-sm {
+  width: var(--ctrl-sm);
+  height: var(--ctrl-sm);
+  border-radius: var(--radius-sm);
+}
+
+.ui-icon-button-md {
+  width: var(--ctrl-md);
+  height: var(--ctrl-md);
+  border-radius: var(--radius-sm);
+}
+
+/* Soften all bare inputs and selects */
+:where(input:not([type="checkbox"],
+    [type="radio"],
+    [type="range"],
+    [type="color"],
+    [type="file"],
+    [type="hidden"]),
+  select,
+  textarea),
+.ui-select {
+  border-color: var(--hairline-strong);
+  border-radius: var(--radius-sm);
+  background: var(--surface-elevated);
+}
+
+:where(input:not([type="checkbox"],
+    [type="radio"],
+    [type="range"],
+    [type="color"],
+    [type="file"],
+    [type="hidden"]),
+  select,
+  textarea):hover,
+.ui-select:hover:not(:disabled) {
+  border-color: var(--hairline-hover);
+}
+
+/* Custom tactile checkboxes across the entire app (replaces boxy native green squares) */
+input[type="checkbox"] {
+  -webkit-appearance: none;
+  appearance: none;
+  display: inline-grid;
+  place-content: center;
+  width: 16px;
+  height: 16px;
+  margin: 0;
+  flex-shrink: 0;
+  border: 1.5px solid var(--hairline-hover);
+  border-radius: 5px;
+  background: var(--surface-elevated);
+  cursor: pointer;
+  transition:
+    background-color var(--motion-fast) var(--ease-out),
+    border-color var(--motion-fast) var(--ease-out),
+    box-shadow var(--motion-fast) var(--ease-out),
+    transform var(--motion-instant) var(--ease-out);
+}
+
+input[type="checkbox"]::before {
+  content: "";
+  width: 9px;
+  height: 9px;
+  transform: scale(0);
+  transition: transform var(--motion-fast) var(--ease-spring);
+  background: var(--on-accent, #ffffff);
+  clip-path: polygon(14% 48%, 0 62%, 38% 100%, 100% 20%, 86% 6%, 38% 72%);
+}
+
+input[type="checkbox"]:hover:not(:disabled) {
+  border-color: var(--accent);
+}
+
+input[type="checkbox"]:checked {
+  border-color: var(--accent);
+  background: var(--accent);
+}
+
+input[type="checkbox"]:checked::before {
+  transform: scale(1);
+}
+
+input[type="checkbox"]:active:not(:disabled) {
+  transform: scale(0.92);
+}
+
+/* ─── 8. Soft Segmented Control (Recessed Groove + Floating Pill) ─────────── */
+.ui-segmented {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 3px;
+  border: 0;
+  border-radius: var(--radius-md);
+  background: var(--recessed-bg);
+  user-select: none;
+}
+
+.ui-segmented-sm {
+  padding: 3px;
+  border-radius: var(--radius-md);
+}
+
+.ui-segmented-indicator {
+  position: absolute;
+  top: 3px;
+  bottom: 3px;
+  left: 0;
+  border-radius: calc(var(--radius-md) - 3px);
+  background: var(--surface-elevated);
+  box-shadow: var(--shadow-xs);
+  pointer-events: none;
+  z-index: 0;
+  transition:
+    transform var(--motion-base) var(--ease-out),
+    width var(--motion-base) var(--ease-out);
+}
+
+.ui-segmented-item {
+  position: relative;
+  z-index: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  min-height: 24px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: calc(var(--radius-md) - 3px);
+  background: transparent;
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    color var(--motion-fast) var(--ease-out),
+    transform var(--motion-instant) var(--ease-out);
+}
+
+.ui-segmented-md .ui-segmented-item {
+  min-height: 28px;
+  padding: 0 12px;
+  font-size: 12.5px;
+}
+
+.ui-segmented-item:hover:not(:disabled):not(.selected) {
+  color: var(--text);
+}
+
+.ui-segmented-item.selected,
+.ui-segmented-item.active {
+  color: var(--accent-strong);
+  font-weight: 600;
+  background: transparent;
+  box-shadow: none;
+}
+
+.ui-segmented-item:active:not(:disabled) {
+  transform: scale(0.97);
+}
+
+.ui-segmented-item:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.app-shell .conversation-header-modes .mode-segment.ui-segmented {
+  border: 0;
+  background: var(--recessed-bg);
+}
+
+.app-shell .conversation-header-modes .mode-segment.ui-segmented button.selected {
+  background: transparent;
+  box-shadow: none;
+  color: var(--accent-strong);
+  font-weight: 600;
+}
+
+.topbar-tabs-segment.ui-segmented {
+  border: 0;
+  background: var(--recessed-bg);
+}
+
+/* ─── 9. Custom Slider Primitive ──────────────────────────────────────────── */
+.ui-slider {
+  display: flex;
+  min-width: 0;
+  width: 100%;
+}
+
+.ui-slider-stacked {
+  flex-direction: column;
+  gap: 8px;
+}
+
+.ui-slider-inline {
+  flex-direction: row;
+  align-items: center;
+  gap: 12px;
+}
+
+.ui-slider-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 18px;
+}
+
+.ui-slider-label {
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.ui-slider-value-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+}
+
+.ui-slider-value {
+  min-width: 34px;
+  text-align: right;
+  color: var(--text);
+  font-family: var(--font-mono, ui-monospace, Consolas, monospace);
+  font-size: 11.5px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.ui-slider-reset {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border-radius: var(--radius-xs);
+  color: var(--soft);
+  background: transparent;
+  transition:
+    color var(--motion-fast) var(--ease-out),
+    background-color var(--motion-fast) var(--ease-out),
+    transform var(--motion-instant) var(--ease-out);
+}
+
+.ui-slider-reset:hover {
+  color: var(--accent-strong);
+  background: var(--accent-soft);
+}
+
+.ui-slider-reset:active {
+  transform: scale(0.9);
+}
+
+.ui-slider-track-wrap {
+  position: relative;
+  display: flex;
+  align-items: center;
+  flex: 1 1 auto;
+  min-width: 120px;
+  height: 22px;
+}
+
+.ui-slider-default-mark {
+  position: absolute;
+  top: 50%;
+  width: 4px;
+  height: 4px;
+  border-radius: 50%;
+  background: var(--hairline-hover);
+  transform: translate(-50%, -50%);
+  pointer-events: none;
+  z-index: 0;
+}
+
+.ui-slider-input {
+  -webkit-appearance: none;
+  appearance: none;
+  position: relative;
+  z-index: 1;
+  width: 100%;
+  height: 5px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 999px;
+  background: linear-gradient(to right,
+      var(--accent) 0%,
+      var(--accent) var(--slider-pct, 50%),
+      var(--hairline-strong) var(--slider-pct, 50%),
+      var(--hairline-strong) 100%);
+  cursor: pointer;
+  outline: none;
+}
+
+.ui-slider-input:hover {
+  background: linear-gradient(to right,
+      var(--accent-strong) 0%,
+      var(--accent-strong) var(--slider-pct, 50%),
+      var(--hairline-hover) var(--slider-pct, 50%),
+      var(--hairline-hover) 100%);
+}
+
+.ui-slider-input::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 15px;
+  height: 15px;
+  border-radius: 50%;
+  border: 2px solid var(--accent);
+  background: var(--surface);
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.22);
+  cursor: grab;
+  transition:
+    transform var(--motion-fast) var(--ease-spring),
+    box-shadow var(--motion-fast) var(--ease-out),
+    border-color var(--motion-fast) var(--ease-out);
+}
+
+.ui-slider-input:hover::-webkit-slider-thumb {
+  transform: scale(1.12);
+  border-color: var(--accent-strong);
+  box-shadow:
+    0 2px 6px rgba(0, 0, 0, 0.24),
+    0 0 0 3px var(--accent-soft);
+}
+
+.ui-slider-input:active::-webkit-slider-thumb {
+  cursor: grabbing;
+  transform: scale(1.18);
+  box-shadow:
+    0 2px 8px rgba(0, 0, 0, 0.28),
+    0 0 0 5px var(--accent-soft);
+}
+
+.ui-slider-input:focus-visible {
+  outline: none;
+}
+
+.ui-slider-input:focus-visible::-webkit-slider-thumb {
+  box-shadow:
+    0 0 0 2px var(--surface),
+    0 0 0 4px var(--focus-ring, var(--accent));
+}
+
+.ui-slider.is-disabled {
+  opacity: 0.5;
+  pointer-events: none;
+}
+
+/* ─── 10. Custom Switch Primitive ─────────────────────────────────────────── */
+.ui-switch {
+  display: inline-flex;
+  align-items: center;
+  gap: 9px;
+  flex-shrink: 0;
+  padding: 2px;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  user-select: none;
+  transition:
+    color var(--motion-fast) var(--ease-out),
+    background-color var(--motion-fast) var(--ease-out);
+}
+
+.ui-switch.has-label {
+  padding: 4px 11px 4px 5px;
+  border: 1px solid var(--hairline);
+  background: var(--recessed-bg);
+}
+
+.ui-switch.has-label:hover:not(:disabled) {
+  border-color: var(--hairline-strong);
+  color: var(--text);
+}
+
+.ui-switch.has-label.is-on {
+  border-color: color-mix(in srgb, var(--accent) 30%, transparent);
+  background: color-mix(in srgb, var(--accent-soft) 55%, transparent);
+  color: var(--accent-strong);
+}
+
+.ui-switch-track {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  width: 34px;
+  height: 19px;
+  padding: 2px;
+  border-radius: 999px;
+  background: var(--hairline-hover);
+  box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.14);
+  transition: background-color var(--motion-fast) var(--ease-out);
+}
+
+.ui-switch-sm .ui-switch-track {
+  width: 28px;
+  height: 16px;
+}
+
+.ui-switch-thumb {
+  width: 15px;
+  height: 15px;
+  border-radius: 999px;
+  background: #ffffff;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.25);
+  transition:
+    transform var(--motion-base) var(--ease-spring),
+    width var(--motion-instant) var(--ease-out);
+}
+
+.ui-switch-sm .ui-switch-thumb {
+  width: 12px;
+  height: 12px;
+}
+
+.ui-switch.is-on .ui-switch-track {
+  background: var(--accent);
+}
+
+.ui-switch.is-on .ui-switch-thumb {
+  transform: translateX(15px);
+}
+
+.ui-switch-sm.is-on .ui-switch-thumb {
+  transform: translateX(12px);
+}
+
+.ui-switch:active:not(:disabled) .ui-switch-thumb {
+  width: 18px;
+}
+
+.ui-switch.is-on:active:not(:disabled) .ui-switch-thumb {
+  transform: translateX(12px);
+}
+
+.ui-switch:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+/* ─── 11. Settings Cards, Appearance & General Layout Polish ──────────────── */
+.app-shell .settings-grid.general-settings-grid {
+  align-items: stretch;
+  gap: 12px;
+}
+
+.app-shell .general-settings-grid>.settings-card,
+.appearance-custom-card,
+.appearance-advanced-card,
+.appearance-advanced-toolbar {
+  border: 1px solid var(--hairline);
+  border-radius: var(--radius-lg);
+  background: var(--surface-elevated);
+  box-shadow: var(--shadow-sm);
+}
+
+.app-shell .general-settings-grid>.settings-card {
+  padding: 16px 18px;
+}
+
+.app-shell .general-settings-grid>.settings-card .choice-row {
+  margin-top: auto;
+  padding-top: 6px;
+}
+
+.app-shell .general-settings-grid .choice-row button {
+  border: 1px solid var(--hairline);
+  border-radius: var(--radius-sm);
+  background: var(--recessed-bg);
+  color: var(--muted);
+  font-weight: 500;
+  transition:
+    background-color var(--motion-fast) var(--ease-out),
+    border-color var(--motion-fast) var(--ease-out),
+    color var(--motion-fast) var(--ease-out),
+    box-shadow var(--motion-fast) var(--ease-out);
+}
+
+.app-shell .general-settings-grid .choice-row button:hover {
+  background: var(--recessed-hover);
+  color: var(--text);
+}
+
+.app-shell .general-settings-grid .choice-row button.selected {
+  border-color: color-mix(in srgb, var(--accent) 45%, transparent);
+  background: var(--accent-soft);
+  color: var(--accent-strong);
+  font-weight: 600;
+  box-shadow: 0 1px 3px color-mix(in srgb, var(--accent) 12%, transparent);
+}
+
+/* Vault tools checklist: soft rows with consistent spacing and clear hover */
+.vault-tools-settings-card .vault-tool-toggle,
+.vault-tools-settings-card .vault-tools-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  padding: 6px 8px;
+  border-radius: var(--radius-sm);
+  font-size: 12.5px;
+  color: var(--text);
+  cursor: pointer;
+  transition: background-color var(--motion-fast) var(--ease-out);
+}
+
+.vault-tools-settings-card .vault-tools-toggle {
+  display: flex;
+  width: 100%;
+}
+
+.vault-tools-settings-card .vault-tool-toggle:hover,
+.vault-tools-settings-card .vault-tools-toggle:hover {
+  background: var(--recessed-bg);
+}
+
+.vault-tools-settings-card .vault-tools-grid {
+  padding-bottom: 10px;
+  margin-bottom: 6px;
+  border-bottom: 1px solid var(--hairline);
+}
+
+/* Soften appearance code diff preview and collapsible summary hover */
+.appearance-settings-view .diff-preview-box,
+.appearance-settings-view .appearance-diff-preview,
+.appearance-settings-view .theme-preview-code {
+  border-color: var(--hairline);
+  border-radius: var(--radius-lg);
+}
+
+.appearance-advanced-card>summary {
+  border-radius: var(--radius-lg);
+  transition: background-color var(--motion-fast) var(--ease-out);
+}
+
+.appearance-advanced-card[open]>summary {
+  border-radius: var(--radius-lg) var(--radius-lg) 0 0;
+}
+
+/* System management quick-link tiles */
+.settings-management-links button {
+  border: 1px solid var(--hairline);
+  border-radius: var(--radius-md);
+  background: var(--recessed-bg);
+  transition:
+    background-color var(--motion-fast) var(--ease-out),
+    border-color var(--motion-fast) var(--ease-out),
+    box-shadow var(--motion-fast) var(--ease-out),
+    transform var(--motion-instant) var(--ease-out);
+}
+
+.settings-management-links button:hover {
+  background: var(--surface);
+  border-color: var(--hairline-strong);
+  box-shadow: var(--shadow-xs);
+  transform: translateY(-1px);
+}
+
+.settings-management-links button:active {
+  transform: translateY(0) scale(0.985);
+}
+
+.appearance-custom-card .custom-row,
+.appearance-custom-card .settings-feature-row {
+  border-color: var(--hairline);
+}
+
+.appearance-settings-view .theme-card-preview {
+  border-color: var(--hairline-strong);
+  border-radius: var(--radius-lg);
+  transition:
+    border-color var(--motion-fast) var(--ease-out),
+    box-shadow var(--motion-fast) var(--ease-out),
+    transform var(--motion-fast) var(--ease-out);
+}
+
+.appearance-settings-view .theme-card:hover .theme-card-preview {
+  transform: translateY(-2px);
+  border-color: color-mix(in srgb, var(--accent) 60%, transparent);
+  box-shadow: var(--shadow-md);
+}
+
+.appearance-settings-view .theme-card.selected .theme-card-preview {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-soft);
+}
+
+.appearance-option-slider-align {
+  justify-content: flex-end;
+  padding-bottom: 4px;
+}
+
+.appearance-switch-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  margin: 0 16px 16px;
+  padding: 11px 14px;
+  border: 1px solid var(--hairline);
+  border-radius: var(--radius-md);
+  background: var(--recessed-bg);
+}
+
+.appearance-switch-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.appearance-switch-copy strong {
+  color: var(--text);
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+.appearance-switch-copy small {
+  color: var(--muted);
+  font-size: 11.5px;
+}
+
+.contrast-control .contrast-slider-field {
+  min-width: 220px;
+}
+
+/* ─── 12. Floating Surfaces, Portaled Popovers & Dialogs ──────────────────── */
+.ui-dialog-backdrop,
+.modal-backdrop,
+.app-shell .palette-backdrop {
+  z-index: var(--z-dialog);
+  background: var(--backdrop-scrim);
+  backdrop-filter: blur(6px);
+  animation: ui-backdrop-in var(--motion-fast) var(--ease-out);
+}
+
+.ui-dialog,
+.modal,
+.app-shell .palette {
+  border: 0;
+  border-radius: var(--radius-lg);
+  background: var(--surface-floating);
+  box-shadow: var(--shadow-lg);
+  animation: ui-dialog-in var(--motion-base) var(--ease-out);
+}
+
+.app-shell .palette-search {
+  border-bottom: 1px solid var(--hairline);
+  padding: 12px 14px;
+}
+
+.app-shell .palette-group+.palette-group {
+  border-top: 1px solid var(--hairline);
+}
+
+.app-shell .palette-footer {
+  border-top: 1px solid var(--hairline);
+  background: var(--recessed-bg);
+}
+
+.app-shell .palette-item {
+  border-radius: var(--radius-sm);
+  transition:
+    background-color var(--motion-instant) var(--ease-out),
+    color var(--motion-instant) var(--ease-out);
+}
+
+.modal input,
+.modal select,
+.modal textarea {
+  min-height: var(--ctrl-md);
+  border: 1px solid var(--hairline-strong);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  color: var(--text);
+}
+
+/* Portaled Select & ModelPicker */
+.ui-select-popup {
+  z-index: var(--z-select);
+  border: 0;
+  border-radius: var(--radius-lg);
+  background: var(--surface-floating);
+  box-shadow: var(--shadow-md);
+  animation: ui-popover-down var(--motion-fast) var(--ease-out);
+}
+
+.model-picker-trigger {
+  height: var(--ctrl-sm);
+  padding: 0 9px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm);
+  background: var(--recessed-bg);
+  transition:
+    background-color var(--motion-fast) var(--ease-out),
+    border-color var(--motion-fast) var(--ease-out),
+    box-shadow var(--motion-fast) var(--ease-out);
+}
+
+.model-picker-trigger:hover {
+  border-color: var(--hairline);
+  background: var(--recessed-hover);
+}
+
+.model-picker-trigger[data-open="true"] {
+  border-color: color-mix(in srgb, var(--accent) 55%, transparent);
+  background: var(--surface);
+  box-shadow: 0 0 0 3px var(--accent-soft);
+}
+
+.model-picker-caret {
+  display: inline-flex;
+  align-items: center;
+  transition: transform var(--motion-fast) var(--ease-out);
+}
+
+.model-picker-trigger[data-open="true"] .model-picker-caret {
+  transform: rotate(180deg);
+}
+
+/* Reset legacy top/bottom rules so portaled popover always sizes naturally */
+.model-picker-popover.model-picker-portal {
+  position: fixed;
+  top: auto;
+  right: auto;
+  bottom: auto;
+  left: auto;
+  z-index: var(--z-select);
+  display: flex;
+  flex-direction: column;
+  padding: 8px;
+  border: 0;
+  border-radius: var(--radius-lg);
+  background: var(--surface-floating);
+  box-shadow: var(--shadow-md);
+  animation: ui-popover-down var(--motion-fast) var(--ease-out);
+}
+
+.model-picker-popover.model-picker-portal[data-origin="bottom"] {
+  animation-name: ui-popover-up;
+}
+
+.model-picker-search {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 0 9px;
+  margin-bottom: 6px;
+  min-height: 30px;
+  border: 1px solid var(--hairline);
+  border-radius: var(--radius-sm);
+  background: var(--recessed-bg);
+  color: var(--muted);
+}
+
+.model-picker-search:focus-within {
+  border-color: color-mix(in srgb, var(--focus-ring, var(--accent)) 72%, transparent);
+  background: var(--surface);
+  box-shadow: 0 0 0 3px var(--focus-halo);
+}
+
+.model-picker-search input {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 28px;
+  min-height: 28px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--text);
+  font-size: 12px;
+  outline: none;
+}
+
+.model-picker-search input:focus-visible {
+  outline: none;
+  border: 0;
+}
+
+.model-picker-list {
+  flex: 1 1 auto;
+  min-height: 0;
+  max-height: 260px;
+  overflow-y: auto;
+}
+
+.model-picker-option-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+}
+
+.model-picker-option-check {
+  color: var(--accent);
+  display: inline-flex;
+  align-items: center;
+}
+
+.model-picker-option {
+  border-radius: var(--radius-sm);
+  transition: background-color var(--motion-instant) var(--ease-out);
+}
+
+.model-picker-option.highlighted {
+  background: var(--recessed-hover);
+}
+
+.model-picker-option.selected {
+  background: var(--accent-soft);
+}
+
+.model-picker-option-meta span {
+  border: 0;
+  background: var(--recessed-bg);
+  border-radius: 4px;
+  padding: 1px 5px;
+}
+
+.model-picker-manage {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 6px;
+  padding: 7px 8px;
+  border-top: 1px solid var(--hairline);
+  border-radius: var(--radius-sm);
+  color: var(--muted);
+  transition:
+    color var(--motion-fast) var(--ease-out),
+    background-color var(--motion-fast) var(--ease-out);
+}
+
+.model-picker-manage:hover {
+  color: var(--text);
+  background: var(--recessed-hover);
+}
+
+/* Portaled Context Menu */
+.ctx-menu {
+  z-index: var(--z-context-menu);
+  border: 0;
+  background: var(--surface-floating);
+  box-shadow: var(--shadow-md);
+  border-radius: var(--radius-lg);
+  padding: 5px;
+  animation: ui-popover-down var(--motion-fast) var(--ease-out);
+}
+
+.ctx-item {
+  min-height: var(--ctrl-sm);
+  padding: 4px 10px;
+  border-radius: var(--radius-sm);
+  font-size: 12.5px;
+  transition:
+    background-color var(--motion-instant) var(--ease-out),
+    color var(--motion-instant) var(--ease-out);
+}
+
+.ctx-sep {
+  background: var(--hairline);
+}
+
+.ctx-chevron {
+  display: inline-flex;
+  align-items: center;
+}
+
+.ctx-submenu.flip-left {
+  left: auto;
+  right: calc(100% + 4px);
+}
+
+.color-picker-popover,
+.appearance-settings-view .settings-restore-list {
+  z-index: var(--z-popover);
+  border: 0;
+  background: var(--surface-floating);
+  box-shadow: var(--shadow-md);
+  animation: ui-popover-down var(--motion-fast) var(--ease-out);
+}
+
+/* ─── 13. Floating Composer Dock & Smooth Disclosure Transitions ──────────── */
+.app-shell .composer {
+  border: 1px solid var(--hairline-strong);
+  border-radius: var(--radius-xl);
+  background: var(--surface-elevated);
+  box-shadow: var(--shadow-sm);
+  transition:
+    border-color var(--motion-fast) var(--ease-out),
+    box-shadow var(--motion-fast) var(--ease-out);
+}
+
+.app-shell .composer:hover {
+  border-color: var(--hairline-hover);
+}
+
+.app-shell .composer:focus-within {
+  border-color: color-mix(in srgb, var(--accent) 55%, transparent);
+  box-shadow:
+    var(--shadow-md),
+    0 0 0 3px var(--accent-soft);
+}
+
+.app-shell .composer-toolbar {
+  padding: 6px 10px 9px 12px;
+}
+
+.app-shell .composer-advanced-row {
+  border-top: 1px solid var(--hairline);
+  padding-top: 7px;
+  animation: ui-reveal-down var(--motion-fast) var(--ease-out);
+}
+
+.app-shell .composer .send-button {
+  border-radius: var(--radius-md);
+}
+
+.app-shell .composer .send-button:disabled,
+.app-shell .composer .send-button[disabled] {
+  border-color: transparent;
+  background: var(--recessed-bg);
+  color: var(--muted);
+}
+
+.app-shell .send-button:not(:disabled) {
+  box-shadow: 0 2px 8px -2px color-mix(in srgb, var(--accent) 42%, transparent);
+}
+
+.app-shell .send-button:not(:disabled):hover {
+  box-shadow: 0 4px 12px -2px color-mix(in srgb, var(--accent) 48%, transparent);
+}
+
+.app-shell .conversation-scroll-wrapper::after {
+  background: linear-gradient(to bottom, transparent, var(--canvas-bg));
+}
+
+/* Smooth reveal for opened <details> disclosures */
+.turn-activity[open]>.turn-activity-body,
+.tool-card.tool-step[open]>.tool-step-body,
+.appearance-advanced-card[open]>*:not(summary),
+.collaboration-plan[open]>*:not(summary) {
+  animation: ui-reveal-down var(--motion-fast) var(--ease-out);
+}
+
+/* ─── 14. Source Control (VS Code–Caliber) & DiffViewer Polish ────────────── */
+.sc-panel {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+  background: transparent;
+}
+
+.sc-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  height: 38px;
+  min-height: 38px;
+  padding: 0 10px 0 12px;
+  border-bottom: 1px solid var(--hairline);
+}
+
+.sc-title-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.sc-title {
+  color: var(--text);
+  font-size: 12.5px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+}
+
+.sc-header-count {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 18px;
+  height: 17px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--accent-soft);
+  color: var(--accent-strong);
+  font-size: 10.5px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+
+.sc-header-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.sc-icon-btn {
+  width: 24px;
+  height: 24px;
+  border-radius: var(--radius-xs);
+  color: var(--muted);
+  transition:
+    background-color var(--motion-instant) var(--ease-out),
+    color var(--motion-instant) var(--ease-out),
+    transform var(--motion-instant) var(--ease-out);
+}
+
+.sc-icon-btn:hover:not(:disabled) {
+  background: var(--recessed-hover);
+  color: var(--text);
+}
+
+.sc-icon-btn.active {
+  background: var(--accent-soft);
+  color: var(--accent-strong);
+}
+
+.sc-icon-btn:active:not(:disabled) {
+  transform: scale(0.92);
+}
+
+/* Branch & Sync Ribbon */
+.sc-branch-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 7px 10px;
+  border-bottom: 1px solid var(--hairline);
+}
+
+.sc-branch-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex: 1 1 auto;
+  min-width: 0;
+  max-width: none;
+  height: 26px;
+  padding: 0 8px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm);
+  background: var(--recessed-bg);
+  color: var(--text);
+  font-size: 11.5px;
+  font-weight: 600;
+  transition:
+    background-color var(--motion-fast) var(--ease-out),
+    border-color var(--motion-fast) var(--ease-out),
+    box-shadow var(--motion-fast) var(--ease-out);
+}
+
+.sc-branch-btn:hover,
+.sc-branch-btn.active {
+  background: var(--surface-elevated);
+  border-color: var(--hairline-strong);
+  box-shadow: var(--shadow-xs);
+}
+
+.sc-branch-icon {
+  color: var(--accent);
+  flex-shrink: 0;
+}
+
+.sc-branch-arrow {
+  margin-left: auto;
+  color: var(--soft);
+  transition: transform var(--motion-fast) var(--ease-out);
+}
+
+.sc-branch-btn.active .sc-branch-arrow {
+  transform: rotate(180deg);
+}
+
+.sc-sync-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  flex-shrink: 0;
+}
+
+.sc-sync-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 26px;
+  padding: 0 8px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm);
+  background: var(--recessed-bg);
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  transition:
+    background-color var(--motion-fast) var(--ease-out),
+    color var(--motion-fast) var(--ease-out),
+    border-color var(--motion-fast) var(--ease-out);
+}
+
+.sc-sync-pill:hover:not(:disabled) {
+  background: var(--recessed-hover);
+  color: var(--text);
+}
+
+.sc-sync-pill.has-delta {
+  background: var(--accent-soft);
+  border-color: color-mix(in srgb, var(--accent) 26%, transparent);
+  color: var(--accent-strong);
+}
+
+.sc-delta-item {
+  font-family: var(--font-mono, ui-monospace, monospace);
+  font-size: 10.5px;
+}
+
+/* File Filter Bar */
+.sc-filter-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 6px 10px 2px;
+  padding: 0 8px;
+  height: 28px;
+  border: 1px solid var(--hairline);
+  border-radius: var(--radius-sm);
+  background: var(--recessed-bg);
+  color: var(--muted);
+  animation: ui-reveal-down var(--motion-fast) var(--ease-out);
+}
+
+.sc-filter-bar:focus-within {
+  background: var(--surface-elevated);
+  border-color: color-mix(in srgb, var(--focus-ring, var(--accent)) 72%, transparent);
+  box-shadow: 0 0 0 2px var(--focus-halo);
+}
+
+.sc-filter-bar input {
+  flex: 1;
+  min-width: 0;
+  height: 24px;
+  min-height: 24px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  font-size: 11.5px;
+  color: var(--text);
+  outline: none;
+}
+
+.sc-filter-bar input:focus-visible {
+  outline: none;
+  border: 0;
+}
+
+/* Portaled Branch Picker */
+.sc-branch-picker-popup.sc-branch-portal {
+  position: fixed;
+  right: auto;
+  z-index: var(--z-select);
+  max-height: 360px;
+  border: 0;
+  border-radius: var(--radius-lg);
+  background: var(--surface-floating);
+  box-shadow: var(--shadow-md);
+  animation: ui-popover-down var(--motion-fast) var(--ease-out);
+}
+
+.sc-branch-picker-header {
+  padding: 8px 8px 8px 12px;
+  border-bottom: 1px solid var(--hairline);
+}
+
+.sc-branch-picker-title {
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.sc-branch-picker-search-bar {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  margin: 8px 8px 6px;
+  padding: 0 8px;
+  height: 28px;
+  border: 1px solid var(--hairline);
+  border-radius: var(--radius-sm);
+  background: var(--recessed-bg);
+  color: var(--muted);
+}
+
+.sc-branch-picker-search-bar:focus-within {
+  border-color: color-mix(in srgb, var(--focus-ring, var(--accent)) 72%, transparent);
+  background: var(--surface);
+  box-shadow: 0 0 0 2px var(--focus-halo);
+}
+
+.sc-branch-search-input {
+  flex: 1;
+  min-width: 0;
+  height: 24px;
+  min-height: 24px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  font-size: 12px;
+}
+
+.sc-branch-search-input:focus-visible {
+  outline: none;
+  border: 0;
+}
+
+.sc-branch-list {
+  max-height: 210px;
+  padding: 0 6px 6px;
+}
+
+.sc-branch-group-label {
+  padding: 6px 6px 3px;
+  color: var(--soft);
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+
+.sc-branch-item {
+  border-radius: var(--radius-sm);
+  padding: 5px 8px;
+  font-size: 12px;
+  transition: background-color var(--motion-instant) var(--ease-out);
+}
+
+.sc-branch-item:hover {
+  background: var(--recessed-hover);
+}
+
+.sc-branch-item.current {
+  background: var(--accent-soft);
+  color: var(--accent-strong);
+}
+
+.sc-branch-item-actions {
+  display: none;
+  align-items: center;
+  gap: 2px;
+}
+
+.sc-branch-item:hover .sc-branch-item-actions {
+  display: inline-flex;
+}
+
+.sc-branch-current-badge {
+  font-size: 9.5px;
+  font-weight: 700;
+  padding: 1px 5px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--accent) 18%, transparent);
+  color: var(--accent-strong);
+}
+
+.sc-branch-create-box {
+  padding: 8px;
+  border-top: 1px solid var(--hairline);
+  background: var(--recessed-bg);
+}
+
+.sc-branch-new-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 28px;
+  border: 1px dashed var(--hairline-strong);
+  border-radius: var(--radius-sm);
+  font-size: 11.5px;
+  font-weight: 500;
+  transition:
+    color var(--motion-fast) var(--ease-out),
+    border-color var(--motion-fast) var(--ease-out),
+    background-color var(--motion-fast) var(--ease-out);
+}
+
+.sc-branch-new-btn:hover {
+  background: var(--surface);
+  color: var(--accent-strong);
+  border-color: var(--accent);
+}
+
+.sc-branch-create-input {
+  height: 28px;
+  min-height: 28px;
+  padding: 0 8px;
+  border: 1px solid var(--hairline-strong);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  font-size: 12px;
+}
+
+.sc-branch-confirm-btn {
+  height: 28px;
+  padding: 0 10px;
+  border-radius: var(--radius-sm);
+}
+
+/* Commit Box */
+.sc-commit-container {
+  padding: 10px;
+  gap: 8px;
+}
+
+.sc-commit-input-wrapper {
+  border: 1px solid var(--hairline-strong);
+  border-radius: var(--radius-md);
+  background: var(--surface-elevated);
+  box-shadow: var(--shadow-xs);
+  overflow: hidden;
+  transition:
+    border-color var(--motion-fast) var(--ease-out),
+    box-shadow var(--motion-fast) var(--ease-out);
+}
+
+.sc-commit-input-wrapper:focus-within {
+  border-color: color-mix(in srgb, var(--focus-ring, var(--accent)) 72%, transparent);
+  box-shadow:
+    var(--shadow-sm),
+    0 0 0 3px var(--focus-halo);
+}
+
+.sc-commit-textarea {
+  padding: 8px 10px 4px;
+  min-height: 46px;
+  border: 0;
+  background: transparent;
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.sc-commit-textarea:focus-visible {
+  outline: none;
+  border: 0;
+}
+
+.sc-commit-input-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 4px 7px 6px 10px;
+}
+
+.sc-char-counter {
+  font-family: var(--font-mono, ui-monospace, monospace);
+  font-size: 10px;
+  color: var(--soft);
+  font-variant-numeric: tabular-nums;
+}
+
+.sc-char-counter.warn {
+  color: var(--warning);
+}
+
+.sc-char-counter.over {
+  color: var(--danger);
+  font-weight: 700;
+}
+
+.sc-generate-btn {
+  position: static;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 22px;
+  padding: 0 8px;
+  border: 1px solid var(--hairline);
+  border-radius: 999px;
+  background: var(--recessed-bg);
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 500;
+  transition:
+    background-color var(--motion-fast) var(--ease-out),
+    border-color var(--motion-fast) var(--ease-out),
+    color var(--motion-fast) var(--ease-out);
+}
+
+.sc-generate-btn:hover:not(:disabled) {
+  background: var(--accent-soft);
+  border-color: color-mix(in srgb, var(--accent) 30%, transparent);
+  color: var(--accent-strong);
+}
+
+.sc-generate-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.sc-sparkle {
+  color: var(--accent);
+}
+
+.sc-commit-btn-group {
+  height: 30px;
+  border-radius: var(--radius-sm);
+  overflow: hidden;
+  box-shadow: 0 2px 6px -1px color-mix(in srgb, var(--accent) 30%, transparent);
+}
+
+.sc-commit-btn {
+  font-size: 12px;
+  font-weight: 600;
+  padding: 0 10px;
+  transition:
+    filter var(--motion-fast) var(--ease-out),
+    background-color var(--motion-fast) var(--ease-out);
+}
+
+.sc-commit-btn:disabled,
+.sc-commit-dropdown-btn:disabled {
+  background: var(--recessed-bg);
+  color: var(--soft);
+  box-shadow: none;
+}
+
+.sc-commit-btn-group:has(.sc-commit-btn:disabled) {
+  box-shadow: none;
+}
+
+.sc-commit-dropdown-btn {
+  width: 28px;
+  border-left: 1px solid rgba(255, 255, 255, 0.22);
+}
+
+/* Feedback Banner */
+.sc-banner-notice {
+  margin: 6px 10px 2px;
+  padding: 6px 8px 6px 10px;
+  border: 0;
+  border-radius: var(--radius-sm);
+  font-size: 11.5px;
+  line-height: 1.4;
+  animation: ui-reveal-down var(--motion-fast) var(--ease-out);
+}
+
+/* Accordions & Tree/File Rows */
+.sc-accordion {
+  border-top: 1px solid var(--hairline);
+  padding-bottom: 4px;
+}
+
+.sc-accordion-conflict {
+  background: color-mix(in srgb, var(--danger) 4%, transparent);
+}
+
+.sc-conflict-icon {
+  color: var(--danger);
+}
+
+.sc-accordion-header {
+  height: 30px;
+  padding: 0 8px 0 10px;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+  color: var(--muted);
+  transition:
+    background-color var(--motion-instant) var(--ease-out),
+    color var(--motion-instant) var(--ease-out);
+}
+
+.sc-accordion-header:hover {
+  background: var(--recessed-bg);
+  color: var(--text);
+}
+
+.sc-badge-count {
+  min-width: 17px;
+  height: 16px;
+  line-height: 16px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--recessed-hover);
+  color: var(--muted);
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+}
+
+.sc-badge-count.staged {
+  background: var(--success-bg);
+  color: var(--success);
+}
+
+.sc-badge-count.conflict {
+  background: var(--danger-bg);
+  color: var(--danger);
+}
+
+.sc-item-icon-btn,
+.sc-file-tool-btn {
+  width: 20px;
+  height: 20px;
+  border-radius: var(--radius-xs);
+  color: var(--muted);
+  transition:
+    background-color var(--motion-instant) var(--ease-out),
+    color var(--motion-instant) var(--ease-out);
+}
+
+.sc-item-icon-btn:hover:not(:disabled),
+.sc-file-tool-btn:hover:not(:disabled) {
+  background: var(--recessed-hover);
+  color: var(--text);
+}
+
+.sc-item-icon-btn.danger:hover:not(:disabled),
+.sc-file-tool-btn.danger:hover:not(:disabled) {
+  background: var(--danger-bg);
+  color: var(--danger);
+}
+
+.sc-item-icon-btn:disabled {
+  opacity: 0.35;
+  cursor: not-allowed;
+}
+
+.sc-file-list {
+  padding: 2px 6px 4px;
+  gap: 1px;
+}
+
+.sc-dir-row,
+.sc-file-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  height: 26px;
+  padding: 0 6px 0 8px;
+  border-radius: var(--radius-xs);
+  cursor: pointer;
+  font-size: 12px;
+  transition: background-color var(--motion-instant) var(--ease-out);
+}
+
+.sc-dir-row:hover,
+.sc-file-row:hover {
+  background: var(--recessed-bg);
+}
+
+.sc-dir-row:hover .sc-file-hover-tools {
+  display: flex;
+}
+
+.sc-file-row.selected {
+  background: var(--accent-soft);
+  color: var(--accent-strong);
+}
+
+.sc-file-row.selected .sc-file-name {
+  color: var(--accent-strong);
+  font-weight: 600;
+}
+
+.sc-folder-icon {
+  color: var(--muted);
+  flex-shrink: 0;
+}
+
+.sc-dir-name {
+  color: var(--muted);
+  font-size: 11.5px;
+  font-weight: 500;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sc-dir-count {
+  font-size: 10px;
+  color: var(--soft);
+  font-variant-numeric: tabular-nums;
+  padding-right: 3px;
+}
+
+.sc-syntax-icon {
+  width: 18px;
+  font-size: 9.5px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+}
+
+.sc-file-dir {
+  font-size: 11px;
+  color: var(--soft);
+  opacity: 0.85;
+}
+
+.status-C {
+  color: var(--danger);
+  font-weight: 800;
+}
+
+/* Stashes Section */
+.sc-stash-body {
+  padding: 4px 8px 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.sc-stash-form {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 8px;
+  border: 1px solid var(--hairline);
+  border-radius: var(--radius-sm);
+  background: var(--recessed-bg);
+  animation: ui-reveal-down var(--motion-fast) var(--ease-out);
+}
+
+.sc-stash-form input {
+  width: 100%;
+  min-height: 28px;
+  height: 28px;
+  padding: 0 8px;
+  font-size: 11.5px;
+  border: 1px solid var(--hairline-strong);
+  border-radius: var(--radius-xs);
+  background: var(--surface);
+}
+
+.sc-stash-form-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.sc-stash-form-btns {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.sc-mini-btn {
+  height: 24px;
+  padding: 0 9px;
+  border-radius: var(--radius-xs);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.sc-mini-btn.ghost {
+  color: var(--muted);
+}
+
+.sc-mini-btn.ghost:hover {
+  background: var(--recessed-hover);
+  color: var(--text);
+}
+
+.sc-mini-btn.primary {
+  background: var(--accent);
+  color: var(--on-accent, #ffffff);
+}
+
+.sc-mini-btn.primary:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.sc-stash-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 5px 8px;
+  border-radius: var(--radius-xs);
+  cursor: pointer;
+  transition: background-color var(--motion-instant) var(--ease-out);
+}
+
+.sc-stash-row:hover {
+  background: var(--recessed-bg);
+}
+
+.sc-stash-row:hover .sc-file-hover-tools {
+  display: flex;
+}
+
+.sc-stash-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+  flex: 1;
+}
+
+.sc-stash-title {
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sc-stash-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 10.5px;
+  color: var(--soft);
+}
+
+.sc-stash-meta code {
+  font-size: 10px;
+  color: var(--accent-strong);
+}
+
+/* Git Graph with Continuous Vertical Rail & Expandable Commit Details */
+.sc-graph-body {
+  padding: 4px 6px 10px;
+  gap: 0;
+}
+
+.sc-graph-entry {
+  display: flex;
+  flex-direction: column;
+}
+
+.sc-graph-node-row {
+  position: relative;
+  display: flex;
+  align-items: stretch;
+  gap: 8px;
+  height: auto;
+  min-height: 36px;
+  padding: 4px 8px 4px 6px;
+  border-radius: var(--radius-xs);
+  cursor: pointer;
+  transition: background-color var(--motion-instant) var(--ease-out);
+}
+
+.sc-graph-node-row:hover,
+.sc-graph-node-row.expanded {
+  background: var(--recessed-bg);
+}
+
+.sc-graph-rail {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 14px;
+  flex-shrink: 0;
+}
+
+.sc-graph-line {
+  position: absolute;
+  left: 50%;
+  width: 1.5px;
+  transform: translateX(-50%);
+  background: var(--hairline-strong);
+}
+
+.sc-graph-line.top {
+  top: -4px;
+  height: calc(50% + 4px);
+}
+
+.sc-graph-line.bottom {
+  top: 50%;
+  bottom: -4px;
+}
+
+.sc-graph-dot {
+  position: relative;
+  z-index: 1;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--muted);
+  border: 1.5px solid var(--shell-bg);
+}
+
+.sc-graph-dot.head {
+  width: 9px;
+  height: 9px;
+  background: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-soft);
+}
+
+.sc-graph-dot.outgoing {
+  width: 8px;
+  height: 8px;
+  background: var(--shell-bg);
+  border: 2px solid var(--accent);
+}
+
+.sc-graph-main {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 2px;
+  min-width: 0;
+  flex: 1;
+}
+
+.sc-graph-top-line {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+
+.sc-graph-commit-title {
+  flex: 1 1 auto;
+  max-width: none;
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--text);
+}
+
+.sc-graph-sub-line {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 10.5px;
+  color: var(--soft);
+}
+
+.sc-graph-hash {
+  font-family: var(--font-mono, ui-monospace, monospace);
+  font-size: 10px;
+  color: var(--muted);
+}
+
+.sc-graph-commit-date {
+  margin-left: auto;
+  white-space: nowrap;
+  font-size: 10px;
+}
+
+.sc-graph-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  font-size: 10px;
+  font-weight: 600;
+  padding: 0 5px;
+  height: 16px;
+  border-radius: 999px;
+  flex-shrink: 0;
+}
+
+.sc-graph-pill.head {
+  background: var(--accent-soft);
+  border: 0;
+  color: var(--accent-strong);
+}
+
+.sc-graph-pill.upstream {
+  background: var(--recessed-hover);
+  border: 0;
+  color: var(--muted);
+}
+
+/* Expanded Commit Detail Card */
+.sc-commit-detail-card {
+  margin: 2px 4px 8px 20px;
+  padding: 8px;
+  border: 1px solid var(--hairline);
+  border-radius: var(--radius-sm);
+  background: var(--surface-elevated);
+  box-shadow: var(--shadow-xs);
+  animation: ui-reveal-down var(--motion-fast) var(--ease-out);
+}
+
+.sc-commit-detail-loading,
+.sc-commit-detail-empty {
+  font-size: 11px;
+  color: var(--muted);
+  padding: 4px 2px;
+}
+
+.sc-commit-detail-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  margin-bottom: 6px;
+}
+
+.sc-hash-copy-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 6px;
+  border-radius: var(--radius-xs);
+  background: var(--recessed-bg);
+  color: var(--accent-strong);
+  font-size: 10.5px;
+  font-weight: 600;
+}
+
+.sc-hash-copy-btn:hover {
+  background: var(--accent-soft);
+}
+
+.sc-commit-detail-date {
+  font-size: 10px;
+  color: var(--soft);
+  font-variant-numeric: tabular-nums;
+}
+
+.sc-commit-detail-body {
+  margin: 0 0 8px;
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+}
+
+.sc-commit-detail-files {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  border-top: 1px solid var(--hairline);
+  padding-top: 6px;
+}
+
+.sc-commit-file-btn {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  width: 100%;
+  padding: 3px 5px;
+  border-radius: var(--radius-xs);
+  text-align: left;
+  font-size: 11.5px;
+  transition: background-color var(--motion-instant) var(--ease-out);
+}
+
+.sc-commit-file-btn:hover {
+  background: var(--recessed-bg);
+}
+
+.sc-commit-file-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text);
+}
+
+.sc-commit-file-stats {
+  display: inline-flex;
+  gap: 4px;
+  font-family: var(--font-mono, ui-monospace, monospace);
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+}
+
+.sc-commit-file-stats em {
+  font-style: normal;
+  font-weight: 600;
+}
+
+.sc-commit-file-stats .add {
+  color: var(--diff-add);
+}
+
+.sc-commit-file-stats .del {
+  color: var(--diff-delete);
+}
+
+/* ─── 15. Upgraded DiffViewer (VS Code Diff Editor Polish) ────────────────── */
+.diff-viewer-container {
+  background: var(--canvas-bg);
+}
+
+.diff-viewer-header {
+  height: auto;
+  min-height: 44px;
+  padding: 6px 14px;
+  gap: 10px;
+  flex-wrap: wrap;
+  background: var(--surface-elevated);
+  border-bottom: 1px solid var(--hairline);
+}
+
+.diff-viewer-title-group {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1 1 240px;
+  flex-wrap: wrap;
+}
+
+.diff-viewer-crumb {
+  display: inline-flex;
+  align-items: baseline;
+  min-width: 0;
+  font-family: var(--font-mono, ui-monospace, Consolas, monospace);
+  font-size: 12.5px;
+}
+
+.diff-viewer-dir {
+  color: var(--muted);
+}
+
+.diff-viewer-path {
+  color: var(--text);
+  font-weight: 600;
+}
+
+.diff-viewer-working-tree-tag,
+.diff-viewer-staged-tag,
+.diff-viewer-readonly-tag {
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 2px 7px;
+  border-radius: 999px;
+  border: 0;
+}
+
+.diff-viewer-working-tree-tag {
+  background: var(--recessed-bg);
+  color: var(--muted);
+}
+
+.diff-viewer-staged-tag {
+  background: var(--success-bg);
+  color: var(--success);
+}
+
+.diff-viewer-readonly-tag {
+  background: var(--info-bg);
+  color: var(--info);
+}
+
+.diff-viewer-subtitle {
+  max-width: 240px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--soft);
+  font-size: 11px;
+}
+
+.diff-viewer-stats {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-family: var(--font-mono, ui-monospace, monospace);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+
+.diff-viewer-stats em {
+  font-style: normal;
+  font-weight: 700;
+}
+
+.diff-viewer-stats .add {
+  color: var(--diff-add);
+}
+
+.diff-viewer-stats .del {
+  color: var(--diff-delete);
+}
+
+.diff-stat-bars {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  margin-left: 2px;
+}
+
+.diff-stat-bars i {
+  display: block;
+  width: 6px;
+  height: 6px;
+  border-radius: 1.5px;
+}
+
+.diff-stat-bars i.add {
+  background: var(--diff-add);
+}
+
+.diff-stat-bars i.del {
+  background: var(--diff-delete);
+}
+
+.diff-viewer-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.diff-hunk-nav {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px 4px;
+  border-radius: var(--radius-sm);
+  background: var(--recessed-bg);
+}
+
+.diff-hunk-counter {
+  font-family: var(--font-mono, ui-monospace, monospace);
+  font-size: 11px;
+  color: var(--muted);
+  padding: 0 3px;
+  font-variant-numeric: tabular-nums;
+}
+
+.diff-action-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: var(--ctrl-sm);
+  padding: 0 10px;
+  border: 1px solid var(--hairline-strong);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  color: var(--text);
+  font-size: 12px;
+  font-weight: 500;
+  transition:
+    background-color var(--motion-fast) var(--ease-out),
+    border-color var(--motion-fast) var(--ease-out),
+    color var(--motion-fast) var(--ease-out),
+    transform var(--motion-instant) var(--ease-out);
+}
+
+.diff-action-btn:hover {
+  border-color: var(--hairline-hover);
+  background: var(--surface-2);
+}
+
+.diff-action-btn.accent {
+  border-color: transparent;
+  background: var(--accent-soft);
+  color: var(--accent-strong);
+  font-weight: 600;
+}
+
+.diff-action-btn.accent:hover {
+  background: color-mix(in srgb, var(--accent) 20%, transparent);
+}
+
+.diff-action-btn.discard:hover {
+  border-color: color-mix(in srgb, var(--danger) 40%, transparent);
+  background: var(--danger-bg);
+  color: var(--danger);
+}
+
+.diff-action-btn:active {
+  transform: scale(0.97);
+}
+
+.diff-viewer-body {
+  padding: 12px 16px 24px;
+  font-family: var(--font-code, ui-monospace, Consolas, monospace);
+  font-size: var(--font-size-code, 12.5px);
+  line-height: var(--line-height-code, 1.6);
+}
+
+.diff-hunk {
+  margin-bottom: 14px;
+  border: 1px solid var(--hairline);
+  border-radius: var(--radius-md);
+  background: var(--surface);
+  overflow: hidden;
+  transition: border-color var(--motion-fast) var(--ease-out);
+}
+
+.diff-hunk.is-active {
+  border-color: color-mix(in srgb, var(--accent) 36%, var(--hairline));
+}
+
+.diff-hunk-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 5px 10px 5px 12px;
+  border-bottom: 1px solid var(--hairline);
+  background: color-mix(in srgb, var(--diff-hunk) 8%, var(--surface-elevated));
+  font-style: normal;
+  font-size: 11.5px;
+}
+
+.diff-hunk-action {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 22px;
+  padding: 0 8px;
+  border: 1px solid var(--hairline-strong);
+  border-radius: var(--radius-xs);
+  background: var(--surface);
+  color: var(--text);
+  font-family: var(--font-ui, system-ui, sans-serif);
+  font-size: 11px;
+  font-weight: 600;
+  transition:
+    background-color var(--motion-fast) var(--ease-out),
+    border-color var(--motion-fast) var(--ease-out),
+    color var(--motion-fast) var(--ease-out);
+}
+
+.diff-hunk-action:hover {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent-strong);
+}
+
+.diff-line {
+  padding: 0 10px 0 0;
+  min-height: 22px;
+}
+
+.diff-line-num {
+  width: 44px;
+  min-width: 44px;
+  padding: 0 8px 0 4px;
+  text-align: right;
+  color: var(--soft);
+  opacity: 0.65;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  border-right: 1px solid var(--hairline);
+}
+
+.diff-line-sign {
+  width: 20px;
+  min-width: 20px;
+  text-align: center;
+  user-select: none;
+  font-weight: 700;
+  opacity: 0.85;
+}
+
+.diff-line-addition {
+  background: color-mix(in srgb, var(--diff-add) 13%, transparent);
+  color: var(--text);
+}
+
+.diff-line-addition .diff-line-sign {
+  color: var(--diff-add);
+}
+
+.diff-line-deletion {
+  background: color-mix(in srgb, var(--diff-delete) 13%, transparent);
+  color: var(--text);
+}
+
+.diff-line-deletion .diff-line-sign {
+  color: var(--diff-delete);
+}
+
+.diff-split-row {
+  align-items: stretch;
+  min-height: 22px;
+}
+
+.diff-split-row>.diff-line-num {
+  padding-top: 1px;
+  padding-bottom: 1px;
+}
+
+.diff-split-row>.diff-line-num:nth-child(3) {
+  border-left: 1px solid var(--hairline-strong);
+}
+
+.diff-split-cell {
+  padding: 1px 10px;
+  color: var(--text);
+}
+
+.diff-split-cell.diff-line-addition,
+.diff-split-cell.diff-line-deletion {
+  color: var(--text);
+}
+
+.diff-split-cell.diff-split-empty {
+  background: color-mix(in srgb, var(--recessed-bg) 65%, transparent);
+}
+
+/* ─── 16. Unified Focus System & Full-App Surface Harmonization ───────────── */
+/*
+ * Root-cause fix for overlapping/double borders on focused inputs:
+ * styles.css:13078 applies BOTH `border-color` AND `outline: 2px solid` with
+ * `outline-offset: 1px` on `input/select/textarea:focus-visible` (and browsers
+ * match `:focus-visible` on text inputs even on mouse click), while
+ * styles.css:8917 boosts `:is(.modal select, ..., .sc-commit-textarea):focus-visible`
+ * to specificity (0,2,1).
+ *
+ * Here we enforce two clean rules:
+ * 1) Standalone inputs/selects/textareas show ONE crisp, gap-free focus ring
+ *    (accent border + soft halo, zero offset double-outline).
+ * 2) Borderless inputs inside composite wrapper cards (.composer,
+ *    .sc-commit-input-wrapper, search pills, address bars) NEVER render their
+ *    own border, radius, or outline — the parent card owns `:focus-within`.
+ */
+.app-shell input:not([type="checkbox"],
+  [type="radio"],
+  [type="range"],
+  [type="color"],
+  [type="file"],
+  [type="hidden"]):focus-visible,
+.app-shell select:focus-visible,
+.app-shell textarea:focus-visible,
+.ui-dialog input:not([type="checkbox"],
+  [type="radio"],
+  [type="range"],
+  [type="color"],
+  [type="file"],
+  [type="hidden"]):focus-visible,
+.ui-dialog select:focus-visible,
+.ui-dialog textarea:focus-visible,
+.modal input:not([type="checkbox"],
+  [type="radio"],
+  [type="range"],
+  [type="color"],
+  [type="file"],
+  [type="hidden"]):focus-visible,
+.modal select:focus-visible,
+.modal textarea:focus-visible {
+  border-color: var(--focus-ring, var(--accent));
+  outline: none;
+  box-shadow:
+    0 0 0 1px color-mix(in srgb, var(--focus-ring, var(--accent)) 36%, transparent),
+    0 0 0 3px var(--focus-halo);
+}
+
+/* Composite wrapper inner inputs: strictly borderless & outline-free */
+.app-shell .composer textarea,
+.app-shell .composer textarea:hover,
+.app-shell .composer textarea:focus,
+.app-shell .composer textarea:focus-visible,
+.app-shell .sc-commit-input-wrapper .sc-commit-textarea,
+.app-shell .sc-commit-input-wrapper .sc-commit-textarea:hover,
+.app-shell .sc-commit-input-wrapper .sc-commit-textarea:focus,
+.app-shell .sc-commit-input-wrapper .sc-commit-textarea:focus-visible,
+.app-shell .sc-filter-bar input,
+.app-shell .sc-filter-bar input:hover,
+.app-shell .sc-filter-bar input:focus,
+.app-shell .sc-filter-bar input:focus-visible,
+.sc-branch-picker-search-bar .sc-branch-search-input,
+.sc-branch-picker-search-bar .sc-branch-search-input:hover,
+.sc-branch-picker-search-bar .sc-branch-search-input:focus,
+.sc-branch-picker-search-bar .sc-branch-search-input:focus-visible,
+.model-picker-search input,
+.model-picker-search input:hover,
+.model-picker-search input:focus,
+.model-picker-search input:focus-visible,
+.app-shell .palette .palette-search input,
+.app-shell .palette .palette-search input:hover,
+.app-shell .palette .palette-search input:focus,
+.app-shell .palette .palette-search input:focus-visible,
+.app-shell .file-explorer .file-explorer-search input,
+.app-shell .file-explorer .file-explorer-search input:hover,
+.app-shell .file-explorer .file-explorer-search input:focus,
+.app-shell .file-explorer .file-explorer-search input:focus-visible,
+.app-shell .browser-panel .browser-panel-address input,
+.app-shell .browser-panel .browser-panel-address input:hover,
+.app-shell .browser-panel .browser-panel-address input:focus,
+.app-shell .browser-panel .browser-panel-address input:focus-visible,
+.app-shell .browser-panel .browser-native-address input,
+.app-shell .browser-panel .browser-native-address input:hover,
+.app-shell .browser-panel .browser-native-address input:focus,
+.app-shell .browser-panel .browser-native-address input:focus-visible,
+.app-shell .terminal-panel .terminal-input textarea,
+.app-shell .terminal-panel .terminal-input textarea:hover,
+.app-shell .terminal-panel .terminal-input textarea:focus,
+.app-shell .terminal-panel .terminal-input textarea:focus-visible {
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  outline: none;
+  box-shadow: none;
+}
+
+/* Composer subtle inner radius safety so scrollbar/selection respects card corners */
+.app-shell .composer {
+  overflow: hidden;
+}
+
+.app-shell .composer:focus-within {
+  border-color: color-mix(
+    in srgb,
+    var(--focus-ring, var(--accent)) 72%,
+    var(--hairline-strong)
+  );
+  box-shadow:
+    var(--shadow-sm),
+    0 0 0 3px var(--focus-halo);
+}
+
+/* Command Palette: crisp square icon chips, softer keycaps, clean bottom breathing room */
+.app-shell .palette-search kbd,
+.app-shell .palette-footer kbd {
+  border: 1px solid var(--hairline-strong);
+  border-bottom-width: 1px;
+  border-radius: 5px;
+  background: var(--recessed-bg);
+  color: var(--muted);
+}
+
+.app-shell .palette-list {
+  padding: 6px 6px 10px;
+}
+
+.app-shell .palette-item .palette-kind {
+  width: 24px;
+  min-width: 24px;
+  height: 24px;
+  border-radius: 6px;
+  background: var(--recessed-bg);
+  color: var(--muted);
+  opacity: 1;
+}
+
+.app-shell .palette-item.active .palette-kind,
+.app-shell .palette-item:hover .palette-kind {
+  background: color-mix(in srgb, var(--accent) 16%, transparent);
+  color: var(--accent-strong);
+}
+
+/* Appearance Diff Preview: soften container while honoring live --font-size-code */
+.appearance-settings-view .theme-diff-preview-box {
+  border: 1px solid var(--hairline);
+  border-radius: var(--radius-lg);
+  background: var(--surface-elevated);
+  box-shadow: var(--shadow-sm);
+}
+
+.appearance-settings-view .theme-diff-preview-box .diff-panes-container {
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  overflow-x: hidden;
+}
+
+.appearance-settings-view .theme-diff-preview-box .diff-pane {
+  min-width: 0;
+  overflow-x: auto;
+}
+
+.appearance-settings-view .theme-diff-preview-box .diff-pane.deleted-pane {
+  border-right: 1px solid var(--hairline);
+}
+
+.appearance-settings-view .theme-studio-preview {
+  border: 1px solid var(--hairline);
+  border-radius: var(--radius-lg);
+  background: var(--surface-elevated);
+  box-shadow: var(--shadow-sm);
+}
+
+/* Model Management: calm elevated cards, non-blinding active state, refined toolbar */
+.model-management-view .model-mgmt-header,
+.model-management-view .provider-card-item {
+  border: 1px solid var(--hairline);
+  border-radius: var(--radius-lg);
+  background: var(--surface-elevated);
+  box-shadow: var(--shadow-sm);
+}
+
+.model-management-view .provider-card-item:hover {
+  border-color: var(--hairline-hover);
+  box-shadow: var(--shadow-md);
+}
+
+.model-management-view .provider-card-item.current-card {
+  border-color: color-mix(in srgb, var(--accent) 44%, var(--hairline-strong));
+  box-shadow:
+    var(--shadow-sm),
+    0 0 0 1px color-mix(in srgb, var(--accent) 16%, transparent);
+}
+
+.model-management-view .card-quota-section {
+  border: 1px solid var(--hairline);
+  border-radius: var(--radius-md);
+  background: var(--recessed-bg);
+}
+
+.model-management-view .card-footer-row {
+  border-top: 1px solid var(--hairline);
+}
+
+.model-management-view .card-link-btn,
+.model-management-view .reset-zero-btn,
+.model-management-view .model-tag-pill {
+  border-color: var(--hairline-strong);
+  background: var(--recessed-bg);
+}
+
+.model-management-view .model-tag-pill.active-model {
+  border-color: color-mix(in srgb, var(--accent) 42%, transparent);
+  background: var(--accent-soft);
+}
+
+.model-management-view .tool-btn {
+  border-radius: var(--radius-sm);
+  background: var(--recessed-bg);
+  border: 1px solid transparent;
+}
+
+.model-management-view .tool-btn:hover {
+  background: var(--recessed-hover);
+  border-color: var(--hairline);
+}
+
+/* Automations / Schedules: align button baseline with inputs & soften cards */
+.aux-view .automation-form,
+.aux-view .schedule-panel,
+.aux-view .goal-panel {
+  border: 1px solid var(--hairline);
+  border-radius: var(--radius-lg);
+  background: var(--surface-elevated);
+  box-shadow: var(--shadow-sm);
+}
+
+.aux-view .automation-form .field input {
+  height: 36px;
+  min-height: 36px;
+}
+
+.aux-view .automation-form .ui-button,
+.aux-view .automation-form .primary-button {
+  height: 36px;
+  min-height: 36px;
+  padding: 0 16px;
+}
+
+.aux-view .schedule-row {
+  border-color: var(--hairline);
+  background: var(--recessed-bg);
+}
+
+/* Shared Empty States across Automations, Memory, Browser, Files */
+.app-shell .ui-empty-state {
+  border: 1px dashed var(--hairline-strong);
+  border-radius: var(--radius-md);
+  background: var(--recessed-bg);
+}
+
+.app-shell .ui-empty-state .ui-empty-state-action button,
+.memory-dashboard .memdash-empty-state .ui-empty-state-action button {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: var(--ctrl-xs);
+  min-height: var(--ctrl-xs);
+  padding: 0 10px;
+  border: 1px solid var(--hairline-strong);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  color: var(--text);
+  font-size: 11.5px;
+  font-weight: 500;
+  transition:
+    background-color var(--motion-fast) var(--ease-out),
+    border-color var(--motion-fast) var(--ease-out),
+    color var(--motion-fast) var(--ease-out);
+}
+
+.app-shell .ui-empty-state .ui-empty-state-action button:hover,
+.memory-dashboard .memdash-empty-state .ui-empty-state-action button:hover {
+  border-color: color-mix(in srgb, var(--accent) 45%, var(--hairline-hover));
+  background: var(--accent-soft);
+  color: var(--accent-strong);
+}
+
+/* Memory Dashboard: soft elevated KPIs & cards, no neon double-highlight on search */
+.memory-dashboard .memdash-kpi,
+.memory-dashboard .memdash-card {
+  border: 1px solid var(--hairline);
+  border-radius: var(--radius-lg);
+  background: var(--surface-elevated);
+  box-shadow: var(--shadow-sm);
+}
+
+.memory-dashboard .memdash-kpi:hover {
+  border-color: var(--hairline-hover);
+  box-shadow: var(--shadow-md);
+}
+
+.memory-dashboard .memdash-card:hover {
+  border-color: var(--hairline-hover);
+  box-shadow: var(--shadow-md);
+}
+
+.memory-dashboard .memdash-search input {
+  height: 32px;
+  min-height: 32px;
+  padding: 0 10px;
+  border: 1px solid var(--hairline);
+  border-radius: var(--radius-sm);
+  background: var(--recessed-bg);
+  font-size: 12px;
+  transition:
+    background-color var(--motion-fast) var(--ease-out),
+    border-color var(--motion-fast) var(--ease-out),
+    box-shadow var(--motion-fast) var(--ease-out);
+}
+
+.memory-dashboard .memdash-search input:focus,
+.memory-dashboard .memdash-search input:focus-visible {
+  background: var(--surface);
+  border-color: color-mix(in srgb, var(--focus-ring, var(--accent)) 72%, transparent);
+  box-shadow: 0 0 0 3px var(--focus-halo);
+  outline: none;
+}
+
+.memory-dashboard .memdash-expand:hover,
+.memory-dashboard .memdash-expand:focus-visible {
+  border-color: transparent;
+  background: var(--recessed-hover);
+  color: var(--accent-strong);
+}
+
+/* Built-in Browser Panel: cohesive elevated shell & modern recessed address bar */
+.app-shell .browser-panel {
+  border: 1px solid var(--hairline);
+  border-radius: var(--radius-lg);
+  background: var(--surface-elevated);
+  box-shadow: var(--shadow-sm);
+}
+
+.app-shell .browser-panel .browser-panel-head {
+  border-bottom: 1px solid var(--hairline);
+}
+
+.app-shell .browser-panel .browser-panel-status,
+.app-shell .browser-panel .browser-panel-group {
+  border: 1px solid var(--hairline);
+  border-radius: var(--radius-md);
+  background: var(--recessed-bg);
+}
+
+.app-shell .browser-panel .browser-panel-address,
+.app-shell .browser-panel .browser-native-address {
+  border: 1px solid var(--hairline-strong);
+  border-radius: var(--radius-md);
+  background: var(--surface);
+  transition:
+    border-color var(--motion-fast) var(--ease-out),
+    box-shadow var(--motion-fast) var(--ease-out);
+}
+
+.app-shell .browser-panel .browser-panel-address:focus-within,
+.app-shell .browser-panel .browser-native-address:focus-within {
+  border-color: color-mix(in srgb, var(--focus-ring, var(--accent)) 72%, transparent);
+  box-shadow: 0 0 0 3px var(--focus-halo);
+}
+
+/* RightDock Panels: PR, Files, Side Chat, Terminal harmony */
+.right-dock .dock-chat-composer-head kbd {
+  padding: 1px 6px;
+  border: 1px solid var(--hairline);
+  border-radius: var(--radius-xs);
+  background: var(--recessed-bg);
+  color: var(--soft);
+  font-size: 10.5px;
+}
+
+.right-dock .dock-chat-composer textarea {
+  border: 1px solid var(--hairline-strong);
+  border-radius: var(--radius-md);
+  background: var(--surface-elevated);
+  padding: 7px 10px;
+}
+
+.right-dock .dock-chat-composer textarea:focus,
+.right-dock .dock-chat-composer textarea:focus-visible {
+  border-color: color-mix(in srgb, var(--focus-ring, var(--accent)) 72%, transparent);
+  background: var(--surface);
+  outline: none;
+  box-shadow: 0 0 0 3px var(--focus-halo);
+}
+
+.right-dock .pr-panel .pr-section,
+.right-dock .pr-panel .pr-card {
+  border: 1px solid var(--hairline);
+  border-radius: var(--radius-md);
+  background: var(--surface-elevated);
+}
+
+.right-dock .pr-panel .pr-field input:not([type="checkbox"]),
+.right-dock .pr-panel .pr-field textarea {
+  border: 1px solid var(--hairline-strong);
+  border-radius: var(--radius-sm);
+  background: var(--recessed-bg);
+}
+
+.right-dock .pr-panel .pr-field input:not([type="checkbox"]):focus,
+.right-dock .pr-panel .pr-field input:not([type="checkbox"]):focus-visible,
+.right-dock .pr-panel .pr-field textarea:focus,
+.right-dock .pr-panel .pr-field textarea:focus-visible {
+  border-color: color-mix(in srgb, var(--focus-ring, var(--accent)) 72%, transparent);
+  background: var(--surface);
+  outline: none;
+  box-shadow: 0 0 0 3px var(--focus-halo);
+}
+
+.right-dock .file-explorer .file-explorer-search {
+  border: 1px solid var(--hairline);
+  border-radius: var(--radius-sm);
+  background: var(--recessed-bg);
+  transition:
+    background-color var(--motion-fast) var(--ease-out),
+    border-color var(--motion-fast) var(--ease-out),
+    box-shadow var(--motion-fast) var(--ease-out);
+}
+
+.right-dock .file-explorer .file-explorer-search:focus-within {
+  border-color: color-mix(in srgb, var(--focus-ring, var(--accent)) 72%, transparent);
+  background: var(--surface);
+  box-shadow: 0 0 0 3px var(--focus-halo);
+}
+
+.right-dock .file-explorer .file-explorer-toolbar .ui-icon-button {
+  border-color: var(--hairline);
+  background: var(--recessed-bg);
+}
+
+.right-dock .file-explorer .file-explorer-toolbar .ui-icon-button:hover {
+  background: var(--recessed-hover);
+  border-color: var(--hairline-strong);
+}
+
+/* ─── 17. Reduced / Disabled Motion Compliance ────────────────────────────── */
+@media (prefers-reduced-motion: reduce) {
+
+  .ui-segmented-indicator,
+  .task-workflow-indicator,
+  .ui-switch-thumb,
+  .sidebar,
+  .right-dock {
+    transition: none !important;
+  }
+
+  .ui-dialog,
+  .modal,
+  .app-shell .palette,
+  .ui-select-popup,
+  .model-picker-popover,
+  .ctx-menu,
+  .right-dock-panel {
+    animation: none !important;
+  }
+}
+
+:root[data-motion="off"] .ui-segmented-indicator,
+:root[data-motion="off"] .task-workflow-indicator,
+:root[data-motion="off"] .ui-switch-thumb,
+:root[data-motion="off"] .sidebar,
+:root[data-motion="off"] .right-dock {
+  transition: none !important;
+}
+
+:root[data-motion="off"] .ui-dialog,
+:root[data-motion="off"] .modal,
+:root[data-motion="off"] .app-shell .palette,
+:root[data-motion="off"] .ui-select-popup,
+:root[data-motion="off"] .model-picker-popover,
+:root[data-motion="off"] .ctx-menu,
+:root[data-motion="off"] .right-dock-panel,
+:root[data-motion="off"] .sc-branch-picker-popup,
+:root[data-motion="off"] .sc-filter-bar {
+  animation: none !important;
+}

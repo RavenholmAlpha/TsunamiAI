@@ -1,4 +1,5 @@
 import type { AgentMode } from "../shared/contracts.js";
+import { executionToolNames } from "./tool-policy.js";
 
 /**
  * TSUNAMI's system prompt, kept in one place.
@@ -48,11 +49,16 @@ const PLAN_MODE = [
 
 function fileTools(editing: boolean): string {
   if (!editing) return "";
+  const shell = executionToolNames().includes("powershell")
+    ? "powershell"
+    : "bash";
   return [
     "Project tools:",
-    "- read_file / write_file act on paths inside the project root only.",
-    "- run_command runs in the project working directory; prefer it over guessing.",
-    "- git_status and git_diff show real working-tree state; check them before claiming a change landed.",
+    "- Use read, grep, find and ls to inspect the project before editing.",
+    "- Prefer edit for targeted changes; write creates or replaces a file.",
+    `- ${shell} runs commands in the project working directory; use it to verify changes.`,
+    "- Check git status and git diff through the shell before claiming a change landed.",
+    "- Working directory and approval prompts are not an operating-system sandbox.",
   ].join("\n");
 }
 

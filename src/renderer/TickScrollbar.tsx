@@ -6,12 +6,14 @@ import {
   useRef,
   useState,
 } from "react";
-import type { Message } from "../shared/contracts.js";
+import type { Language, Message } from "../shared/contracts.js";
 
 interface TickScrollbarProps {
   containerRef: RefObject<HTMLElement | null>;
   messages?: Message[];
   className?: string;
+  /** Copy language; defaults to zh-CN to keep existing callers unchanged. */
+  language?: Language;
 }
 
 interface UserAnchor {
@@ -25,7 +27,9 @@ export function TickScrollbar({
   containerRef,
   messages = [],
   className,
+  language = "zh-CN",
 }: TickScrollbarProps) {
+  const zh = language === "zh-CN";
   const wrapperRef = useRef<HTMLDivElement | null>(null);
   const containerTargetRef = useRef<HTMLElement | null>(null);
 
@@ -111,36 +115,57 @@ export function TickScrollbar({
     updateLayoutAndScroll();
   }, [updateLayoutAndScroll]);
 
-  // Bind scroll and mutation observers
+  // Bind scroll and mutation observers with rAF throttling (stop polling once attached)
   useEffect(() => {
     const wrapper = wrapperRef.current;
     if (!wrapper) return;
 
     let attachedContainer: HTMLElement | null = null;
     let cleanup: (() => void) | null = null;
+    let timer: ReturnType<typeof setInterval> | null = null;
 
     const bind = (target: HTMLElement) => {
       if (attachedContainer === target) return;
       if (cleanup) cleanup();
       attachedContainer = target;
       containerTargetRef.current = target;
+      if (timer) {
+        clearInterval(timer);
+        timer = null;
+      }
 
+      let scrollRaf = 0;
       const onScroll = () => {
-        const maxScroll = target.scrollHeight - target.clientHeight;
-        const ratio =
-          maxScroll > 0
-            ? Math.min(1, Math.max(0, target.scrollTop / maxScroll))
-            : 0;
-        setScrollRatio(ratio);
+        if (scrollRaf) return;
+        scrollRaf = requestAnimationFrame(() => {
+          scrollRaf = 0;
+          const maxScroll = target.scrollHeight - target.clientHeight;
+          const ratio =
+            maxScroll > 0
+              ? Math.min(1, Math.max(0, target.scrollTop / maxScroll))
+              : 0;
+          setScrollRatio(ratio);
+        });
+      };
+
+      let layoutRaf = 0;
+      const scheduleLayout = () => {
+        if (layoutRaf) return;
+        layoutRaf = requestAnimationFrame(() => {
+          layoutRaf = 0;
+          updateLayoutAndScroll();
+        });
       };
 
       target.addEventListener("scroll", onScroll, { passive: true });
-      const ro = new ResizeObserver(() => updateLayoutAndScroll());
+      const ro = new ResizeObserver(scheduleLayout);
       ro.observe(target);
-      const mo = new MutationObserver(() => updateLayoutAndScroll());
+      const mo = new MutationObserver(scheduleLayout);
       mo.observe(target, { childList: true, subtree: true });
 
       cleanup = () => {
+        if (scrollRaf) cancelAnimationFrame(scrollRaf);
+        if (layoutRaf) cancelAnimationFrame(layoutRaf);
         target.removeEventListener("scroll", onScroll);
         ro.disconnect();
         mo.disconnect();
@@ -160,10 +185,12 @@ export function TickScrollbar({
     };
 
     findTarget();
-    const timer = setInterval(findTarget, 300);
+    if (!attachedContainer) {
+      timer = setInterval(findTarget, 250);
+    }
 
     return () => {
-      clearInterval(timer);
+      if (timer) clearInterval(timer);
       if (cleanup) cleanup();
     };
   }, [containerRef, updateLayoutAndScroll]);
@@ -393,7 +420,7 @@ export function TickScrollbar({
       onMouseMove={handleMouseMove}
       onMouseLeave={handleMouseLeave}
       onMouseDown={handleMouseDown}
-      title="拖拽或点击可快速滚动"
+      title={zh ? "拖拽或点击可快速滚动" : "Drag or click to scroll quickly"}
     >
       <svg
         className="tick-scrollbar-svg"
@@ -482,13 +509,17 @@ export function TickScrollbar({
             }}
           >
             <div className="anchor-popover-header">
-              <span className="anchor-user-badge">提问</span>
+              <span className="anchor-user-badge">
+                {zh ? "提问" : "Question"}
+              </span>
               <span className="anchor-popover-time">
                 {hoveredAnchor.timeString}
               </span>
             </div>
             <div className="anchor-popover-text">{hoveredAnchor.text}</div>
-            <div className="anchor-popover-hint">点击跳转至此提问 ›</div>
+            <div className="anchor-popover-hint">
+              {zh ? "点击跳转至此提问 ›" : "Click to jump to this question ›"}
+            </div>
           </div>
         ) : (
           <div

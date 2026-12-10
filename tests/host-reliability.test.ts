@@ -116,7 +116,7 @@ describe("Runtime Host reliability", () => {
     await second.stop();
   });
 
-  it("runs a schedule through Host IPC instead of returning a fake queued result", async () => {
+  it("refuses a schedule without a pinned model rather than returning a fake queued result", async () => {
     const root = await fs.mkdtemp(
       path.join(os.tmpdir(), "tsunami-schedule-host-"),
     );
@@ -138,19 +138,11 @@ describe("Runtime Host reliability", () => {
         intervalMs: 60 * 60 * 1000,
         template: "manual schedule fixture",
       })) as { id: string };
-      const result = (await client.request("runSchedule", {
-        scheduleId: schedule.id,
-      })) as {
-        status: string;
-        scheduleId: string;
-        sessionId: string;
-        runId?: string;
-      };
-      expect(result.status).toBe("started");
-      expect(result.scheduleId).toBe(schedule.id);
-      expect(result.sessionId).toBeTruthy();
-      expect(result.runId).toBeTruthy();
-      expect(events).toContain("schedule.started");
+      await expect(
+        client.request("runSchedule", { scheduleId: schedule.id }),
+      ).rejects.toThrow(/NEEDS_CONFIGURATION/);
+      expect(host.store.listRuns()).toEqual([]);
+      expect(events).not.toContain("schedule.started");
     } finally {
       client.close();
       await host.stop();
@@ -224,7 +216,8 @@ describe("Runtime Host reliability", () => {
         requestClosed,
         new Promise<never>((_, reject) =>
           setTimeout(
-            () => reject(new Error("Engine request was not closed after abort")),
+            () =>
+              reject(new Error("Engine request was not closed after abort")),
             5_000,
           ),
         ),

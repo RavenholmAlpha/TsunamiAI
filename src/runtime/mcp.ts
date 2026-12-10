@@ -536,7 +536,13 @@ export class McpManager {
       this.emit({ type: "connected", serverId: config.id, summary });
       return summary;
     } catch (error) {
-      await transport.close().catch(() => {});
+      // The connect error is what callers need; still record a failed cleanup.
+      await transport.close().catch((closeError: unknown) => {
+        console.warn(
+          `MCP transport close failed for ${config.id}:`,
+          closeError instanceof Error ? closeError.message : closeError,
+        );
+      });
       connection.connected = false;
       throw error;
     }

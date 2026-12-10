@@ -6,7 +6,15 @@ import { dirname, join, resolve } from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { pathToFileURL } from "node:url";
 import type { PermissionMode, ProviderProtocol } from "../shared/contracts.js";
+import { scrubbedEnv } from "./child-environment.js";
+import {
+  type ExecutionMode,
+  requireExecutionMode,
+} from "./execution-isolation.js";
 import { buildMcpToolExtension, type McpAgentTool } from "./mcp-tool-source.js";
+import { PATH_PERMISSION_SOURCE } from "./path-policy-source.js";
+import { terminateOwnedProcess } from "./process-lifecycle.js";
+import { installSearchTools } from "./search-tools.js";
 import {
   buildSmoothProjectionExtension,
   SMOOTH_PROJECTION_EXTENSION_FILE,
@@ -15,6 +23,7 @@ import {
   type SmoothProjectionVerdict,
   validateSmoothProjectionOptions,
 } from "./smooth-projection.js";
+import { executionToolNames } from "./tool-policy.js";
 import {
   buildVaultToolExtension,
   type VaultToolRuntimeContext,
@@ -56,6 +65,7 @@ export interface EngineModelConfig {
 }
 
 export interface EngineAdapterOptions {
+  executionMode?: ExecutionMode;
   /** Project cwd used by Engine's tools and context-file discovery. */
   projectRoot: string;
   model: EngineModelConfig;
@@ -81,6 +91,7 @@ export interface EngineAdapterOptions {
   permissionMode?: PermissionMode;
   /** Host approval callback used by ask/auto/full policy decisions. */
   onPermissionRequest?: (input: EnginePermissionRequest) => Promise<boolean>;
+  onInteractionRequest?: (input: EngineJsonRecord) => Promise<EngineJsonRecord>;
   /** Include TSUNAMI compatibility tools such as write_file in the Engine registry. */
   includeCompatibilityTools?: boolean;
   /** Disable all Engine tools. */
@@ -341,6 +352,7 @@ export class EngineAdapter {
   private activeRun: ActiveRun | undefined;
   private sequence = 0;
   private disposed = false;
+  private disposeTask?: Promise<void>;
   private abortRequested = false;
   private preparedAgentDir: PreparedAgentDir | undefined;
   private autoCompactionDisabled = false;
@@ -504,7 +516,7 @@ export class EngineAdapter {
       // prevents a cancelled run from retaining a live child indefinitely.
     }
     if (!acknowledged && child.exitCode === null) {
-      child.kill();
+      await terminateOwnedProcess(child);
     }
   }
 
@@ -526,23 +538,29 @@ export class EngineAdapter {
     );
   }
 
-  async dispose(): Promise<void> {
-    if (this.disposed) return;
+  dispose(): Promise<void> {
+    this.disposeTask ??= this.finishDispose();
+    return this.disposeTask;
+  }
+
+  private async finishDispose(): Promise<void> {
     this.disposed = true;
     const child = this.process;
     this.process = undefined;
     if (child && child.exitCode === null) {
       child.stdin.end();
+      let termination: Promise<void> | undefined;
       await new Promise<void>((resolvePromise) => {
         const timer = setTimeout(() => {
-          child.kill();
-          resolvePromise();
+          termination = terminateOwnedProcess(child);
+          void termination.then(resolvePromise);
         }, 2_000);
         child.once("exit", () => {
           clearTimeout(timer);
           resolvePromise();
         });
       });
+      await termination;
     }
     this.rejectPending(new Error("Engine adapter disposed"));
     for (const waiter of this.activeRun ? [this.activeRun] : []) {
@@ -563,6 +581,7 @@ export class EngineAdapter {
   }
 
   private async ensureStarted(): Promise<void> {
+    requireExecutionMode(this.options.executionMode);
     if (this.process && this.process.exitCode === null) return;
     if (!this.availability.entryPath)
       throw new Error(
@@ -574,8 +593,7 @@ export class EngineAdapter {
     await mkdir(sessionDir, { recursive: true });
 
     const env: NodeJS.ProcessEnv = {
-      ...process.env,
-      ...this.options.env,
+      ...scrubbedEnv({ ...process.env, ...this.options.env }),
       TSUNAMI_CODING_AGENT_DIR: prepared.path,
       TSUNAMI_OFFLINE: "1",
     };
@@ -605,6 +623,27 @@ export class EngineAdapter {
     if (this.options.enableTools === false) args.push("--no-tools");
     else if (this.options.readOnlyTools)
       args.push("--tools", READ_ONLY_TOOL_NAMES.join(","));
+    else {
+      // Engine treats --tools as a registry allowlist, including extension tools.
+      const tools = executionToolNames();
+      if (this.options.includeCompatibilityTools)
+        tools.push(
+          "read_file",
+          "write_file",
+          "run_command",
+          "git_status",
+          "git_diff",
+        );
+      if (this.options.vaultTools)
+        tools.push(
+          ...enabledVaultTools(this.options.vaultTools.config).map(
+            (tool) => tool.name,
+          ),
+        );
+      if (this.hasMcpTools() && this.options.mcpTools)
+        tools.push(...this.options.mcpTools.tools.map((tool) => tool.name));
+      args.push("--tools", [...new Set(tools)].join(","));
+    }
     if (this.options.systemPrompt?.trim()) {
       args.push("--append-system-prompt", this.options.systemPrompt);
     }
@@ -627,6 +666,7 @@ export class EngineAdapter {
       );
     }
 
+    requireExecutionMode(this.options.executionMode);
     const child = spawn(nodePath, args, {
       cwd: this.options.projectRoot,
       env,
@@ -683,6 +723,18 @@ export class EngineAdapter {
     const directory =
       configured ?? (await mkdtemp(join(tmpdir(), "tsunami-engine-agent-")));
     await mkdir(directory, { recursive: true });
+    const resourcesPath = (
+      process as NodeJS.Process & { resourcesPath?: string }
+    ).resourcesPath;
+    if (
+      this.options.enableTools !== false &&
+      resourcesPath &&
+      this.availability.entryPath?.startsWith(
+        resolve(resourcesPath, "upstream") + pathSeparator(),
+      )
+    ) {
+      await installSearchTools(resourcesPath, directory);
+    }
     await writeFile(
       join(directory, "models.json"),
       `${JSON.stringify(this.modelsJson(), null, 2)}\n`,
@@ -707,10 +759,12 @@ export class EngineAdapter {
         projectRoot: this.options.projectRoot,
         permissionMode: this.options.permissionMode ?? DEFAULT_PERMISSION_MODE,
         includeCompatibilityTools:
+          this.options.enableTools !== false &&
           !this.options.readOnlyTools &&
           (this.options.includeCompatibilityTools ?? false),
         readOnly: this.options.readOnlyTools ?? false,
-        allowedTools: this.options.allowedTools,
+        allowedTools:
+          this.options.enableTools === false ? [] : this.options.allowedTools,
         ...(this.options.model.protocol !== "openai-codex" &&
         this.options.model.apiKey !== undefined
           ? { apiKeyProviderId: this.providerId() }
@@ -1139,6 +1193,37 @@ export class EngineAdapter {
     request: EngineJsonRecord,
   ): Promise<void> {
     if (typeof request.id !== "string") return;
+    if (
+      ["input", "select", "multiselect"].includes(String(request.method)) &&
+      this.options.onInteractionRequest
+    ) {
+      const waitingRun = this.activeRun;
+      if (waitingRun) waitingRun.awaitingApproval++;
+      try {
+        const result = await this.options.onInteractionRequest(request);
+        this.writeRpc({
+          type: "extension_ui_response",
+          id: request.id,
+          ...result,
+        });
+      } catch (error) {
+        this.writeRpc({
+          type: "extension_ui_response",
+          id: request.id,
+          cancelled: true,
+          error: {
+            code: "INTERACTION_FAILED",
+            message: error instanceof Error ? error.message : String(error),
+          },
+        });
+      } finally {
+        if (waitingRun) {
+          waitingRun.awaitingApproval--;
+          waitingRun.lastActivity = Date.now();
+        }
+      }
+      return;
+    }
     if (request.method !== "confirm") {
       if (request.method === "notify") {
         this.options.onEvent?.({
@@ -1146,6 +1231,12 @@ export class EngineAdapter {
           raw: request,
         });
       }
+      this.writeRpc({
+        type: "extension_ui_response",
+        id: request.id,
+        cancelled: true,
+        error: { code: "UNSUPPORTED_UI_METHOD", method: request.method },
+      });
       return;
     }
     const message =
@@ -1402,8 +1493,10 @@ export function buildPermissionExtension(
   const aliases = options.includeCompatibilityTools
     ? compatibilityToolsSource()
     : "";
-  return `import { promises as fs } from "node:fs";
+  return `import { promises as fs, lstatSync, realpathSync } from "node:fs";
+import { homedir } from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 
 const ROOT = ${root};
 const MODE = ${mode};
@@ -1422,12 +1515,7 @@ export function escapeConfigLiteral(value) {
   return escaped.startsWith("!") ? "$" + escaped : escaped;
 }
 
-function inside(value) {
-  if (typeof value !== "string" || value.length === 0) return true;
-  const absolute = path.resolve(ROOT, value);
-  const relative = path.relative(ROOT, absolute);
-  return relative === "" || (relative !== ".." && !relative.startsWith(".." + path.sep) && !path.isAbsolute(relative));
-}
+${PATH_PERMISSION_SOURCE}
 
 // Command words are matched at the start of the command or after a shell
 // separator (; & | newline, subshell/grouping openers), ignoring whitespace.
@@ -1447,21 +1535,30 @@ export function dangerousCommand(value) {
 }
 
 const MUTATING_TOOLS = ["write", "edit", "bash", "powershell", "write_file", "run_command"];
+const FILE_TOOLS = ["read", "write", "edit", "grep", "find", "ls", "read_file", "write_file", "list_files", "search_files"];
+const OPTIONAL_PATH_TOOLS = ["grep", "find", "ls", "list_files", "search_files"];
+const SHELL_TOOLS = ["bash", "powershell", "run_command"];
 
 export function decision(event) {
   const name = typeof event.toolName === "string" ? event.toolName : "unknown";
-  const input = event.input && typeof event.input === "object" ? event.input : {};
+  const input = event.input && typeof event.input === "object" && !Array.isArray(event.input) ? event.input : {};
   const pathValue = input.path ?? input.filePath ?? input.target;
-  const outside = ["read", "write", "edit", "grep", "find", "ls", "read_file", "write_file", "list_files", "search_files"]
-    .includes(name) && !inside(pathValue);
+  const omittedPath = input.path === undefined && input.filePath === undefined && input.target === undefined;
+  const effectivePath = omittedPath && OPTIONAL_PATH_TOOLS.includes(name) ? "." : pathValue;
+  const invalidPath = FILE_TOOLS.includes(name) && (typeof effectivePath !== "string" || !effectivePath.trim() || effectivePath.includes(String.fromCharCode(0)));
   const command = input.command ?? input.cmd;
-  const dangerous = (name === "bash" || name === "powershell" || name === "run_command") && dangerousCommand(command);
-  const mutating = MUTATING_TOOLS.includes(name) || VAULT_MUTATIONS.includes(name) || name.startsWith("mcp_");
-  // ask: every mutation and every escape; auto: destructive commands and escapes;
+  const invalidCommand = SHELL_TOOLS.includes(name) && (typeof command !== "string" || !command.trim() || command.includes(String.fromCharCode(0)));
+  const boundary = FILE_TOOLS.includes(name) && !invalidPath ? pathBoundary(name, effectivePath) : { outside: false };
+  const invalid = invalidPath ? "A valid non-empty file path is required." : invalidCommand ? "A valid non-empty shell command is required." : boundary.invalid;
+  const outside = boundary.outside;
+  const dangerous = SHELL_TOOLS.includes(name) && dangerousCommand(command);
+  const external = name.startsWith("mcp_");
+  const mutating = MUTATING_TOOLS.includes(name) || VAULT_MUTATIONS.includes(name) || external;
+  // auto also asks for external MCP effects; server annotations are not a trust boundary.
   // full: only escapes from the project root; yolo: nothing.
-  const needsApproval = MODE === "ask" ? mutating || outside : MODE === "auto" ? dangerous || outside : MODE === "full" ? outside : false;
-  const risk = outside ? "The target is outside the project root." : dangerous ? "The command may have destructive or external side effects." : "The agent requested a mutating operation.";
-  return { needsApproval, risk, name, input };
+  const needsApproval = MODE === "ask" ? mutating || outside : MODE === "auto" ? dangerous || outside || external : MODE === "full" ? outside : false;
+  const risk = outside ? "The target is outside the project root." : external ? "An external MCP server may read, modify or transmit data." : dangerous ? "The command may have destructive or external side effects." : "The agent requested a mutating operation.";
+  return { needsApproval, risk, name, input, invalid };
 }
 
 export default function tsunamiPermissionExtension(engine) {
@@ -1482,11 +1579,16 @@ export default function tsunamiPermissionExtension(engine) {
     if (READ_ONLY_TOOLS && !READ_ONLY_TOOLS.includes(current.name)) {
       return { block: true, reason: "Plan mode is read-only; " + current.name + " is not available until the plan is executed." };
     }
+    if (current.invalid) return { block: true, reason: current.invalid };
     if (!current.needsApproval) return;
     if (!ctx.hasUI) return { block: true, terminate: true, reason: "TSUNAMI cannot approve this operation while the UI is unavailable." };
     const request = JSON.stringify({ tool: current.name, args: current.input, risk: current.risk });
-    const approved = await ctx.ui.confirm("TSUNAMI permission", request);
-    if (!approved) return { block: true, terminate: MODE === "ask", reason: "TSUNAMI permission was denied." };
+    try {
+      const approved = await ctx.ui.confirm("TSUNAMI permission", request);
+      if (approved !== true) return { block: true, terminate: MODE === "ask", reason: "TSUNAMI permission was denied." };
+    } catch {
+      return { block: true, terminate: true, reason: "TSUNAMI could not obtain approval; the operation was blocked." };
+    }
   });
 
 ${aliases}
@@ -1540,8 +1642,8 @@ engine.registerTool({
     const command = String(params.command);
     const executable = process.platform === "win32" ? "powershell.exe" : "sh";
     const args = process.platform === "win32" ? ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", command] : ["-lc", command];
-    const executed = await ctx.exec(executable, args, { cwd: ROOT, signal, timeout: Number(params.timeoutMs ?? 120000) });
-    return result((executed.stdout + executed.stderr).trim() || "(no output)", { exitCode: executed.code });
+    const executed = await engine.exec(executable, args, { cwd: ROOT, signal, timeout: Number(params.timeoutMs ?? 120000) });
+    return result((executed.stdout + executed.stderr).trim() || "(no output)", { exitCode: executed.code, killed: executed.killed });
   },
 });
 
@@ -1553,8 +1655,8 @@ engine.registerTool({
   async execute(_id, _params, signal, _onUpdate, ctx) {
     const executable = process.platform === "win32" ? "powershell.exe" : "sh";
     const args = process.platform === "win32" ? ["-NoProfile", "-NonInteractive", "-Command", "git status --short --branch"] : ["-lc", "git status --short --branch"];
-    const executed = await ctx.exec(executable, args, { cwd: ROOT, signal, timeout: 30000 });
-    return result((executed.stdout + executed.stderr).trim() || "(clean)", { exitCode: executed.code });
+    const executed = await engine.exec(executable, args, { cwd: ROOT, signal, timeout: 30000 });
+    return result((executed.stdout + executed.stderr).trim() || "(clean)", { exitCode: executed.code, killed: executed.killed });
   },
 });
 
@@ -1567,8 +1669,8 @@ engine.registerTool({
     const command = params.staged ? "git diff --cached" : "git diff";
     const executable = process.platform === "win32" ? "powershell.exe" : "sh";
     const args = process.platform === "win32" ? ["-NoProfile", "-NonInteractive", "-Command", command] : ["-lc", command];
-    const executed = await ctx.exec(executable, args, { cwd: ROOT, signal, timeout: 30000 });
-    return result((executed.stdout + executed.stderr).trim() || "(no changes)", { exitCode: executed.code });
+    const executed = await engine.exec(executable, args, { cwd: ROOT, signal, timeout: 30000 });
+    return result((executed.stdout + executed.stderr).trim() || "(no changes)", { exitCode: executed.code, killed: executed.killed });
   },
 });
 `;

@@ -1,7 +1,12 @@
+import { spawn } from "node:child_process";
 import fs from "node:fs/promises";
 import path from "node:path";
-import { Worker } from "node:worker_threads";
+import type { PluginSummary } from "../shared/contracts.js";
 import { resolveCapabilities, validateConfig } from "./plugin-capabilities.js";
+import {
+  processTreeSpawnOptions,
+  terminateProcessTree,
+} from "./process-tree.js";
 import type { RuntimeStore } from "./store.js";
 
 export interface PluginManifest {
@@ -29,6 +34,20 @@ export interface PluginInvocationOptions {
 }
 export interface PluginManagerOptions {
   allowedCapabilities?: readonly string[];
+}
+
+const UNSUPPORTED_CAPABILITIES = new Set(["network", "process"]);
+
+export function unavailablePluginCapabilities(
+  permissions: readonly string[] = [],
+): string[] {
+  return [
+    ...new Set(
+      permissions.filter((permission) =>
+        UNSUPPORTED_CAPABILITIES.has(permission),
+      ),
+    ),
+  ];
 }
 
 const ID_PATTERN = /^[a-z0-9][a-z0-9_.-]{1,63}$/;
@@ -75,8 +94,19 @@ export class PluginManager {
         } catch (error) {
           await fs
             .rm(destination, { recursive: true, force: true })
-            .catch(() => {});
-          await fs.rename(backup, destination).catch(() => {});
+            .catch((cleanupError: unknown) =>
+              console.warn(
+                "Removing partial plugin install failed:",
+                cleanupError,
+              ),
+            );
+          await fs.rename(backup, destination).catch((restoreError: unknown) =>
+            // The previous version is still on disk at `backup`; say where.
+            console.error(
+              `Restoring plugin from ${backup} failed:`,
+              restoreError,
+            ),
+          );
           throw error;
         }
       } else {
@@ -90,16 +120,41 @@ export class PluginManager {
       name: manifest.name,
       version: manifest.version,
       path: destination,
-      enabled: true,
+      enabled: unavailablePluginCapabilities(manifest.permissions).length === 0,
       manifest: manifest as unknown as Record<string, unknown>,
     });
     return manifest;
   }
 
-  list(): ReturnType<RuntimeStore["listPlugins"]> {
-    return this.store.listPlugins();
+  list(): PluginSummary[] {
+    return this.store.listPlugins().map((plugin) => ({
+      ...plugin,
+      unavailableCapabilities: unavailablePluginCapabilities(
+        Array.isArray(plugin.manifest.permissions)
+          ? plugin.manifest.permissions.filter(
+              (item): item is string => typeof item === "string",
+            )
+          : [],
+      ),
+    }));
   }
   toggle(id: string, enabled: boolean): void {
+    if (enabled) {
+      const plugin = this.store.listPlugins().find((item) => item.id === id);
+      if (
+        plugin &&
+        unavailablePluginCapabilities(
+          Array.isArray(plugin.manifest.permissions)
+            ? plugin.manifest.permissions.filter(
+                (item): item is string => typeof item === "string",
+              )
+            : [],
+        ).length
+      )
+        throw new Error(
+          "Plugin cannot be enabled until OS isolation supports its network/process capabilities",
+        );
+    }
     this.store.setPluginEnabled(id, enabled);
   }
 
@@ -116,8 +171,21 @@ export class PluginManager {
     options: PluginInvocationOptions = {},
   ): Promise<unknown> {
     const plugin = this.store.listPlugins().find((item) => item.id === id);
-    if (!plugin || !plugin.enabled)
-      throw new Error("Plugin is not installed or enabled");
+    if (!plugin) throw new Error("Plugin is not installed");
+    if (!plugin.enabled) {
+      const unavailable = unavailablePluginCapabilities(
+        Array.isArray(plugin.manifest.permissions)
+          ? plugin.manifest.permissions.filter(
+              (item): item is string => typeof item === "string",
+            )
+          : [],
+      );
+      if (unavailable.length)
+        throw new Error(
+          `Plugin capabilities are unavailable until OS isolation is configured: ${unavailable.join(", ")}`,
+        );
+      throw new Error("Plugin is not enabled");
+    }
     const manifest = plugin.manifest as unknown as PluginManifest;
     const requested = options.capabilities ?? context.capabilities ?? [];
     const capabilities = resolveCapabilities(
@@ -125,12 +193,20 @@ export class PluginManager {
       requested,
       this.options.allowedCapabilities,
     );
+    const unenforced = capabilities.filter((capability) =>
+      UNSUPPORTED_CAPABILITIES.has(capability),
+    );
+    if (unenforced.length)
+      throw new Error(
+        `Plugin capabilities are unavailable until OS isolation is configured: ${unenforced.join(", ")}`,
+      );
     validateConfig(context.config, manifest.configSchema);
     const entry = path.resolve(plugin.path, manifest.entry);
     assertWithin(entry, plugin.path);
     if (!(await fs.stat(entry).catch(() => undefined))?.isFile())
       throw new Error("Plugin entry does not exist");
     return invokeWorker(
+      plugin.path,
       entry,
       {
         cwd: context.cwd,
@@ -143,68 +219,129 @@ export class PluginManager {
   }
 }
 
+const RUNNER_SOURCE = `
+  const { createRequire } = require('node:module');
+  const { pathToFileURL } = require('node:url');
+  const controller = new AbortController();
+  process.on('message', async (message) => {
+    if (!message) return;
+    if (message.type === 'abort') return controller.abort();
+    if (message.type !== 'run') return;
+    try {
+      const loaded = message.entry.endsWith('.cjs') ? createRequire(message.entry)(message.entry) : await import(pathToFileURL(message.entry).href);
+      if (typeof loaded.run !== 'function') throw new Error('Plugin entry must export run(context)');
+      const granted = new Set(message.context.capabilities || []);
+      const capabilities = { granted: [...granted], has: (name) => granted.has(name), assert: (name) => { if (!granted.has(name)) throw new Error('Plugin capability denied: ' + name); } };
+      process.send({ ok: true, value: await loaded.run({ ...message.context, signal: controller.signal, capabilities }) });
+    } catch (error) { process.send({ ok: false, error: error instanceof Error ? error.message : String(error) }); }
+  });`;
+
+/**
+ * Node permission-model flags for one invocation. The plugin can always read
+ * its own directory; declared capabilities widen that. Network access is not
+ * restricted by the Node permission model.
+ */
+export function pluginPermissionArgs(
+  pluginDir: string,
+  capabilities: readonly string[],
+  cwd?: string,
+): string[] {
+  const granted = new Set(capabilities);
+  const args = [
+    "--permission",
+    `--allow-fs-read=${pluginDir}`,
+    "--max-old-space-size=256",
+  ];
+  if (cwd && (granted.has("filesystem") || granted.has("filesystem:read")))
+    args.push(`--allow-fs-read=${cwd}`);
+  if (cwd && (granted.has("filesystem") || granted.has("filesystem:write")))
+    args.push(`--allow-fs-write=${cwd}`);
+  if (granted.has("process")) args.push("--allow-child-process");
+  if (granted.has("worker")) args.push("--allow-worker");
+  return args;
+}
+
+/** Plugins get no host secrets; only what Node needs to start. */
+function pluginEnv(): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ELECTRON_RUN_AS_NODE: "1" };
+  for (const key of ["PATH", "Path", "SYSTEMROOT", "SystemRoot", "TEMP", "TMP"])
+    if (process.env[key]) env[key] = process.env[key];
+  return env;
+}
+
 function invokeWorker(
+  pluginDir: string,
   entry: string,
   context: Record<string, unknown>,
   options: PluginInvocationOptions,
 ): Promise<unknown> {
-  const workerSource = `
-    const { parentPort, workerData } = require('node:worker_threads');
-    const { createRequire } = require('node:module');
-    const { pathToFileURL } = require('node:url');
-    const controller = new AbortController();
-    parentPort.on('message', (message) => { if (message && message.type === 'abort') controller.abort(); });
-    (async () => {
-      try {
-        const loaded = workerData.entry.endsWith('.cjs') ? createRequire(workerData.entry)(workerData.entry) : await import(pathToFileURL(workerData.entry).href);
-        if (typeof loaded.run !== 'function') throw new Error('Plugin entry must export run(context)');
-        const granted = new Set(workerData.context.capabilities || []);
-        const capabilities = { granted: [...granted], has: (name) => granted.has(name), assert: (name) => { if (!granted.has(name)) throw new Error('Plugin capability denied: ' + name); } };
-        parentPort.postMessage({ ok: true, value: await loaded.run({ ...workerData.context, signal: controller.signal, capabilities }) });
-      } catch (error) { parentPort.postMessage({ ok: false, error: error instanceof Error ? error.message : String(error) }); }
-    })();`;
+  const cwd = typeof context.cwd === "string" ? context.cwd : undefined;
   return new Promise((resolve, reject) => {
-    const worker = new Worker(workerSource, {
-      eval: true,
-      workerData: { entry, context },
+    const child = spawn(
+      process.execPath,
+      [
+        ...pluginPermissionArgs(
+          pluginDir,
+          (context.capabilities as string[] | undefined) ?? [],
+          cwd,
+        ),
+        "-e",
+        RUNNER_SOURCE,
+      ],
+      {
+        stdio: ["ignore", "ignore", "pipe", "ipc"],
+        env: pluginEnv(),
+        windowsHide: true,
+        ...processTreeSpawnOptions(),
+      },
+    );
+    let stderr = "";
+    child.stderr?.on("data", (chunk: Buffer) => {
+      if (stderr.length < 4000) stderr += chunk.toString("utf8");
     });
+    child.send({ type: "run", entry, context });
     let settled = false;
+    const terminate = () => {
+      if (child.exitCode === null) terminateProcessTree(child);
+    };
     const finish = (fn: (value: any) => void, value: any) => {
       if (settled) return;
       settled = true;
-      void worker.terminate();
+      terminate();
       fn(value);
     };
     const timer = setTimeout(
       () => finish(reject, new Error("Plugin invocation timed out")),
-      options.timeoutMs ?? 120_000,
+      Math.min(Math.max(options.timeoutMs ?? 120_000, 1), 600_000),
     );
-    worker.once(
-      "message",
-      (message: { ok: boolean; value?: unknown; error?: string }) => {
-        clearTimeout(timer);
-        if (message.ok) finish(resolve, message.value);
-        else finish(reject, new Error(message.error));
-      },
-    );
-    worker.once("error", (error) => {
+    child.once("message", (raw) => {
+      const message = raw as { ok: boolean; value?: unknown; error?: string };
+      clearTimeout(timer);
+      if (message.ok) finish(resolve, message.value);
+      else finish(reject, new Error(message.error));
+    });
+    child.once("error", (error) => {
       clearTimeout(timer);
       finish(reject, error);
     });
-    worker.once("exit", (code) => {
-      if (!settled && code !== 0) {
+    child.once("exit", (code) => {
+      if (!settled) {
         clearTimeout(timer);
-        finish(reject, new Error(`Plugin worker exited with code ${code}`));
+        const detail = stderr.trim() ? `: ${stderr.trim().slice(0, 500)}` : "";
+        finish(
+          reject,
+          new Error(`Plugin process exited with code ${code}${detail}`),
+        );
       }
     });
     if (options.signal) {
       const abort = () => {
         if (settled) return;
-        worker.postMessage({ type: "abort" });
+        if (child.connected) child.send({ type: "abort" });
         clearTimeout(timer);
         settled = true;
         reject(new Error("Plugin invocation aborted"));
-        setTimeout(() => void worker.terminate(), 100);
+        setTimeout(terminate, 100);
       };
       if (options.signal.aborted) abort();
       else options.signal.addEventListener("abort", abort, { once: true });

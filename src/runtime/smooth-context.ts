@@ -2238,7 +2238,10 @@ export class SmoothContextController {
         ok: false,
         reason: "session-file-missing",
         detail:
-          "no Engine session file for " + this.sessionId + " in " + this.sessionDir,
+          "no Engine session file for " +
+          this.sessionId +
+          " in " +
+          this.sessionDir,
       };
     }
     if (matched.length > 1)
@@ -2261,7 +2264,10 @@ export class SmoothContextController {
         ok: false,
         reason: "session-file-missing",
         detail:
-          "no Engine session file for " + this.sessionId + " in " + this.sessionDir,
+          "no Engine session file for " +
+          this.sessionId +
+          " in " +
+          this.sessionDir,
       };
     return only.read;
   }

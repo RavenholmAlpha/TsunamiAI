@@ -100,8 +100,8 @@ describe("TSUNAMI system prompt reaches the model", () => {
     const sent = bodies.find((body) => body.includes("You are TSUNAMI"));
     expect(sent, "Engine forwarded the system prompt upstream").toBeDefined();
     // The agent must be told which tools exist and how to report.
-    expect(sent).toContain("write_file");
-    expect(sent).toContain("git_diff");
+    expect(sent).toContain("Prefer edit for targeted changes");
+    expect(sent).toContain("git diff");
     expect(sent).toContain("Never commit without asking.");
     expect(sent).toMatch(/read that SKILL/);
   }, 120_000);

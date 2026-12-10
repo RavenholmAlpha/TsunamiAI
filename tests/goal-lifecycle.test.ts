@@ -85,7 +85,17 @@ describe("GoalController lifecycle", () => {
     controller.start(goalId);
     expect(() => controller.complete(goalId, [])).toThrow(/evidence/i);
     controller.evidence(goalId, "verified output: npm test passed");
-    expect(controller.complete(goalId, []).status).toBe("completed");
+    expect(() => controller.complete(goalId, [])).toThrow(/verification/i);
+    expect(
+      controller.acceptUnverified(
+        goalId,
+        "fixture-human",
+        "Accept without machine verification",
+      ).status,
+    ).toBe("completed");
+    expect(store.listGoals()[0]?.quality?.completionKind).toBe(
+      "accepted_unverified",
+    );
     expect(() => controller.resume(goalId)).toThrow(/completed/i);
     store.close();
   });

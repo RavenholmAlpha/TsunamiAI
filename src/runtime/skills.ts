@@ -5,6 +5,14 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import type { SkillSummary } from "../shared/contracts.js";
+import { scrubbedEnv } from "./child-environment.js";
+import {
+  processTreeSpawnOptions,
+  terminateProcessTree,
+} from "./process-tree.js";
+
+export { scrubbedEnv } from "./child-environment.js";
+
 import type { RuntimeStore } from "./store.js";
 
 export interface SkillDiagnostic {
@@ -56,6 +64,10 @@ interface ManagedSkillMetadata {
 
 const MAX_NAME_LENGTH = 64;
 const MAX_DESCRIPTION_LENGTH = 1024;
+export const MAX_SKILL_FILES = 2_000;
+export const MAX_SKILL_FILE_BYTES = 20 * 1024 * 1024;
+export const MAX_SKILL_TOTAL_BYTES = 100 * 1024 * 1024;
+const MAX_PROCESS_OUTPUT_BYTES = 1024 * 1024;
 const MANAGED_FILE = ".tsunami-source.json";
 
 /**
@@ -222,12 +234,13 @@ export class SkillsManager {
     const sourceSkill = await findSkillDirectory(source);
     if (!sourceSkill)
       throw new Error("The selected directory does not contain SKILL.md");
+    await assertNoSymlinks(sourceSkill);
+    await assertSkillTreeBudget(sourceSkill);
     const metadata = parseSkill(
       await fs.readFile(path.join(sourceSkill, "SKILL.md"), "utf8"),
       path.basename(sourceSkill),
     );
     assertValidMetadata(metadata, path.join(sourceSkill, "SKILL.md"));
-    await assertNoSymlinks(sourceSkill);
     const destination = path.join(destinationRoot, metadata.name);
     assertWithin(destination, destinationRoot);
     if (fsSync.existsSync(destination)) {
@@ -235,17 +248,24 @@ export class SkillsManager {
         "Skill destination already exists; use updateLocal to avoid overwriting local edits",
       );
     }
-    await fs.cp(sourceSkill, destination, {
-      recursive: true,
-      force: false,
-      errorOnExist: true,
-      verbatimSymlinks: false,
-    });
-    await writeManagedMetadata(destination, {
-      kind: "local",
-      source,
-      digest: await digestDirectory(destination),
-    });
+    // Exclusive creation establishes ownership before any failure cleanup.
+    await fs.mkdir(destination);
+    try {
+      await fs.cp(sourceSkill, destination, {
+        recursive: true,
+        force: false,
+        errorOnExist: true,
+        verbatimSymlinks: false,
+      });
+      await writeManagedMetadata(destination, {
+        kind: "local",
+        source,
+        digest: await digestDirectory(destination),
+      });
+    } catch (error) {
+      await fs.rm(destination, { recursive: true, force: true });
+      throw error;
+    }
     return this.discover(projectRoot);
   }
 
@@ -258,12 +278,13 @@ export class SkillsManager {
     const sourceSkill = await findSkillDirectory(source);
     if (!sourceSkill)
       throw new Error("The selected directory does not contain SKILL.md");
+    await assertNoSymlinks(sourceSkill);
+    await assertSkillTreeBudget(sourceSkill);
     const metadata = parseSkill(
       await fs.readFile(path.join(sourceSkill, "SKILL.md"), "utf8"),
       path.basename(sourceSkill),
     );
     assertValidMetadata(metadata, path.join(sourceSkill, "SKILL.md"));
-    await assertNoSymlinks(sourceSkill);
     const destination = path.join(
       this.destinationRoot(scope, projectRoot),
       metadata.name,
@@ -275,6 +296,8 @@ export class SkillsManager {
         "Skill update conflict: destination is not a managed local skill",
       );
     }
+    await assertNoSymlinks(destination);
+    await assertSkillTreeBudget(destination);
     const currentDigest = await digestDirectory(destination);
     if (currentDigest !== previous.digest) {
       throw new Error("Skill update conflict: installed skill has local edits");
@@ -293,6 +316,12 @@ export class SkillsManager {
         source,
         digest: await digestDirectory(staging),
       });
+      await assertNoSymlinks(destination);
+      await assertSkillTreeBudget(destination);
+      if ((await digestDirectory(destination)) !== currentDigest)
+        throw new Error(
+          "Skill update conflict: installed skill changed during update preparation",
+        );
       await fs.rename(destination, backup);
       movedOriginal = true;
       await fs.rename(staging, destination);
@@ -340,38 +369,45 @@ export class SkillsManager {
       const skillDir = await findSkillDirectory(realSelected);
       if (!skillDir)
         throw new Error("Git repository does not contain a SKILL.md skill");
+      await assertNoSymlinks(skillDir);
+      await assertSkillTreeBudget(skillDir);
       const metadata = parseSkill(
         await fs.readFile(path.join(skillDir, "SKILL.md"), "utf8"),
         path.basename(skillDir),
       );
       assertValidMetadata(metadata, path.join(skillDir, "SKILL.md"));
-      await assertNoSymlinks(skillDir);
       const destination = path.join(root, metadata.name);
       assertWithin(destination, root);
       if (fsSync.existsSync(destination))
         throw new Error(
           "Skill destination already exists; installation would overwrite local edits",
         );
-      await fs.cp(skillDir, destination, {
-        recursive: true,
-        force: false,
-        errorOnExist: true,
-        filter: (source) => path.basename(source) !== ".git",
-      });
       const commit = await captureProcess("git", [
         "-C",
         clone,
         "rev-parse",
         "HEAD",
       ]);
-      await writeManagedMetadata(destination, {
-        kind: "git",
-        source: url,
-        ...(ref ? { ref } : {}),
-        commit: commit.trim(),
-        ...(subdir ? { subdir } : {}),
-        digest: await digestDirectory(destination),
-      });
+      await fs.mkdir(destination);
+      try {
+        await fs.cp(skillDir, destination, {
+          recursive: true,
+          force: false,
+          errorOnExist: true,
+          filter: (source) => path.basename(source) !== ".git",
+        });
+        await writeManagedMetadata(destination, {
+          kind: "git",
+          source: url,
+          ...(ref ? { ref } : {}),
+          commit: commit.trim(),
+          ...(subdir ? { subdir } : {}),
+          digest: await digestDirectory(destination),
+        });
+      } catch (error) {
+        await fs.rm(destination, { recursive: true, force: true });
+        throw error;
+      }
       return this.discover(projectRoot);
     } finally {
       await fs.rm(clone, { recursive: true, force: true });
@@ -438,9 +474,13 @@ export class SkillsManager {
     const invocation = interpreter(extension, realScript);
     const cwd = path.resolve(options.cwd ?? loaded.summary.path);
     assertWithin(cwd, loaded.summary.path);
+    const realCwd = await fs.realpath(cwd);
+    assertWithin(realCwd, await fs.realpath(loaded.summary.path));
+    if (!(await fs.stat(realCwd)).isDirectory())
+      throw new Error("Skill working directory is not a directory");
     return spawnScript(invocation.command, invocation.args, {
       ...options,
-      cwd,
+      cwd: realCwd,
       signal: options.signal,
     });
   }
@@ -610,20 +650,29 @@ async function listReferences(root: string): Promise<string[]> {
   await walk(root);
   return result.sort();
 }
+export const MAX_SKILL_DISCOVERY_DEPTH = 16;
+export const MAX_SKILL_DISCOVERY_ENTRIES = 10_000;
+
 async function findSkillDirectory(source: string): Promise<string | undefined> {
-  if (fsSync.existsSync(path.join(source, "SKILL.md"))) return source;
-  const entries = await fs
-    .readdir(source, { withFileTypes: true })
-    .catch(() => []);
-  for (const entry of entries) {
-    if (!entry.isDirectory() && !entry.isSymbolicLink()) continue;
-    const child = path.join(source, entry.name);
-    const stat = await fs.stat(child).catch(() => undefined);
-    if (!stat?.isDirectory()) continue;
-    const found = await findSkillDirectory(child);
-    if (found) return found;
-  }
-  return undefined;
+  let inspected = 0;
+  const visit = async (
+    directory: string,
+    depth: number,
+  ): Promise<string | undefined> => {
+    if (depth > MAX_SKILL_DISCOVERY_DEPTH)
+      throw new Error("Skill discovery exceeds the directory depth limit");
+    if (fsSync.existsSync(path.join(directory, "SKILL.md"))) return directory;
+    const entries = await fs.opendir(directory);
+    for await (const entry of entries) {
+      if (++inspected > MAX_SKILL_DISCOVERY_ENTRIES)
+        throw new Error("Skill discovery exceeds the entry limit");
+      if (!entry.isDirectory() || entry.isSymbolicLink()) continue;
+      const found = await visit(path.join(directory, entry.name), depth + 1);
+      if (found) return found;
+    }
+    return undefined;
+  };
+  return visit(source, 0);
 }
 async function realDirectory(value: string): Promise<string> {
   const resolved = path.resolve(value);
@@ -631,16 +680,55 @@ async function realDirectory(value: string): Promise<string> {
   if (!stat.isDirectory()) throw new Error("Skill source is not a directory");
   return fs.realpath(resolved);
 }
-async function assertNoSymlinks(root: string): Promise<void> {
-  const walk = async (dir: string): Promise<void> => {
-    for (const entry of await fs.readdir(dir, { withFileTypes: true })) {
-      const child = path.join(dir, entry.name);
-      if (entry.isSymbolicLink())
-        throw new Error("Skill contains a symbolic link: " + child);
-      if (entry.isDirectory()) await walk(child);
+async function assertSkillTreeBudget(root: string): Promise<void> {
+  let files = 0;
+  let totalBytes = 0n;
+  const walk = async (directory: string): Promise<void> => {
+    for (const entry of await fs.readdir(directory, { withFileTypes: true })) {
+      const target = path.join(directory, entry.name);
+      if (entry.isDirectory()) {
+        await walk(target);
+        continue;
+      }
+      if (!entry.isFile()) continue;
+      files++;
+      if (files > MAX_SKILL_FILES)
+        throw new Error(
+          `Skill exceeds the ${MAX_SKILL_FILES}-file installation limit`,
+        );
+      const stat = await fs.stat(target);
+      if (stat.size > MAX_SKILL_FILE_BYTES)
+        throw new Error(
+          `Skill file exceeds the ${MAX_SKILL_FILE_BYTES}-byte installation limit`,
+        );
+      totalBytes += BigInt(stat.size);
+      if (totalBytes > BigInt(MAX_SKILL_TOTAL_BYTES))
+        throw new Error(
+          `Skill exceeds the ${MAX_SKILL_TOTAL_BYTES}-byte total installation limit`,
+        );
     }
   };
   await walk(root);
+}
+
+async function assertNoSymlinks(root: string): Promise<void> {
+  let entries = 0;
+  const walk = async (dir: string, depth: number): Promise<void> => {
+    if (depth > MAX_SKILL_DISCOVERY_DEPTH)
+      throw new Error("Skill tree exceeds the directory depth limit");
+    const directory = await fs.opendir(dir);
+    for await (const entry of directory) {
+      if (++entries > MAX_SKILL_DISCOVERY_ENTRIES)
+        throw new Error("Skill tree exceeds the entry limit");
+      const child = path.join(dir, entry.name);
+      if (entry.isSymbolicLink())
+        throw new Error("Skill contains a symbolic link: " + child);
+      if (entry.isDirectory()) await walk(child, depth + 1);
+      else if (!entry.isFile())
+        throw new Error("Skill contains an unsupported file type");
+    }
+  };
+  await walk(root, 0);
 }
 async function readManagedMetadata(
   skillPath: string,
@@ -671,6 +759,8 @@ async function writeManagedMetadata(
 }
 async function digestDirectory(root: string): Promise<string> {
   const hash = createHash("sha256");
+  const buffer = Buffer.alloc(64 * 1024);
+  let totalBytes = 0;
   const walk = async (dir: string): Promise<void> => {
     const names = (await fs.readdir(dir, { withFileTypes: true }))
       .filter((entry) => entry.name !== MANAGED_FILE)
@@ -679,7 +769,36 @@ async function digestDirectory(root: string): Promise<string> {
       const child = path.join(dir, entry.name);
       hash.update(path.relative(root, child).split(path.sep).join("/") + "\0");
       if (entry.isDirectory()) await walk(child);
-      else if (entry.isFile()) hash.update(await fs.readFile(child));
+      else if (entry.isFile()) {
+        const handle = await fs.open(child, "r");
+        try {
+          if (!(await handle.stat()).isFile())
+            throw new Error("Skill digest target is not a regular file");
+          let fileBytes = 0;
+          while (true) {
+            const { bytesRead } = await handle.read(
+              buffer,
+              0,
+              buffer.length,
+              null,
+            );
+            if (!bytesRead) break;
+            fileBytes += bytesRead;
+            totalBytes += bytesRead;
+            if (fileBytes > MAX_SKILL_FILE_BYTES)
+              throw new Error(
+                "Skill file exceeds the byte limit while hashing",
+              );
+            if (totalBytes > MAX_SKILL_TOTAL_BYTES)
+              throw new Error(
+                "Skill exceeds the total byte limit while hashing",
+              );
+            hash.update(buffer.subarray(0, bytesRead));
+          }
+        } finally {
+          await handle.close();
+        }
+      }
     }
   };
   await walk(root);
@@ -741,6 +860,7 @@ function interpreter(
   if (extension === ".sh") return { command: "bash", args: [script] };
   throw new Error("Unsupported skill script extension: " + extension);
 }
+
 function spawnScript(
   command: string,
   args: string[],
@@ -754,9 +874,22 @@ function spawnScript(
     let timedOut = false;
     let cancelled = false;
     let settled = false;
+    if (options.signal?.aborted) {
+      resolve({
+        ok: false,
+        exitCode: null,
+        stdout: "",
+        stderr: "",
+        cancelled: true,
+        timedOut: false,
+        command: [command, ...args].join(" "),
+        cwd: options.cwd,
+      });
+      return;
+    }
     const child = spawn(command, args, {
       cwd: options.cwd,
-      env: { ...process.env, ...options.env },
+      env: scrubbedEnv({ ...process.env, ...options.env }),
       windowsHide: true,
       stdio: ["pipe", "pipe", "pipe"],
     });
@@ -824,12 +957,15 @@ async function runProcess(
   await new Promise<void>((resolve, reject) => {
     const child = spawn(command, args, {
       cwd: options.cwd,
+      env: scrubbedEnv(process.env),
+      ...processTreeSpawnOptions(),
       windowsHide: true,
       stdio: "ignore",
     });
+    let timedOut = false;
     const timer = setTimeout(() => {
-      child.kill();
-      reject(new Error(command + " timed out"));
+      timedOut = true;
+      terminateProcessTree(child);
     }, options.timeoutMs ?? 120_000);
     child.once("error", (error) => {
       clearTimeout(timer);
@@ -837,6 +973,7 @@ async function runProcess(
     });
     child.once("close", (code) => {
       clearTimeout(timer);
+      if (timedOut) return reject(new Error(command + " timed out"));
       code === 0
         ? resolve()
         : reject(new Error(command + " exited with code " + String(code)));
@@ -853,25 +990,40 @@ async function captureProcess(
     let stderr = "";
     const child = spawn(command, args, {
       cwd: options.cwd,
+      env: scrubbedEnv(process.env),
+      ...processTreeSpawnOptions(),
       windowsHide: true,
       stdio: ["ignore", "pipe", "pipe"],
     });
+    let timedOut = false;
     const timer = setTimeout(() => {
-      child.kill();
-      reject(new Error(command + " timed out"));
+      timedOut = true;
+      terminateProcessTree(child);
     }, options.timeoutMs ?? 120_000);
-    child.stdout.on("data", (chunk) => {
-      stdout += String(chunk);
-    });
-    child.stderr.on("data", (chunk) => {
-      stderr += String(chunk);
-    });
+    let capturedBytes = 0;
+    let outputExceeded = false;
+    const capture = (chunk: Buffer, stderrChunk: boolean) => {
+      if (outputExceeded) return;
+      capturedBytes += chunk.length;
+      if (capturedBytes > MAX_PROCESS_OUTPUT_BYTES) {
+        outputExceeded = true;
+        terminateProcessTree(child);
+        return;
+      }
+      if (stderrChunk) stderr += chunk.toString("utf8");
+      else stdout += chunk.toString("utf8");
+    };
+    child.stdout.on("data", (chunk: Buffer) => capture(chunk, false));
+    child.stderr.on("data", (chunk: Buffer) => capture(chunk, true));
     child.once("error", (error) => {
       clearTimeout(timer);
       reject(error);
     });
     child.once("close", (code) => {
       clearTimeout(timer);
+      if (outputExceeded)
+        return reject(new Error(command + " output exceeds the 1 MiB limit"));
+      if (timedOut) return reject(new Error(command + " timed out"));
       code === 0
         ? resolve(stdout)
         : reject(

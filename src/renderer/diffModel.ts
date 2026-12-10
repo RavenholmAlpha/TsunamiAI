@@ -39,6 +39,66 @@ export interface SideBySideRow {
   right?: { num: number; text: string; kind: "ctx" | "add" };
 }
 
+export interface UnifiedRow {
+  oldNum?: number;
+  newNum?: number;
+  prefix: "+" | "-" | " ";
+  text: string;
+  kind: "add" | "del" | "ctx";
+}
+
+/** Compute old & new line numbers for every line in a unified diff hunk. */
+export function unifiedLines(hunk: DiffHunk): UnifiedRow[] {
+  const match = /^@@ -(\d+)(?:,\d+)? \+(\d+)/.exec(hunk.header);
+  let oldNum = Number(match?.[1] ?? 1);
+  let newNum = Number(match?.[2] ?? 1);
+  const rows: UnifiedRow[] = [];
+  for (const line of hunk.lines) {
+    if (line.startsWith("\\")) continue;
+    if (line.startsWith("+")) {
+      rows.push({
+        newNum: newNum++,
+        prefix: "+",
+        text: line.slice(1),
+        kind: "add",
+      });
+    } else if (line.startsWith("-")) {
+      rows.push({
+        oldNum: oldNum++,
+        prefix: "-",
+        text: line.slice(1),
+        kind: "del",
+      });
+    } else {
+      rows.push({
+        oldNum: oldNum++,
+        newNum: newNum++,
+        prefix: " ",
+        text: line.startsWith(" ") ? line.slice(1) : line,
+        kind: "ctx",
+      });
+    }
+  }
+  return rows;
+}
+
+/** Count total added and removed lines across all hunks. */
+export function diffStats(diff: ParsedFileDiff): {
+  added: number;
+  removed: number;
+  hunks: number;
+} {
+  let added = 0;
+  let removed = 0;
+  for (const hunk of diff.hunks) {
+    for (const line of hunk.lines) {
+      if (line.startsWith("+") && !line.startsWith("+++")) added += 1;
+      else if (line.startsWith("-") && !line.startsWith("---")) removed += 1;
+    }
+  }
+  return { added, removed, hunks: diff.hunks.length };
+}
+
 /**
  * Pair deletions with the additions that follow them so a changed line shows
  * old and new side by side; unmatched lines leave the other side empty.

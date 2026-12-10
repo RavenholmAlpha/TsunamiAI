@@ -159,6 +159,16 @@ export class TerminalService {
       });
     } else {
       session.pty.kill();
+      // A child that ignores SIGHUP would otherwise outlive its terminal.
+      setTimeout(() => {
+        if (this.running.get(terminalId) === session) {
+          try {
+            session.pty.kill("SIGKILL");
+          } catch {
+            /* already exited */
+          }
+        }
+      }, 2_000).unref();
     }
     return true;
   }

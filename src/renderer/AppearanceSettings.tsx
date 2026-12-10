@@ -1,6 +1,14 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import {
+  type CSSProperties,
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+} from "react";
 import type { ThemeMode } from "../shared/contracts.js";
 import { AppearanceThemeImportDialog } from "./appearanceImport.js";
+import { formatDuration } from "./format.js";
+import { Select, Slider, Switch } from "./ui/index.js";
 
 export interface AppearanceConfig {
   preset: string;
@@ -114,6 +122,18 @@ export function migrateAppearanceConfig(
     uiFontSize: 16,
     codeFontSize: 16,
     contentLineHeight: 1.68,
+    // Old low-contrast syntax/diff/status defaults; repaired to WCAG AA levels.
+    syntaxKeywordLight: "#6366F1",
+    syntaxPropertyLight: "#EA580C",
+    syntaxStringLight: "#16A34A",
+    syntaxNumberLight: "#2563EB",
+    diffAddedLight: "#16A34A",
+    diffDeletedLight: "#E11D48",
+    diffHunkLight: "#0284C7",
+    successLight: "#328568",
+    warningLight: "#B17B2C",
+    dangerLight: "#B5524D",
+    infoLight: "#2563EB",
   };
   // Values from the short-lived cyan refresh; same rule applies.
   const previous: Partial<Record<keyof AppearanceConfig, unknown>> = {
@@ -187,13 +207,13 @@ export const DEFAULT_APPEARANCE_CONFIG: AppearanceConfig = {
   cornerRadius: "medium",
   shadowStrength: 50,
   motion: "full",
-  successLight: "#328568",
+  successLight: "#2A7157",
   successDark: "#69B99C",
-  warningLight: "#B17B2C",
+  warningLight: "#8A5A12",
   warningDark: "#E0AA54",
-  dangerLight: "#B5524D",
+  dangerLight: "#A8453F",
   dangerDark: "#E8867E",
-  infoLight: "#2563EB",
+  infoLight: "#1D4ED8",
   infoDark: "#38BDF8",
   ctxSystemLight: "#64748B",
   ctxSystemDark: "#93A6BD",
@@ -207,21 +227,21 @@ export const DEFAULT_APPEARANCE_CONFIG: AppearanceConfig = {
   ctxSummaryDark: "#C79BDD",
   ctxSlidingLight: "#C2410C",
   ctxSlidingDark: "#E8867E",
-  diffAddedLight: "#16A34A",
+  diffAddedLight: "#166534",
   diffAddedDark: "#4ADE80",
-  diffDeletedLight: "#E11D48",
+  diffDeletedLight: "#BE123C",
   diffDeletedDark: "#F87171",
-  diffHunkLight: "#0284C7",
+  diffHunkLight: "#0369A1",
   diffHunkDark: "#38BDF8",
-  syntaxKeywordLight: "#6366F1",
+  syntaxKeywordLight: "#4338CA",
   syntaxKeywordDark: "#818CF8",
   syntaxTypeLight: "#4F46E5",
   syntaxTypeDark: "#60A5FA",
-  syntaxPropertyLight: "#EA580C",
+  syntaxPropertyLight: "#C2410C",
   syntaxPropertyDark: "#FB923C",
-  syntaxStringLight: "#16A34A",
+  syntaxStringLight: "#166534",
   syntaxStringDark: "#4ADE80",
-  syntaxNumberLight: "#2563EB",
+  syntaxNumberLight: "#1D4ED8",
   syntaxNumberDark: "#38BDF8",
 };
 
@@ -1082,9 +1102,9 @@ function defaultSemanticColor(
     Record<AppearanceSemanticRole, string>
   > = {
     light: {
-      success: "#328568",
-      warning: "#B17B2C",
-      danger: "#B5524D",
+      success: "#2A7157",
+      warning: "#8A5A12",
+      danger: "#A8453F",
       info: accent,
       ctxSystem: "#64748B",
       ctxUser: "#2D5E57",
@@ -1092,9 +1112,9 @@ function defaultSemanticColor(
       ctxAssistant: "#5B53A6",
       ctxSummary: "#8A5BA6",
       ctxSliding: "#C2410C",
-      diffAdded: "#16A34A",
-      diffDeleted: "#E11D48",
-      diffHunk: "#0284C7",
+      diffAdded: "#166534",
+      diffDeleted: "#BE123C",
+      diffHunk: "#0369A1",
     },
     dark: {
       success: "#69B99C",
@@ -1141,9 +1161,13 @@ export function getAppearanceColor(
   const sidebar =
     getModeField(config, mode, "sidebar") ??
     adjustBrightness(bg, Math.round((dark ? -4 : -3) * contrastFactor));
-  // Secondary text sits on the background, sidebar and both surface tiers;
-  // derived tints must stay readable (WCAG AA 4.5:1) on all of them.
-  const textSurfaces = [bg, sidebar, surface, surface2];
+  const surface3 =
+    getModeField(config, mode, "surface3") ??
+    adjustBrightness(surface2, Math.round((dark ? 6 : -3) * contrastFactor));
+  // Secondary text sits on the background, sidebar and every surface tier
+  // (including surface3, used by cards and attachments); derived tints must
+  // stay readable (WCAG AA 4.5:1) on all of them.
+  const textSurfaces = [bg, sidebar, surface, surface2, surface3];
   const muted =
     getModeField(config, mode, "muted") ??
     ensureTextContrast(
@@ -1167,9 +1191,7 @@ export function getAppearanceColor(
     surface,
     sidebar,
     surface2,
-    surface3:
-      getModeField(config, mode, "surface3") ??
-      adjustBrightness(surface2, Math.round((dark ? 6 : -3) * contrastFactor)),
+    surface3,
     line,
     lineStrong:
       getModeField(config, mode, "lineStrong") ??
@@ -1209,11 +1231,11 @@ export function getAppearanceSyntaxColor(
     Record<AppearanceSyntaxRole, string>
   > = {
     light: {
-      keyword: "#6366F1",
+      keyword: "#4338CA",
       type: "#4F46E5",
-      property: "#EA580C",
-      string: "#16A34A",
-      number: "#2563EB",
+      property: "#C2410C",
+      string: "#166534",
+      number: "#1D4ED8",
     },
     dark: {
       keyword: "#818CF8",
@@ -1229,6 +1251,20 @@ export function getAppearanceSyntaxColor(
 function withAlpha(hex: string, alpha: string): string {
   return isValidHex(hex) ? `${hex}${alpha}` : hex;
 }
+
+/**
+ * [sm, md, lg, base] radii per corner style. `base` feeds the unscoped
+ * `--radius` token still used by panels that predate the sm/md/lg scale.
+ */
+const RADIUS_SCALES: Record<
+  NonNullable<AppearanceConfig["cornerRadius"]>,
+  readonly [number, number, number, number]
+> = {
+  sharp: [2, 4, 6, 4],
+  small: [3, 5, 8, 6],
+  medium: [4, 6, 10, 8],
+  large: [6, 9, 14, 12],
+};
 
 /* Apply appearance custom properties to document.documentElement */
 export function applyAppearanceToDom(
@@ -1296,6 +1332,10 @@ export function applyAppearanceToDom(
   root.style.setProperty("--danger", danger);
   root.style.setProperty("--on-danger", getContrastColor(danger));
   root.style.setProperty("--warning", semantic("warning"));
+  // Base tokens are still read directly by many rules (`var(--success)`,
+  // `var(--info)`); their derived `--*-bg` tokens follow automatically.
+  root.style.setProperty("--success", semantic("success"));
+  root.style.setProperty("--info", semantic("info"));
   root.style.setProperty("--status-success", semantic("success"));
   root.style.setProperty("--status-error", semantic("danger"));
   root.style.setProperty("--status-waiting", semantic("warning"));
@@ -1412,23 +1452,33 @@ export function applyAppearanceToDom(
   });
   root.dataset.density = density;
 
-  const radiusValues = {
-    sharp: [2, 4, 6],
-    small: [3, 5, 8],
-    medium: [4, 6, 10],
-    large: [6, 9, 14],
-  }[config.cornerRadius ?? "medium"];
-  root.style.setProperty("--radius-sm", `${radiusValues[0]}px`);
-  root.style.setProperty("--radius-md", `${radiusValues[1]}px`);
-  root.style.setProperty("--radius-lg", `${radiusValues[2]}px`);
+  const [radiusSm, radiusMd, radiusLg, radiusBase] =
+    RADIUS_SCALES[config.cornerRadius ?? "medium"];
+  root.style.setProperty("--radius-xs", `${Math.max(0, radiusSm - 2)}px`);
+  root.style.setProperty("--radius-sm", `${radiusSm}px`);
+  root.style.setProperty("--radius-md", `${radiusMd}px`);
+  root.style.setProperty("--radius-lg", `${radiusLg}px`);
+  root.style.setProperty("--radius-xl", `${radiusLg + 4}px`);
+  // Older panels still read the unscoped --radius token.
+  root.style.setProperty("--radius", `${radiusBase}px`);
 
   const shadowStrength = Math.min(
     100,
     Math.max(0, config.shadowStrength ?? 50),
   );
+  root.dataset.shadow = shadowStrength === 0 ? "none" : "on";
   if (shadowStrength === 0) {
     root.style.setProperty("--shadow", "none");
+    root.style.setProperty("--shadow-canvas", "0 0 0 1px var(--hairline)");
+    root.style.setProperty("--shadow-xs", "0 0 0 1px var(--hairline)");
+    root.style.setProperty("--shadow-sm", "0 0 0 1px var(--hairline)");
+    root.style.setProperty("--shadow-md", "0 0 0 1px var(--hairline-strong)");
+    root.style.setProperty("--shadow-lg", "0 0 0 1px var(--hairline-strong)");
   } else {
+    const scale = shadowStrength / 50;
+    const clampAlpha = (base: number) =>
+      Math.min(0.85, base * scale).toFixed(3);
+    const rgb = isDark ? "0, 0, 0" : "15, 23, 42";
     const alpha = (
       0.04 +
       (shadowStrength / 100) * (isDark ? 0.3 : 0.16)
@@ -1438,6 +1488,29 @@ export function applyAppearanceToDom(
       isDark
         ? `0 14px 48px rgba(0, 0, 0, ${alpha})`
         : `0 14px 48px rgba(32, 32, 28, ${alpha})`,
+    );
+    const topGloss = isDark
+      ? `, inset 0 1px 0 color-mix(in srgb, var(--text) 5%, transparent)`
+      : "";
+    root.style.setProperty(
+      "--shadow-canvas",
+      `0 2px 8px rgba(${rgb}, ${clampAlpha(isDark ? 0.28 : 0.04)}), 0 0 0 1px var(--hairline)${topGloss}`,
+    );
+    root.style.setProperty(
+      "--shadow-xs",
+      `0 1px 3px rgba(${rgb}, ${clampAlpha(isDark ? 0.26 : 0.05)}), 0 0 0 1px var(--hairline)${topGloss}`,
+    );
+    root.style.setProperty(
+      "--shadow-sm",
+      `0 4px 12px -2px rgba(${rgb}, ${clampAlpha(isDark ? 0.34 : 0.06)}), 0 1px 2px rgba(${rgb}, ${clampAlpha(isDark ? 0.2 : 0.03)}), 0 0 0 1px var(--hairline)${topGloss}`,
+    );
+    root.style.setProperty(
+      "--shadow-md",
+      `0 12px 32px -6px rgba(${rgb}, ${clampAlpha(isDark ? 0.46 : 0.12)}), 0 3px 8px -2px rgba(${rgb}, ${clampAlpha(isDark ? 0.28 : 0.05)}), 0 0 0 1px var(--hairline-strong)${topGloss}`,
+    );
+    root.style.setProperty(
+      "--shadow-lg",
+      `0 24px 56px -12px rgba(${rgb}, ${clampAlpha(isDark ? 0.58 : 0.18)}), 0 6px 16px -4px rgba(${rgb}, ${clampAlpha(isDark ? 0.36 : 0.07)}), 0 0 0 1px var(--hairline-strong)${topGloss}`,
     );
   }
 
@@ -1772,6 +1845,61 @@ function UnifiedColorPickerRow({
         )}
       </div>
     </div>
+  );
+}
+
+/* ─── Studio: restore actions grouped behind one disclosure ─── */
+function RestoreMenu({
+  onResetMode,
+  onResetAll,
+}: {
+  onResetMode: () => void;
+  onResetAll: () => void;
+}) {
+  const menuRef = useRef<HTMLDetailsElement>(null);
+  const close = () => menuRef.current?.removeAttribute("open");
+  return (
+    <details className="settings-restore-menu" ref={menuRef}>
+      <summary>
+        <span>恢复</span>
+        <svg
+          width="12"
+          height="12"
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="currentColor"
+          strokeWidth="2.4"
+          strokeLinecap="round"
+          strokeLinejoin="round"
+          aria-hidden="true"
+        >
+          <polyline points="6 9 12 15 18 9" />
+        </svg>
+      </summary>
+      <div className="settings-restore-list" role="menu">
+        <button
+          type="button"
+          role="menuitem"
+          onClick={() => {
+            onResetMode();
+            close();
+          }}
+        >
+          恢复当前模式颜色
+        </button>
+        <button
+          type="button"
+          role="menuitem"
+          className="settings-danger-item"
+          onClick={() => {
+            onResetAll();
+            close();
+          }}
+        >
+          恢复全部默认
+        </button>
+      </div>
+    </details>
   );
 }
 
@@ -2177,12 +2305,13 @@ export function AppearanceSettingsView({
     >
       {showBasic && (
         <>
-          <div className="appearance-header">
-            <h2 className="appearance-title">外观</h2>
-          </div>
-
           <div className="appearance-section">
-            <h3 className="appearance-subtitle">主题</h3>
+            <div className="appearance-section-head">
+              <h2 className="appearance-subtitle">主题</h2>
+              <p className="appearance-section-hint">
+                选择界面的明暗模式；配色、字体与密度在“主题编辑器”中微调。
+              </p>
+            </div>
 
             {/* ─── 3 Theme Preview Cards (System, Light, Dark) ─── */}
             <div className="theme-cards-row">
@@ -2192,6 +2321,7 @@ export function AppearanceSettingsView({
                 className={`theme-card system ${theme === "system" ? "selected" : ""}`}
                 onClick={() => setTheme("system")}
                 aria-label="跟随系统主题"
+                aria-pressed={theme === "system"}
               >
                 <div className="theme-card-preview system-preview">
                   <div className="mockup-window system-mockup">
@@ -2218,6 +2348,9 @@ export function AppearanceSettingsView({
                       </div>
                     </div>
                   </div>
+                  <span className="theme-card-check" aria-hidden="true">
+                    ✓
+                  </span>
                 </div>
                 <span className="theme-card-label">系统</span>
               </button>
@@ -2228,6 +2361,7 @@ export function AppearanceSettingsView({
                 className={`theme-card light ${theme === "light" ? "selected" : ""}`}
                 onClick={() => setTheme("light")}
                 aria-label="浅色主题"
+                aria-pressed={theme === "light"}
               >
                 <div className="theme-card-preview light-preview">
                   <div className="mockup-window light-mockup">
@@ -2242,6 +2376,9 @@ export function AppearanceSettingsView({
                       </div>
                     </div>
                   </div>
+                  <span className="theme-card-check" aria-hidden="true">
+                    ✓
+                  </span>
                 </div>
                 <span className="theme-card-label">浅色</span>
               </button>
@@ -2252,6 +2389,7 @@ export function AppearanceSettingsView({
                 className={`theme-card dark ${theme === "dark" ? "selected" : ""}`}
                 onClick={() => setTheme("dark")}
                 aria-label="深色主题"
+                aria-pressed={theme === "dark"}
               >
                 <div className="theme-card-preview dark-preview">
                   <div className="mockup-window dark-mockup">
@@ -2266,12 +2404,20 @@ export function AppearanceSettingsView({
                       </div>
                     </div>
                   </div>
+                  <span className="theme-card-check" aria-hidden="true">
+                    ✓
+                  </span>
                 </div>
                 <span className="theme-card-label">深色</span>
               </button>
             </div>
 
             {/* ─── Code Diff Preview Box ─── */}
+            <p className="theme-diff-preview-caption">
+              {language === "zh-CN"
+                ? "代码与差异预览"
+                : "Code and diff preview"}
+            </p>
             <div className="theme-diff-preview-box">
               <div className="diff-panes-container">
                 {/* Left Pane (Old / Baseline) */}
@@ -2418,10 +2564,9 @@ export function AppearanceSettingsView({
               <div className="custom-row">
                 <span className="custom-label">UI 字体</span>
                 <div className="custom-controls">
-                  <select
-                    className="custom-select"
+                  <Select
                     value={config.uiFont}
-                    onChange={(e) => updateSetting("uiFont", e.target.value)}
+                    onChange={(next) => updateSetting("uiFont", next)}
                     aria-label="UI 字体系列"
                   >
                     <option value="system">系统默认</option>
@@ -2430,20 +2575,18 @@ export function AppearanceSettingsView({
                     <option value="PingFang SC">PingFang SC</option>
                     <option value="Microsoft YaHei">Microsoft YaHei</option>
                     <option value="Roboto">Roboto</option>
-                  </select>
-                  <select
-                    className="custom-select font-weight-select"
+                  </Select>
+                  <Select
+                    className="font-weight-select"
                     value={config.uiFontWeight}
-                    onChange={(e) =>
-                      updateSetting("uiFontWeight", e.target.value)
-                    }
+                    onChange={(next) => updateSetting("uiFontWeight", next)}
                     aria-label="UI 字体粗细"
                   >
                     <option value="400">常规</option>
                     <option value="500">中等</option>
                     <option value="600">半粗</option>
                     <option value="700">粗体</option>
-                  </select>
+                  </Select>
                 </div>
               </div>
 
@@ -2451,12 +2594,9 @@ export function AppearanceSettingsView({
               <div className="custom-row">
                 <span className="custom-label">内容字体</span>
                 <div className="custom-controls">
-                  <select
-                    className="custom-select"
+                  <Select
                     value={config.contentFont}
-                    onChange={(e) =>
-                      updateSetting("contentFont", e.target.value)
-                    }
+                    onChange={(next) => updateSetting("contentFont", next)}
                     aria-label="内容字体系列"
                   >
                     <option value="same">与界面字体相同</option>
@@ -2464,19 +2604,19 @@ export function AppearanceSettingsView({
                     <option value="Georgia">Georgia</option>
                     <option value="Noto Serif SC">Noto Serif SC</option>
                     <option value="Inter">Inter</option>
-                  </select>
-                  <select
-                    className="custom-select font-weight-select"
+                  </Select>
+                  <Select
+                    className="font-weight-select"
                     value={config.contentFontWeight}
-                    onChange={(e) =>
-                      updateSetting("contentFontWeight", e.target.value)
+                    onChange={(next) =>
+                      updateSetting("contentFontWeight", next)
                     }
                     aria-label="内容字体粗细"
                   >
                     <option value="400">常规</option>
                     <option value="500">中等</option>
                     <option value="600">半粗</option>
-                  </select>
+                  </Select>
                 </div>
               </div>
 
@@ -2484,10 +2624,9 @@ export function AppearanceSettingsView({
               <div className="custom-row">
                 <span className="custom-label">代码字体</span>
                 <div className="custom-controls">
-                  <select
-                    className="custom-select"
+                  <Select
                     value={config.codeFont}
-                    onChange={(e) => updateSetting("codeFont", e.target.value)}
+                    onChange={(next) => updateSetting("codeFont", next)}
                     aria-label="代码字体系列"
                   >
                     <option value="system">系统默认</option>
@@ -2496,19 +2635,17 @@ export function AppearanceSettingsView({
                     <option value="Fira Code">Fira Code</option>
                     <option value="Cascadia Code">Cascadia Code</option>
                     <option value="Source Code Pro">Source Code Pro</option>
-                  </select>
-                  <select
-                    className="custom-select font-weight-select"
+                  </Select>
+                  <Select
+                    className="font-weight-select"
                     value={config.codeFontWeight}
-                    onChange={(e) =>
-                      updateSetting("codeFontWeight", e.target.value)
-                    }
+                    onChange={(next) => updateSetting("codeFontWeight", next)}
                     aria-label="代码字体粗细"
                   >
                     <option value="400">常规</option>
                     <option value="500">中等</option>
                     <option value="600">半粗</option>
-                  </select>
+                  </Select>
                 </div>
               </div>
 
@@ -2516,26 +2653,33 @@ export function AppearanceSettingsView({
               <div className="custom-row">
                 <span className="custom-label">对比度</span>
                 <div className="custom-controls contrast-control">
-                  <input
-                    type="range"
-                    className="contrast-slider"
+                  <Slider
+                    layout="inline"
+                    className="contrast-slider-field"
                     min={10}
                     max={90}
+                    step={1}
                     value={config.contrast}
-                    onChange={(e) =>
-                      updateSetting("contrast", Number(e.target.value))
-                    }
+                    defaultMarker={DEFAULT_APPEARANCE_CONFIG.contrast}
+                    valueText={config.contrast}
+                    resetLabel="重置对比度"
                     aria-label="对比度滑块"
+                    onChange={(next) => updateSetting("contrast", next)}
                   />
-                  <span className="contrast-num">{config.contrast}</span>
                 </div>
               </div>
             </div>
           </div>
 
           {/* ─── Font Size & Display Section (Matching User's Screenshot) ─── */}
-          <div className="appearance-section" style={{ marginTop: 28 }}>
-            <h3 className="appearance-subtitle">字号与差异</h3>
+          <div className="appearance-section">
+            <div className="appearance-section-head">
+              <h2 className="appearance-subtitle">字号与差异</h2>
+              <p className="appearance-section-hint">
+                界面与代码字号即时生效；差异标记决定变更用颜色还是 +/-
+                符号表示。
+              </p>
+            </div>
             <div className="appearance-custom-card">
               {/* Row 1: UI 字号 */}
               <div className="settings-feature-row">
@@ -2658,13 +2802,13 @@ export function AppearanceSettingsView({
             aria-labelledby="appearance-studio-title"
           >
             <div className="appearance-advanced-heading">
-              <div>
-                <h3
+              <div className="appearance-advanced-intro">
+                <h2
                   id="appearance-studio-title"
                   className="appearance-subtitle"
                 >
-                  主题编辑器
-                </h3>
+                  配色与排版
+                </h2>
                 <p className="appearance-advanced-hint">
                   精细调整颜色层级、字体排版、界面密度和代码视图，所有修改会即时应用。
                 </p>
@@ -2691,9 +2835,9 @@ export function AppearanceSettingsView({
               </div>
             </div>
 
-            <div className="appearance-advanced-toolbar">
+            <div className="appearance-advanced-toolbar theme-studio-name-bar">
               <label className="appearance-theme-name-field">
-                <span>主题名称</span>
+                <span className="settings-field-label">主题名称</span>
                 <input
                   type="text"
                   className="appearance-text-input"
@@ -2704,47 +2848,39 @@ export function AppearanceSettingsView({
                   aria-label="主题名称"
                 />
               </label>
-              <div className="appearance-toolbar-actions">
+              <div className="theme-studio-name-actions">
                 <button
                   type="button"
-                  className="custom-action-btn"
+                  className="settings-primary-action"
                   onClick={saveCurrentTheme}
                 >
                   保存主题
                 </button>
-                <button
-                  type="button"
-                  className="custom-action-btn"
-                  onClick={resetAdvancedColors}
-                >
-                  恢复当前模式颜色
-                </button>
-                <button
-                  type="button"
-                  className="custom-action-btn danger-action"
-                  onClick={resetAllAppearance}
-                >
-                  恢复全部默认
-                </button>
+                <RestoreMenu
+                  onResetMode={resetAdvancedColors}
+                  onResetAll={resetAllAppearance}
+                />
               </div>
             </div>
             {themeSaveNotice && (
-              <div className="appearance-save-notice">{themeSaveNotice}</div>
+              <div className="appearance-save-notice" role="status">
+                {themeSaveNotice}
+              </div>
             )}
 
             <div className="theme-preset-gallery-head">
-              <h4>预设主题</h4>
+              <h3>预设主题</h3>
               <div className="appearance-toolbar-actions">
                 <button
                   type="button"
-                  className="custom-action-btn"
+                  className="settings-secondary-action"
                   onClick={handleImportTheme}
                 >
                   {language === "en-US" ? "Import" : "导入"}
                 </button>
                 <button
                   type="button"
-                  className="custom-action-btn"
+                  className="settings-secondary-action"
                   onClick={handleCopyTheme}
                 >
                   {copiedNotification ? "已复制" : "复制主题"}
@@ -2789,9 +2925,17 @@ export function AppearanceSettingsView({
                             className="theme-preset-swatch-accent"
                             style={{ background: item.accent }}
                           />
-                          Aa
+                          <span className="theme-preset-swatch-aa">Aa</span>
                         </span>
                         <span className="theme-preset-name">{item.name}</span>
+                        {activeKey === key && (
+                          <span
+                            className="theme-preset-check"
+                            aria-hidden="true"
+                          >
+                            ✓
+                          </span>
+                        )}
                       </button>
                     ))}
                   </div>
@@ -2973,128 +3117,112 @@ export function AppearanceSettingsView({
                 行高和字间距会分别作用于界面文字、消息内容和代码区域。
               </p>
               <div className="appearance-option-grid">
-                <label className="appearance-option">
-                  <span>
-                    UI 行高{" "}
-                    <strong>{(config.uiLineHeight ?? 1.45).toFixed(2)}</strong>
-                  </span>
-                  <input
-                    type="range"
-                    min="1.1"
-                    max="2"
-                    step="0.05"
+                <div className="appearance-option">
+                  <Slider
+                    label="UI 行高"
+                    min={1.1}
+                    max={2}
+                    step={0.05}
                     value={config.uiLineHeight ?? 1.45}
-                    onChange={(e) =>
-                      updateSetting("uiLineHeight", Number(e.target.value))
-                    }
+                    defaultMarker={1.45}
+                    valueText={(config.uiLineHeight ?? 1.45).toFixed(2)}
+                    resetLabel="重置 UI 行高"
+                    aria-label="UI 行高"
+                    onChange={(next) => updateSetting("uiLineHeight", next)}
                   />
-                </label>
-                <label className="appearance-option">
-                  <span>
-                    内容行高{" "}
-                    <strong>
-                      {(config.contentLineHeight ?? 1.68).toFixed(2)}
-                    </strong>
-                  </span>
-                  <input
-                    type="range"
-                    min="1.2"
-                    max="2.2"
-                    step="0.05"
+                </div>
+                <div className="appearance-option">
+                  <Slider
+                    label="内容行高"
+                    min={1.2}
+                    max={2.2}
+                    step={0.05}
                     value={config.contentLineHeight ?? 1.68}
-                    onChange={(e) =>
-                      updateSetting("contentLineHeight", Number(e.target.value))
+                    defaultMarker={1.68}
+                    valueText={(config.contentLineHeight ?? 1.68).toFixed(2)}
+                    resetLabel="重置内容行高"
+                    aria-label="内容行高"
+                    onChange={(next) =>
+                      updateSetting("contentLineHeight", next)
                     }
                   />
-                </label>
-                <label className="appearance-option">
-                  <span>
-                    代码行高{" "}
-                    <strong>
-                      {(config.codeLineHeight ?? 1.55).toFixed(2)}
-                    </strong>
-                  </span>
-                  <input
-                    type="range"
-                    min="1.1"
-                    max="2"
-                    step="0.05"
+                </div>
+                <div className="appearance-option">
+                  <Slider
+                    label="代码行高"
+                    min={1.1}
+                    max={2}
+                    step={0.05}
                     value={config.codeLineHeight ?? 1.55}
-                    onChange={(e) =>
-                      updateSetting("codeLineHeight", Number(e.target.value))
-                    }
+                    defaultMarker={1.55}
+                    valueText={(config.codeLineHeight ?? 1.55).toFixed(2)}
+                    resetLabel="重置代码行高"
+                    aria-label="代码行高"
+                    onChange={(next) => updateSetting("codeLineHeight", next)}
                   />
-                </label>
-                <label className="appearance-option">
-                  <span>
-                    UI 字间距{" "}
-                    <strong>
-                      {(config.uiLetterSpacing ?? 0).toFixed(1)}px
-                    </strong>
-                  </span>
-                  <input
-                    type="range"
-                    min="-0.5"
-                    max="1.5"
-                    step="0.1"
+                </div>
+                <div className="appearance-option">
+                  <Slider
+                    label="UI 字间距"
+                    min={-0.5}
+                    max={1.5}
+                    step={0.1}
                     value={config.uiLetterSpacing ?? 0}
-                    onChange={(e) =>
-                      updateSetting("uiLetterSpacing", Number(e.target.value))
-                    }
+                    defaultMarker={0}
+                    valueText={`${(config.uiLetterSpacing ?? 0).toFixed(1)}px`}
+                    resetLabel="重置 UI 字间距"
+                    aria-label="UI 字间距"
+                    onChange={(next) => updateSetting("uiLetterSpacing", next)}
                   />
-                </label>
-                <label className="appearance-option">
-                  <span>
-                    内容字间距{" "}
-                    <strong>
-                      {(config.contentLetterSpacing ?? 0).toFixed(1)}px
-                    </strong>
-                  </span>
-                  <input
-                    type="range"
-                    min="-0.5"
-                    max="1.5"
-                    step="0.1"
+                </div>
+                <div className="appearance-option">
+                  <Slider
+                    label="内容字间距"
+                    min={-0.5}
+                    max={1.5}
+                    step={0.1}
                     value={config.contentLetterSpacing ?? 0}
-                    onChange={(e) =>
-                      updateSetting(
-                        "contentLetterSpacing",
-                        Number(e.target.value),
-                      )
+                    defaultMarker={0}
+                    valueText={`${(config.contentLetterSpacing ?? 0).toFixed(1)}px`}
+                    resetLabel="重置内容字间距"
+                    aria-label="内容字间距"
+                    onChange={(next) =>
+                      updateSetting("contentLetterSpacing", next)
                     }
                   />
-                </label>
-                <label className="appearance-option">
-                  <span>
-                    代码字间距{" "}
-                    <strong>
-                      {(config.codeLetterSpacing ?? 0).toFixed(1)}px
-                    </strong>
-                  </span>
-                  <input
-                    type="range"
-                    min="-0.5"
-                    max="1.5"
-                    step="0.1"
+                </div>
+                <div className="appearance-option">
+                  <Slider
+                    label="代码字间距"
+                    min={-0.5}
+                    max={1.5}
+                    step={0.1}
                     value={config.codeLetterSpacing ?? 0}
-                    onChange={(e) =>
-                      updateSetting("codeLetterSpacing", Number(e.target.value))
+                    defaultMarker={0}
+                    valueText={`${(config.codeLetterSpacing ?? 0).toFixed(1)}px`}
+                    resetLabel="重置代码字间距"
+                    aria-label="代码字间距"
+                    onChange={(next) =>
+                      updateSetting("codeLetterSpacing", next)
                     }
                   />
-                </label>
+                </div>
               </div>
-              <label className="appearance-check-option">
-                <input
-                  type="checkbox"
+              <div className="appearance-switch-row">
+                <div className="appearance-switch-copy">
+                  <strong>启用代码连字</strong>
+                  <small>
+                    JetBrains Mono、Fira Code 等支持连字的等宽字体生效
+                  </small>
+                </div>
+                <Switch
                   checked={config.codeLigatures !== false}
-                  onChange={(e) =>
-                    updateSetting("codeLigatures", e.target.checked)
+                  onChange={(checked) =>
+                    updateSetting("codeLigatures", checked)
                   }
+                  aria-label="启用代码连字"
                 />
-                <span>
-                  启用代码连字（JetBrains Mono、Fira Code 等字体支持时生效）
-                </span>
-              </label>
+              </div>
             </details>
 
             <details className="appearance-advanced-card">
@@ -3102,30 +3230,28 @@ export function AppearanceSettingsView({
               <div className="appearance-select-grid">
                 <label className="appearance-option">
                   <span>界面密度</span>
-                  <select
-                    className="custom-select"
+                  <Select
                     value={config.density ?? "comfortable"}
-                    onChange={(e) =>
+                    onChange={(next) =>
                       updateSetting(
                         "density",
-                        e.target.value as AppearanceConfig["density"],
+                        next as AppearanceConfig["density"],
                       )
                     }
                   >
                     <option value="compact">紧凑</option>
                     <option value="comfortable">标准</option>
                     <option value="spacious">宽松</option>
-                  </select>
+                  </Select>
                 </label>
                 <label className="appearance-option">
                   <span>圆角风格</span>
-                  <select
-                    className="custom-select"
+                  <Select
                     value={config.cornerRadius ?? "medium"}
-                    onChange={(e) =>
+                    onChange={(next) =>
                       updateSetting(
                         "cornerRadius",
-                        e.target.value as AppearanceConfig["cornerRadius"],
+                        next as AppearanceConfig["cornerRadius"],
                       )
                     }
                   >
@@ -3133,44 +3259,42 @@ export function AppearanceSettingsView({
                     <option value="small">小圆角</option>
                     <option value="medium">标准</option>
                     <option value="large">大圆角</option>
-                  </select>
-                </label>
-                <label className="appearance-option">
-                  <span>
-                    阴影强度 <strong>{config.shadowStrength ?? 50}%</strong>
-                  </span>
-                  <input
-                    type="range"
-                    min="0"
-                    max="100"
-                    step="5"
-                    value={config.shadowStrength ?? 50}
-                    onChange={(e) =>
-                      updateSetting("shadowStrength", Number(e.target.value))
-                    }
-                  />
+                  </Select>
                 </label>
                 <label className="appearance-option">
                   <span>动效</span>
-                  <select
-                    className="custom-select"
+                  <Select
                     value={config.motion ?? "full"}
-                    onChange={(e) =>
+                    onChange={(next) =>
                       updateSetting(
                         "motion",
-                        e.target.value as AppearanceConfig["motion"],
+                        next as AppearanceConfig["motion"],
                       )
                     }
                   >
                     <option value="full">完整动效</option>
                     <option value="reduced">减少动效</option>
                     <option value="off">关闭动效</option>
-                  </select>
+                  </Select>
                 </label>
+                <div className="appearance-option appearance-option-slider-align">
+                  <Slider
+                    label="阴影强度"
+                    min={0}
+                    max={100}
+                    step={5}
+                    value={config.shadowStrength ?? 50}
+                    defaultMarker={50}
+                    valueText={`${config.shadowStrength ?? 50}%`}
+                    resetLabel="重置阴影强度"
+                    aria-label="阴影强度"
+                    onChange={(next) => updateSetting("shadowStrength", next)}
+                  />
+                </div>
               </div>
             </details>
           </section>
-          <ThemeStudioPreview mode={paletteMode} />
+          <ThemeStudioPreview mode={paletteMode} config={config} />
         </div>
       )}
       {importOpen && (
@@ -3186,19 +3310,72 @@ export function AppearanceSettingsView({
 
 /**
  * Live preview for the theme studio. It renders with the same CSS variables
- * the app uses, so every edit shows up here immediately. The preview for the
- * mode being edited is forced via data-theme-preview + inline variables.
+ * the app uses, so every edit shows up here immediately. The tokens for the
+ * mode being edited are applied inline to the preview window, so editing the
+ * light palette while the app runs in dark still previews light. The
+ * `data-theme-preview` attribute marks the scope for stylesheet rules.
  */
-function ThemeStudioPreview({ mode }: { mode: AppearancePaletteMode }) {
+function ThemeStudioPreview({
+  mode,
+  config,
+}: {
+  mode: AppearancePaletteMode;
+  config: AppearanceConfig;
+}) {
+  const isDark = mode === "dark";
+  const color = (role: AppearanceColorRole) =>
+    getAppearanceColor(config, mode, role);
+  const semantic = (role: AppearanceSemanticRole) =>
+    getAppearanceSemanticColor(config, mode, role);
+  const syntax = (role: AppearanceSyntaxRole) =>
+    getAppearanceSyntaxColor(config, mode, role);
+  const accent = color("accent");
+  const [radiusSm, radiusMd, radiusLg, radiusBase] =
+    RADIUS_SCALES[config.cornerRadius ?? "medium"];
+  const previewVariables = {
+    "--bg": color("background"),
+    "--text": color("foreground"),
+    "--sidebar": color("sidebar"),
+    "--surface-1": color("surface"),
+    "--surface-2": color("surface2"),
+    "--surface-3": color("surface3"),
+    "--line": color("line"),
+    "--line-strong": color("lineStrong"),
+    "--muted": color("muted"),
+    "--soft": color("soft"),
+    "--accent": accent,
+    "--accent-strong": isDark
+      ? adjustBrightness(accent, 15)
+      : adjustBrightness(accent, -15),
+    "--accent-soft": withAlpha(accent, isDark ? "2c" : "18"),
+    "--on-accent": getContrastColor(accent),
+    "--success": semantic("success"),
+    "--warning": semantic("warning"),
+    "--danger": semantic("danger"),
+    "--info": semantic("info"),
+    "--diff-add": semantic("diffAdded"),
+    "--diff-delete": semantic("diffDeleted"),
+    "--radius-sm": `${radiusSm}px`,
+    "--radius-md": `${radiusMd}px`,
+    "--radius-lg": `${radiusLg}px`,
+    "--radius": `${radiusBase}px`,
+    "--line-height-content": String(config.contentLineHeight ?? 1.6),
+  } as CSSProperties;
   return (
     <aside
       className="theme-studio-preview"
       aria-label={mode === "dark" ? "深色主题预览" : "浅色主题预览"}
+      data-theme-preview={mode}
     >
       <div className="theme-studio-preview-label">
         实时预览 · {mode === "dark" ? "深色" : "浅色"}
       </div>
-      <div className="tsp-window" aria-hidden="true">
+      <div
+        className="tsp-window"
+        aria-hidden="true"
+        data-theme={mode}
+        style={previewVariables}
+      >
         <div className="tsp-titlebar">
           <span className="tsp-brand">TSUNAMI</span>
           <span className="tsp-crumb">项目 / 会话</span>
@@ -3215,20 +3392,37 @@ function ThemeStudioPreview({ mode }: { mode: AppearancePaletteMode }) {
               我读了 <code>auth.ts</code>，发现两处未捕获的异常：
             </p>
             <pre className="tsp-code">
-              <span className="hljs-keyword">const</span> token ={" "}
-              <span className="hljs-title">verify</span>(
-              <span className="hljs-string">"jwt"</span>);{"\n"}
-              <span className="hljs-comment">// 缺少 try/catch</span>
+              <span
+                className="hljs-keyword"
+                style={{ color: syntax("keyword") }}
+              >
+                const
+              </span>{" "}
+              token ={" "}
+              <span className="hljs-title" style={{ color: syntax("type") }}>
+                verify
+              </span>
+              (
+              <span className="hljs-string" style={{ color: syntax("string") }}>
+                "jwt"
+              </span>
+              );{"\n"}
+              <span
+                className="hljs-comment"
+                style={{ color: color("soft"), fontStyle: "italic" }}
+              >
+                // 缺少 try/catch
+              </span>
             </pre>
             <div className="tsp-tool">
               <span className="tsp-dot ok" />
               <span>read_file</span>
-              <span className="tsp-dur">320ms</span>
+              <span className="tsp-dur">{formatDuration(320)}</span>
             </div>
             <div className="tsp-tool">
               <span className="tsp-dot fail" />
               <span>run_tests</span>
-              <span className="tsp-dur">4.1s</span>
+              <span className="tsp-dur">{formatDuration(4_100)}</span>
             </div>
             <div className="tsp-diff">
               <div className="tsp-diff-del">- return verify(token);</div>
@@ -3244,7 +3438,7 @@ function ThemeStudioPreview({ mode }: { mode: AppearancePaletteMode }) {
         </div>
       </div>
       <p className="theme-studio-preview-note">
-        预览使用当前生效的主题变量；切换上方"浅色/深色"可编辑另一套配色。
+        预览按上方所选模式渲染（含语法与差异色）；切换"浅色/深色"可编辑另一套配色。
       </p>
     </aside>
   );

@@ -88,6 +88,21 @@ describe("reduceMultiAgentBatches", () => {
     expect(batches[0]?.done).toBe(true);
   });
 
+  it("leaves a completion without a verification claim unverified", () => {
+    const batches = reduceMultiAgentBatches(
+      initial,
+      event("multi_agent.completed", {
+        batchId: "multi_1",
+        taskId: "task-1",
+        status: "succeeded",
+      }),
+    );
+    expect(batches[0]?.tasks[0]).toMatchObject({
+      status: "succeeded",
+      verified: false,
+    });
+  });
+
   it("records skipped reasons and aborted batch errors", () => {
     let batches = reduceMultiAgentBatches(
       initial,

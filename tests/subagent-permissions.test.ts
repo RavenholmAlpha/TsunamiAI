@@ -56,7 +56,7 @@ describe("subagent tool restrictions", () => {
       },
     };
     expect(
-      await toolCall?.({ toolName: "read", input: {} }, ctx),
+      await toolCall?.({ toolName: "read", input: { path: "file.txt" } }, ctx),
     ).toBeUndefined();
     for (const name of [
       "write",

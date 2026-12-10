@@ -2,6 +2,7 @@ import fsSync from "node:fs";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import {
   type Browser,
   type BrowserContext,
@@ -33,6 +34,8 @@ export type BrowserActionInput =
 interface BrowserManagerOptions {
   profileDir?: string;
   allowedOrigins?: string[];
+  /** Directories file: URLs may open from; none means file: is refused. */
+  fileRoots?: () => string[];
 }
 
 export class BrowserManager {
@@ -50,7 +53,11 @@ export class BrowserManager {
 
   async open(url: string, headless = true): Promise<BrowserResult> {
     try {
-      const target = validateUrl(url, this.options.allowedOrigins);
+      const target = validateUrl(
+        url,
+        this.options.allowedOrigins,
+        this.options.fileRoots?.(),
+      );
       this.browser ??= await chromium.launch({
         headless,
         executablePath: packagedChromiumPath(),
@@ -116,7 +123,11 @@ export class BrowserManager {
       }
       if (input.action === "navigate") {
         await this.page.goto(
-          validateUrl(input.url, this.options.allowedOrigins),
+          validateUrl(
+            input.url,
+            this.options.allowedOrigins,
+            this.options.fileRoots?.(),
+          ),
           { waitUntil: "domcontentloaded", timeout: 30_000 },
         );
       } else if (input.action === "click") {
@@ -169,13 +180,16 @@ export class BrowserManager {
   async close(): Promise<void> {
     if (this.context) {
       const statePath = this.storageStatePath();
+      // Shutdown is best-effort, but a lost session state should be visible.
       await fs
         .mkdir(path.dirname(statePath), { recursive: true })
-        .catch(() => {});
-      await this.context.storageState({ path: statePath }).catch(() => {});
-      await this.context.close().catch(() => {});
+        .catch(logCloseError("create state directory"));
+      await this.context
+        .storageState({ path: statePath })
+        .catch(logCloseError("save storage state"));
+      await this.context.close().catch(logCloseError("close context"));
     }
-    await this.browser?.close().catch(() => {});
+    await this.browser?.close().catch(logCloseError("close browser"));
     this.browser = undefined;
     this.context = undefined;
     this.page = undefined;
@@ -226,21 +240,51 @@ export class BrowserManager {
   }
 }
 
-function validateUrl(value: string, allowedOrigins?: string[]): string {
-  const url = new URL(value);
-  if (!["http:", "https:", "file:"].includes(url.protocol))
-    throw new Error("Browser only allows http, https, or file URLs");
-  if (allowedOrigins?.length && url.protocol !== "file:") {
-    const origin = url.origin;
-    if (!allowedOrigins.includes(origin))
-      throw new Error("Browser URL origin is not allowed");
+function canonicalPath(value: string): string {
+  const resolved = path.resolve(value);
+  try {
+    return fsSync.realpathSync.native(resolved);
+  } catch {
+    return resolved;
   }
+}
+
+/** file: URLs may only open pages inside one of the given roots. */
+export function validateUrl(
+  value: string,
+  allowedOrigins?: string[],
+  fileRoots: string[] = [],
+): string {
+  const url = new URL(value);
+  if (url.protocol === "file:") {
+    const file = canonicalPath(fileURLToPath(url));
+    const inside = fileRoots.some((root) => {
+      const relative = path.relative(canonicalPath(root), file);
+      return (
+        relative !== ".." &&
+        !relative.startsWith(`..${path.sep}`) &&
+        !path.isAbsolute(relative)
+      );
+    });
+    if (!inside)
+      throw new Error("Browser file must stay inside an open project");
+    return pathToFileURL(file).href;
+  }
+  if (url.protocol !== "http:" && url.protocol !== "https:")
+    throw new Error("Browser only allows http, https, or project file URLs");
+  if (allowedOrigins?.length && !allowedOrigins.includes(url.origin))
+    throw new Error("Browser URL origin is not allowed");
   return url.toString();
 }
 /** JPEG quality for live frames: low enough to poll, high enough to read. */
 export function clampQuality(value: unknown): number {
   const quality = typeof value === "number" ? Math.round(value) : 60;
   return Math.min(90, Math.max(20, Number.isFinite(quality) ? quality : 60));
+}
+
+function logCloseError(step: string): (error: unknown) => void {
+  return (error) =>
+    console.warn(`Browser shutdown: ${step} failed:`, errorMessage(error));
 }
 
 function errorMessage(error: unknown): string {

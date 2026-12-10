@@ -1,6 +1,7 @@
 import crypto from "node:crypto";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
+import { stringifyBounded } from "./mcp-response.js";
 
 /** A tool the agent may call, served by an MCP server connected in the Host. */
 export interface McpAgentTool {
@@ -26,6 +27,11 @@ export interface McpToolEndpoint {
 }
 
 const MAX_BODY_BYTES = 4 * 1024 * 1024;
+const MAX_RESPONSE_BYTES = 4 * 1024 * 1024;
+export const MAX_MCP_TOOLS_PER_RUN = 128;
+export const MAX_MCP_TOOL_SCHEMA_BYTES = 64 * 1024;
+export const MAX_MCP_TOOL_SCHEMAS_BYTES = 1024 * 1024;
+export const MAX_MCP_TOOL_CALLS_IN_FLIGHT = 16;
 
 /**
  * MCP clients live in the Host, but Engine tools execute in the Engine child process.
@@ -33,7 +39,30 @@ const MAX_BODY_BYTES = 4 * 1024 * 1024;
  * connections for the lifetime of one run. It binds to 127.0.0.1 only and
  * rejects any request without the per-run bearer token.
  */
-/** One provider over several; calls route by tool name, first listing wins. */
+export function mcpToolSchemaBytes(tool: McpAgentTool): number {
+  return Buffer.byteLength(
+    stringifyBounded(tool, MAX_MCP_TOOL_SCHEMA_BYTES),
+    "utf8",
+  );
+}
+
+export function validateMcpToolSchemas(tools: readonly McpAgentTool[]): void {
+  if (tools.length > MAX_MCP_TOOLS_PER_RUN)
+    throw new Error(
+      `MCP server exposed more than ${MAX_MCP_TOOLS_PER_RUN} tools for one run`,
+    );
+  let aggregateBytes = 0;
+  for (const tool of tools) {
+    const bytes = mcpToolSchemaBytes(tool);
+    aggregateBytes += bytes;
+    if (aggregateBytes > MAX_MCP_TOOL_SCHEMAS_BYTES)
+      throw new Error(
+        "MCP tool declarations exceed the 1 MiB per-run schema limit",
+      );
+  }
+}
+
+/** One provider over several; publish a complete unambiguous routing table. */
 export function composeToolProviders(
   ...providers: (McpAgentToolProvider | undefined)[]
 ): McpAgentToolProvider | undefined {
@@ -44,17 +73,26 @@ export function composeToolProviders(
   const owner = new Map<string, McpAgentToolProvider>();
   return {
     async listTools(signal) {
-      owner.clear();
+      signal?.throwIfAborted();
+      const discovered = new Map<string, McpAgentToolProvider>();
       const all: McpAgentTool[] = [];
-      for (const provider of present)
-        for (const tool of await provider.listTools(signal))
-          if (!owner.has(tool.name)) {
-            owner.set(tool.name, provider);
-            all.push(tool);
-          }
+      for (const provider of present) {
+        for (const tool of await provider.listTools(signal)) {
+          if (!tool.name || discovered.has(tool.name))
+            throw new Error(
+              `Empty or duplicate tool declaration: ${tool.name}`,
+            );
+          discovered.set(tool.name, provider);
+          all.push(tool);
+        }
+      }
+      signal?.throwIfAborted();
+      owner.clear();
+      for (const [name, provider] of discovered) owner.set(name, provider);
       return all;
     },
     callTool(name, args, signal) {
+      signal?.throwIfAborted();
       const provider = owner.get(name);
       if (!provider)
         return Promise.reject(new Error(`Tool is not available: ${name}`));
@@ -67,7 +105,10 @@ export async function startMcpToolEndpoint(
   provider: McpAgentToolProvider,
   signal?: AbortSignal,
 ): Promise<McpToolEndpoint | undefined> {
+  signal?.throwIfAborted();
   const tools = await provider.listTools(signal);
+  signal?.throwIfAborted();
+  validateMcpToolSchemas(tools);
   if (tools.length === 0) return undefined;
   const allowed = new Set(tools.map((tool) => tool.name));
   const token = crypto.randomBytes(32).toString("hex");
@@ -76,8 +117,35 @@ export async function startMcpToolEndpoint(
 
   const server = http.createServer((req, res) => {
     const reply = (status: number, body: unknown) => {
+      if (res.writableEnded || res.destroyed) return;
+      let serialized: string;
+      try {
+        serialized = stringifyBounded(body, MAX_RESPONSE_BYTES);
+      } catch (error) {
+        status =
+          error instanceof Error &&
+          error.message.includes("response byte limit")
+            ? 502
+            : error instanceof Error &&
+                error.message.includes("response item limit")
+              ? 502
+              : 500;
+        serialized = JSON.stringify({
+          error:
+            status === 502
+              ? "Tool result exceeds the 4 MiB bridge response limit or 1,000,000 item limit; request a smaller result or use pagination"
+              : "Tool result is not JSON serializable",
+        });
+      }
+      if (Buffer.byteLength(serialized, "utf8") > MAX_RESPONSE_BYTES) {
+        status = 502;
+        serialized = JSON.stringify({
+          error:
+            "Tool result exceeds the 4 MiB bridge response limit; request a smaller result or use pagination",
+        });
+      }
       res.writeHead(status, { "content-type": "application/json" });
-      res.end(JSON.stringify(body));
+      res.end(serialized);
     };
     const auth = Buffer.from(String(req.headers.authorization ?? ""));
     if (
@@ -90,6 +158,7 @@ export async function startMcpToolEndpoint(
     const chunks: Buffer[] = [];
     let size = 0;
     req.on("data", (chunk: Buffer) => {
+      if (res.writableEnded || res.destroyed) return;
       size += chunk.length;
       if (size > MAX_BODY_BYTES) {
         reply(413, { error: "request too large" });
@@ -99,26 +168,38 @@ export async function startMcpToolEndpoint(
       chunks.push(chunk);
     });
     req.on("end", () => {
-      if (res.writableEnded) return;
-      let parsed: { name?: unknown; arguments?: unknown };
+      if (res.writableEnded || res.destroyed) return;
+      let payload: unknown;
       try {
-        parsed = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+        payload = JSON.parse(Buffer.concat(chunks).toString("utf8"));
       } catch {
         return reply(400, { error: "invalid JSON" });
       }
+      if (!payload || typeof payload !== "object" || Array.isArray(payload))
+        return reply(400, { error: "request must be an object" });
+      const parsed = payload as Record<string, unknown>;
       const name = typeof parsed.name === "string" ? parsed.name : "";
       if (!allowed.has(name))
         return reply(404, { error: `MCP tool is not available: ${name}` });
-      const args =
-        parsed.arguments && typeof parsed.arguments === "object"
-          ? (parsed.arguments as Record<string, unknown>)
-          : {};
+      if (
+        parsed.arguments !== undefined &&
+        (!parsed.arguments ||
+          typeof parsed.arguments !== "object" ||
+          Array.isArray(parsed.arguments))
+      )
+        return reply(400, { error: "arguments must be an object" });
+      const args = (parsed.arguments ?? {}) as Record<string, unknown>;
+      if (inflight.size >= MAX_MCP_TOOL_CALLS_IN_FLIGHT)
+        return reply(429, {
+          error:
+            "MCP run concurrency limit reached; retry after an outstanding tool call settles",
+        });
       const controller = new AbortController();
       inflight.add(controller);
       // A dropped connection means Engine aborted the tool call.
       res.on("close", () => controller.abort());
-      provider
-        .callTool(name, args, controller.signal)
+      Promise.resolve()
+        .then(() => provider.callTool(name, args, controller.signal))
         .then((result) => reply(200, { result }))
         .catch((error: unknown) =>
           reply(500, {
@@ -134,15 +215,31 @@ export async function startMcpToolEndpoint(
     server.listen(0, "127.0.0.1", () => resolve());
   });
   const { port } = server.address() as AddressInfo;
+  let closing: Promise<void> | undefined;
+  const close = (): Promise<void> => {
+    if (closing) return closing;
+    signal?.removeEventListener("abort", onAbort);
+    for (const controller of inflight) controller.abort();
+    inflight.clear();
+    closing = new Promise<void>((resolve) => {
+      server.close(() => resolve());
+      server.closeAllConnections();
+    });
+    return closing;
+  };
+  const onAbort = () => {
+    void close();
+  };
+  signal?.addEventListener("abort", onAbort, { once: true });
+  if (signal?.aborted) {
+    await close();
+    signal.throwIfAborted();
+  }
   return {
     url: `http://127.0.0.1:${port}/call`,
     token,
     tools,
-    close: async () => {
-      for (const controller of inflight) controller.abort();
-      server.closeAllConnections();
-      await new Promise<void>((resolve) => server.close(() => resolve()));
-    },
+    close,
   };
 }
 

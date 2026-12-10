@@ -40,6 +40,25 @@ describe("appearance runtime safety", () => {
     },
   );
 
+  it("injects the base success/info tokens the stylesheet reads directly", () => {
+    const { properties } = domRoot();
+    applyAppearanceToDom("dark", DEFAULT_APPEARANCE_CONFIG);
+    expect(properties.get("--success")).toBe("#69B99C");
+    expect(properties.get("--info")).toBe("#38BDF8");
+    expect(properties.get("--status-success")).toBe("#69B99C");
+    expect(properties.get("--status-info")).toBe("#38BDF8");
+  });
+
+  it("maps the corner style onto the unscoped --radius token", () => {
+    const { properties } = domRoot();
+    applyAppearanceToDom("light", {
+      ...DEFAULT_APPEARANCE_CONFIG,
+      cornerRadius: "large",
+    });
+    expect(properties.get("--radius")).toBe("12px");
+    expect(properties.get("--radius-lg")).toBe("14px");
+  });
+
   it("keeps non-finite numbers and malformed colors out of CSS", () => {
     const { properties, root } = domRoot();
     applyAppearanceToDom("system", {

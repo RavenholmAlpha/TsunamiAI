@@ -48,7 +48,9 @@ async function startProvider(): Promise<string> {
 }
 
 async function runAdapter(vaultTools: unknown): Promise<string> {
-  const root = await fs.mkdtemp(path.join(os.tmpdir(), "tsunami-vault-engine-"));
+  const root = await fs.mkdtemp(
+    path.join(os.tmpdir(), "tsunami-vault-engine-"),
+  );
   roots.push(root);
   const projectRoot = path.join(root, "project");
   const agentDir = path.join(root, "agent");

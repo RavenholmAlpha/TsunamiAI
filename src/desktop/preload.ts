@@ -1,4 +1,5 @@
 import { contextBridge, ipcRenderer } from "electron";
+import { installRendererHostRequests } from "../renderer/host-request.js";
 import type {
   BrowserSurfaceBounds,
   BrowserSurfaceState,
@@ -8,11 +9,21 @@ import type {
 } from "../shared/contracts.js";
 
 /** Keep renderer requests on the typed Host boundary and normalize omitted params. */
-function invokeHost(method: HostMethod, params?: Record<string, unknown>) {
-  return ipcRenderer.invoke("tsunami:request", method, params ?? {});
+async function invokeHost(
+  method: HostMethod,
+  params?: Record<string, unknown>,
+  options: import("../shared/request-policy.js").HostRequestOptions = {},
+) {
+  return ipcRenderer.invoke("tsunami:request", method, params ?? {}, {
+    requestId: options.requestId,
+    operationId: options.operationId,
+    timeoutMs: options.timeoutMs,
+  });
 }
 
 const api: IpcApi = {
+  cancelRequest: (requestId) =>
+    ipcRenderer.send("tsunami:cancel-request", requestId),
   browserSurface: {
     state: () =>
       ipcRenderer.invoke(
@@ -108,6 +119,8 @@ const api: IpcApi = {
     ipcRenderer.invoke("tsunami:window-maximize") as Promise<void>,
   isWindowMaximized: () =>
     ipcRenderer.invoke("tsunami:window-is-maximized") as Promise<boolean>,
+  growWindowRight: (delta: number) =>
+    ipcRenderer.invoke("tsunami:window-grow-right", delta) as Promise<number>,
   onWindowStateChange: (listener: (isMaximized: boolean) => void) => {
     const handler = (_event: Electron.IpcRendererEvent, isMaximized: boolean) =>
       listener(isMaximized);
@@ -116,4 +129,5 @@ const api: IpcApi = {
       ipcRenderer.removeListener("tsunami:window-maximized-change", handler);
   },
 };
-contextBridge.exposeInMainWorld("tsunami", api);
+contextBridge.exposeInMainWorld("tsunamiTransport", api);
+contextBridge.executeInMainWorld({ func: installRendererHostRequests });

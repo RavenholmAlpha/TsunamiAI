@@ -10,6 +10,14 @@ import {
   DEFAULT_CODEX_CREDENTIAL_REF,
   type OAuthStatus,
 } from "./App.js";
+import {
+  formatClock,
+  formatDateTime,
+  formatDuration,
+  formatPercent,
+  formatTokens,
+} from "./format.js";
+import { Button, EmptyState } from "./ui/index.js";
 
 interface ModelManagementProps {
   snapshot?: AppSnapshot;
@@ -73,7 +81,7 @@ function renderApiQuotaPanel(qInfo?: ProviderQuotaInfo, isZh = true) {
 
   if (summary && summary.mode === "token_plan") {
     const remainingVal =
-      summary.remaining != null ? `${Math.round(summary.remaining)}%` : "-";
+      summary.remaining != null ? formatPercent(summary.remaining) : "—";
     const planVal = summary.planName || "Token Plan";
     const resetTs = summary.details?.find(
       (d) => d.key === "expiresAt" || d.key === "nextResetTime",
@@ -81,7 +89,7 @@ function renderApiQuotaPanel(qInfo?: ProviderQuotaInfo, isZh = true) {
     const resetVal =
       resetTs && !Number.isNaN(Number(resetTs))
         ? new Date(Number(resetTs) * 1000).toLocaleDateString()
-        : "-";
+        : "—";
     const usedPct =
       summary.quotaUsed ??
       (summary.remaining != null ? 100 - summary.remaining : 0);
@@ -118,17 +126,15 @@ function renderApiQuotaPanel(qInfo?: ProviderQuotaInfo, isZh = true) {
         ? `$${summary.remaining.toFixed(2)}`
         : summary.balance != null
           ? `$${summary.balance.toFixed(2)}`
-          : "-";
+          : "—";
     const reqVal =
-      summary.todayRequests != null ? String(summary.todayRequests) : "-";
+      summary.todayRequests != null
+        ? summary.todayRequests.toLocaleString("en-US")
+        : "—";
     const tokVal =
       summary.todayTotalTokens != null
-        ? summary.todayTotalTokens >= 1_000_000
-          ? `${(summary.todayTotalTokens / 1_000_000).toFixed(1)}M`
-          : summary.todayTotalTokens >= 1_000
-            ? `${(summary.todayTotalTokens / 1_000).toFixed(1)}k`
-            : String(summary.todayTotalTokens)
-        : "-";
+        ? formatTokens(summary.todayTotalTokens)
+        : "—";
 
     return (
       <div className="card-quota-section codex-api-key-usage-panel sub2api">
@@ -213,7 +219,14 @@ function renderApiQuotaPanel(qInfo?: ProviderQuotaInfo, isZh = true) {
           )}
         </div>
       </div>
-      <div className="provider-quota-bar-track">
+      <div
+        className="provider-quota-bar-track"
+        role="progressbar"
+        aria-valuemin={0}
+        aria-valuemax={100}
+        aria-valuenow={pct === undefined ? undefined : Math.round(pct)}
+        aria-label={isZh ? "额度使用比例" : "Quota usage"}
+      >
         <div
           className="provider-quota-bar-fill green-gradient"
           style={{
@@ -224,6 +237,9 @@ function renderApiQuotaPanel(qInfo?: ProviderQuotaInfo, isZh = true) {
         />
       </div>
       <div className="quota-footer-details">
+        {pct !== undefined ? (
+          <span className="quota-pct">{formatPercent(pct)}</span>
+        ) : null}
         {expiresText ? (
           <span className="quota-reset-text">
             {isZh ? "过期时间: " : "Expires: "} {expiresText}
@@ -257,9 +273,6 @@ export function ModelManagement({
     {},
   );
   const [revealedKeys, setRevealedKeys] = useState<Record<string, boolean>>({});
-  const [selectedCards, setSelectedCards] = useState<Record<string, boolean>>(
-    {},
-  );
   const [testingId, setTestingId] = useState<string | null>(null);
   const [testNotice, setTestNotice] = useState<{
     id: string;
@@ -338,7 +351,7 @@ export function ModelManagement({
         id: provider.id,
         ok: Boolean(res.ok),
         msg: res.ok
-          ? `${language === "zh-CN" ? "测试成功" : "Success"} (${res.latencyMs ?? 0}ms)`
+          ? `${language === "zh-CN" ? "测试成功" : "Success"} (${formatDuration(res.latencyMs)})`
           : res.message || (language === "zh-CN" ? "测试失败" : "Failed"),
       });
       setTimeout(() => setTestNotice(null), 4000);
@@ -354,22 +367,38 @@ export function ModelManagement({
     }
   };
 
-  const toggleSelectCard = (id: string) => {
-    setSelectedCards((prev) => ({ ...prev, [id]: !prev[id] }));
-  };
-
   const toggleRevealKey = (id: string) => {
     setRevealedKeys((prev) => ({ ...prev, [id]: !prev[id] }));
+  };
+
+  /** Copies the endpoint so it can be pasted into another tool. */
+  const copyBaseUrl = async (provider: ProviderConfig) => {
+    setTestNotice(null);
+    try {
+      await navigator.clipboard.writeText(provider.baseUrl);
+      setTestNotice({
+        id: provider.id,
+        ok: true,
+        msg: language === "zh-CN" ? "已复制基础地址" : "Base URL copied",
+      });
+    } catch (err) {
+      setTestNotice({
+        id: provider.id,
+        ok: false,
+        msg: err instanceof Error ? err.message : String(err),
+      });
+    }
+    setTimeout(() => setTestNotice(null), 4000);
   };
 
   const isZh = language === "zh-CN";
 
   return (
     <div className="model-management-view">
-      {/* ── Header ── */}
+      {/* ── Header: summary + primary actions (the tab already names the page) ── */}
       <div className="model-mgmt-header">
-        <div>
-          <h2>{isZh ? "模型管理" : "Model Management"}</h2>
+        <div className="model-mgmt-heading">
+          <h2>{isZh ? "模型连接" : "Model connections"}</h2>
           <p>
             {isZh
               ? `已配置 ${snapshot?.providers.length || 0} 个模型连接 · 支持 API 上游额度智能探测与 OAuth 实时配额监控`
@@ -379,7 +408,7 @@ export function ModelManagement({
         <div className="model-mgmt-header-actions">
           <button
             type="button"
-            className="secondary-button refresh-all-btn"
+            className="settings-secondary-action refresh-all-btn"
             onClick={() => void refreshAll()}
             title={isZh ? "重新探测并刷新全部额度" : "Refresh all quotas"}
           >
@@ -402,7 +431,7 @@ export function ModelManagement({
           </button>
           <button
             type="button"
-            className="primary-button add-provider-btn"
+            className="settings-primary-action add-provider-btn"
             onClick={onProvider}
           >
             <svg
@@ -424,37 +453,50 @@ export function ModelManagement({
         </div>
       </div>
 
-      {/* ── Cards Grid ── */}
+      {providerGroups.length === 0 && (
+        <EmptyState
+          className="model-mgmt-empty"
+          title={isZh ? "还没有模型供应商" : "No model providers yet"}
+          description={
+            isZh
+              ? "添加一个 API Key 连接，或登录 ChatGPT OAuth，即可在这里查看额度与模型。"
+              : "Add an API key connection or sign in with ChatGPT OAuth to see quotas and models here."
+          }
+          action={
+            <Button variant="primary" onClick={onProvider}>
+              {isZh ? "添加第一个供应商" : "Add the first provider"}
+            </Button>
+          }
+        />
+      )}
+
       <div className="provider-cards-grid">
+        {/* Section headings keep the API-key and OAuth clusters visually
+            apart while the card markup stays a flat grid. */}
+        {apiGroups.length > 0 && (
+          <h3 className="provider-group-title provider-group-span">
+            {isZh ? "API Key 连接" : "API key connections"}
+            <small>{apiGroups.length}</small>
+          </h3>
+        )}
         {/* 1. API Provider Cards */}
         {apiGroups.map((group) => {
           const primary = group[0]!;
           const qInfo = quotas[primary.id];
           const isLoading = loadingQuotas[primary.id];
-          const isSelected = Boolean(selectedCards[primary.id]);
           const isCurrent = group.some((p) => p.id === activeProviderId);
           const isRevealed = Boolean(revealedKeys[primary.id]);
           const notice = testNotice?.id === primary.id ? testNotice : null;
-
-          const dateStr = primary.updatedAt
-            ? primary.updatedAt.slice(0, 16).replace("T", " ")
-            : "2026/08/13 14:53";
+          const updatedAt = primary.updatedAt;
 
           return (
             <div
               key={primary.id}
-              className={`provider-card-item ${isCurrent ? "current-card" : ""} ${isSelected ? "selected-card" : ""}`}
+              className={`provider-card-item${isCurrent ? " current-card" : ""}`}
             >
-              {/* Top Row: Checkbox, Name, Badges */}
+              {/* Top Row: Name, Badges */}
               <div className="card-head-row">
-                <label className="card-checkbox-label">
-                  <input
-                    type="checkbox"
-                    checked={isSelected}
-                    onChange={() => toggleSelectCard(primary.id)}
-                  />
-                  <span className="card-title">{primary.name}</span>
-                </label>
+                <span className="card-title">{primary.name}</span>
                 <div className="card-badges">
                   {isCurrent && (
                     <span className="card-badge badge-current">
@@ -490,14 +532,15 @@ export function ModelManagement({
                 </button>
               </div>
 
-              {/* Key Information Table */}
+              {/* Key Information Table: fixed label column, monospace values,
+                  copy affordances for the values people paste elsewhere. */}
               <div className="card-info-table">
                 <div className="card-info-row">
-                  <span className="info-label">API Key:</span>
+                  <span className="info-label">API Key</span>
                   <span className="info-value key-val">
                     {isRevealed
-                      ? qInfo?.apiKey || "sk-•••••••••••••"
-                      : qInfo?.apiKeyMasked || "sk-•••••••••••••"}
+                      ? qInfo?.apiKey || "sk-••••••••••••••"
+                      : qInfo?.apiKeyMasked || "sk-••••••••••••••"}
                   </span>
                   <button
                     type="button"
@@ -549,19 +592,21 @@ export function ModelManagement({
 
                 <div className="card-info-row">
                   <span className="info-label">
-                    {isZh ? "OAuth 绑定:" : "OAuth Bind:"}
+                    {isZh ? "基础地址" : "Base URL"}
                   </span>
-                  <span className="info-value">
-                    {isZh ? "未绑定" : "Unbound"}
+                  <span className="info-value url-val" title={primary.baseUrl}>
+                    {primary.baseUrl}
                   </span>
                   <button
                     type="button"
-                    className="card-pill-action-btn"
-                    onClick={() => onEditProvider(primary)}
+                    className="info-copy-btn"
+                    onClick={() => void copyBaseUrl(primary)}
+                    title={isZh ? "复制基础地址" : "Copy base URL"}
+                    aria-label={isZh ? "复制基础地址" : "Copy base URL"}
                   >
                     <svg
-                      width="11"
-                      height="11"
+                      width="13"
+                      height="13"
                       viewBox="0 0 24 24"
                       fill="none"
                       stroke="currentColor"
@@ -570,36 +615,10 @@ export function ModelManagement({
                       strokeLinejoin="round"
                       aria-hidden="true"
                     >
-                      <path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71" />
-                      <path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71" />
+                      <rect x="9" y="9" width="12" height="12" rx="2" />
+                      <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
                     </svg>
-                    <span>{isZh ? "绑定" : "Bind"}</span>
                   </button>
-                </div>
-
-                <div className="card-info-row">
-                  <span className="info-label">
-                    {isZh ? "供应商:" : "Provider:"}
-                  </span>
-                  <span className="info-value">
-                    <strong>{primary.name}</strong>
-                  </span>
-                  <button
-                    type="button"
-                    className="card-pill-action-btn"
-                    onClick={() => onEditProvider(primary)}
-                  >
-                    <span>{isZh ? "切换" : "Switch"}</span>
-                  </button>
-                </div>
-
-                <div className="card-info-row">
-                  <span className="info-label">
-                    {isZh ? "基础地址:" : "Base URL:"}
-                  </span>
-                  <span className="info-value url-val" title={primary.baseUrl}>
-                    {primary.baseUrl}
-                  </span>
                 </div>
               </div>
 
@@ -631,7 +650,7 @@ export function ModelManagement({
                         onClick={() => onSetActiveProvider(m.id)}
                         title={
                           isZh
-                            ? `切换到 ${m.modelId}`
+                            ? `切换至 ${m.modelId}`
                             : `Switch to ${m.modelId}`
                         }
                       >
@@ -654,7 +673,22 @@ export function ModelManagement({
 
               {/* Bottom Footer Row */}
               <div className="card-footer-row">
-                <time className="card-timestamp">{dateStr}</time>
+                {updatedAt ? (
+                  <time
+                    className="card-timestamp"
+                    dateTime={updatedAt}
+                    title={formatDateTime(updatedAt, language)}
+                  >
+                    {formatClock(updatedAt)}
+                  </time>
+                ) : (
+                  <span
+                    className="card-timestamp"
+                    title={isZh ? "未知" : "Unknown"}
+                  >
+                    —
+                  </span>
+                )}
                 <div className="card-toolbar-btns">
                   {/* 1. Terminal / prompt test */}
                   <button
@@ -679,30 +713,7 @@ export function ModelManagement({
                     </svg>
                   </button>
 
-                  {/* 2. Tag */}
-                  <button
-                    type="button"
-                    className="tool-btn"
-                    onClick={() => onEditProvider(primary)}
-                    title={isZh ? "标签 / 分类" : "Tags"}
-                  >
-                    <svg
-                      width="13"
-                      height="13"
-                      viewBox="0 0 24 24"
-                      fill="none"
-                      stroke="currentColor"
-                      strokeWidth="2"
-                      strokeLinecap="round"
-                      strokeLinejoin="round"
-                      aria-hidden="true"
-                    >
-                      <path d="M20.59 13.41l-7.17 7.17a2 2 0 0 1-2.83 0L2 12V2h10l8.59 8.59a2 2 0 0 1 0 2.82z" />
-                      <line x1="7" y1="7" x2="7.01" y2="7" />
-                    </svg>
-                  </button>
-
-                  {/* 3. Edit Pencil */}
+                  {/* 2. Edit Pencil */}
                   <button
                     type="button"
                     className="tool-btn"
@@ -724,7 +735,7 @@ export function ModelManagement({
                     </svg>
                   </button>
 
-                  {/* 4. Play / Test */}
+                  {/* 3. Play / Test */}
                   <button
                     type="button"
                     className={`tool-btn ${testingId === primary.id ? "spinning" : ""}`}
@@ -743,7 +754,7 @@ export function ModelManagement({
                     </svg>
                   </button>
 
-                  {/* 5. Refresh Quota */}
+                  {/* 4. Refresh Quota */}
                   <button
                     type="button"
                     className={`tool-btn ${isLoading ? "spinning" : ""}`}
@@ -768,12 +779,13 @@ export function ModelManagement({
                     </svg>
                   </button>
 
-                  {/* 6. Upload / Export */}
+                  {/* 5. Copy the base URL to the clipboard */}
                   <button
                     type="button"
                     className="tool-btn"
-                    onClick={() => onAddToProvider(primary)}
-                    title={isZh ? "导出 / 复制" : "Share"}
+                    onClick={() => void copyBaseUrl(primary)}
+                    title={isZh ? "复制基础地址" : "Copy base URL"}
+                    aria-label={isZh ? "复制基础地址" : "Copy base URL"}
                   >
                     <svg
                       width="13"
@@ -786,14 +798,12 @@ export function ModelManagement({
                       strokeLinejoin="round"
                       aria-hidden="true"
                     >
-                      <polyline points="16 16 12 12 8 16" />
-                      <line x1="12" y1="12" x2="12" y2="21" />
-                      <path d="M20.39 18.39A5 5 0 0 0 18 9h-1.26A8 8 0 1 0 3 16.3" />
-                      <polyline points="16 16 12 12 8 16" />
+                      <rect x="9" y="9" width="12" height="12" rx="2" />
+                      <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
                     </svg>
                   </button>
 
-                  {/* 7. Delete Trash */}
+                  {/* 6. Delete Trash */}
                   <button
                     type="button"
                     className="tool-btn danger"
@@ -834,11 +844,16 @@ export function ModelManagement({
         })}
 
         {/* 2. OAuth Provider Cards */}
+        {oauthGroups.length > 0 && (
+          <h3 className="provider-group-title provider-group-span">
+            {isZh ? "OAuth 账号" : "OAuth accounts"}
+            <small>{oauthGroups.length}</small>
+          </h3>
+        )}
         {oauthGroups.map((group) => {
           const primary = group[0]!;
           const qInfo = quotas[primary.id];
           const isLoading = loadingQuotas[primary.id];
-          const isSelected = Boolean(selectedCards[primary.id]);
           const notice = testNotice?.id === primary.id ? testNotice : null;
           const oauthData = qInfo?.oauth;
           const credentialRef =
@@ -885,23 +900,16 @@ export function ModelManagement({
                 </div>
               )}
 
-              {/* Top Row: Checkbox, Email, Badges */}
+              {/* Top Row: Email, Badges */}
               <div className="card-head-row">
-                <label className="card-checkbox-label">
-                  <input
-                    type="checkbox"
-                    checked={isSelected}
-                    onChange={() => toggleSelectCard(primary.id)}
-                  />
-                  <span className="card-title oauth-title">
-                    {oauthData?.email ||
-                      primary.name ||
-                      oauthStatuses[
-                        primary.credentialRef ?? DEFAULT_CODEX_CREDENTIAL_REF
-                      ]?.accountId ||
-                      "ChatGPT OAuth"}
-                  </span>
-                </label>
+                <span className="card-title oauth-title">
+                  {oauthData?.email ||
+                    primary.name ||
+                    oauthStatuses[
+                      primary.credentialRef ?? DEFAULT_CODEX_CREDENTIAL_REF
+                    ]?.accountId ||
+                    "ChatGPT OAuth"}
+                </span>
                 <div className="card-badges">
                   {oauthData?.status === 402 ? (
                     <span className="card-badge badge-err-402">
@@ -944,10 +952,12 @@ export function ModelManagement({
                 </div>
               </div>
 
-              {/* Sub-row: Team Name, Remove API service, Add note */}
+              {/* Sub-row: team, remove the OAuth connection */}
               <div className="card-links-row oauth-sub-row">
                 <span className="team-name-text">
-                  Team Name: {oauthData?.teamName || primary.name || "Personal"}
+                  {isZh
+                    ? `团队：${oauthData?.teamName || primary.name || "个人"}`
+                    : `Team: ${oauthData?.teamName || primary.name || "Personal"}`}
                 </span>
                 <button
                   type="button"
@@ -956,7 +966,7 @@ export function ModelManagement({
                     if (
                       confirm(
                         isZh
-                          ? `确定解绑/移除该 OAuth 服务 (${primary.name}) 吗？`
+                          ? `确定解绑/移除此 OAuth 服务 (${primary.name}) 吗？`
                           : `Remove OAuth service ${primary.name}?`,
                       )
                     ) {
@@ -980,31 +990,9 @@ export function ModelManagement({
                     <path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71" />
                     <path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71" />
                   </svg>
-                  <span>{isZh ? "移除 API 服务" : "Remove API Service"}</span>
-                </button>
-                <button
-                  type="button"
-                  className="card-link-btn"
-                  onClick={() => onEditProvider(primary)}
-                >
-                  <svg
-                    width="11"
-                    height="11"
-                    viewBox="0 0 24 24"
-                    fill="none"
-                    stroke="currentColor"
-                    strokeWidth="2"
-                    strokeLinecap="round"
-                    strokeLinejoin="round"
-                    aria-hidden="true"
-                  >
-                    <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
-                    <polyline points="14 2 14 8 20 8" />
-                    <line x1="16" y1="13" x2="8" y2="13" />
-                    <line x1="16" y1="17" x2="8" y2="17" />
-                    <polyline points="10 9 9 9 8 9" />
-                  </svg>
-                  <span>{isZh ? "加备注" : "Add Note"}</span>
+                  <span>
+                    {isZh ? "移除 OAuth 连接" : "Remove OAuth connection"}
+                  </span>
                 </button>
               </div>
 
@@ -1080,16 +1068,19 @@ export function ModelManagement({
                 </button>
               </div>
 
-              {/* Login type & User ID */}
+              {/* Login method only; account ids, login types and model ids
+                  stay internal. */}
               <div className="oauth-login-info">
+                <span className="mcp-chip">OAuth</span>
                 <span>
                   {isZh
-                    ? `使用 ${oauthData?.loginType || "OAuth"} 登录 | 供应商: ${primary.name} | 连接: ${primary.modelId}`
-                    : `Logged in via ${oauthData?.loginType || "OAuth"} | Provider: ${primary.name} | Model: ${primary.modelId}`}
+                    ? "此连接使用 ChatGPT OAuth，额度与模型由该账号提供。"
+                    : "This connection uses ChatGPT OAuth; the account provides quotas and models."}
                 </span>
               </div>
 
-              {/* Error / Warning Notice Banner (e.g. deactivated_workspace or token expired/invalidated) */}
+              {/* Error / Warning Notice Banner (deactivated workspace or a
+                  token that expired / was invalidated) */}
               {oauthData?.statusCode === "deactivated_workspace" ? (
                 <div className="card-alert-banner">
                   <div className="alert-content">
@@ -1108,11 +1099,12 @@ export function ModelManagement({
                       <line x1="12" y1="8" x2="12" y2="12" />
                       <line x1="12" y1="16" x2="12.01" y2="16" />
                     </svg>
-                    <span>deactivated_workspace</span>
+                    <span>
+                      {isZh
+                        ? "此 ChatGPT 工作区已停用，请改用个人账号或联系管理员。"
+                        : "This ChatGPT workspace is deactivated. Use a personal account or contact an admin."}
+                    </span>
                   </div>
-                  <button type="button" className="alert-action-btn">
-                    {isZh ? "查看详情" : "Details"}
-                  </button>
                 </div>
               ) : (
                 (oauthData?.status === 401 || !isAuthorized) && (
@@ -1163,7 +1155,9 @@ export function ModelManagement({
               {/* Weekly Quota Section */}
               <div className="card-weekly-section">
                 <div className="weekly-head-row">
-                  <strong className="weekly-title">Weekly</strong>
+                  <strong className="weekly-title">
+                    {isZh ? "本周额度" : "Weekly"}
+                  </strong>
                   {/*
                     ChatGPT reports rate-limit windows only. Any figure it does
                     not send stays hidden rather than rendering as a zero that
@@ -1172,7 +1166,8 @@ export function ModelManagement({
                   <div className="weekly-pill-metrics">
                     {oauthData?.weekly?.requests !== undefined && (
                       <span className="weekly-pill">
-                        {oauthData.weekly.requests} req
+                        {oauthData.weekly.requests.toLocaleString("en-US")}{" "}
+                        {isZh ? "次请求" : "req"}
                       </span>
                     )}
                     {oauthData?.weekly?.tokensFormatted !== undefined && (
@@ -1192,7 +1187,7 @@ export function ModelManagement({
                     )}
                     <span className="weekly-pill-pct">
                       {oauthData?.weekly?.percentage !== undefined
-                        ? `${oauthData.weekly.percentage}%`
+                        ? formatPercent(oauthData.weekly.percentage)
                         : isZh
                           ? "用量未知"
                           : "usage unknown"}
@@ -1212,7 +1207,7 @@ export function ModelManagement({
                 </div>
                 <div className="weekly-reset-countdown">
                   {oauthData?.weekly?.resetCountdown ??
-                    (isZh ? "计算重置周期中..." : "Calculating window...")}
+                    (isZh ? "计算重置周期中.." : "Calculating window...")}
                 </div>
               </div>
 
@@ -1252,76 +1247,24 @@ export function ModelManagement({
 
               {/* Card Footer */}
               <div className="card-footer-row">
-                <time className="card-timestamp">
-                  {primary.updatedAt
-                    ? primary.updatedAt.slice(0, 16).replace("T", " ")
-                    : "2026/09/25 19:40"}
-                </time>
+                {primary.updatedAt ? (
+                  <time
+                    className="card-timestamp"
+                    dateTime={primary.updatedAt}
+                    title={formatDateTime(primary.updatedAt, language)}
+                  >
+                    {formatClock(primary.updatedAt)}
+                  </time>
+                ) : (
+                  <span
+                    className="card-timestamp"
+                    title={isZh ? "未知" : "Unknown"}
+                  >
+                    —
+                  </span>
+                )}
                 <div className="card-toolbar-btns">
-                  {/* 1. Terminal */}
-                  <button
-                    type="button"
-                    className="tool-btn"
-                    title={isZh ? "控制台" : "Console"}
-                    aria-label={isZh ? "控制台" : "Console"}
-                  >
-                    <svg
-                      width="13"
-                      height="13"
-                      viewBox="0 0 24 24"
-                      fill="none"
-                      stroke="currentColor"
-                      strokeWidth="2"
-                      strokeLinecap="round"
-                      strokeLinejoin="round"
-                      aria-hidden="true"
-                    >
-                      <polyline points="4 17 10 11 4 5" />
-                      <line x1="12" y1="19" x2="20" y2="19" />
-                    </svg>
-                  </button>
-                  {/* 2. Tag */}
-                  <button type="button" className="tool-btn" title="Tag">
-                    <svg
-                      width="13"
-                      height="13"
-                      viewBox="0 0 24 24"
-                      fill="none"
-                      stroke="currentColor"
-                      strokeWidth="2"
-                      strokeLinecap="round"
-                      strokeLinejoin="round"
-                      aria-hidden="true"
-                    >
-                      <path d="M20.59 13.41l-7.17 7.17a2 2 0 0 1-2.83 0L2 12V2h10l8.59 8.59a2 2 0 0 1 0 2.82z" />
-                      <line x1="7" y1="7" x2="7.01" y2="7" />
-                    </svg>
-                  </button>
-                  {/* 3. Doc note */}
-                  <button
-                    type="button"
-                    className="tool-btn"
-                    onClick={() => onEditProvider(primary)}
-                    title={isZh ? "编辑备注" : "Note"}
-                  >
-                    <svg
-                      width="13"
-                      height="13"
-                      viewBox="0 0 24 24"
-                      fill="none"
-                      stroke="currentColor"
-                      strokeWidth="2"
-                      strokeLinecap="round"
-                      strokeLinejoin="round"
-                      aria-hidden="true"
-                    >
-                      <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
-                      <polyline points="14 2 14 8 20 8" />
-                      <line x1="16" y1="13" x2="8" y2="13" />
-                      <line x1="16" y1="17" x2="8" y2="17" />
-                    </svg>
-                  </button>
-                  {/* 4. Play (测试连接) */}
+                  {/* 1. Play (测试连接) */}
                   <button
                     type="button"
                     className={`tool-btn ${testingId === primary.id ? "spinning" : ""}`}
@@ -1338,7 +1281,7 @@ export function ModelManagement({
                       <polygon points="5 3 19 12 5 21 5 3" />
                     </svg>
                   </button>
-                  {/* 5. Refresh (刷新配额) */}
+                  {/* 2. Refresh (刷新配额) */}
                   <button
                     type="button"
                     className={`tool-btn ${isLoading ? "spinning" : ""}`}
@@ -1361,7 +1304,7 @@ export function ModelManagement({
                       <path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15" />
                     </svg>
                   </button>
-                  {/* 6. Edit */}
+                  {/* 3. Edit */}
                   <button
                     type="button"
                     className="tool-btn"
@@ -1383,7 +1326,7 @@ export function ModelManagement({
                       <path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z" />
                     </svg>
                   </button>
-                  {/* 7. Delete */}
+                  {/* 4. Delete */}
                   <button
                     type="button"
                     className="tool-btn danger"
@@ -1446,8 +1389,7 @@ export function ModelManagement({
                 <div className="card-toolbar-btns">
                   <button
                     type="button"
-                    className="primary-button"
-                    style={{ fontSize: "12px", padding: "4px 12px" }}
+                    className="settings-primary-action"
                     onClick={onProvider}
                   >
                     {isZh ? "添加为供应商" : "Add as Provider"}

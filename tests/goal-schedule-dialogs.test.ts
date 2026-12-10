@@ -273,6 +273,11 @@ describe("Schedule panel edit dialog", () => {
           name: "Weekly review",
           template: "Review tests",
           intervalMs: 60_000,
+          permissionMode: "ask",
+          executionMode: "trusted_local",
+          // The fixture schedule is enabled; editing must not stop it.
+          enabled: true,
+          limits: { steps: 20, tokens: 100000, timeMs: 900000, concurrency: 2 },
         },
       },
       {
@@ -282,6 +287,10 @@ describe("Schedule panel edit dialog", () => {
           name: "Weekly review",
           template: "Review tests",
           intervalMs: 60_000,
+          permissionMode: "ask",
+          executionMode: "trusted_local",
+          enabled: true,
+          limits: { steps: 20, tokens: 100000, timeMs: 900000, concurrency: 2 },
         },
       },
     ]);

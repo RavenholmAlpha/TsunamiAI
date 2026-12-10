@@ -12,7 +12,9 @@ afterEach(async () => {
 });
 
 it("keeps Engine OAuth auth.json outside the persistent session directory", async () => {
-  const root = await fs.mkdtemp(path.join(os.tmpdir(), "tsunami-engine-oauth-"));
+  const root = await fs.mkdtemp(
+    path.join(os.tmpdir(), "tsunami-engine-oauth-"),
+  );
   roots.push(root);
   const sessionDir = path.join(root, "persistent-sessions");
   const adapter = new EngineAdapter({

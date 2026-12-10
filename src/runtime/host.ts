@@ -22,20 +22,38 @@ import {
   isRunnableContextMode,
 } from "../shared/contracts.js";
 import { providerRevision } from "../shared/provider-revision.js";
+import { isReadOnlyRequest } from "../shared/request-policy.js";
 import { AgentEngine, type ApprovalRequest } from "./agent-engine.js";
 import { AttachmentService, resolveMessageImages } from "./attachments.js";
 import { type BrowserActionInput, BrowserManager } from "./browser.js";
 import { readSessionContextUsage } from "./context-meter.js";
 import { DiagnosticsService } from "./diagnostics.js";
 import { detectEngineRpcEntry, EngineAdapter } from "./engine-adapter.js";
+import {
+  resolveExecutionConfig,
+  validateExecutionConfig,
+} from "./execution-config.js";
+import {
+  executionCapabilities,
+  requireExecutionMode,
+} from "./execution-isolation.js";
 import { GitService } from "./git.js";
-import { listPullRequests } from "./github.js";
+import { createPullRequest, listPullRequests } from "./github.js";
+import {
+  assertGoalTokenAdmission,
+  readBudget,
+  recoverBudget,
+  sessionGoalId,
+} from "./goal-budget.js";
 import { GoalController } from "./goal-controller.js";
+import { recordReview, recordVerification } from "./goal-quality.js";
+import { getInteractions, type InteractionService } from "./interactions.js";
 import {
   type McpConfigCommand,
   McpManager,
   type McpServerConfig,
 } from "./mcp.js";
+import { stringifyBounded } from "./mcp-response.js";
 import { McpToolBridge } from "./mcp-tool-bridge.js";
 import type { McpAgentToolProvider } from "./mcp-tool-source.js";
 import { MultiAgentCoordinator, normalizeTaskSpecs } from "./multi-agent.js";
@@ -48,6 +66,8 @@ import {
 import { PluginManager } from "./plugins.js";
 import { ProviderRegistry } from "./providers.js";
 import { fetchProviderQuota } from "./quota.js";
+import { RequestBudget } from "./request-budget.js";
+import { RequestFrames } from "./request-frames.js";
 import { SecretStore } from "./secrets.js";
 import { forkEngineSessionFile } from "./session-fork.js";
 import { SkillsManager } from "./skills.js";
@@ -55,7 +75,7 @@ import {
   SmoothContextController,
   type SmoothSummarizeSnapshot,
 } from "./smooth-context.js";
-import { RuntimeStore } from "./store.js";
+import { canonicalToolArgs, RuntimeStore } from "./store.js";
 import { SubagentService } from "./subagent-service.js";
 import { estimateSystemPromptTokens } from "./system-prompt.js";
 import { TerminalService } from "./terminal.js";
@@ -75,6 +95,9 @@ interface HostResponse {
   ok: boolean;
   result?: unknown;
   error?: string;
+  errorCode?: string;
+  outcome?: string;
+  operationId?: string;
   event?: RunEvent;
 }
 interface HostInfo {
@@ -85,10 +108,30 @@ interface HostInfo {
 }
 
 const HOST_METHODS = [
+  "listInteractions",
+  "answerInteraction",
+  "proposePlan",
+  "getPlan",
+  "decidePlan",
+  "getGoalBudget",
+  "recordGoalVerification",
+  "recordGoalReview",
+  "resolveGoalBlockers",
+  "acceptGoalUnverified",
+  "getOperation",
+  "getApproval",
+  "resolveApproval",
+  "readMessageContent",
+  "listSessionMessages",
+  "getSession",
+  "getRun",
+  "listActiveRuns",
+  "executionCapabilities",
   "sessionContext",
   "resetSmoothContext",
   "snapshot",
   "createProject",
+  "setProjectPermission",
   "createSession",
   "forkSession",
   "setSessionContextMode",
@@ -107,21 +150,34 @@ const HOST_METHODS = [
   "gitStatus",
   "gitDiff",
   "gitLog",
+  "gitShowCommit",
   "gitCommit",
+  "gitAmend",
+  "gitUndoCommit",
   "gitDiscard",
   "gitDiscardAll",
   "gitInit",
   "gitStage",
   "listPullRequests",
+  "createPullRequest",
   "gitApplyHunk",
   "gitStageAll",
   "gitUnstage",
   "gitUnstageAll",
+  "gitFetch",
   "gitPull",
   "gitPush",
   "gitBranches",
   "gitCheckout",
   "gitCreateBranch",
+  "gitDeleteBranch",
+  "gitMergeBranch",
+  "gitStashList",
+  "gitStashPush",
+  "gitStashApply",
+  "gitStashPop",
+  "gitStashDrop",
+  "gitStashShow",
   "gitCheckpoint",
   "gitRevertCheckpoint",
   "rewindRun",
@@ -168,6 +224,7 @@ const HOST_METHODS = [
   "listProjectFiles",
   "listProjectTree",
   "readProjectFile",
+  "writeProjectFile",
   "deleteSession",
   "listAttachments",
   "browserOpen",
@@ -196,6 +253,8 @@ const HOST_METHODS = [
   "recordGoalRunProgress",
   "listGoalRuns",
   "runMultiAgent",
+  "mergeAgent",
+  "discardAgent",
   "resumeRun",
   "hostStatus",
   "runtimeStats",
@@ -234,6 +293,19 @@ function smoothSummaryPrompt(snapshot: SmoothSummarizeSnapshot): string {
  * real budget belongs to the Smooth controller, which aborts the signal this
  * adapter is wired to; this value only bounds a Engine that never answers.
  */
+const PROJECT_FILE_MAX_BYTES = 512 * 1024;
+export const MAX_HOST_RESPONSE_BYTES = 4 * 1024 * 1024;
+const MAX_HOST_QUEUED_BYTES = 8 * 1024 * 1024;
+export const MAX_HOST_CONNECTIONS = 64;
+export const HOST_AUTH_TIMEOUT_MS = 10_000;
+
+export function hostSecurityWarnings(platform = process.platform): string[] {
+  return platform === "win32"
+    ? [
+      "Windows named-pipe access uses the process default DACL; keep the Host data directory private to this user.",
+    ]
+    : [];
+}
 const CODEX_SUMMARY_PROMPT_TIMEOUT_MS = 60_000;
 
 /**
@@ -269,15 +341,21 @@ export class RuntimeHost {
   private readonly oauthBridges = new Map<string, CodexOAuthBridge>();
   private readonly oauth: CodexOAuthBridge;
   private readonly attachments: AttachmentService;
-  private readonly browser = new BrowserManager();
+  // file: pages may only come from a project the user opened.
+  private readonly browser = new BrowserManager({
+    fileRoots: () => this.store.listProjects().map((p) => p.rootPath),
+  });
   private readonly plugins: PluginManager;
   private readonly goals: GoalController;
+  private readonly interactions: InteractionService;
   private readonly coordinator: MultiAgentCoordinator;
   private readonly subagents: SubagentService;
   private subagentRunner?: AgentEngine;
   private readonly updates: UpdateManager;
   private readonly diagnostics: DiagnosticsService;
   private readonly sockets = new Set<Socket>();
+  private readonly authenticatedSockets = new WeakSet<Socket>();
+  private readonly hostEpoch = crypto.randomUUID();
   private readonly sessionApprovalRules = new Map<string, Set<string>>();
   private readonly pendingApprovals = new Map<
     string,
@@ -296,6 +374,28 @@ export class RuntimeHost {
   private readonly queueDrains = new Map<string, Promise<void>>();
   private server?: net.Server;
   private scheduler?: NodeJS.Timeout;
+  private budgetMonitor?: NodeJS.Timeout;
+  private budgetLastTick = Date.now();
+  private budgetChecking = false;
+  private stopTask?: Promise<void>;
+  private readonly ownedTasks = new Set<Promise<unknown>>();
+  private readonly taskErrors: unknown[] = [];
+  private own<T>(task: Promise<T>): Promise<T> {
+    this.ownedTasks.add(task);
+    void task.then(
+      () => {
+        this.ownedTasks.delete(task);
+      },
+      (error) => {
+        this.ownedTasks.delete(task);
+        this.taskErrors.push(error);
+      },
+    );
+    return task;
+  }
+  private async drainTasks(): Promise<void> {
+    while (this.ownedTasks.size) await Promise.allSettled([...this.ownedTasks]);
+  }
   private heartbeat?: NodeJS.Timeout;
   private info?: HostInfo;
   private started = false;
@@ -304,8 +404,15 @@ export class RuntimeHost {
   constructor(
     readonly dataDir: string,
     private readonly schedulerIntervalMs = 15_000,
+    updateOptions: {
+      manifestPublicKey?: string;
+      requireSignature?: boolean;
+    } = {},
   ) {
     this.store = new RuntimeStore(dataDir);
+    this.interactions = getInteractions(this.store, (event) => {
+      this.emit(event);
+    });
     this.secrets = new SecretStore(dataDir);
     this.vault = new VaultAdapter(dataDir);
     this.skills = new SkillsManager(this.store, dataDir);
@@ -358,7 +465,7 @@ export class RuntimeHost {
       },
       emit: (event) => this.emit(event),
     });
-    this.updates = new UpdateManager(dataDir);
+    this.updates = new UpdateManager(dataDir, "0.1.0", updateOptions);
     this.diagnostics = new DiagnosticsService(path.join(dataDir, "logs"));
   }
 
@@ -438,14 +545,12 @@ export class RuntimeHost {
     // before removing stale metadata.
     if (await endpointReachable(endpoint))
       throw new Error("Runtime Host already running");
-    // A host.json left by a crashed process is only metadata. Remove it after
-    // probing the advertised endpoint failed; never replace a live host.
-    if (existing) {
-      try {
-        await fs.unlink(path.join(this.dataDir, "host.json"));
-      } catch {
-        /* stale metadata may already have been removed */
-      }
+    // The endpoint was proven unreachable above, so malformed or stale metadata
+    // can be removed before publishing a fresh discovery record.
+    try {
+      await fs.unlink(path.join(this.dataDir, "host.json"));
+    } catch {
+      /* no previous metadata */
     }
     try {
       await fs.unlink(endpoint);
@@ -469,12 +574,31 @@ export class RuntimeHost {
       throw error;
     }
     this.info = { endpoint, token, pid: process.pid, version: "0.1.0" };
-    await fs.writeFile(
-      path.join(this.dataDir, "host.json"),
-      JSON.stringify(this.info),
-      "utf8",
-    );
+    const hostInfoPath = path.join(this.dataDir, "host.json");
+    const hostInfoTemp = `${hostInfoPath}.${process.pid}.${crypto.randomBytes(6).toString("hex")}.tmp`;
+    try {
+      if (process.platform !== "win32") await fs.chmod(endpoint, 0o600);
+      await fs.writeFile(hostInfoTemp, JSON.stringify(this.info), {
+        encoding: "utf8",
+        mode: 0o600,
+        flag: "wx",
+      });
+      await fs.rename(hostInfoTemp, hostInfoPath);
+    } catch (error) {
+      await fs.rm(hostInfoTemp, { force: true }).catch(() => undefined);
+      this.info = undefined;
+      const failedServer = this.server;
+      this.server = undefined;
+      await new Promise<void>(
+        (resolve) => failedServer?.close(() => resolve()) ?? resolve(),
+      );
+      await fs.unlink(endpoint).catch(() => undefined);
+      throw error;
+    }
     const vault = this.vault.initialize();
+    this.interactions.recover();
+    for (const goal of this.store.listGoals())
+      recoverBudget(this.store, goal.id);
     const recoveredRuns = this.store.recoverStaleRunsDetailed();
     this.goals.recoverRuns();
     for (const recovered of recoveredRuns)
@@ -507,8 +631,13 @@ export class RuntimeHost {
         },
       });
     }
+    this.budgetLastTick = Date.now();
+    this.budgetMonitor = setInterval(() => {
+      this.own(this.checkGoalBudgets());
+    }, 100);
+    this.budgetMonitor.unref();
     this.scheduler = setInterval(() => {
-      void this.runSchedules();
+      this.own(this.runSchedules());
     }, this.schedulerIntervalMs);
     this.heartbeat = setInterval(() => {
       for (const session of this.store.listSessions())
@@ -516,7 +645,11 @@ export class RuntimeHost {
     }, 30_000);
     this.emit({
       type: "host.ready",
-      payload: { pid: process.pid, vault: vault.message },
+      payload: {
+        pid: process.pid,
+        vault: vault.message,
+        securityWarnings: hostSecurityWarnings(),
+      },
     });
     this.started = true;
     for (const sessionId of new Set(
@@ -526,17 +659,35 @@ export class RuntimeHost {
     return this.info;
   }
 
-  async stop(): Promise<void> {
+  stop(): Promise<void> {
+    if (this.stopTask) return this.stopTask;
     this.stopping = true;
+    AgentEngine.stopAdmission(this.store);
+    this.coordinator.stopAdmission();
+    this.subagents.stopAdmission();
+    this.stopTask = this.finishStop();
+    return this.stopTask;
+  }
+
+  private async finishStop(): Promise<void> {
+    this.denyPendingApprovals();
     this.oauth.cancelLogin();
     if (this.scheduler) clearInterval(this.scheduler);
+    if (this.budgetMonitor) clearInterval(this.budgetMonitor);
     if (this.heartbeat) clearInterval(this.heartbeat);
     this.scheduler = undefined;
     this.heartbeat = undefined;
+    const engineDrainTask = Promise.allSettled([
+      AgentEngine.drainStore(this.store),
+      this.coordinator.shutdown(),
+      this.subagents.shutdown(),
+    ]);
     await Promise.allSettled([...this.queueDrains.values()]);
-    await Promise.all(
-      [...this.activeAgents].map(([runId, engine]) => engine.abort(runId)),
-    );
+    await this.drainTasks();
+    const engineDrain = await engineDrainTask;
+    for (const result of engineDrain)
+      if (result.status === "rejected") this.taskErrors.push(result.reason);
+    await this.drainTasks();
     this.activeAgents.clear();
     await Promise.all(
       [...this.smoothControllers.values()].map((controller) =>
@@ -556,39 +707,66 @@ export class RuntimeHost {
     this.server = undefined;
     this.vault.close();
     this.store.close();
-    await new Promise((resolve) => setTimeout(resolve, 50));
-    if (
-      this.info &&
-      (await readHostInfo(this.dataDir))?.token === this.info.token
-    ) {
-      try {
-        await fs.unlink(path.join(this.dataDir, "host.json"));
-      } catch {}
-    }
+    // Keep owner-only discovery metadata as a stale record. The next Host start
+    // probes the endpoint and replaces it; stop must never race-unlink a newer
+    // process's token after a read/compare window.
     this.info = undefined;
     this.started = false;
+    if (this.taskErrors.length)
+      throw new AggregateError(
+        this.taskErrors,
+        "Runtime shutdown encountered finalization failures",
+      );
   }
 
   private accept(socket: Socket): void {
+    if (this.sockets.size >= MAX_HOST_CONNECTIONS) {
+      socket.destroy();
+      return;
+    }
     this.sockets.add(socket);
-    let buffer = "";
+    const authenticationTimer = setTimeout(() => {
+      if (!this.authenticatedSockets.has(socket)) socket.destroy();
+    }, HOST_AUTH_TIMEOUT_MS);
+    authenticationTimer.unref();
+    const frames = new RequestFrames();
+    const budget = new RequestBudget();
     socket.setEncoding("utf8");
     socket.on("data", (chunk: string) => {
-      buffer += chunk;
-      let index = buffer.indexOf("\n");
-      while (index >= 0) {
-        const line = buffer.slice(0, index);
-        buffer = buffer.slice(index + 1);
-        void this.handleLine(socket, line);
-        index = buffer.indexOf("\n");
+      if (socket.destroyed) return;
+      if (this.stopping) {
+        socket.destroy();
+        return;
+      }
+      try {
+        frames.push(
+          chunk,
+          (line) => {
+            this.own(this.handleLine(socket, line, budget));
+          },
+          () => !socket.destroyed,
+        );
+        frames.touch(() => socket.destroy());
+      } catch {
+        // The request may not yet have an ID or token; close without parsing it.
+        socket.destroy();
       }
     });
-    const cleanup = () => this.sockets.delete(socket);
+    const cleanup = () => {
+      clearTimeout(authenticationTimer);
+      frames.close();
+      this.sockets.delete(socket);
+      this.authenticatedSockets.delete(socket);
+    };
     socket.on("close", cleanup);
     socket.on("error", cleanup);
   }
 
-  private async handleLine(socket: Socket, line: string): Promise<void> {
+  private async handleLine(
+    socket: Socket,
+    line: string,
+    budget: RequestBudget,
+  ): Promise<void> {
     let value: unknown;
     try {
       value = JSON.parse(line) as unknown;
@@ -609,10 +787,20 @@ export class RuntimeHost {
       this.write(socket, { id: request.id, ok: false, error: "Unauthorized" });
       return;
     }
-    if (!this.info || request.token !== this.info.token) {
+    if (
+      !this.info ||
+      request.token.length !== this.info.token.length ||
+      Buffer.byteLength(request.token, "utf8") !==
+      Buffer.byteLength(this.info.token, "utf8") ||
+      !crypto.timingSafeEqual(
+        Buffer.from(request.token, "utf8"),
+        Buffer.from(this.info.token, "utf8"),
+      )
+    ) {
       this.write(socket, { id: request.id, ok: false, error: "Unauthorized" });
       return;
     }
+    this.authenticatedSockets.add(socket);
     if (!isHostMethod(request.method)) {
       this.write(socket, {
         id: request.id,
@@ -629,6 +817,20 @@ export class RuntimeHost {
       });
       return;
     }
+    const release =
+      budget.acquire(request.method) ??
+      (request.method === "hostStatus"
+        ? budget.acquire("abortRun")
+        : undefined);
+    if (!release) {
+      this.write(socket, {
+        id: request.id,
+        ok: false,
+        error:
+          "Host request concurrency limit reached; retry after outstanding requests settle",
+      });
+      return;
+    }
     const params = (request.params ?? {}) as Record<string, unknown>;
     try {
       validateParams(request.method, params);
@@ -639,11 +841,72 @@ export class RuntimeHost {
         id: request.id,
         ok: false,
         error: error instanceof Error ? error.message : String(error),
+        errorCode:
+          error && typeof error === "object" && "code" in error
+            ? String(error.code)
+            : "REQUEST_FAILED",
+        operationId:
+          typeof params.operationId === "string"
+            ? params.operationId
+            : undefined,
+        outcome:
+          typeof params.operationId === "string"
+            ? (this.store.getOperation(params.operationId)?.outcome ??
+              "not_started")
+            : "failed",
       });
+    } finally {
+      release();
     }
   }
 
   private async dispatch(
+    method: HostMethod,
+    params: Record<string, unknown>,
+  ): Promise<unknown> {
+    if (this.stopping) throw new Error("Runtime Host is stopping");
+    if (
+      params.requestDeadlineAt !== undefined &&
+      (typeof params.requestDeadlineAt !== "number" ||
+        !Number.isFinite(params.requestDeadlineAt) ||
+        params.requestDeadlineAt < Date.now())
+    )
+      throw new Error(
+        "REQUEST_EXPIRED: request did not start before its deadline",
+      );
+    if (method === "getOperation")
+      return (
+        this.store.getOperation(stringParam(params, "operationId")) ?? {
+          outcome: "not_started",
+        }
+      );
+    const operationId = optionalString(params, "operationId");
+    if (!operationId || isReadOnlyRequest(method))
+      return this.dispatchMethod(method, params);
+    const { requestDeadlineAt: _deadline, ...operationParams } = params;
+    const fingerprint = crypto
+      .createHash("sha256")
+      .update(JSON.stringify({ method, params: operationParams }))
+      .digest("hex");
+    if (!this.store.claimOperation(operationId, fingerprint))
+      return this.store.getOperation(operationId);
+    try {
+      const result = await this.dispatchMethod(method, params);
+      this.store.finishOperation(operationId, "succeeded", result);
+      return result;
+    } catch (error) {
+      // A helper may fail after committing an external side effect. Never retry it.
+      this.store.finishOperation(
+        operationId,
+        "unknown",
+        undefined,
+        error instanceof Error ? error.message : String(error),
+      );
+      throw error;
+    }
+  }
+
+  private async dispatchMethod(
     method: HostMethod,
     params: Record<string, unknown>,
   ): Promise<unknown> {
@@ -705,6 +968,100 @@ export class RuntimeHost {
         }),
       });
     }
+    if (method === "listInteractions") return this.interactions.list();
+    if (method === "answerInteraction")
+      return this.interactions.answer(
+        stringParam(params, "interactionId"),
+        optionalInteger(params, "expectedRevision") ?? -1,
+        params.answer,
+        params.cancelled === true,
+      );
+    if (method === "getPlan")
+      return this.interactions.getPlan(stringParam(params, "planId")) ?? null;
+    if (method === "proposePlan")
+      return this.interactions.proposePlan(
+        stringParam(params, "sessionId"),
+        stringParam(params, "text"),
+        optionalString(params, "planId"),
+      );
+    if (method === "decidePlan")
+      return this.interactions.decidePlan(
+        stringParam(params, "planId"),
+        optionalInteger(params, "version") ?? -1,
+        stringParam(params, "digest"),
+        params.approved === true,
+        stringParam(params, "actor"),
+      );
+    if (method === "getGoalBudget")
+      return readBudget(this.store, stringParam(params, "goalId"));
+    if (method === "executionCapabilities") return executionCapabilities();
+    if (method === "getApproval")
+      return this.store.getApproval(stringParam(params, "approvalId")) ?? null;
+    if (method === "getRun") {
+      const run = this.store.getRun(stringParam(params, "runId"));
+      const outputRef = optionalString(params, "toolOutputRef");
+      if (!run || !outputRef) return run ?? null;
+      const executionEvidence = this.store.getTrustedToolExecution(outputRef);
+      if (!executionEvidence || executionEvidence.runId !== run.id)
+        throw new Error(
+          "Tool execution evidence does not belong to the requested run",
+        );
+      return { ...run, executionEvidence };
+    }
+    if (method === "getSession") {
+      const session = this.store.getSession(stringParam(params, "sessionId"));
+      if (!session || session.projectId !== stringParam(params, "projectId"))
+        throw new Error("Session does not belong to project");
+      return session;
+    }
+    if (method === "readMessageContent")
+      return this.store.readMessageContent(
+        stringParam(params, "projectId"),
+        stringParam(params, "sessionId"),
+        stringParam(params, "messageId"),
+        optionalInteger(params, "byteOffset"),
+        optionalInteger(params, "byteLimit"),
+        optionalString(params, "expectedSha256"),
+      );
+    if (method === "listSessionMessages")
+      return this.store.listSessionMessages(
+        stringParam(params, "projectId"),
+        stringParam(params, "sessionId"),
+        optionalString(params, "beforeCursor"),
+        optionalInteger(params, "limit"),
+      );
+    if (method === "listActiveRuns")
+      return {
+        items: this.store.listActiveRuns(
+          optionalString(params, "projectId"),
+          optionalString(params, "sessionId"),
+        ),
+        complete: true,
+        hostEpoch: this.hostEpoch,
+      };
+    if (method === "resolveApproval") {
+      stringParam(params, "operationId");
+      const approval = this.store.getApproval(
+        stringParam(params, "approvalId"),
+      );
+      if (!approval) throw new Error("Approval not found");
+      if (
+        approval.revision !== params.expectedRevision ||
+        approval.status !== "pending"
+      )
+        return { outcome: "conflict", approval };
+      if (params.decision !== "approved" && params.decision !== "denied")
+        throw new Error("Invalid approval decision");
+      await this.dispatch("approve", {
+        approvalId: approval.id,
+        allowed: params.decision === "approved",
+        remember: params.remember === true,
+      });
+      return {
+        outcome: "succeeded",
+        approval: this.store.getApproval(approval.id),
+      };
+    }
     if (method === "snapshot") {
       const snapshot = this.store.snapshot(
         {
@@ -712,9 +1069,11 @@ export class RuntimeHost {
           pid: process.pid,
           endpoint: this.info?.endpoint ?? "",
           version: "0.1.0",
+          securityWarnings: hostSecurityWarnings(),
         },
         optionalInteger(params, "afterSequence"),
         optionalInteger(params, "eventLimit"),
+        params.includeHistory !== false,
       );
       snapshot.memories = this.vault.snapshot().entries.map((entry) => ({
         id: entry.id,
@@ -728,6 +1087,11 @@ export class RuntimeHost {
         source: entry.source,
         updatedAt: entry.updatedAt,
       }));
+      snapshot.hostEpoch = this.hostEpoch;
+      if (Buffer.byteLength(JSON.stringify(snapshot)) > 3 * 1024 * 1024)
+        throw new Error(
+          "SNAPSHOT_METADATA_TOO_LARGE: authoritative metadata exceeds the bounded snapshot budget",
+        );
       return snapshot;
     }
     if (method === "hostStatus")
@@ -735,6 +1099,7 @@ export class RuntimeHost {
         status: "ready",
         pid: process.pid,
         endpoint: this.info?.endpoint,
+        securityWarnings: hostSecurityWarnings(),
         vault: this.vault.initialize(),
         pendingApprovals: this.store.listPendingApprovals(),
       };
@@ -778,13 +1143,18 @@ export class RuntimeHost {
           | PermissionMode
           | undefined,
       });
+    if (method === "setProjectPermission")
+      return this.store.setProjectPermission(
+        stringParam(params, "projectId"),
+        stringParam(params, "permissionMode") as PermissionMode,
+      );
     if (method === "createSession")
       return this.store.createSession(
         stringParam(params, "projectId"),
         optionalString(params, "title") ?? "New session",
         (optionalString(params, "mode") as AgentMode | undefined) ?? "execute",
         (optionalString(params, "contextMode") as ContextMode | undefined) ??
-          "native",
+        "native",
       );
     if (method === "forkSession") return this.forkSession(params);
     if (method === "setSessionContextMode")
@@ -838,13 +1208,40 @@ export class RuntimeHost {
     }
     if (method === "approve") {
       const approvalId = stringParam(params, "approvalId");
-      if (params.allowed === true && params.remember === true)
-        this.rememberApproval(approvalId);
-      const resolved = this.resolveApproval(
-        approvalId,
-        params.allowed as boolean,
-      );
-      return { ok: true, resolved };
+      const approval = this.store.getApproval(approvalId);
+      if (
+        !approval ||
+        approval.status !== "pending" ||
+        (params.allowed === true &&
+          (!approval.projectId ||
+            !approval.cwd ||
+            !approval.agentId ||
+            !this.pendingApprovals.has(approvalId) ||
+            this.store.getSession(approval.sessionId)?.projectId !==
+            approval.projectId)) ||
+        !this.approvalRunIsActive(approval.runId, approval.sessionId)
+      ) {
+        this.resolveApproval(approvalId, false);
+        return {
+          ok: true,
+          resolved: false,
+          reason: "Approval is no longer active for this run",
+        };
+      }
+      if (params.allowed !== true)
+        return { ok: true, resolved: this.resolveApproval(approvalId, false) };
+      const approved = this.store.approveActiveApproval(approvalId);
+      if (!approved.approved) {
+        this.resolveApproval(approvalId, false);
+        return {
+          ok: true,
+          resolved: false,
+          reason: "Approval is no longer active for this run",
+        };
+      }
+      this.resolveApproval(approvalId, true);
+      if (params.remember === true) this.rememberApproval(approvalId);
+      return { ok: true, resolved: true };
     }
     if (method === "saveProvider") {
       if (params._delete === true) {
@@ -882,19 +1279,38 @@ export class RuntimeHost {
         stringParam(params, "objective"),
         Array.isArray(params.acceptanceCriteria)
           ? params.acceptanceCriteria.filter(
-              (x): x is string => typeof x === "string",
-            )
+            (x): x is string => typeof x === "string",
+          )
           : [],
+        {
+          budget: params.budget,
+          parentGoalId: optionalString(params, "parentGoalId"),
+        },
       );
-    if (method === "updateGoal")
-      return this.store.updateGoal(stringParam(params, "goalId"), {
-        ...(typeof params.status === "string"
-          ? { status: params.status as never }
-          : {}),
-        ...(typeof params.progress === "string"
-          ? { progress: params.progress }
-          : {}),
-      });
+    if (method === "updateGoal") {
+      const goalId = stringParam(params, "goalId");
+      return this.store.db
+        .transaction(() => {
+          if (params.budget !== undefined)
+            this.store.updateGoal(goalId, { budget: params.budget });
+          if (params.status !== undefined) {
+            if (params.status === "active") this.goals.start(goalId);
+            else if (params.status === "paused") this.goals.pause(goalId);
+            else if (params.status === "cancelled") this.goals.cancel(goalId);
+            else
+              throw new Error(
+                "Use the explicit Goal lifecycle command; status updates cannot bypass verification or blocker resolution",
+              );
+          }
+          return this.store.updateGoal(
+            goalId,
+            typeof params.progress === "string"
+              ? { progress: params.progress }
+              : {},
+          );
+        })
+        .immediate();
+    }
     if (method === "gitStatus" || method === "gitDiff")
       return this.git(
         method === "gitDiff",
@@ -903,7 +1319,10 @@ export class RuntimeHost {
         optionalString(params, "filePath"),
       );
     if (method === "gitLog") return this.gitLog(params);
+    if (method === "gitShowCommit") return this.gitShowCommit(params);
     if (method === "gitCommit") return this.gitCommit(params);
+    if (method === "gitAmend") return this.gitAmend(params);
+    if (method === "gitUndoCommit") return this.gitUndoCommit(params);
     if (method === "gitDiscard") return this.gitDiscard(params);
     if (method === "gitDiscardAll") return this.gitDiscardAll(params);
     if (method === "gitInit") return this.gitInit(params);
@@ -913,15 +1332,34 @@ export class RuntimeHost {
       if (!project) throw new Error("Project not found");
       return listPullRequests(project.rootPath);
     }
+    if (method === "createPullRequest") {
+      const project = this.projectFor(params);
+      if (!project) throw new Error("Project not found");
+      return createPullRequest(project.rootPath, {
+        title: stringParam(params, "title"),
+        body: typeof params.body === "string" ? params.body : "",
+        base: typeof params.base === "string" ? params.base : undefined,
+        draft: params.draft === true,
+      });
+    }
     if (method === "gitApplyHunk") return this.gitApplyHunk(params);
     if (method === "gitStageAll") return this.gitStageAll(params);
     if (method === "gitUnstage") return this.gitUnstage(params);
     if (method === "gitUnstageAll") return this.gitUnstageAll(params);
+    if (method === "gitFetch") return this.gitFetch(params);
     if (method === "gitPull") return this.gitPull(params);
     if (method === "gitPush") return this.gitPush(params);
     if (method === "gitBranches") return this.gitBranches(params);
     if (method === "gitCheckout") return this.gitCheckout(params);
     if (method === "gitCreateBranch") return this.gitCreateBranch(params);
+    if (method === "gitDeleteBranch") return this.gitDeleteBranch(params);
+    if (method === "gitMergeBranch") return this.gitMergeBranch(params);
+    if (method === "gitStashList") return this.gitStashList(params);
+    if (method === "gitStashPush") return this.gitStashPush(params);
+    if (method === "gitStashApply") return this.gitStashApply(params);
+    if (method === "gitStashPop") return this.gitStashPop(params);
+    if (method === "gitStashDrop") return this.gitStashDrop(params);
+    if (method === "gitStashShow") return this.gitStashShow(params);
     if (method === "gitCheckpoint") return this.gitCheckpoint(params);
     if (method === "gitRevertCheckpoint")
       return this.gitRevertCheckpoint(params);
@@ -937,6 +1375,7 @@ export class RuntimeHost {
     if (method === "listProjectTree")
       return this.listProjectTree(optionalString(params, "projectId"));
     if (method === "readProjectFile") return this.readProjectFile(params);
+    if (method === "writeProjectFile") return this.writeProjectFile(params);
     if (method === "installSkill") return this.installSkill(params);
     if (method === "updateSkill") return this.updateSkill(params);
     if (method === "uninstallSkill")
@@ -986,6 +1425,16 @@ export class RuntimeHost {
           ? { timezone: params.timezone }
           : {}),
         template: stringParam(params, "template"),
+        executionConfig: resolveExecutionConfig(
+          this.store,
+          stringParam(params, "projectId"),
+          {
+            permissionMode: params.permissionMode,
+            providerId: optionalString(params, "providerId"),
+            executionMode: params.executionMode,
+            limits: params.limits,
+          },
+        ),
         missedPolicy:
           (optionalString(params, "missedPolicy") as
             | "skip"
@@ -993,8 +1442,29 @@ export class RuntimeHost {
             | "once"
             | undefined) ?? "skip",
       });
-    if (method === "updateSchedule")
-      return this.store.updateSchedule(stringParam(params, "scheduleId"), {
+    if (method === "updateSchedule") {
+      const schedule = this.store
+        .listSchedules()
+        .find((s) => s.id === stringParam(params, "scheduleId"));
+      if (!schedule) throw new Error("Schedule not found");
+      return this.store.updateSchedule(schedule.id, {
+        ...(params.providerId !== undefined ||
+          params.permissionMode !== undefined ||
+          params.executionMode !== undefined ||
+          params.limits !== undefined
+          ? {
+            executionConfig: resolveExecutionConfig(
+              this.store,
+              schedule.projectId,
+              {
+                permissionMode: params.permissionMode,
+                providerId: optionalString(params, "providerId"),
+                executionMode: params.executionMode,
+                limits: params.limits,
+              },
+            ),
+          }
+          : {}),
         ...(typeof params.name === "string" ? { name: params.name } : {}),
         ...(typeof params.expression === "string"
           ? { expression: params.expression }
@@ -1010,13 +1480,14 @@ export class RuntimeHost {
           : {}),
         ...(typeof params.missedPolicy === "string"
           ? {
-              missedPolicy: params.missedPolicy as
-                | "skip"
-                | "catch-up-once"
-                | "once",
-            }
+            missedPolicy: params.missedPolicy as
+              | "skip"
+              | "catch-up-once"
+              | "once",
+          }
           : {}),
       });
+    }
     if (method === "toggleSchedule")
       return this.store.setScheduleEnabled(
         stringParam(params, "scheduleId"),
@@ -1209,8 +1680,8 @@ export class RuntimeHost {
             typeof params.timeoutMs === "number" ? params.timeoutMs : undefined,
           capabilities: Array.isArray(params.capabilities)
             ? params.capabilities.filter(
-                (value): value is string => typeof value === "string",
-              )
+              (value): value is string => typeof value === "string",
+            )
             : undefined,
         },
       );
@@ -1267,6 +1738,78 @@ export class RuntimeHost {
         this.dataDir,
       );
     }
+    if (method === "recordGoalVerification" || method === "recordGoalReview") {
+      const goal = this.store
+        .listGoals()
+        .find((g) => g.id === stringParam(params, "goalId"));
+      if (!goal || !["active", "awaiting_approval"].includes(goal.status))
+        throw new Error("Goal must be active to record verification");
+      const project = this.store
+        .listProjects()
+        .find((p) => p.id === goal.projectId)!;
+      const digest = await new GitService().worktreeTree(project.rootPath);
+      if (
+        !digest ||
+        !isRecord(params.record) ||
+        params.record.worktreeDigest !== digest
+      )
+        throw new Error("Evidence does not match the current worktree");
+      if (method === "recordGoalVerification") {
+        const event = this.store.getEvent(String(params.record.outputRef));
+        const evidence = this.store.getTrustedToolExecution(
+          String(params.record.outputRef),
+        );
+        if (
+          params.record.source !== "runtime-tool-event" ||
+          !event ||
+          event.type !== "engine.tool_execution_end" ||
+          !evidence ||
+          evidence.versionStatus !== "known" ||
+          evidence.worktreeDigest !== digest ||
+          event.runId !== evidence.runId ||
+          event.sessionId !== evidence.sessionId ||
+          evidence.runId !== params.record.runId ||
+          evidence.outputRef !== params.record.outputRef ||
+          evidence.toolCallId !== params.record.toolCallId ||
+          !["shell", "bash", "run_command"].includes(evidence.tool) ||
+          evidence.isError ||
+          evidence.exitCode === null ||
+          evidence.exitCode !== params.record.exitCode ||
+          evidence.command !== params.record.command ||
+          evidence.startedAt !== params.record.startedAt ||
+          evidence.endedAt !== params.record.endedAt ||
+          canonicalToolArgs(evidence.args) !==
+          canonicalToolArgs(params.record.args) ||
+          event.payload.toolCallId !== evidence.toolCallId
+        )
+          throw new Error(
+            "VERIFICATION_EVIDENCE_MISMATCH: immutable runtime command, args, toolCallId, timing, output reference and execution version must match; missing trusted metadata remains unverified",
+          );
+      }
+      return method === "recordGoalVerification"
+        ? recordVerification(
+          this.store,
+          goal,
+          params.record as unknown as import("../shared/contracts.js").VerificationRecord,
+        )
+        : recordReview(
+          this.store,
+          goal,
+          params.record as unknown as import("../shared/contracts.js").ReviewRecord,
+        );
+    }
+    if (method === "resolveGoalBlockers")
+      return this.goals.resolveBlockers(
+        stringParam(params, "goalId"),
+        stringParam(params, "actor"),
+        stringParam(params, "reason"),
+      );
+    if (method === "acceptGoalUnverified")
+      return this.goals.acceptUnverified(
+        stringParam(params, "goalId"),
+        stringParam(params, "actor"),
+        stringParam(params, "reason"),
+      );
     if (method === "startGoal")
       return this.goals.start(stringParam(params, "goalId"));
     if (method === "pauseGoal")
@@ -1280,15 +1823,27 @@ export class RuntimeHost {
         stringParam(params, "goalId"),
         stringParam(params, "evidence"),
       );
-    if (method === "completeGoal")
+    if (method === "completeGoal") {
+      const goal = this.store
+        .listGoals()
+        .find((g) => g.id === stringParam(params, "goalId"));
+      if (!goal) throw new Error("Goal not found");
+      const root = this.store
+        .listProjects()
+        .find((p) => p.id === goal.projectId)?.rootPath;
+      const digest = root
+        ? await new GitService().worktreeTree(root)
+        : undefined;
       return this.goals.complete(
         stringParam(params, "goalId"),
         Array.isArray(params.evidence)
           ? params.evidence.filter(
-              (value): value is string => typeof value === "string",
-            )
+            (value): value is string => typeof value === "string",
+          )
           : [],
+        digest,
       );
+    }
     if (method === "attachGoalRun")
       return this.goals.attachRun(
         stringParam(params, "goalId"),
@@ -1302,8 +1857,8 @@ export class RuntimeHost {
           progress: stringParam(params, "progress"),
           evidence: Array.isArray(params.evidence)
             ? params.evidence.filter(
-                (value): value is string => typeof value === "string",
-              )
+              (value): value is string => typeof value === "string",
+            )
             : undefined,
           tokens: typeof params.tokens === "number" ? params.tokens : undefined,
           durationMs:
@@ -1326,15 +1881,50 @@ export class RuntimeHost {
         params.allowUnknown === true,
         optionalString(params, "note"),
       );
-    if (method === "runMultiAgent")
-      return this.coordinator.start(
-        stringParam(params, "projectId"),
-        normalizeTaskSpecs(Array.isArray(params.tasks) ? params.tasks : []),
-        (optionalString(params, "permissionMode") as
-          | PermissionMode
-          | undefined) ?? "auto",
-        optionalString(params, "parentSessionId"),
+    if (method === "runMultiAgent") {
+      const projectId = stringParam(params, "projectId");
+      const parentSessionId = optionalString(params, "parentSessionId");
+      const config = resolveExecutionConfig(this.store, projectId, {
+        permissionMode: params.permissionMode,
+        providerId: optionalString(params, "providerId"),
+        executionMode: params.executionMode,
+        parentSessionId,
+        limits: params.limits,
+      });
+      validateExecutionConfig(this.store, config);
+      const owner = this.store.createSession(
+        projectId,
+        "Batch execution",
+        "execute",
+        "native",
+        parentSessionId,
       );
+      const inheritedGoal = parentSessionId
+        ? sessionGoalId(this.store, parentSessionId)
+        : undefined;
+      const goalId =
+        inheritedGoal ??
+        this.createExecutionBudget(
+          projectId,
+          "Batch execution budget",
+          config.limits,
+        );
+      this.store.saveDocument("session-budget-goal", owner.id, goalId);
+      const result = this.coordinator.start(
+        projectId,
+        normalizeTaskSpecs(Array.isArray(params.tasks) ? params.tasks : []).map(
+          (task) => ({ ...task, executionConfig: config }),
+        ),
+        config.permissionMode,
+        owner.id,
+      );
+      return {
+        ...result,
+        goalId,
+        parentSessionId: owner.id,
+        effectiveConfig: config,
+      };
+    }
     // The user clicked merge/discard in the UI; that click is the approval.
     if (method === "mergeAgent")
       return this.subagents.merge(
@@ -1402,9 +1992,68 @@ export class RuntimeHost {
     };
   }
 
+  private createExecutionBudget(
+    projectId: string,
+    objective: string,
+    limits: import("../shared/contracts.js").EffectiveExecutionConfig["limits"],
+  ): string {
+    const goal = this.store.createGoal(projectId, objective, [], {
+      budget: limits,
+    });
+    this.goals.start(goal.id);
+    return goal.id;
+  }
+
+  private async checkGoalBudgets(): Promise<void> {
+    if (this.budgetChecking || this.stopping) return;
+    this.budgetChecking = true;
+    const now = Date.now();
+    const elapsed = Math.max(0, now - this.budgetLastTick);
+    this.budgetLastTick = now;
+    try {
+      for (const goal of this.store.listGoals()) {
+        if (this.stopping) break;
+        const attached = this.store
+          .listGoalRuns(goal.id)
+          .filter((r) => r.status === "active");
+        const runs = this.store
+          .listActiveRuns()
+          .filter((r) => sessionGoalId(this.store, r.sessionId) === goal.id);
+        if (!attached.length && !runs.length) continue;
+        const ledger = readBudget(this.store, goal.id);
+        if (
+          goal.status === "active" &&
+          runs.some((r) => r.status !== "waiting")
+        )
+          ledger.activeMs += elapsed;
+        ledger.updatedAt = now;
+        this.store.saveDocument("goal-budget", goal.id, ledger);
+        const exhausted =
+          ledger.activeMs >= goal.budget.timeMs ||
+          ledger.chargedTokens >= goal.budget.tokens;
+        if (exhausted && goal.status === "active")
+          this.store.updateGoal(goal.id, {
+            status: "budget_exceeded",
+            blockers: [
+              ...new Set([...goal.blockers, "Goal shared budget exceeded"]),
+            ],
+          });
+        if (
+          exhausted ||
+          !["active", "awaiting_approval"].includes(goal.status)
+        ) {
+          await Promise.all(runs.map((run) => this.abort(run.id)));
+        }
+      }
+    } finally {
+      this.budgetChecking = false;
+    }
+  }
+
   private async sendMessage(
     params: Record<string, unknown>,
   ): Promise<{ runId: string }> {
+    requireExecutionMode(params.executionMode);
     const sessionId = stringParam(params, "sessionId");
     const session = this.store.getSession(sessionId);
     if (!session) throw new Error("Session not found");
@@ -1423,13 +2072,40 @@ export class RuntimeHost {
         throw new Error(
           `Context mode "${session.contextMode}" is experimental and cannot run yet; create the session with context mode "native"`,
         );
-      const prompt = stringParam(params, "prompt");
+      let prompt = stringParam(params, "prompt");
+      const planId = optionalString(params, "planId");
+      const latestPlan = this.interactions.latestPlan(sessionId);
+      if (
+        optionalString(params, "mode") !== "plan" &&
+        latestPlan &&
+        latestPlan.status !== "consumed" &&
+        !planId
+      )
+        throw new Error(
+          "PLAN_APPROVAL_REQUIRED: execute the current approved plan by version and digest",
+        );
+      if (planId) {
+        const plan = this.interactions.consumePlan(
+          planId,
+          sessionId,
+          optionalInteger(params, "planVersion") ?? -1,
+          stringParam(params, "planDigest"),
+        );
+        prompt = `${prompt}\n\nApproved plan v${plan.version}:\n${plan.text}`;
+      }
       const mode =
         (optionalString(params, "mode") as AgentMode | undefined) ?? "execute";
-      const permissionMode =
-        (optionalString(params, "permissionMode") as
-          | PermissionMode
-          | undefined) ?? "auto";
+      const effectiveConfig = resolveExecutionConfig(
+        this.store,
+        session.projectId,
+        {
+          permissionMode: params.permissionMode,
+          providerId: optionalString(params, "providerId"),
+          executionMode: params.executionMode,
+          parentSessionId: session.parentSessionId,
+        },
+      );
+      const permissionMode = effectiveConfig.permissionMode;
       let goalId = optionalString(params, "goalId");
       if (!goalId && mode === "goal")
         goalId = this.store
@@ -1439,11 +2115,11 @@ export class RuntimeHost {
               goal.projectId === session.projectId &&
               ["draft", "active", "paused"].includes(goal.status),
           )?.id;
-      const selectedProvider = optionalString(params, "providerId");
+      const selectedProvider = effectiveConfig.providerId;
       const provider = selectedProvider
         ? this.store
-            .listProviders()
-            .find((item) => item.id === selectedProvider && item.enabled)
+          .listProviders()
+          .find((item) => item.id === selectedProvider && item.enabled)
         : this.store.listProviders().find((item) => item.enabled);
       const attachmentIds =
         params.attachmentIds === undefined
@@ -1460,6 +2136,16 @@ export class RuntimeHost {
         const goal = this.store.listGoals().find((item) => item.id === goalId);
         if (!goal || goal.projectId !== session.projectId)
           throw new Error("Goal is not part of this project");
+        const inheritedGoalId = session.parentSessionId
+          ? sessionGoalId(this.store, session.parentSessionId)
+          : undefined;
+        if (inheritedGoalId && inheritedGoalId !== goal.id)
+          throw new Error(
+            "PARENT_BUDGET_EXCEEDED: descendants must use their parent shared Goal ledger",
+          );
+        if (provider?.contextWindow)
+          assertGoalTokenAdmission(this.store, goal.id, provider.contextWindow);
+        effectiveConfig.limits = { ...goal.budget };
         if (goal.status === "draft" || goal.status === "paused") {
           const started = this.goals.start(goalId);
           if (started.status !== "active")
@@ -1467,13 +2153,24 @@ export class RuntimeHost {
         } else if (goal.status !== "active")
           throw new Error(`Goal cannot run from ${goal.status}`);
       }
+      if (goalId && session.contextMode === "smooth")
+        throw new Error(
+          "BUDGET_CAPABILITY_UNAVAILABLE: Goal summary calls do not yet support shared reservations; use native context",
+        );
+      if (
+        goalId &&
+        (!provider?.contextWindow || provider.protocol === "openai-codex")
+      )
+        throw new Error(
+          "BUDGET_CAPABILITY_UNAVAILABLE: Goal requires a declared context bound and a proxyable provider protocol",
+        );
       const smooth =
         session.contextMode === "smooth"
           ? await this.getSmoothController(
-              sessionId,
-              provider,
-              session.projectId,
-            )
+            sessionId,
+            provider,
+            session.projectId,
+          )
           : undefined;
       let finalText: string | undefined;
       const engine = new AgentEngine(
@@ -1486,6 +2183,13 @@ export class RuntimeHost {
           this.broadcast(event);
           // run.finished carries only status and stats; the answer that is the
           // goal's progress and evidence arrives in assistant.final just before.
+          if (
+            mode === "plan" &&
+            event.type === "assistant.final" &&
+            typeof event.payload.text === "string" &&
+            event.payload.text.trim()
+          )
+            this.interactions.proposePlan(sessionId, event.payload.text);
           if (
             goalId &&
             event.type === "assistant.final" &&
@@ -1512,11 +2216,11 @@ export class RuntimeHost {
                     ? event.payload.error
                     : event.type
             ).slice(0, 2_000);
-            void Promise.resolve()
-              .then(() =>
+            this.own(
+              Promise.resolve().then(() =>
                 this.goals.recordRunProgress(goalId!, event.runId!, {
                   progress: text,
-                  evidence: status === "succeeded" && text ? [text] : undefined,
+                  evidence: undefined,
                   tokens:
                     typeof event.payload.tokens === "number"
                       ? event.payload.tokens
@@ -1527,8 +2231,8 @@ export class RuntimeHost {
                       : undefined,
                   status,
                 }),
-              )
-              .catch(() => undefined);
+              ),
+            );
           }
           if (
             event.runId &&
@@ -1566,9 +2270,14 @@ export class RuntimeHost {
         prompt,
         mode,
         permissionMode,
-        optionalString(params, "providerId"),
+        effectiveConfig.providerId,
         { images, attachmentIds },
       );
+      this.store.setRunConfig(run.id, {
+        ...this.store.getRunConfig(run.id)!,
+        effectiveConfig,
+        goalId,
+      });
       if (goalId) {
         try {
           this.goals.attachRun(goalId, run.id);
@@ -1585,6 +2294,7 @@ export class RuntimeHost {
   }
 
   private enqueueMessage(params: Record<string, unknown>): QueuedMessage {
+    requireExecutionMode(params.executionMode);
     if (this.stopping) throw new Error("Runtime Host is stopping");
     const sessionId = stringParam(params, "sessionId");
     const session = this.store.getSession(sessionId);
@@ -1594,10 +2304,21 @@ export class RuntimeHost {
       throw new Error("The selected project does not own this session");
     const id = stringParam(params, "id");
     const existing = this.store.getQueuedMessage(id);
-    const providerId =
+    let providerId =
       optionalString(params, "providerId") ??
       existing?.providerId ??
       this.store.listProviders().find((provider) => provider.enabled)?.id;
+    const effectiveConfig = resolveExecutionConfig(
+      this.store,
+      session.projectId,
+      {
+        permissionMode: params.permissionMode ?? existing?.permissionMode,
+        providerId,
+        executionMode: params.executionMode ?? existing?.executionMode,
+        parentSessionId: session.parentSessionId,
+      },
+    );
+    providerId = effectiveConfig.providerId;
     const provider = this.store
       .listProviders()
       .find((item) => item.id === providerId);
@@ -1623,9 +2344,9 @@ export class RuntimeHost {
       mode:
         (optionalString(params, "mode") as AgentMode | undefined) ?? "execute",
       permissionMode:
-        (optionalString(params, "permissionMode") as
-          | PermissionMode
-          | undefined) ?? this.store.getSettings().permissionMode,
+        existing?.permissionMode ?? effectiveConfig.permissionMode,
+      executionMode: effectiveConfig.executionMode,
+      effectiveConfig: existing?.effectiveConfig ?? effectiveConfig,
       providerId,
       providerVersion: requestedVersion,
       ...(optionalString(params, "goalId")
@@ -1650,9 +2371,11 @@ export class RuntimeHost {
   private drainMessageQueue(sessionId: string): Promise<void> {
     const current = this.queueDrains.get(sessionId);
     if (current) return current;
-    const drain = this.dispatchNextQueuedMessage(sessionId).finally(() => {
-      this.queueDrains.delete(sessionId);
-    });
+    const drain = this.own(
+      this.dispatchNextQueuedMessage(sessionId).finally(() => {
+        this.queueDrains.delete(sessionId);
+      }),
+    );
     this.queueDrains.set(sessionId, drain);
     return drain;
   }
@@ -1685,6 +2408,7 @@ export class RuntimeHost {
         prompt: message.prompt,
         mode: message.mode,
         permissionMode: message.permissionMode,
+        executionMode: message.executionMode,
         providerId: message.providerId,
         providerVersion: message.providerVersion,
         goalId: message.goalId,
@@ -1784,7 +2508,7 @@ export class RuntimeHost {
       if (!availability.available)
         throw new Error(
           availability.reason ??
-            "Engine RPC is unavailable for ChatGPT OAuth summarization",
+          "Engine RPC is unavailable for ChatGPT OAuth summarization",
         );
     }
     const project = this.store
@@ -1825,8 +2549,8 @@ export class RuntimeHost {
           // the published summary has to fit the summarizer's own window.
           if (
             snapshot.estimate.tokens +
-              Math.ceil(snapshot.previousSummary.length / 4) +
-              4096 >
+            Math.ceil(snapshot.previousSummary.length / 4) +
+            4096 >
             (summaryProvider.contextWindow ?? 0) - 8192
           )
             throw new Error(
@@ -1846,7 +2570,7 @@ export class RuntimeHost {
             ],
             [],
             signal,
-            () => {},
+            () => { },
           );
           if (result.toolCalls.length)
             throw new Error("Summarizer returned tool calls");
@@ -1923,7 +2647,7 @@ export class RuntimeHost {
       await adapter.dispose();
       throw new Error(
         adapter.status.reason ??
-          "Engine RPC is unavailable for ChatGPT OAuth summarization",
+        "Engine RPC is unavailable for ChatGPT OAuth summarization",
       );
     }
     let aborting: Promise<void> | undefined;
@@ -2050,7 +2774,7 @@ export class RuntimeHost {
         ? (optionalString(params, "credentialRef") ??
           existing?.credentialRef ??
           ((await this.secrets.get(`oauth:openai-codex:${id}`)) ||
-          defaultCodexRefTaken
+            defaultCodexRefTaken
             ? `oauth:openai-codex:${id}`
             : CODEX_CREDENTIAL_REF))
         : credential
@@ -2312,10 +3036,10 @@ export class RuntimeHost {
     if (!project) return "No project configured.";
     const args = diff
       ? [
-          "diff",
-          ...(staged ? ["--cached"] : []),
-          ...(filePath ? ["--", filePath] : []),
-        ]
+        "diff",
+        ...(staged ? ["--cached"] : []),
+        ...(filePath ? ["--", filePath] : []),
+      ]
       : ["status", "--short", "--branch"];
     return new Promise((resolve) =>
       execFile(
@@ -2393,7 +3117,7 @@ export class RuntimeHost {
         ],
         [],
         controller.signal,
-        () => {},
+        () => { },
       );
       const message = result.text
         .replace(/^```[a-z]*\n?/i, "")
@@ -2409,14 +3133,317 @@ export class RuntimeHost {
   private async gitLog(params: Record<string, unknown>): Promise<string> {
     const project = this.projectFor(params);
     if (!project) return "";
-    return new Promise((resolve) =>
-      execFile(
-        process.platform === "win32" ? "git.exe" : "git",
-        ["log", "-n", "15", "--pretty=format:%h|%an|%s|%d"],
-        { cwd: project.rootPath, windowsHide: true, maxBuffer: 1_000_000 },
-        (error, stdout) => resolve(error ? "" : stdout),
-      ),
+    const limit = Math.min(100, Math.max(5, Number(params.limit) || 30));
+    const res = await this.gitService.run(project.rootPath, [
+      "log",
+      "-n",
+      String(limit),
+      "--pretty=format:%h|%an|%s|%d|%ar|%H",
+    ]);
+    return res.ok ? res.stdout : "";
+  }
+
+  private async gitShowCommit(params: Record<string, unknown>): Promise<{
+    hash: string;
+    shortHash: string;
+    author: string;
+    email: string;
+    date: string;
+    subject: string;
+    body: string;
+    files: { path: string; status: string; added: number; removed: number }[];
+    diff?: string;
+  }> {
+    const project = this.projectFor(params);
+    if (!project) throw new Error("Project not found");
+    const hash = stringParam(params, "hash").trim();
+    if (!/^[a-f0-9]{4,64}$/i.test(hash)) {
+      throw new Error("Invalid commit hash");
+    }
+    const filePath = optionalString(params, "filePath")?.trim();
+
+    if (filePath) {
+      const diffRes = await this.gitService.run(project.rootPath, [
+        "show",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--format=",
+        hash,
+        "--",
+        filePath,
+      ]);
+      return {
+        hash,
+        shortHash: hash.slice(0, 7),
+        author: "",
+        email: "",
+        date: "",
+        subject: "",
+        body: "",
+        files: [],
+        diff: diffRes.ok ? diffRes.stdout : diffRes.stderr,
+      };
+    }
+
+    const [metaRes, statusRes, numstatRes] = await Promise.all([
+      this.gitService.run(project.rootPath, [
+        "show",
+        "-s",
+        "--format=%H%x1f%h%x1f%an%x1f%ae%x1f%ai%x1f%s%x1f%b",
+        hash,
+      ]),
+      this.gitService.run(project.rootPath, [
+        "diff-tree",
+        "--no-commit-id",
+        "--name-status",
+        "-r",
+        "--root",
+        hash,
+      ]),
+      this.gitService.run(project.rootPath, [
+        "diff-tree",
+        "--no-commit-id",
+        "--numstat",
+        "-r",
+        "--root",
+        hash,
+      ]),
+    ]);
+    const parts = (metaRes.stdout || "").split("\x1f");
+    const statsMap = new Map<string, { added: number; removed: number }>();
+    for (const line of (numstatRes.stdout || "").split(/\r?\n/)) {
+      if (!line) continue;
+      const [a = "0", r = "0", ...rest] = line.split("\t");
+      const p = rest.join("\t").replace(/\\/g, "/");
+      if (p) {
+        statsMap.set(p, {
+          added: Number.parseInt(a, 10) || 0,
+          removed: Number.parseInt(r, 10) || 0,
+        });
+      }
+    }
+    const files: {
+      path: string;
+      status: string;
+      added: number;
+      removed: number;
+    }[] = [];
+    for (const line of (statusRes.stdout || "").split(/\r?\n/)) {
+      if (!line) continue;
+      const cols = line.split("\t");
+      const rawStatus = (cols[0] ?? "M").trim();
+      const status = rawStatus[0] ?? "M";
+      const file = (cols.length >= 3 ? (cols[2] ?? "") : (cols[1] ?? ""))
+        .trim()
+        .replace(/\\/g, "/");
+      if (!file) continue;
+      const st = statsMap.get(file) ?? { added: 0, removed: 0 };
+      files.push({ path: file, status, added: st.added, removed: st.removed });
+    }
+    return {
+      hash: (parts[0] || hash).trim(),
+      shortHash: (parts[1] || hash.slice(0, 7)).trim(),
+      author: (parts[2] || "").trim(),
+      email: (parts[3] || "").trim(),
+      date: (parts[4] || "").trim(),
+      subject: (parts[5] || "").trim(),
+      body: (parts[6] || "").trim(),
+      files,
+    };
+  }
+
+  private async gitAmend(
+    params: Record<string, unknown>,
+  ): Promise<{ success: boolean; output: string }> {
+    const project = this.projectFor(params);
+    if (!project) throw new Error("Project not found");
+    const message = optionalString(params, "message")?.trim();
+    const autoStage = Boolean(params.autoStage);
+    if (autoStage) {
+      const addRes = await this.gitService.run(project.rootPath, ["add", "-A"]);
+      if (!addRes.ok) {
+        return { success: false, output: addRes.stderr || "git add failed" };
+      }
+    }
+    const args = message
+      ? ["commit", "--amend", "-m", message]
+      : ["commit", "--amend", "--no-edit"];
+    const res = await this.gitService.run(project.rootPath, args);
+    return {
+      success: res.ok,
+      output: res.ok ? res.stdout : res.stderr,
+    };
+  }
+
+  private async gitUndoCommit(
+    params: Record<string, unknown>,
+  ): Promise<{ success: boolean; output: string }> {
+    const project = this.projectFor(params);
+    if (!project) throw new Error("Project not found");
+    const res = await this.gitService.run(project.rootPath, [
+      "reset",
+      "--soft",
+      "HEAD~1",
+    ]);
+    return {
+      success: res.ok,
+      output: res.ok ? res.stdout : res.stderr,
+    };
+  }
+
+  private async gitFetch(
+    params: Record<string, unknown>,
+  ): Promise<{ success: boolean; output: string }> {
+    const project = this.projectFor(params);
+    if (!project) throw new Error("Project not found");
+    const res = await this.gitService.run(
+      project.rootPath,
+      ["fetch", "--all", "--prune"],
+      60_000,
     );
+    return {
+      success: res.ok,
+      output: res.ok ? res.stdout || res.stderr : res.stderr,
+    };
+  }
+
+  private async gitDeleteBranch(
+    params: Record<string, unknown>,
+  ): Promise<{ success: boolean; output: string }> {
+    const project = this.projectFor(params);
+    if (!project) throw new Error("Project not found");
+    const branch = branchParam(params);
+    const force = Boolean(params.force);
+    const res = await this.gitService.run(project.rootPath, [
+      "branch",
+      force ? "-D" : "-d",
+      "--",
+      branch,
+    ]);
+    return {
+      success: res.ok,
+      output: res.ok ? res.stdout : res.stderr,
+    };
+  }
+
+  private async gitMergeBranch(
+    params: Record<string, unknown>,
+  ): Promise<{ success: boolean; output: string; conflicts?: string[] }> {
+    const project = this.projectFor(params);
+    if (!project) throw new Error("Project not found");
+    const branch = branchParam(params);
+    const res = await this.gitService.merge(project.rootPath, branch);
+    if (res.ok) return { success: true, output: `Merged ${branch}` };
+    return {
+      success: false,
+      output: res.error,
+      conflicts: res.conflicts,
+    };
+  }
+
+  private async gitStashList(params: Record<string, unknown>): Promise<{
+    stashes: { ref: string; message: string; date: string }[];
+  }> {
+    const project = this.projectFor(params);
+    if (!project) return { stashes: [] };
+    const res = await this.gitService.run(project.rootPath, [
+      "stash",
+      "list",
+      "--format=%gd%x1f%gs%x1f%ar",
+    ]);
+    if (!res.ok) return { stashes: [] };
+    const stashes = res.stdout
+      .split(/\r?\n/)
+      .filter(Boolean)
+      .map((line) => {
+        const [ref = "", message = "", date = ""] = line.split("\x1f");
+        return { ref: ref.trim(), message: message.trim(), date: date.trim() };
+      })
+      .filter((item) => item.ref.startsWith("stash@{"));
+    return { stashes };
+  }
+
+  private async gitStashPush(
+    params: Record<string, unknown>,
+  ): Promise<{ success: boolean; output: string }> {
+    const project = this.projectFor(params);
+    if (!project) throw new Error("Project not found");
+    const message = optionalString(params, "message")?.trim();
+    const includeUntracked = params.includeUntracked !== false;
+    const args = ["stash", "push"];
+    if (includeUntracked) args.push("-u");
+    if (message) args.push("-m", message);
+    const res = await this.gitService.run(project.rootPath, args);
+    return {
+      success: res.ok,
+      output: res.ok ? res.stdout : res.stderr,
+    };
+  }
+
+  private validateStashRef(ref: string): string {
+    const trimmed = ref.trim();
+    if (!/^stash@\{\d+\}$/.test(trimmed)) {
+      throw new Error("Invalid stash reference");
+    }
+    return trimmed;
+  }
+
+  private async gitStashApply(
+    params: Record<string, unknown>,
+  ): Promise<{ success: boolean; output: string }> {
+    const project = this.projectFor(params);
+    if (!project) throw new Error("Project not found");
+    const ref = this.validateStashRef(stringParam(params, "ref"));
+    const res = await this.gitService.run(project.rootPath, [
+      "stash",
+      "apply",
+      ref,
+    ]);
+    return { success: res.ok, output: res.ok ? res.stdout : res.stderr };
+  }
+
+  private async gitStashPop(
+    params: Record<string, unknown>,
+  ): Promise<{ success: boolean; output: string }> {
+    const project = this.projectFor(params);
+    if (!project) throw new Error("Project not found");
+    const ref = this.validateStashRef(stringParam(params, "ref"));
+    const res = await this.gitService.run(project.rootPath, [
+      "stash",
+      "pop",
+      ref,
+    ]);
+    return { success: res.ok, output: res.ok ? res.stdout : res.stderr };
+  }
+
+  private async gitStashDrop(
+    params: Record<string, unknown>,
+  ): Promise<{ success: boolean; output: string }> {
+    const project = this.projectFor(params);
+    if (!project) throw new Error("Project not found");
+    const ref = this.validateStashRef(stringParam(params, "ref"));
+    const res = await this.gitService.run(project.rootPath, [
+      "stash",
+      "drop",
+      ref,
+    ]);
+    return { success: res.ok, output: res.ok ? res.stdout : res.stderr };
+  }
+
+  private async gitStashShow(params: Record<string, unknown>): Promise<string> {
+    const project = this.projectFor(params);
+    if (!project) return "";
+    const ref = this.validateStashRef(stringParam(params, "ref"));
+    const res = await this.gitService.run(project.rootPath, [
+      "stash",
+      "show",
+      "-p",
+      "--include-untracked",
+      "--no-ext-diff",
+      "--no-textconv",
+      ref,
+    ]);
+    return res.ok ? res.stdout : res.stderr;
   }
 
   private async gitCommit(
@@ -2761,12 +3788,15 @@ export class RuntimeHost {
               process.platform === "win32" ? "git.exe" : "git",
               ["rev-parse", "--abbrev-ref", "HEAD"],
               { cwd: project.rootPath, windowsHide: true },
-              (bErr, bStdout) => {
+              async (bErr, bStdout) => {
                 const branch = bStdout?.trim();
-                if (branch) {
+                const remote = branch
+                  ? await pushRemote(project.rootPath, branch)
+                  : undefined;
+                if (branch && remote) {
                   execFile(
                     process.platform === "win32" ? "git.exe" : "git",
-                    ["push", "-u", "origin", branch],
+                    ["push", "-u", remote, branch],
                     {
                       cwd: project.rootPath,
                       windowsHide: true,
@@ -2833,7 +3863,7 @@ export class RuntimeHost {
   ): Promise<{ success: boolean; output: string }> {
     const project = this.projectFor(params);
     if (!project) throw new Error("Project not found");
-    const branch = stringParam(params, "branch");
+    const branch = branchParam(params);
     return new Promise((resolve) => {
       execFile(
         process.platform === "win32" ? "git.exe" : "git",
@@ -2854,7 +3884,7 @@ export class RuntimeHost {
   ): Promise<{ success: boolean; output: string }> {
     const project = this.projectFor(params);
     if (!project) throw new Error("Project not found");
-    const branch = stringParam(params, "branch");
+    const branch = branchParam(params);
     return new Promise((resolve) => {
       execFile(
         process.platform === "win32" ? "git.exe" : "git",
@@ -3002,20 +4032,17 @@ export class RuntimeHost {
    * following symlinks) inside the project root; binary files are refused
    * and text is capped so a huge file can't flood IPC.
    */
-  private async readProjectFile(
-    params: Record<string, unknown>,
-  ): Promise<{ path: string; text: string; truncated: boolean; size: number }> {
-    const project = this.projectFor(params);
-    if (!project) throw new Error("Project not found");
-    const relative = stringParam(params, "path");
-    const root = await fs.realpath(project.rootPath);
-    const target = await fs.realpath(path.resolve(root, relative));
-    const inside = path.relative(root, target);
-    if (!inside || inside.startsWith("..") || path.isAbsolute(inside))
-      throw new Error("Path is outside the project");
+  private async readProjectFile(params: Record<string, unknown>): Promise<{
+    path: string;
+    text: string;
+    truncated: boolean;
+    size: number;
+    mtimeMs: number;
+  }> {
+    const { target, inside } = await this.resolveProjectFile(params);
     const stat = await fs.stat(target);
     if (!stat.isFile()) throw new Error("Not a file");
-    const MAX = 512 * 1024;
+    const MAX = PROJECT_FILE_MAX_BYTES;
     const handle = await fs.open(target, "r");
     try {
       const buffer = Buffer.alloc(Math.min(stat.size, MAX));
@@ -3026,10 +4053,55 @@ export class RuntimeHost {
         text: buffer.toString("utf8"),
         truncated: stat.size > MAX,
         size: stat.size,
+        mtimeMs: stat.mtimeMs,
       };
     } finally {
       await handle.close();
     }
+  }
+
+  /** Resolve a project-relative path (following symlinks) and refuse escapes. */
+  private async resolveProjectFile(
+    params: Record<string, unknown>,
+  ): Promise<{ target: string; inside: string }> {
+    const project = this.projectFor(params);
+    if (!project) throw new Error("Project not found");
+    const relative = stringParam(params, "path");
+    const root = await fs.realpath(project.rootPath);
+    const target = await fs.realpath(path.resolve(root, relative));
+    const inside = path.relative(root, target);
+    if (!inside || inside.startsWith("..") || path.isAbsolute(inside))
+      throw new Error("Path is outside the project");
+    return { target, inside };
+  }
+
+  /**
+   * Save an existing project file from the editor. Refuses truncated files
+   * and files whose mtime moved since they were opened, so an external edit
+   * is never silently overwritten.
+   */
+  private async writeProjectFile(
+    params: Record<string, unknown>,
+  ): Promise<{ path: string; size: number; mtimeMs: number }> {
+    const { target, inside } = await this.resolveProjectFile(params);
+    const text = params.text as string;
+    const expected = params.expectedMtimeMs as number;
+    const stat = await fs.stat(target);
+    if (!stat.isFile()) throw new Error("Not a file");
+    if (stat.size > PROJECT_FILE_MAX_BYTES)
+      throw new Error("File is too large to edit");
+    if (Math.abs(stat.mtimeMs - expected) > 1)
+      throw new Error("File changed on disk since it was opened");
+    const data = Buffer.from(text, "utf8");
+    if (data.length > PROJECT_FILE_MAX_BYTES * 4)
+      throw new Error("File is too large to edit");
+    await fs.writeFile(target, data);
+    const after = await fs.stat(target);
+    return {
+      path: inside.split(path.sep).join("/"),
+      size: after.size,
+      mtimeMs: after.mtimeMs,
+    };
   }
 
   private async listProjectFiles(
@@ -3187,11 +4259,11 @@ export class RuntimeHost {
   ): Promise<unknown> {
     const environment = isRecord(params.env)
       ? Object.fromEntries(
-          Object.entries(params.env).map(([key, value]) => [
-            key,
-            String(value),
-          ]),
-        )
+        Object.entries(params.env).map(([key, value]) => [
+          key,
+          String(value),
+        ]),
+      )
       : undefined;
     return this.skills.runScript(
       stringParam(params, "name"),
@@ -3228,8 +4300,8 @@ export class RuntimeHost {
           ...raw,
           id,
           ...(transport !== "stdio" &&
-          !raw.url &&
-          typeof raw.command === "string"
+            !raw.url &&
+            typeof raw.command === "string"
             ? { url: raw.command }
             : {}),
         } as McpServerConfig;
@@ -3256,6 +4328,16 @@ export class RuntimeHost {
       .listSchedules()
       .find((candidate) => candidate.id === scheduleId);
     if (!schedule) throw new Error("Schedule not found");
+    if (!schedule.executionConfig)
+      throw new Error(
+        "NEEDS_CONFIGURATION: legacy schedule needs an explicit execution configuration",
+      );
+    try {
+      validateExecutionConfig(this.store, schedule.executionConfig);
+    } catch (error) {
+      this.store.setScheduleEnabled(scheduleId, false);
+      throw error;
+    }
     if (!schedule.enabled) throw new Error("Schedule is disabled");
     if (!schedule.nextRunAt) throw new Error("Schedule has no next run time");
     const expectedTime = Date.parse(schedule.nextRunAt);
@@ -3281,6 +4363,7 @@ export class RuntimeHost {
     projectId: string;
     template: string;
     nextRunAt: string;
+    executionConfig?: import("../shared/contracts.js").EffectiveExecutionConfig;
   }): Promise<{
     status: "started" | "failed";
     scheduleId: string;
@@ -3288,17 +4371,31 @@ export class RuntimeHost {
     runId?: string;
     error?: string;
   }> {
+    if (!schedule.executionConfig)
+      throw new Error(
+        "NEEDS_CONFIGURATION: schedule has no approved execution configuration",
+      );
+    validateExecutionConfig(this.store, schedule.executionConfig);
     const session = this.store.createSession(
       schedule.projectId,
       schedule.template,
       "execute",
     );
     try {
+      const goalId = this.createExecutionBudget(
+        schedule.projectId,
+        `Scheduled execution: ${schedule.template.slice(0, 100)}`,
+        schedule.executionConfig.limits,
+      );
       const run = await this.sendMessage({
         sessionId: session.id,
+        goalId,
         prompt: schedule.template,
         mode: "execute",
-        permissionMode: "auto",
+        permissionMode: schedule.executionConfig.permissionMode,
+        providerId: schedule.executionConfig.providerId,
+        providerVersion: schedule.executionConfig.providerConfigRevision,
+        executionMode: schedule.executionConfig.executionMode,
       });
       this.emit({
         type: "schedule.started",
@@ -3339,7 +4436,12 @@ export class RuntimeHost {
    */
   private rememberApproval(approvalId: string): void {
     const approval = this.store.getApproval(approvalId);
-    if (!approval?.sessionId) return;
+    if (
+      !approval?.sessionId ||
+      approval.status !== "approved" ||
+      approval.allowed !== true
+    )
+      return;
     const key = approvalRuleKey(approval.tool, approval.args, approval.risk);
     if (!key) return;
     const rules =
@@ -3348,9 +4450,21 @@ export class RuntimeHost {
     this.sessionApprovalRules.set(approval.sessionId, rules);
   }
 
+  private approvalRunIsActive(runId: string, sessionId: string): boolean {
+    if (this.stopping) return false;
+    const run = this.store.getRun(runId);
+    return Boolean(
+      run &&
+      run.sessionId === sessionId &&
+      ["queued", "running", "waiting"].includes(run.status),
+    );
+  }
+
   private requestApproval(
     input: ApprovalRequest & { runId: string; sessionId: string },
   ): Promise<boolean> {
+    if (!this.approvalRunIsActive(input.runId, input.sessionId))
+      return Promise.resolve(false);
     const key = approvalRuleKey(input.tool, input.args, input.risk);
     if (key && this.sessionApprovalRules.get(input.sessionId)?.has(key)) {
       this.emit({
@@ -3371,25 +4485,32 @@ export class RuntimeHost {
       tool: input.tool,
       args: input.args,
       risk: input.risk,
+      agentId: subagent?.id ?? (session?.parentSessionId ? session.id : "main"),
+      parentSessionId: subagent?.parentSessionId ?? session?.parentSessionId,
+      cwd: this.store.listProjects().find((p) => p.id === session?.projectId)
+        ?.rootPath,
     });
     this.emit({
       type: "approval.created",
-      projectId: session?.projectId,
-      sessionId: input.sessionId,
-      runId: input.runId,
+      projectId: approval.projectId,
+      sessionId: approval.sessionId,
+      runId: approval.runId,
+      agentId: approval.agentId,
       payload: {
+        ...approval,
+        approval,
         approvalId: approval.id,
-        tool: input.tool,
-        args: input.args,
-        risk: input.risk,
+        tool: approval.tool,
+        args: approval.args,
+        risk: approval.risk,
         ...(subagent
           ? {
-              subagent: {
-                agentId: subagent.id,
-                role: subagent.role,
-                parentSessionId: subagent.parentSessionId,
-              },
-            }
+            subagent: {
+              agentId: subagent.id,
+              role: subagent.role,
+              parentSessionId: subagent.parentSessionId,
+            },
+          }
           : {}),
       },
     });
@@ -3404,7 +4525,7 @@ export class RuntimeHost {
       pending.resolve(allowed);
       this.pendingApprovals.delete(id);
     }
-    if (persisted)
+    if (persisted || pending)
       this.emit({
         type: "approval.resolved",
         sessionId: this.store.getApproval(id)?.sessionId,
@@ -3413,12 +4534,28 @@ export class RuntimeHost {
       });
     return persisted || Boolean(pending);
   }
+  private denyPendingApprovals(runId?: string): void {
+    for (const approval of this.store.listPendingApprovals())
+      if (!runId || approval.runId === runId)
+        this.resolveApproval(approval.id, false);
+    // A record may have been removed while its in-memory waiter still exists.
+    for (const [id, pending] of this.pendingApprovals) {
+      const approval = this.store.getApproval(id);
+      if (!runId || !approval || approval.runId === runId) {
+        pending.resolve(false);
+        this.pendingApprovals.delete(id);
+      }
+    }
+  }
+
   private async abort(runId: string): Promise<void> {
+    this.denyPendingApprovals(runId);
     const engine = this.activeAgents.get(runId);
     if (engine) {
       await engine.abort(runId);
       return;
     }
+    if (await this.coordinator.abortRun(runId)) return;
     const run = this.store.getRun(runId);
     if (
       !run ||
@@ -3439,9 +4576,23 @@ export class RuntimeHost {
     this.broadcast(this.store.emit(event));
   }
   private broadcast(event: RunEvent): void {
-    const line = JSON.stringify({ event }) + "\n";
+    let serialized: string;
+    try {
+      serialized = stringifyBounded({ event }, MAX_HOST_RESPONSE_BYTES);
+    } catch {
+      serialized = JSON.stringify({
+        event: {
+          ...event,
+          payload: {
+            truncated: true,
+            reason: "Event exceeded the 4 MiB IPC response limit",
+          },
+        },
+      });
+    }
+    const line = `${serialized}\n`;
     for (const socket of this.sockets)
-      if (!socket.destroyed) socket.write(line);
+      if (this.authenticatedSockets.has(socket)) this.writeLine(socket, line);
     if (
       event.runId &&
       [
@@ -3452,6 +4603,7 @@ export class RuntimeHost {
         "run.unknown",
       ].includes(event.type)
     ) {
+      this.denyPendingApprovals(event.runId);
       const sessionId =
         event.sessionId ?? this.store.getRun(event.runId)?.sessionId;
       if (!sessionId) return;
@@ -3469,10 +4621,49 @@ export class RuntimeHost {
     }
   }
   private write(socket: Socket, response: HostResponse): void {
-    if (!socket.destroyed) socket.write(`${JSON.stringify(response)}\n`);
+    if (socket.destroyed) return;
+    let serialized: string;
+    try {
+      serialized = stringifyBounded(response, MAX_HOST_RESPONSE_BYTES);
+    } catch {
+      serialized = JSON.stringify({
+        ...(response.id ? { id: response.id } : {}),
+        ok: false,
+        error: "Host response exceeds the 4 MiB IPC response limit",
+      });
+    }
+    const line = `${serialized}\n`;
+    this.writeLine(socket, line);
+  }
+  private writeLine(socket: Socket, line: string): void {
+    if (socket.destroyed) return;
+    if (
+      socket.writableLength + Buffer.byteLength(line, "utf8") >
+      MAX_HOST_QUEUED_BYTES
+    ) {
+      socket.destroy();
+      return;
+    }
+    socket.write(line);
   }
   private async runSchedules(): Promise<void> {
     for (const schedule of this.store.dueSchedules()) {
+      try {
+        if (!schedule.executionConfig)
+          throw new Error("Missing execution configuration");
+        validateExecutionConfig(this.store, schedule.executionConfig);
+      } catch (error) {
+        this.store.setScheduleEnabled(schedule.id, false);
+        this.emit({
+          type: "schedule.needs_configuration",
+          projectId: schedule.projectId,
+          payload: {
+            scheduleId: schedule.id,
+            reason: error instanceof Error ? error.message : String(error),
+          },
+        });
+        continue;
+      }
       if (!this.store.claimScheduleRun(schedule.id, schedule.nextRunAt))
         continue;
       await this.launchSchedule(schedule);
@@ -3484,9 +4675,32 @@ export async function readHostInfo(
   dataDir: string,
 ): Promise<HostInfo | undefined> {
   try {
-    const value: unknown = JSON.parse(
-      await fs.readFile(path.join(dataDir, "host.json"), "utf8"),
-    );
+    const metadataPath = path.join(dataDir, "host.json");
+    const metadataStat = await fs.stat(metadataPath);
+    if (!metadataStat.isFile() || metadataStat.size > 16 * 1024)
+      return undefined;
+    const handle = await fs.open(metadataPath, "r");
+    let text: string;
+    try {
+      if (!(await handle.stat()).isFile()) return undefined;
+      const buffer = Buffer.alloc(16 * 1024 + 1);
+      let used = 0;
+      while (used < buffer.length) {
+        const { bytesRead } = await handle.read(
+          buffer,
+          used,
+          buffer.length - used,
+          null,
+        );
+        if (!bytesRead) break;
+        used += bytesRead;
+      }
+      if (used > 16 * 1024) return undefined;
+      text = buffer.subarray(0, used).toString("utf8");
+    } finally {
+      await handle.close();
+    }
+    const value: unknown = JSON.parse(text);
     if (!isRecord(value)) return undefined;
     if (
       typeof value.endpoint !== "string" ||
@@ -3494,7 +4708,8 @@ export async function readHostInfo(
       typeof value.token !== "string" ||
       !value.token ||
       typeof value.pid !== "number" ||
-      !Number.isInteger(value.pid) ||
+      !Number.isSafeInteger(value.pid) ||
+      value.pid <= 0 ||
       typeof value.version !== "string"
     )
       return undefined;
@@ -3512,7 +4727,9 @@ export async function readHostInfo(
 export async function probeHost(info: HostInfo): Promise<boolean> {
   return new Promise((resolve) => {
     const socket = net.createConnection(info.endpoint);
+    const requestId = crypto.randomUUID();
     let buffer = "";
+    let responseBytes = 0;
     let settled = false;
     const finish = (value: boolean) => {
       if (settled) return;
@@ -3526,7 +4743,7 @@ export async function probeHost(info: HostInfo): Promise<boolean> {
     socket.once("connect", () => {
       socket.write(
         `${JSON.stringify({
-          id: crypto.randomUUID(),
+          id: requestId,
           token: info.token,
           method: "hostStatus",
           params: {},
@@ -3534,15 +4751,27 @@ export async function probeHost(info: HostInfo): Promise<boolean> {
       );
     });
     socket.on("data", (chunk: string) => {
-      buffer += chunk;
-      const index = buffer.indexOf("\n");
-      if (index < 0) return;
+      if (settled) return;
+      const newline = chunk.indexOf("\n");
+      const fragment = newline < 0 ? chunk : chunk.slice(0, newline);
+      responseBytes += Buffer.byteLength(fragment, "utf8");
+      if (responseBytes > MAX_HOST_RESPONSE_BYTES) {
+        finish(false);
+        return;
+      }
+      buffer += fragment;
+      if (newline < 0) return;
       try {
-        const response = JSON.parse(buffer.slice(0, index)) as {
+        const response = JSON.parse(buffer) as {
+          id?: unknown;
           ok?: boolean;
           result?: { status?: unknown };
         };
-        finish(response.ok === true && response.result?.status === "ready");
+        finish(
+          response.id === requestId &&
+          response.ok === true &&
+          response.result?.status === "ready",
+        );
       } catch {
         finish(false);
       }
@@ -3573,12 +4802,7 @@ async function endpointReachable(endpoint: string): Promise<boolean> {
 }
 const SHELL_TOOLS = new Set(["bash", "powershell", "run_command"]);
 
-/**
- * The key a remembered approval matches on. Shell tools are keyed by the
- * command's program name so allowing `npm test` does not also allow `rm`;
- * commands chaining several programs are never remembered. Requests that
- * leave the project root carry a path-specific risk and are not remembered.
- */
+/** Session grants match the complete operation; never an entire tool or program. */
 export function approvalRuleKey(
   tool: string | undefined,
   args: unknown,
@@ -3586,16 +4810,22 @@ export function approvalRuleKey(
 ): string | undefined {
   if (!tool) return undefined;
   if (risk && /outside the project root/i.test(risk)) return undefined;
-  const record =
-    args && typeof args === "object" ? (args as Record<string, unknown>) : {};
-  if (!SHELL_TOOLS.has(tool)) return tool;
-  const command = record.command ?? record.cmd;
-  if (typeof command !== "string") return undefined;
-  const trimmed = command.trim();
-  // Chaining, substitution, redirection or multi-line input: never remember.
-  if (!trimmed || /[;&|`$<>\r\n]/.test(trimmed)) return undefined;
-  const program = trimmed.split(/\s+/)[0]!.toLowerCase();
-  return `${tool}:${program}`;
+  if (!args || typeof args !== "object" || Array.isArray(args))
+    return undefined;
+  const record = args as Record<string, unknown>;
+  if (SHELL_TOOLS.has(tool)) {
+    const command = record.command ?? record.cmd;
+    if (typeof command !== "string") return undefined;
+    // Never silently reuse approval for compound shell expressions.
+    if (!command.trim() || /[;&|`$<>\r\n]/.test(command)) return undefined;
+  }
+  try {
+    // Hash the full payload so audit events do not expose command arguments or secrets.
+    const payload = JSON.stringify({ tool, args, risk: risk ?? "" });
+    return `${tool}:${crypto.createHash("sha256").update(payload).digest("hex")}`;
+  } catch {
+    return undefined;
+  }
 }
 
 export function endpointFor(dataDir: string): string {
@@ -3613,6 +4843,57 @@ function stringParam(params: Record<string, unknown>, key: string): string {
   if (typeof value !== "string" || !value)
     throw new Error(`Missing parameter: ${key}`);
   return value;
+}
+function gitOutput(cwd: string, args: string[]): Promise<string> {
+  return new Promise((resolve) => {
+    execFile(
+      process.platform === "win32" ? "git.exe" : "git",
+      args,
+      { cwd, windowsHide: true },
+      (err, stdout) => resolve(err ? "" : stdout.trim()),
+    );
+  });
+}
+
+/**
+ * Remote for a first push: the branch's configured remote, then
+ * remote.pushDefault, then "origin", then the only remote there is.
+ */
+export async function pushRemote(
+  cwd: string,
+  branch: string,
+): Promise<string | undefined> {
+  const configured =
+    (await gitOutput(cwd, [
+      "config",
+      "--get",
+      `branch.${branch}.pushRemote`,
+    ])) ||
+    (await gitOutput(cwd, ["config", "--get", "remote.pushDefault"])) ||
+    (await gitOutput(cwd, ["config", "--get", `branch.${branch}.remote`]));
+  const remotes = (await gitOutput(cwd, ["remote"]))
+    .split(/\r?\n/)
+    .filter(Boolean);
+  if (configured && remotes.includes(configured)) return configured;
+  if (remotes.includes("origin")) return "origin";
+  return remotes[0];
+}
+
+/** Branch names reach git as argv; a leading "-" would be read as an option. */
+export function branchParam(params: Record<string, unknown>): string {
+  const branch = stringParam(params, "branch");
+  if (
+    branch.startsWith("-") ||
+    branch.includes("..") ||
+    branch.endsWith(".lock") ||
+    branch.endsWith("/") ||
+    branch.endsWith(".") ||
+    branch.includes("@{") ||
+    // git forbids whitespace, control characters and these in ref names.
+    /[\s~^:?*[\\\x00-\x1f\x7f]/.test(branch)
+  )
+    throw new Error(`Invalid branch name: ${branch}`);
+  return branch;
 }
 function optionalString(
   params: Record<string, unknown>,
@@ -3746,8 +5027,9 @@ function validateParams(
         if (
           params[key] !== undefined &&
           (typeof params[key] !== "number" ||
-            !Number.isInteger(params[key]) ||
-            params[key] < 0)
+            !Number.isSafeInteger(params[key]) ||
+            params[key] < 0 ||
+            (key === "eventLimit" && params[key] > 1000))
         )
           throw new Error(`Invalid parameter: ${key}`);
       }
@@ -3755,6 +5037,15 @@ function validateParams(
     case "createProject":
       requireString("rootPath");
       optionalEnum("permissionMode", ["ask", "auto", "full", "yolo"]);
+      return;
+    case "setProjectPermission":
+      requireString("projectId");
+      if (
+        !["ask", "auto", "full", "yolo"].includes(
+          String(params.permissionMode ?? ""),
+        )
+      )
+        throw new Error("Invalid parameter: permissionMode");
       return;
     case "createSession":
       requireString("projectId");
@@ -3865,6 +5156,7 @@ function validateParams(
         throw new Error("Invalid parameter: isOAuth must be boolean");
       return;
     case "createGoal":
+      if (params.parentGoalId !== undefined) requireString("parentGoalId");
       requireString("projectId");
       requireString("objective");
       if (
@@ -4097,6 +5389,16 @@ function validateParams(
     case "readProjectFile":
       requireString("path");
       return;
+    case "writeProjectFile":
+      requireString("path");
+      if (typeof params.text !== "string")
+        throw new Error("Invalid parameter: text");
+      if (
+        typeof params.expectedMtimeMs !== "number" ||
+        !Number.isFinite(params.expectedMtimeMs)
+      )
+        throw new Error("Invalid parameter: expectedMtimeMs");
+      return;
     case "renameSession":
       requireString("sessionId");
       requireString("title");
@@ -4178,6 +5480,12 @@ function validateParams(
       optionalEnum("permissionMode", ["ask", "auto", "full", "yolo"]);
       if (params.parentSessionId !== undefined)
         requireString("parentSessionId");
+      return;
+    case "mergeAgent":
+    case "discardAgent":
+      requireString("parentSessionId");
+      if (params.agentId === undefined) requireString("childSessionId");
+      else requireString("agentId");
       return;
     default:
       return;

@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
 import fs from "node:fs/promises";
+import http from "node:http";
+import type { AddressInfo } from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, it } from "vitest";
@@ -77,29 +79,31 @@ describe("update integrity and recovery markers", () => {
     const signature = crypto
       .sign(null, Buffer.from(JSON.stringify(unsigned)), privateKey)
       .toString("base64");
-    const manifestPath = path.join(root, "manifest.json");
-    await fs.writeFile(
-      manifestPath,
-      JSON.stringify({ ...unsigned, signature }),
-    );
-    const manager = new UpdateManager(path.join(root, "data"), "0.1.0", {
-      manifestPublicKey: publicKey
-        .export({ format: "pem", type: "spki" })
-        .toString(),
+    // Manifests must come over https; loopback http stands in for a server.
+    let body = JSON.stringify({ ...unsigned, signature });
+    const server = http.createServer((_req, res) => {
+      res.setHeader("content-type", "application/json");
+      res.end(body);
     });
-    assert.equal(
-      (await manager.check(new URL(`file://${manifestPath}`).toString())).phase,
-      "available",
+    await new Promise<void>((resolve) =>
+      server.listen(0, "127.0.0.1", resolve),
     );
-    await fs.writeFile(
-      manifestPath,
-      JSON.stringify({ ...unsigned, version: "0.3.0", signature }),
-    );
-    const changed = await manager.check(
-      new URL(`file://${manifestPath}`).toString(),
-    );
-    assert.equal(changed.phase, "failed");
-    assert.match(changed.error ?? "", /signature/i);
+    const { port } = server.address() as AddressInfo;
+    const manifestUrl = `http://127.0.0.1:${port}/manifest.json`;
+    try {
+      const manager = new UpdateManager(path.join(root, "data"), "0.1.0", {
+        manifestPublicKey: publicKey
+          .export({ format: "pem", type: "spki" })
+          .toString(),
+      });
+      assert.equal((await manager.check(manifestUrl)).phase, "available");
+      body = JSON.stringify({ ...unsigned, version: "0.3.0", signature });
+      const changed = await manager.check(manifestUrl);
+      assert.equal(changed.phase, "failed");
+      assert.match(changed.error ?? "", /signature/i);
+    } finally {
+      await new Promise((resolve) => server.close(resolve));
+    }
   });
 
   it("records migration failure and a rollback marker", async () => {

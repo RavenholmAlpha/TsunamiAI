@@ -1,5 +1,23 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
+import { createPortal } from "react-dom";
 import type { Language, ProviderConfig } from "../shared/contracts";
+import { AppIcon } from "./AppIcons";
+
+type PopoverPlacement = {
+  left: number;
+  width: number;
+  maxHeight: number;
+  top?: number;
+  bottom?: number;
+  origin: "top" | "bottom";
+};
 
 export function nextModelIndex(
   current: number,
@@ -13,7 +31,7 @@ export function nextModelIndex(
   return (current - 1 + length) % length;
 }
 
-/** Grouped, searchable model picker used by the composer. */
+/** Grouped, searchable model picker used by the topbar and composer. */
 export function ModelPicker({
   providers,
   activeId,
@@ -33,8 +51,10 @@ export function ModelPicker({
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState("");
   const [highlighted, setHighlighted] = useState(0);
+  const [placement, setPlacement] = useState<PopoverPlacement>();
   const rootRef = useRef<HTMLDivElement>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
+  const popoverRef = useRef<HTMLDivElement>(null);
   const composingRef = useRef(false);
   const optionRefs = useRef(new Map<string, HTMLButtonElement>());
   const enabled = useMemo(
@@ -44,29 +64,80 @@ export function ModelPicker({
   const active =
     enabled.find((provider) => provider.id === activeId) ?? enabled[0];
 
+  const close = useCallback(() => {
+    setOpen(false);
+    setPlacement(undefined);
+  }, []);
+
+  const place = useCallback(() => {
+    const trigger = triggerRef.current;
+    if (!trigger) return;
+    const rect = trigger.getBoundingClientRect();
+    const gap = 6;
+    const margin = 8;
+    const width = Math.min(336, window.innerWidth - margin * 2);
+    const below = window.innerHeight - rect.bottom - margin - gap;
+    const above = rect.top - margin - gap;
+    const preferUp = Boolean(trigger.closest(".composer")) || below < 240;
+    const openUp = preferUp
+      ? above >= Math.min(220, below)
+      : below < 200 && above > below;
+    const alignedLeft = rect.right - width;
+    const left = Math.max(
+      margin,
+      Math.min(alignedLeft, window.innerWidth - width - margin),
+    );
+    setPlacement({
+      left,
+      width,
+      maxHeight: Math.max(180, Math.min(380, openUp ? above : below)),
+      origin: openUp ? "bottom" : "top",
+      ...(openUp
+        ? { bottom: window.innerHeight - rect.top + gap }
+        : { top: rect.bottom + gap }),
+    });
+  }, []);
+
+  useLayoutEffect(() => {
+    if (open) place();
+  }, [open, place]);
+
   useEffect(() => {
     if (!open) {
       composingRef.current = false;
       return;
     }
     const onPointer = (event: MouseEvent) => {
-      if (!rootRef.current?.contains(event.target as Node)) setOpen(false);
+      const target = event.target as Node;
+      if (
+        !rootRef.current?.contains(target) &&
+        !popoverRef.current?.contains(target)
+      ) {
+        close();
+      }
     };
     const onKey = (event: KeyboardEvent) => {
       if (event.key === "Escape" && !event.defaultPrevented) {
         event.preventDefault();
         event.stopPropagation();
-        setOpen(false);
+        close();
         triggerRef.current?.focus();
       }
     };
+    const onScroll = (event: Event) => {
+      if (!popoverRef.current?.contains(event.target as Node)) place();
+    };
     document.addEventListener("mousedown", onPointer);
     document.addEventListener("keydown", onKey);
+    window.addEventListener("resize", place);
+    document.addEventListener("scroll", onScroll, true);
     return () => {
       document.removeEventListener("mousedown", onPointer);
       document.removeEventListener("keydown", onKey);
+      window.removeEventListener("resize", place);
+      document.removeEventListener("scroll", onScroll, true);
     };
-  }, [open]);
+  }, [open, close, place]);
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -97,7 +168,7 @@ export function ModelPicker({
 
   const choose = (id: string) => {
     onChange(id);
-    setOpen(false);
+    close();
     setQuery("");
     setHighlighted(0);
   };
@@ -131,16 +202,159 @@ export function ModelPicker({
     }
   };
 
+  const popover = open ? (
+    <div
+      ref={popoverRef}
+      className="model-picker-popover model-picker-portal"
+      data-origin={placement?.origin ?? "top"}
+      style={{
+        left: placement?.left ?? 0,
+        right: "auto",
+        top: placement?.top !== undefined ? placement.top : "auto",
+        bottom: placement?.bottom !== undefined ? placement.bottom : "auto",
+        width: placement?.width ?? 320,
+        maxHeight: placement?.maxHeight ?? 360,
+        visibility: placement ? "visible" : "hidden",
+      }}
+      onKeyDown={handleKey}
+    >
+      <div className="model-picker-search">
+        <AppIcon name="search" size={13} />
+        <input
+          type="search"
+          autoFocus
+          onCompositionStart={() => {
+            composingRef.current = true;
+          }}
+          onCompositionEnd={() => {
+            composingRef.current = false;
+          }}
+          value={query}
+          onChange={(event) => {
+            setQuery(event.target.value);
+            setHighlighted(0);
+          }}
+          placeholder={zh ? "搜索模型…" : "Search models…"}
+          aria-label={zh ? "搜索模型" : "Search models"}
+          role="combobox"
+          aria-expanded={open}
+          aria-controls="model-picker-options"
+          aria-activedescendant={
+            filtered[highlighted]
+              ? `model-option-${filtered[highlighted].id}`
+              : undefined
+          }
+        />
+      </div>
+      <div
+        className="model-picker-list"
+        id="model-picker-options"
+        role="listbox"
+        aria-label={label}
+      >
+        {groups.length === 0 && (
+          <p className="model-picker-empty">
+            {enabled.length === 0
+              ? zh
+                ? "尚未配置可用模型"
+                : "No enabled models configured yet"
+              : zh
+                ? "没有匹配的模型"
+                : "No matching models"}
+          </p>
+        )}
+        {groups.map(([protocol, items]) => (
+          <div key={protocol} className="model-picker-group">
+            <div className="model-picker-group-label">{protocol}</div>
+            {items.map((provider) => {
+              const isSelected = provider.id === active?.id;
+              const isHighlighted = filtered[highlighted]?.id === provider.id;
+              return (
+                <button
+                  key={provider.id}
+                  type="button"
+                  role="option"
+                  id={`model-option-${provider.id}`}
+                  aria-selected={isSelected}
+                  className={
+                    "model-picker-option" +
+                    (isSelected ? " selected" : "") +
+                    (isHighlighted ? " highlighted" : "")
+                  }
+                  ref={(node) => {
+                    if (node) optionRefs.current.set(provider.id, node);
+                    else optionRefs.current.delete(provider.id);
+                  }}
+                  tabIndex={isHighlighted ? 0 : -1}
+                  onMouseEnter={() =>
+                    setHighlighted(
+                      filtered.findIndex((item) => item.id === provider.id),
+                    )
+                  }
+                  onClick={() => choose(provider.id)}
+                >
+                  <div className="model-picker-option-row">
+                    <span className="model-picker-option-name">
+                      {provider.name}
+                    </span>
+                    {isSelected && (
+                      <span
+                        className="model-picker-option-check"
+                        aria-hidden="true"
+                      >
+                        <AppIcon name="check" size={13} />
+                      </span>
+                    )}
+                  </div>
+                  <span className="model-picker-option-model">
+                    {provider.modelId}
+                  </span>
+                  <span className="model-picker-option-meta">
+                    {provider.contextWindow && (
+                      <span>{Math.round(provider.contextWindow / 1000)}k</span>
+                    )}
+                    {provider.capabilities.images && (
+                      <span>{zh ? "图像" : "Images"}</span>
+                    )}
+                    {provider.capabilities.tools && (
+                      <span>{zh ? "工具" : "Tools"}</span>
+                    )}
+                    {provider.capabilities.reasoning && (
+                      <span>{zh ? "推理" : "Reasoning"}</span>
+                    )}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+        ))}
+      </div>
+      {onOpenManagement && (
+        <button
+          type="button"
+          className="model-picker-manage"
+          onClick={() => {
+            close();
+            onOpenManagement();
+          }}
+        >
+          <AppIcon name="settings" size={13} />
+          <span>{zh ? "管理模型" : "Manage models"}</span>
+        </button>
+      )}
+    </div>
+  ) : null;
+
   return (
     <div
-      className="model-picker"
+      className={`model-picker${active ? "" : " is-empty"}`}
       ref={rootRef}
       onKeyDownCapture={(event) => {
         if (!open || event.key !== "Escape" || event.defaultPrevented) return;
         // Consume Escape before an enclosing dialog's native bubble listener.
         event.preventDefault();
         event.stopPropagation();
-        setOpen(false);
+        close();
         triggerRef.current?.focus();
       }}
     >
@@ -148,137 +362,36 @@ export function ModelPicker({
         ref={triggerRef}
         type="button"
         className="model-picker-trigger"
+        data-open={open ? "true" : undefined}
         aria-haspopup="listbox"
         aria-expanded={open}
         aria-label={label}
         onClick={() => {
-          setOpen((value) => !value);
-          setHighlighted(
-            Math.max(
-              0,
-              enabled.findIndex((provider) => provider.id === active?.id),
-            ),
-          );
+          if (open) {
+            close();
+          } else {
+            setOpen(true);
+            setHighlighted(
+              Math.max(
+                0,
+                enabled.findIndex((provider) => provider.id === active?.id),
+              ),
+            );
+          }
         }}
       >
-        <span className="model-picker-name">{active?.name ?? label}</span>
-        <span className="model-picker-model">
-          {active?.modelId ?? (zh ? "配置模型" : "Configure")}
+        <span className="model-picker-name">
+          {active?.name ?? (zh ? "选择模型" : "Select model")}
         </span>
+        {active && <span className="model-picker-model">{active.modelId}</span>}
         <span className="model-picker-caret" aria-hidden="true">
-          {open ? "▴" : "▾"}
+          <AppIcon name="chevronDown" size={13} />
         </span>
       </button>
-      {open && (
-        <div className="model-picker-popover" onKeyDown={handleKey}>
-          <input
-            type="search"
-            autoFocus
-            onCompositionStart={() => {
-              composingRef.current = true;
-            }}
-            onCompositionEnd={() => {
-              composingRef.current = false;
-            }}
-            value={query}
-            onChange={(event) => {
-              setQuery(event.target.value);
-              setHighlighted(0);
-            }}
-            placeholder={zh ? "搜索模型" : "Search models"}
-            aria-label={zh ? "搜索模型" : "Search models"}
-            role="combobox"
-            aria-expanded={open}
-            aria-controls="model-picker-options"
-            aria-activedescendant={
-              filtered[highlighted]
-                ? `model-option-${filtered[highlighted].id}`
-                : undefined
-            }
-          />
-          <div
-            className="model-picker-list"
-            id="model-picker-options"
-            role="listbox"
-            aria-label={label}
-          >
-            {groups.length === 0 && (
-              <p className="model-picker-empty">
-                {zh ? "没有匹配的模型" : "No matching models"}
-              </p>
-            )}
-            {groups.map(([protocol, items]) => (
-              <div key={protocol} className="model-picker-group">
-                <div className="model-picker-group-label">{protocol}</div>
-                {items.map((provider) => (
-                  <button
-                    key={provider.id}
-                    type="button"
-                    role="option"
-                    id={`model-option-${provider.id}`}
-                    aria-selected={provider.id === active?.id}
-                    className={
-                      "model-picker-option" +
-                      (provider.id === active?.id ? " selected" : "") +
-                      (filtered[highlighted]?.id === provider.id
-                        ? " highlighted"
-                        : "")
-                    }
-                    ref={(node) => {
-                      if (node) optionRefs.current.set(provider.id, node);
-                      else optionRefs.current.delete(provider.id);
-                    }}
-                    tabIndex={
-                      filtered[highlighted]?.id === provider.id ? 0 : -1
-                    }
-                    onMouseEnter={() =>
-                      setHighlighted(
-                        filtered.findIndex((item) => item.id === provider.id),
-                      )
-                    }
-                    onClick={() => choose(provider.id)}
-                  >
-                    <span className="model-picker-option-name">
-                      {provider.name}
-                    </span>
-                    <span className="model-picker-option-model">
-                      {provider.modelId}
-                    </span>
-                    <span className="model-picker-option-meta">
-                      {provider.contextWindow && (
-                        <span>
-                          {Math.round(provider.contextWindow / 1000)}k
-                        </span>
-                      )}
-                      {provider.capabilities.images && (
-                        <span>{zh ? "图像" : "Images"}</span>
-                      )}
-                      {provider.capabilities.tools && (
-                        <span>{zh ? "工具" : "Tools"}</span>
-                      )}
-                      {provider.capabilities.reasoning && (
-                        <span>{zh ? "推理" : "Reasoning"}</span>
-                      )}
-                    </span>
-                  </button>
-                ))}
-              </div>
-            ))}
-          </div>
-          {onOpenManagement && (
-            <button
-              type="button"
-              className="model-picker-manage"
-              onClick={() => {
-                setOpen(false);
-                onOpenManagement();
-              }}
-            >
-              {zh ? "管理模型" : "Manage models"}
-            </button>
-          )}
-        </div>
-      )}
+      {popover &&
+        (typeof document !== "undefined"
+          ? createPortal(popover, document.body)
+          : popover)}
     </div>
   );
 }

@@ -80,12 +80,17 @@ export function MemoryPanel({
   copy,
 }: MemoryPanelProps) {
   const text = { ...defaultMemoryPanelCopy, ...labels, ...copy };
+  // The copy table lives in App.tsx (outside this file's scope), so the labels
+  // the editing row needs are derived from the title like SchedulePanel does.
+  const zh = /[\u3400-\u9fff]/.test(text.title);
   const [entries, setEntries] = useState<MemoryPanelEntry[]>(initialEntries);
   const [query, setQuery] = useState("");
   const [key, setKey] = useState("");
   const [content, setContent] = useState("");
   const [error, setError] = useState<string>();
   const [busy, setBusy] = useState(false);
+  const [editingId, setEditingId] = useState<string>();
+  const [draft, setDraft] = useState("");
 
   const run = async (operation: () => Promise<void>) => {
     setBusy(true);
@@ -125,30 +130,54 @@ export function MemoryPanel({
     });
   };
 
-  const update = (entry: MemoryPanelEntry) =>
-    run(async () => {
-      const patch: MemoryUpdate = { content: entry.content };
+  const startEdit = (entry: MemoryPanelEntry) => {
+    setEditingId(entry.id);
+    setDraft(entry.content);
+  };
+
+  const cancelEdit = () => {
+    setEditingId(undefined);
+    setDraft("");
+  };
+
+  /**
+   * Persists the edited content. The local row is updated even when the Host
+   * answers with something unexpected, so a saved edit is always visible.
+   */
+  const saveEdit = (entry: MemoryPanelEntry) => {
+    const next = draft.trim();
+    if (!next || next === entry.content) return;
+    return run(async () => {
+      const patch: MemoryUpdate = { content: next };
       const value = await onRequest("updateMemory", { id: entry.id, ...patch });
-      if (value && typeof value === "object") {
-        setEntries((current) =>
-          current.map((item) =>
-            item.id === entry.id ? (value as MemoryPanelEntry) : item,
-          ),
-        );
-      }
+      setEntries((current) =>
+        current.map((item) =>
+          item.id === entry.id
+            ? value && typeof value === "object"
+              ? (value as MemoryPanelEntry)
+              : { ...item, content: next }
+            : item,
+        ),
+      );
+      cancelEdit();
     });
+  };
 
   const forget = (id: string) =>
     run(async () => {
       await onRequest("forgetMemory", { id });
       setEntries((current) => current.filter((entry) => entry.id !== id));
+      if (editingId === id) cancelEdit();
     });
+
+  /** Saving only makes sense once the draft differs from the stored content. */
+  const canSaveDraft = (entry: MemoryPanelEntry) =>
+    !busy && draft.trim() !== "" && draft.trim() !== entry.content;
 
   return (
     <section className="product-panel memory-panel" aria-label={text.ariaLabel}>
       <div className="product-panel-head">
         <div>
-          <span className="eyebrow">MEMORY</span>
           <h2>{text.title}</h2>
         </div>
         <button disabled={busy} onClick={() => void search()}>
@@ -194,22 +223,57 @@ export function MemoryPanel({
             <article className="product-row memory-row" key={entry.id}>
               <div className="product-row-main">
                 <strong>{entry.key}</strong>
-                <small>{entry.content}</small>
+                {editingId === entry.id ? (
+                  <input
+                    aria-label={zh ? "编辑记忆内容" : "Edit memory content"}
+                    value={draft}
+                    disabled={busy}
+                    onChange={(event) => setDraft(event.target.value)}
+                    onKeyDown={(event) => {
+                      if (event.key === "Enter") {
+                        event.preventDefault();
+                        void saveEdit(entry);
+                      } else if (event.key === "Escape") {
+                        event.preventDefault();
+                        cancelEdit();
+                      }
+                    }}
+                  />
+                ) : (
+                  <small>{entry.content}</small>
+                )}
                 <small>
-                  {entry.status} · confidence {entry.confidence}
+                  {entry.status ? `${entry.status} · ` : ""}
+                  {zh ? "置信度" : "confidence"} {entry.confidence ?? "—"}
                 </small>
               </div>
               <div className="product-row-actions">
-                <button disabled={busy} onClick={() => void update(entry)}>
-                  {text.save}
-                </button>
-                <button
-                  className="danger"
-                  disabled={busy}
-                  onClick={() => void forget(entry.id)}
-                >
-                  {text.forget}
-                </button>
+                {editingId === entry.id ? (
+                  <>
+                    <button
+                      disabled={!canSaveDraft(entry)}
+                      onClick={() => void saveEdit(entry)}
+                    >
+                      {text.save}
+                    </button>
+                    <button disabled={busy} onClick={cancelEdit}>
+                      {zh ? "取消" : "Cancel"}
+                    </button>
+                  </>
+                ) : (
+                  <>
+                    <button disabled={busy} onClick={() => startEdit(entry)}>
+                      {zh ? "编辑" : "Edit"}
+                    </button>
+                    <button
+                      className="danger"
+                      disabled={busy}
+                      onClick={() => void forget(entry.id)}
+                    >
+                      {text.forget}
+                    </button>
+                  </>
+                )}
               </div>
             </article>
           ))

@@ -36,7 +36,7 @@ describe("plugin capability enforcement", () => {
         name: "Cap",
         version: "1.0.0",
         entry: "index.mjs",
-        permissions: ["network"],
+        permissions: ["filesystem:read"],
       },
       "export function run(c) { return c.capabilities.assert('filesystem'); }",
     );
@@ -55,14 +55,14 @@ describe("plugin capability enforcement", () => {
         name: "Cap",
         version: "1.0.0",
         entry: "index.mjs",
-        permissions: ["network"],
+        permissions: ["filesystem:read"],
         configSchema: {
           type: "object",
           required: ["token"],
           properties: { token: { type: "string" } },
         },
       },
-      "export function run(c) { return { network: c.capabilities.has('network'), fs: c.capabilities.has('filesystem'), token: c.config.token }; }",
+      "export function run(c) { return { network: c.capabilities.has('network'), fs: c.capabilities.has('filesystem:read'), token: c.config.token }; }",
     );
     try {
       await expect(
@@ -70,11 +70,68 @@ describe("plugin capability enforcement", () => {
       ).rejects.toThrow(/config/i);
       await expect(
         manager.invoke("cap-schema", { config: { token: "ok" } }),
-      ).resolves.toEqual({ network: true, fs: false, token: "ok" });
+      ).resolves.toEqual({ network: false, fs: true, token: "ok" });
     } finally {
       store.close();
     }
   });
+  it.each(["network", "process"] as const)(
+    "installs %s plugins disabled and reports the unavailable capability",
+    async (capability) => {
+      const { manager, store } = await fixture(
+        {
+          id: `state-${capability}`,
+          name: "Cap",
+          version: "1.0.0",
+          entry: "index.mjs",
+          permissions: [capability],
+        },
+        "export function run() { return 'must not run'; }",
+      );
+      try {
+        expect(
+          manager.list().find((item) => item.id === `state-${capability}`),
+        ).toMatchObject({
+          enabled: false,
+          unavailableCapabilities: [capability],
+        });
+        expect(() => manager.toggle(`state-${capability}`, true)).toThrow(
+          /OS isolation/,
+        );
+        expect(
+          manager.list().find((item) => item.id === `state-${capability}`)
+            ?.enabled,
+        ).toBe(false);
+        manager.toggle(`state-${capability}`, false);
+      } finally {
+        store.close();
+      }
+    },
+  );
+
+  it.each(["network", "process"] as const)(
+    "refuses the unenforceable %s capability until OS isolation is available",
+    async (capability) => {
+      const { manager, store } = await fixture(
+        {
+          id: `cap-${capability}`,
+          name: "Cap",
+          version: "1.0.0",
+          entry: "index.mjs",
+          permissions: [capability],
+        },
+        "export function run() { return 'must not run'; }",
+      );
+      try {
+        await expect(manager.invoke(`cap-${capability}`, {})).rejects.toThrow(
+          /OS isolation/,
+        );
+      } finally {
+        store.close();
+      }
+    },
+  );
+
   it("cancels plugin work and cleans up on abort and timeout", async () => {
     const { manager, store } = await fixture(
       { id: "cap-cancel", name: "Cap", version: "1.0.0", entry: "index.mjs" },

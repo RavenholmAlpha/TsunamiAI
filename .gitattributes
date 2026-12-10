@@ -1,0 +1,7 @@
+# Keep product text consistent with Biome on Windows checkouts.
+/src/**/*.ts text eol=lf
+/src/**/*.tsx text eol=lf
+/src/**/*.css text eol=lf
+/src/**/*.html text eol=lf
+/tests/**/*.ts text eol=lf
+/tests/**/*.tsx text eol=lf

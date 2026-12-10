@@ -1,4 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
+import { AppIcon } from "../AppIcons";
 
 export type ContextMenuItem =
   | { type: "separator" }
@@ -38,6 +40,7 @@ export function ContextMenu({
 }) {
   const ref = useRef<HTMLDivElement>(null);
   const [pos, setPos] = useState({ left: x, top: y });
+  const [flipSub, setFlipSub] = useState(false);
   const [active, setActive] = useState(-1);
   const [openSub, setOpenSub] = useState<number | null>(null);
 
@@ -45,10 +48,16 @@ export function ContextMenu({
     const el = ref.current;
     if (!el) return;
     const r = el.getBoundingClientRect();
-    setPos({
-      left: Math.max(4, Math.min(x, window.innerWidth - r.width - 4)),
-      top: Math.max(4, Math.min(y, window.innerHeight - r.height - 4)),
-    });
+    const clampedLeft = Math.max(
+      8,
+      Math.min(x, window.innerWidth - r.width - 8),
+    );
+    const clampedTop = Math.max(
+      8,
+      Math.min(y, window.innerHeight - r.height - 8),
+    );
+    setPos({ left: clampedLeft, top: clampedTop });
+    setFlipSub(clampedLeft + r.width + 196 > window.innerWidth);
     el.focus();
   }, [x, y]);
 
@@ -140,7 +149,7 @@ export function ContextMenu({
     }
   };
 
-  return (
+  const menu = (
     <div
       ref={ref}
       className="ctx-menu"
@@ -155,6 +164,7 @@ export function ContextMenu({
         items={items}
         active={active}
         openSub={openSub}
+        flipSub={flipSub}
         onHover={(index, hasSub) => {
           setActive(index);
           setOpenSub(hasSub ? index : null);
@@ -163,18 +173,24 @@ export function ContextMenu({
       />
     </div>
   );
+
+  return typeof document !== "undefined"
+    ? createPortal(menu, document.body)
+    : menu;
 }
 
 function MenuList({
   items,
   active,
   openSub,
+  flipSub,
   onHover,
   onRun,
 }: {
   items: ContextMenuItem[];
   active: number;
   openSub: number | null;
+  flipSub: boolean;
   onHover: (index: number, hasSub: boolean) => void;
   onRun: (item: ActionItem) => void;
 }) {
@@ -201,14 +217,17 @@ function MenuList({
               <span className="ctx-label">{item.label}</span>
               {hasSub ? (
                 <span className="ctx-chevron" aria-hidden="true">
-                  ›
+                  <AppIcon name="chevronRight" size={13} />
                 </span>
               ) : item.shortcut ? (
                 <kbd className="ctx-kbd">{item.shortcut}</kbd>
               ) : null}
             </button>
             {hasSub && openSub === index && item.submenu && (
-              <div className="ctx-menu ctx-submenu" role="menu">
+              <div
+                className={`ctx-menu ctx-submenu${flipSub ? " flip-left" : ""}`}
+                role="menu"
+              >
                 {item.submenu.map((subItem, subIndex) =>
                   isAction(subItem) ? (
                     <button

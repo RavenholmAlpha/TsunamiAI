@@ -1,5 +1,6 @@
 import { useState } from "react";
 import type { McpServerSummary } from "../shared/contracts.js";
+import { Select, useConfirm } from "./ui/index.js";
 
 export type McpAction =
   | "add"
@@ -91,6 +92,10 @@ export function McpSettings({
   copy,
 }: McpSettingsProps) {
   const text = { ...defaultMcpSettingsCopy, ...labels, ...copy };
+  // The copy table lives in App.tsx (outside this file's scope); derive zh/en
+  // from the title the same way the scheduler panel does.
+  const zh = /[\u3400-\u9fff]/.test(text.title);
+  const { confirm, dialog } = useConfirm();
   const [name, setName] = useState("");
   const [transport, setTransport] = useState<McpConfig["transport"]>("stdio");
   const [endpoint, setEndpoint] = useState("");
@@ -148,96 +153,138 @@ export function McpSettings({
     }
   };
   return (
-    <section className="product-panel mcp-settings" aria-label={text.ariaLabel}>
-      <div className="product-panel-head">
-        <div>
-          <span className="eyebrow">MCP</span>
-          <h2>{text.title}</h2>
-        </div>
+    <section className="settings-card mcp-settings" aria-label={text.ariaLabel}>
+      {dialog}
+      <div className="settings-card-head">
+        <h2>{text.title}</h2>
+        <span className="settings-count">{servers.length}</span>
       </div>
-      <div className="mcp-compose">
-        <input
-          aria-label={text.serverName}
-          value={name}
-          onChange={(event) => setName(event.target.value)}
-          placeholder={text.serverName}
-        />
-        <select
-          aria-label={text.transport}
-          value={transport}
-          onChange={(event) =>
-            setTransport(event.target.value as McpConfig["transport"])
-          }
-        >
-          <option value="stdio">stdio</option>
-          <option value="streamable-http">Streamable HTTP</option>
-          <option value="sse">SSE</option>
-        </select>
-        <input
-          aria-label={text.commandOrUrl}
-          value={endpoint}
-          onChange={(event) => setEndpoint(event.target.value)}
-          placeholder={
-            transport === "stdio" ? text.command : text.endpointPlaceholder
-          }
-        />
+      <p className="settings-card-subhead">
+        {zh
+          ? "添加本地或远程 MCP 服务；连接后它的工具会出现在助手会话中。"
+          : "Add local or remote MCP servers; their tools become available in sessions."}
+      </p>
+      <form
+        className="mcp-compose"
+        onSubmit={(event) => {
+          event.preventDefault();
+          void submit();
+        }}
+      >
+        <label className="settings-field">
+          <span>{text.serverName}</span>
+          <input
+            aria-label={text.serverName}
+            value={name}
+            onChange={(event) => setName(event.target.value)}
+            placeholder={text.serverName}
+          />
+        </label>
+        <div className="settings-field">
+          <span>{text.transport}</span>
+          <Select
+            aria-label={text.transport}
+            value={transport}
+            onChange={(next) => setTransport(next as McpConfig["transport"])}
+          >
+            <option value="stdio">stdio</option>
+            <option value="streamable-http">Streamable HTTP</option>
+            <option value="sse">SSE</option>
+          </Select>
+        </div>
+        <label className="settings-field mcp-field-endpoint">
+          <span>{text.commandOrUrl}</span>
+          <input
+            aria-label={text.commandOrUrl}
+            value={endpoint}
+            onChange={(event) => setEndpoint(event.target.value)}
+            placeholder={
+              transport === "stdio" ? text.command : text.endpointPlaceholder
+            }
+          />
+        </label>
         <button
-          className="primary-button"
+          type="submit"
+          className="settings-primary-action"
           disabled={
             disabled || busy === "add" || !name.trim() || !endpoint.trim()
           }
-          onClick={() => void submit()}
         >
           {text.add}
         </button>
-      </div>
+      </form>
       {error && (
         <p className="inline-error" role="alert">
           MCP: {error}
         </p>
       )}
-      <div className="product-list">
-        {servers.length === 0 && (
-          <p className="panel-empty-text">{text.empty}</p>
+      <div className="mcp-list">
+        {servers.length === 0 ? (
+          <p className="mcp-empty">{text.empty}</p>
+        ) : (
+          servers.map((server) => (
+            <div className="mcp-row" key={server.id}>
+              <div className="mcp-row-main">
+                <span className="mcp-row-title">{server.name}</span>
+                <div className="mcp-row-meta">
+                  <span
+                    className={`mcp-status${server.connected ? " on" : ""}`}
+                  >
+                    {server.connected ? text.connected : text.disconnected}
+                  </span>
+                  <span className="mcp-chip">{server.transport}</span>
+                  <span className="mcp-chip">
+                    {server.tools} {text.tools}
+                  </span>
+                </div>
+              </div>
+              <div className="mcp-row-actions">
+                <button
+                  type="button"
+                  className="mcp-row-toggle"
+                  disabled={disabled || Boolean(busy)}
+                  onClick={() => void invoke(server, "toggle", !server.enabled)}
+                >
+                  {server.enabled ? text.disable : text.enable}
+                </button>
+                <button
+                  type="button"
+                  className="settings-secondary-action"
+                  disabled={disabled || Boolean(busy)}
+                  onClick={() =>
+                    void invoke(
+                      server,
+                      server.connected ? "disconnect" : "connect",
+                    )
+                  }
+                >
+                  {server.connected ? text.disconnect : text.connect}
+                </button>
+                <button
+                  type="button"
+                  className="settings-danger-action"
+                  disabled={disabled || Boolean(busy)}
+                  onClick={async () => {
+                    const removed = await confirm({
+                      title: zh
+                        ? `移除 MCP 服务「${server.name}」？`
+                        : `Remove MCP server "${server.name}"?`,
+                      description: zh
+                        ? "移除后该服务提供的工具将不再可用。"
+                        : "Its tools stop being available after removal.",
+                      confirmLabel: zh ? "移除" : "Remove",
+                      cancelLabel: zh ? "取消" : "Cancel",
+                      danger: true,
+                    });
+                    if (removed) await invoke(server, "remove");
+                  }}
+                >
+                  {text.remove}
+                </button>
+              </div>
+            </div>
+          ))
         )}
-        {servers.map((server) => (
-          <div className="product-row" key={server.id}>
-            <div>
-              <strong>{server.name}</strong>
-              <small>
-                {server.transport} ·{" "}
-                {server.connected ? text.connected : text.disconnected} ·{" "}
-                {server.tools} {text.tools}
-              </small>
-            </div>
-            <div className="product-row-actions">
-              <button
-                disabled={disabled || Boolean(busy)}
-                onClick={() => void invoke(server, "toggle", !server.enabled)}
-              >
-                {server.enabled ? text.disable : text.enable}
-              </button>
-              <button
-                disabled={disabled || Boolean(busy)}
-                onClick={() =>
-                  void invoke(
-                    server,
-                    server.connected ? "disconnect" : "connect",
-                  )
-                }
-              >
-                {server.connected ? text.disconnect : text.connect}
-              </button>
-              <button
-                className="danger"
-                disabled={disabled || Boolean(busy)}
-                onClick={() => void invoke(server, "remove")}
-              >
-                {text.remove}
-              </button>
-            </div>
-          </div>
-        ))}
       </div>
     </section>
   );

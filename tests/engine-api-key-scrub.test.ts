@@ -69,7 +69,9 @@ describe("Engine API key handling", () => {
   });
 
   it("still authenticates the provider after scrubbing the env var", async () => {
-    const root = await fs.mkdtemp(path.join(os.tmpdir(), "tsunami-key-engine-"));
+    const root = await fs.mkdtemp(
+      path.join(os.tmpdir(), "tsunami-key-engine-"),
+    );
     roots.push(root);
     const projectRoot = path.join(root, "project");
     await fs.mkdir(projectRoot, { recursive: true });

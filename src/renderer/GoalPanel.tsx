@@ -1,14 +1,25 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type {
+  EffectiveExecutionConfig,
   Goal,
   GoalRunSummary,
+  HostMethod,
   PermissionMode,
   RunEvent,
 } from "../shared/contracts.js";
 import {
+  formatDateTime,
+  formatDuration,
+  formatRelativeTime,
+  formatTokens,
+  runTone,
+} from "./format.js";
+import { GoalQualityDetails, goalStatusLabel } from "./GoalQualityDetails";
+import {
   type GoalScheduleDialogField,
   GoalScheduleFormDialog,
 } from "./GoalScheduleFormDialog.js";
+import { Button, EmptyState, type Status, StatusBadge } from "./ui/index.js";
 
 export type MultiAgentTaskStatus =
   | "pending"
@@ -119,9 +130,8 @@ export function reduceMultiAgentBatches(
             : "failed";
       next = patchTask((task) => task.taskId === taskId, {
         status: reported,
-        ...(typeof payload.verified === "boolean"
-          ? { verified: payload.verified }
-          : {}),
+        // Trust the Host's explicit claim; events that omit it stay unverified.
+        verified: payload.verified === true,
         ...(typeof payload.diff === "string"
           ? { diffSummary: summarizeDiff(payload.diff) }
           : {}),
@@ -236,23 +246,14 @@ export function reduceSubagents(
 }
 
 export type GoalRequest = (
-  method:
-    | "startGoal"
-    | "pauseGoal"
-    | "resumeGoal"
-    | "cancelGoal"
-    | "goalEvidence"
-    | "completeGoal"
-    | "attachGoalRun"
-    | "recordGoalRunProgress"
-    | "listGoalRuns",
+  method: HostMethod,
   params: Record<string, unknown>,
 ) => Promise<unknown>;
 
 export function goalActionForStatus(
   status: Goal["status"],
 ): "startGoal" | "pauseGoal" | "resumeGoal" | "cancelGoal" | undefined {
-  if (status === "draft" || status === "blocked") return "startGoal";
+  if (status === "draft") return "startGoal";
   if (status === "active" || status === "awaiting_approval") return "pauseGoal";
   if (status === "paused") return "resumeGoal";
   return undefined;
@@ -267,6 +268,7 @@ export interface GoalPanelProps {
     projectId: string,
     tasks: string[],
     permissionMode: PermissionMode,
+    options?: { limits: { tokens: number } },
   ) => Promise<unknown>;
   onChanged?: () => Promise<void>;
   /** Merge or discard a model-launched worker; the click is the approval. */
@@ -305,10 +307,12 @@ export interface GoalPanelCopy {
   batchRunning: string;
   batchDone: string;
   verified: string;
+  verificationPending?: string;
   noChanges: string;
   taskStatus: Record<MultiAgentTaskStatus, string>;
   subagents?: string;
   mergeAgent?: string;
+  mergeCleanupPending?: string;
   discardAgent?: string;
 }
 
@@ -337,9 +341,11 @@ export const defaultGoalPanelCopy: GoalPanelCopy = {
   batchRunning: "Running",
   batchDone: "Finished",
   verified: "Verified",
+  verificationPending: "Verification pending",
   noChanges: "No changes",
   subagents: "Sub-agents",
   mergeAgent: "Merge",
+  mergeCleanupPending: "Merged; cleanup pending",
   discardAgent: "Discard",
   taskStatus: {
     pending: "Pending",
@@ -352,6 +358,83 @@ export const defaultGoalPanelCopy: GoalPanelCopy = {
     unknown: "Unknown",
   },
 };
+
+/** Badge tone for one status value; `runTone` stays the single mapping. */
+function badgeStatus(status: string | undefined): Status {
+  switch (runTone(status)) {
+    case "running":
+      return "running";
+    case "waiting":
+      return "waiting";
+    case "ok":
+      return "success";
+    case "error":
+      return "error";
+    default:
+      return "idle";
+  }
+}
+
+/** Permission modes are enums; the UI never prints the raw value. */
+function permissionModeLabel(mode: string, zh: boolean): string {
+  const labels: Record<string, [string, string]> = {
+    ask: ["每次询问", "Ask every time"],
+    auto: ["自动放行", "Auto allow"],
+    full: ["完全访问", "Full access"],
+    yolo: ["免确认", "Unrestricted"],
+  };
+  return labels[mode]?.[zh ? 0 : 1] ?? (zh ? "权限未知" : "Unknown permission");
+}
+
+function executionModeLabel(mode: string, zh: boolean): string {
+  return mode === "isolated"
+    ? zh
+      ? "隔离执行"
+      : "Isolated"
+    : zh
+      ? "可信本地"
+      : "Trusted local";
+}
+
+/** "20 步 · 200k tokens · 1h · 2 并发" for a set of execution limits. */
+function limitsSummary(
+  limits:
+    | { steps?: number; tokens?: number; timeMs?: number; concurrency?: number }
+    | undefined,
+  zh: boolean,
+): string {
+  if (!limits) return zh ? "未声明限制" : "No declared limits";
+  const parts: string[] = [];
+  if (typeof limits.steps === "number")
+    parts.push(zh ? `${limits.steps} 步` : `${limits.steps} steps`);
+  if (typeof limits.tokens === "number")
+    parts.push(`${formatTokens(limits.tokens)} tokens`);
+  if (typeof limits.timeMs === "number")
+    parts.push(formatDuration(limits.timeMs));
+  if (typeof limits.concurrency === "number")
+    parts.push(
+      zh ? `${limits.concurrency} 并发` : `${limits.concurrency} parallel`,
+    );
+  return parts.length > 0
+    ? parts.join(" · ")
+    : zh
+      ? "未声明限制"
+      : "No declared limits";
+}
+
+/** Sub-agent lifecycle values are enums; localize them for display. */
+function subagentStatusLabel(status: string, zh: boolean): string {
+  const labels: Record<string, [string, string]> = {
+    running: ["执行中", "Running"],
+    succeeded: ["成功", "Succeeded"],
+    failed: ["失败", "Failed"],
+    merged: ["已合并", "Merged"],
+    discarded: ["已丢弃", "Discarded"],
+    cancelled: ["已取消", "Cancelled"],
+    interrupted: ["已中断", "Interrupted"],
+  };
+  return labels[status]?.[zh ? 0 : 1] ?? (zh ? "状态未知" : "Unknown status");
+}
 
 /** Durable goal controls. Every mutation is routed through the Host request API. */
 export function GoalPanel({
@@ -368,6 +451,10 @@ export function GoalPanel({
   copy,
 }: GoalPanelProps) {
   const text = { ...defaultGoalPanelCopy, ...labels, ...copy };
+  const zh = /[\u3400-\u9fff]/.test(text.title);
+  const [actionBusy, setActionBusy] = useState<string>();
+  const actionLock = useRef(false);
+  const [actionError, setActionError] = useState<string>();
   const [batches, setBatches] = useState<MultiAgentBatchView[]>([]);
   const [subagents, setSubagents] = useState<SubagentView[]>([]);
   const [subagentBusy, setSubagentBusy] = useState<string>();
@@ -388,8 +475,15 @@ export function GoalPanel({
     setAgentError(undefined);
     try {
       const result = (await action(agent.parentSessionId, agent.agentId)) as
-        | { merged?: boolean; reason?: string; conflicts?: string[] }
+        | {
+            merged?: boolean;
+            reason?: string;
+            conflicts?: string[];
+            cleanupWarning?: string;
+          }
         | undefined;
+      if (result?.merged === true && result.cleanupWarning)
+        setAgentError(`${text.mergeCleanupPending}: ${result.cleanupWarning}`);
       if (result && result.merged === false)
         setAgentError(
           [result.reason, ...(result.conflicts ?? [])]
@@ -430,8 +524,20 @@ export function GoalPanel({
     goalId: string,
     extra: Record<string, unknown> = {},
   ) => {
-    await onRequest(method, { goalId, ...extra });
-    await onChanged?.();
+    if (actionLock.current) return;
+    actionLock.current = true;
+    setActionBusy(goalId);
+    setActionError(undefined);
+    try {
+      await onRequest(method, { goalId, ...extra });
+      await onChanged?.();
+    } catch (error) {
+      setActionError(String(error));
+      throw error;
+    } finally {
+      actionLock.current = false;
+      setActionBusy(undefined);
+    }
   };
   const [form, setForm] = useState<{
     method: "goalEvidence" | "attachGoalRun" | "recordGoalRunProgress";
@@ -440,6 +546,8 @@ export function GoalPanel({
     fields: GoalScheduleDialogField[];
   }>();
   const [tasksText, setTasksText] = useState("");
+  const [batchTokens, setBatchTokens] = useState(100000);
+  const [batchConfig, setBatchConfig] = useState<EffectiveExecutionConfig>();
   const [agentBusy, setAgentBusy] = useState(false);
   const [agentResult, setAgentResult] = useState<string>();
   const launchAgents = async () => {
@@ -452,7 +560,13 @@ export function GoalPanel({
     setAgentBusy(true);
     setAgentResult(undefined);
     try {
-      const result = await onMultiAgent(projectId, tasks, "auto");
+      const result = await onMultiAgent(projectId, tasks, "ask", {
+        limits: { tokens: batchTokens },
+      });
+      setBatchConfig(
+        (result as { effectiveConfig?: EffectiveExecutionConfig })
+          ?.effectiveConfig,
+      );
       const started = result as { batchId?: unknown; taskIds?: unknown };
       if (
         typeof started?.batchId === "string" &&
@@ -484,6 +598,18 @@ export function GoalPanel({
       setAgentBusy(false);
     }
   };
+  const running = goals.filter(
+    (goal) => goal.status === "active" || goal.status === "awaiting_approval",
+  ).length;
+  // Only the statuses actually present get a summary chip; zeroes are noise.
+  const statusCounts = (
+    ["active", "paused", "blocked", "budget_exceeded", "completed"] as const
+  )
+    .map((status) => ({
+      status,
+      count: goals.filter((goal) => goal.status === status).length,
+    }))
+    .filter((entry) => entry.count > 0);
   return (
     <section className="product-panel goal-panel" aria-label={text.ariaLabel}>
       {form && (
@@ -495,128 +621,339 @@ export function GoalPanel({
           onSave={(values) => act(form.method, form.goalId, values)}
         />
       )}
-      <div className="product-panel-head">
-        <div>
-          <span className="eyebrow">GOALS</span>
+      <header className="goal-panel-head">
+        <div className="goal-panel-heading">
           <h2>{text.title}</h2>
+          <p className="goal-panel-summary">
+            {zh
+              ? `${goals.length} 个目标 · ${running} 个执行中`
+              : `${goals.length} goal${goals.length === 1 ? "" : "s"} · ${running} running`}
+          </p>
         </div>
-      </div>
-      {goals.length === 0 && <p className="panel-empty-text">{text.empty}</p>}
-      <div className="product-list">
+        {statusCounts.length > 0 && (
+          <ul
+            className="goal-panel-legend"
+            aria-label={zh ? "状态概览" : "Status overview"}
+          >
+            {statusCounts.map((entry) => (
+              <li key={entry.status} data-tone={runTone(entry.status)}>
+                <StatusBadge
+                  status={badgeStatus(entry.status)}
+                  label={goalStatusLabel(entry.status, zh)}
+                />
+                <b>{entry.count}</b>
+              </li>
+            ))}
+          </ul>
+        )}
+      </header>
+      {actionError && (
+        <div role="alert" className="goal-panel-alert">
+          {actionError}
+        </div>
+      )}
+      {goals.length === 0 && (
+        <EmptyState
+          className="goal-empty"
+          title={text.empty}
+          description={
+            zh
+              ? "目标会记录验收标准、证据和预算消耗；执行中可以暂停或恢复。"
+              : "Goals record acceptance criteria, evidence and budget use; pause or resume while running."
+          }
+        />
+      )}
+      <div className="goal-cards">
         {goals.map((goal) => {
-          const action = goalActionForStatus(goal.status);
+          const candidate =
+            goal.status === "budget_exceeded" &&
+            goal.allowedActions?.includes("resume")
+              ? "resumeGoal"
+              : goalActionForStatus(goal.status);
+          const action =
+            candidate &&
+            goal.allowedActions?.includes(candidate.replace("Goal", ""))
+              ? candidate
+              : undefined;
           const goalRuns = loadedRuns[goal.id] ?? runs[goal.id] ?? [];
+          // The primary action and the dialogs it opens stay visible on the
+          // card; only bulk or destructive actions collapse into ⋯.
+          const menuItems: Array<{
+            key: string;
+            label: string;
+            danger?: boolean;
+            onClick: () => void;
+          }> = [];
+          if (goal.allowedActions?.includes("complete"))
+            menuItems.push({
+              key: "complete",
+              label: text.complete,
+              onClick: () =>
+                void act("completeGoal", goal.id, {
+                  evidence: goal.evidence,
+                }).catch(() => undefined),
+            });
+          if (goal.allowedActions?.includes("cancel"))
+            menuItems.push({
+              key: "cancel",
+              label: text.cancel,
+              danger: true,
+              onClick: () =>
+                void act("cancelGoal", goal.id).catch(() => undefined),
+            });
           return (
-            <article className="product-row goal-row" key={goal.id}>
-              <div className="product-row-main">
-                <strong>{goal.objective}</strong>
-                <small>
-                  <span className={`tag ${goal.status}`}>{goal.status}</span>{" "}
-                  {goal.progress || text.noProgress}
-                </small>
-                {goal.evidence.length > 0 && (
-                  <small>
-                    {text.evidence}: {goal.evidence.join(" · ")}
-                  </small>
-                )}
-              </div>
-              <div className="product-row-actions">
-                {action && (
-                  <button onClick={() => void act(action, goal.id)}>
-                    {action.replace("Goal", "")}
-                  </button>
-                )}
-                {goal.status === "active" && (
-                  <button onClick={() => void act("cancelGoal", goal.id)}>
-                    {text.cancel}
-                  </button>
-                )}
-                {(goal.status === "active" || goal.status === "paused") && (
-                  <button
-                    onClick={() =>
-                      setForm({
-                        method: "goalEvidence",
-                        goalId: goal.id,
-                        title: text.addEvidence,
-                        fields: [{ name: "evidence", label: text.evidence }],
-                      })
-                    }
-                  >
-                    {text.addEvidence}
-                  </button>
-                )}
-                {goal.status === "active" && (
-                  <button
-                    onClick={() =>
-                      setForm({
-                        method: "attachGoalRun",
-                        goalId: goal.id,
-                        title: text.attachRun,
-                        fields: [{ name: "runId", label: text.runId }],
-                      })
-                    }
-                  >
-                    {text.attachRun}
-                  </button>
-                )}
-                {goal.status === "active" && goalRuns.length > 0 && (
-                  <button
-                    onClick={() =>
-                      setForm({
-                        method: "recordGoalRunProgress",
-                        goalId: goal.id,
-                        title: text.recordProgress,
-                        fields: [
-                          {
-                            name: "runId",
-                            label: text.runId,
-                            value: goalRuns[0]?.runId,
-                          },
-                          {
-                            name: "progress",
-                            label: text.progress,
-                            multiline: true,
-                          },
-                        ],
-                      })
-                    }
-                  >
-                    {text.recordProgress}
-                  </button>
-                )}
-                {goal.status === "active" && goal.evidence.length > 0 && (
-                  <button
-                    onClick={() =>
-                      void act("completeGoal", goal.id, {
-                        evidence: goal.evidence,
-                      })
-                    }
-                  >
-                    {text.complete}
-                  </button>
-                )}
-              </div>
-              {goalRuns.length > 0 && (
-                <div className="goal-runs">
-                  <small>{text.runs}</small>
-                  {goalRuns.map((run) => (
-                    <span key={run.runId} className="tag">
-                      {run.runId} · {run.status} · {run.progress || "—"}
-                    </span>
-                  ))}
+            <article
+              className="goal-card"
+              data-tone={runTone(goal.status)}
+              key={goal.id}
+            >
+              <header className="goal-card-head">
+                <div className="goal-card-heading">
+                  <StatusBadge
+                    status={badgeStatus(goal.status)}
+                    label={goalStatusLabel(goal.status, zh)}
+                  />
+                  <h3 className="goal-card-objective" title={goal.objective}>
+                    {goal.objective}
+                  </h3>
                 </div>
+                <div className="goal-card-actions">
+                  {action && (
+                    <Button
+                      variant="primary"
+                      size="sm"
+                      disabled={actionBusy === goal.id}
+                      onClick={() =>
+                        void act(action, goal.id).catch(() => undefined)
+                      }
+                    >
+                      {
+                        {
+                          startGoal: zh ? "开始" : "Start",
+                          pauseGoal: zh ? "暂停" : "Pause",
+                          resumeGoal: zh ? "恢复" : "Resume",
+                          cancelGoal: text.cancel,
+                        }[action]
+                      }
+                    </Button>
+                  )}
+                  {(goal.status === "active" || goal.status === "paused") && (
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      onClick={() =>
+                        setForm({
+                          method: "goalEvidence",
+                          goalId: goal.id,
+                          title: text.addEvidence,
+                          fields: [{ name: "evidence", label: text.evidence }],
+                        })
+                      }
+                    >
+                      {text.addEvidence}
+                    </Button>
+                  )}
+                  {goal.status === "active" && (
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      onClick={() =>
+                        setForm({
+                          method: "attachGoalRun",
+                          goalId: goal.id,
+                          title: text.attachRun,
+                          fields: [{ name: "runId", label: text.runId }],
+                        })
+                      }
+                    >
+                      {text.attachRun}
+                    </Button>
+                  )}
+                  {goal.status === "active" && goalRuns.length > 0 && (
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      onClick={() =>
+                        setForm({
+                          method: "recordGoalRunProgress",
+                          goalId: goal.id,
+                          title: text.recordProgress,
+                          fields: [
+                            {
+                              name: "runId",
+                              label: text.runId,
+                              value: goalRuns[0]?.runId,
+                            },
+                            {
+                              name: "progress",
+                              label: text.progress,
+                              multiline: true,
+                            },
+                          ],
+                        })
+                      }
+                    >
+                      {text.recordProgress}
+                    </Button>
+                  )}
+                  {menuItems.length > 0 && (
+                    <details className="goal-card-more">
+                      <summary
+                        aria-label={zh ? "更多目标操作" : "More goal actions"}
+                      >
+                        ⋯
+                      </summary>
+                      <div className="goal-card-menu" role="menu">
+                        {menuItems.map((item) => (
+                          <button
+                            key={item.key}
+                            type="button"
+                            role="menuitem"
+                            className={item.danger ? "danger" : undefined}
+                            disabled={actionBusy === goal.id}
+                            onClick={item.onClick}
+                          >
+                            {item.label}
+                          </button>
+                        ))}
+                      </div>
+                    </details>
+                  )}
+                </div>
+              </header>
+              <div className="goal-card-meta">
+                <time
+                  dateTime={goal.updatedAt}
+                  title={formatDateTime(goal.updatedAt)}
+                >
+                  {formatRelativeTime(goal.updatedAt, zh ? "zh-CN" : "en-US")}
+                </time>
+                {goal.continuationCount > 0 && (
+                  <span>
+                    {zh
+                      ? `已续接 ${goal.continuationCount} 次`
+                      : `continued ${goal.continuationCount}×`}
+                  </span>
+                )}
+                {goal.blockers.length > 0 && (
+                  <span className="goal-card-blocked">
+                    {zh
+                      ? `${goal.blockers.length} 个阻塞项`
+                      : `${goal.blockers.length} blocker${goal.blockers.length === 1 ? "" : "s"}`}
+                  </span>
+                )}
+              </div>
+              <p className="goal-card-progress">
+                {goal.progress || text.noProgress}
+              </p>
+              {goal.evidence.length > 0 && (
+                <div className="goal-card-evidence">
+                  <span className="goal-field-label">{text.evidence}</span>
+                  <ul>
+                    {goal.evidence.map((item, index) => (
+                      <li key={index} title={item}>
+                        {item}
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+              <GoalQualityDetails goal={goal} request={onRequest} zh={zh} />
+              {goalRuns.length > 0 && (
+                <section className="goal-runs" aria-label={text.runs}>
+                  <h4>{text.runs}</h4>
+                  <ul>
+                    {goalRuns.map((run) => (
+                      <li key={run.runId} className="goal-run-row">
+                        <time
+                          className="goal-run-time"
+                          dateTime={run.startedAt}
+                          title={formatDateTime(run.startedAt)}
+                        >
+                          {formatRelativeTime(
+                            run.startedAt,
+                            zh ? "zh-CN" : "en-US",
+                          )}
+                        </time>
+                        <StatusBadge
+                          status={badgeStatus(run.status)}
+                          label={goalStatusLabel(run.status, zh)}
+                        />
+                        <span
+                          className="goal-run-progress"
+                          title={run.progress || undefined}
+                        >
+                          {run.progress || "—"}
+                        </span>
+                        <span className="goal-run-usage">
+                          <span>{formatTokens(run.tokens)} tokens</span>
+                          <span>{formatDuration(run.durationMs)}</span>
+                        </span>
+                      </li>
+                    ))}
+                  </ul>
+                </section>
               )}
             </article>
           );
         })}
       </div>
       {onMultiAgent && (
-        <div className="multi-agent-compose">
-          <div>
-            <span className="eyebrow">{text.multiAgent}</span>
-            <h3>{text.launchTasks}</h3>
-            <small>{text.launchHint}</small>
-          </div>
+        <section className="goal-multi-agent" aria-label={text.multiAgent}>
+          <header className="goal-section-head">
+            <div>
+              <span className="goal-eyebrow">{text.multiAgent}</span>
+              <h3>{text.launchTasks}</h3>
+              <p>{text.launchHint}</p>
+            </div>
+          </header>
+          <p className="goal-note">
+            {zh
+              ? "权限、模型和执行环境由运行时继承父会话或项目，不自动提权。预算按完整模型上下文保守预留；100000 可能不足以启动大上下文模型。"
+              : "Runtime inherits permissions, model and environment from parent/project without escalation. Budget reserves the full model context; 100000 may not admit a large-context model."}
+          </p>
+          <label className="goal-field">
+            <span className="goal-field-label">
+              {zh ? "共享 Token 预算" : "Shared token budget"}
+            </span>
+            <input
+              type="number"
+              min="1"
+              max="1000000000"
+              step="1"
+              value={batchTokens}
+              onChange={(event) => setBatchTokens(Number(event.target.value))}
+            />
+          </label>
+          {batchConfig && (
+            <div className="goal-runtime-config" role="status">
+              <span className="goal-runtime-config-title">
+                {zh ? "运行时最终配置" : "Effective runtime config"}
+              </span>
+              <ul>
+                <li>
+                  <span>{zh ? "权限" : "Permission"}</span>
+                  <b>{permissionModeLabel(batchConfig.permissionMode, zh)}</b>
+                </li>
+                <li>
+                  <span>{zh ? "模型" : "Model"}</span>
+                  <b>{batchConfig.model ?? "—"}</b>
+                </li>
+                <li>
+                  <span>{zh ? "执行模式" : "Mode"}</span>
+                  <b>{executionModeLabel(batchConfig.executionMode, zh)}</b>
+                </li>
+                <li>
+                  <span>{zh ? "限制" : "Limits"}</span>
+                  <b>{limitsSummary(batchConfig.limits, zh)}</b>
+                </li>
+                <li title={batchConfig.projectRoot}>
+                  <span>{zh ? "项目根" : "Project root"}</span>
+                  <b>{batchConfig.projectRoot}</b>
+                </li>
+              </ul>
+            </div>
+          )}
           <textarea
             aria-label="Multi-agent tasks"
             value={tasksText}
@@ -624,135 +961,167 @@ export function GoalPanel({
             placeholder={text.tasksPlaceholder}
             rows={3}
           />
-          <button
-            className="primary-button"
-            disabled={agentBusy || !projectId || !tasksText.trim()}
+          <Button
+            variant="primary"
+            disabled={
+              agentBusy ||
+              !projectId ||
+              !tasksText.trim() ||
+              !Number.isSafeInteger(batchTokens) ||
+              batchTokens < 1 ||
+              batchTokens > 1000000000
+            }
             onClick={() => void launchAgents()}
           >
             {agentBusy ? text.launching : text.launchAgents}
-          </button>
+          </Button>
           {agentResult && (
-            <pre className="panel-output" aria-live="polite">
+            <pre className="goal-output" aria-live="polite">
               {agentResult}
             </pre>
           )}
-          {batches.map((batch) => (
+          {batches.map((batch, index) => (
             <section
               key={batch.batchId}
-              className="multi-agent-batch"
-              aria-label={`${text.batch} ${batch.batchId}`}
+              className="goal-batch"
+              aria-label={`${text.batch} ${index + 1}`}
             >
               <header>
-                <strong>{text.batch}</strong>
-                <code>{batch.batchId}</code>
-                <span
-                  className={`multi-agent-status ${batch.done ? "succeeded" : "running"}`}
-                >
-                  {batch.done ? text.batchDone : text.batchRunning}
-                </span>
+                <strong>
+                  {text.batch} {index + 1}
+                </strong>
+                <small>
+                  {batch.tasks.length} {zh ? "个任务" : "tasks"}
+                </small>
+                <StatusBadge
+                  status={batch.done ? "success" : "running"}
+                  label={batch.done ? text.batchDone : text.batchRunning}
+                />
               </header>
               {batch.error && (
-                <p className="multi-agent-error" role="alert">
+                <p className="goal-error" role="alert">
                   {batch.error}
                 </p>
               )}
-              <ul aria-live="polite">
+              <ul className="goal-batch-tasks" aria-live="polite">
                 {batch.tasks.map((task) => (
-                  <li key={task.taskId} className="multi-agent-task">
-                    <span className={`multi-agent-status ${task.status}`}>
-                      {text.taskStatus[task.status]}
-                    </span>
-                    <span className="multi-agent-task-title" title={task.title}>
+                  <li key={task.taskId} className="goal-batch-task">
+                    <StatusBadge
+                      status={badgeStatus(task.status)}
+                      label={text.taskStatus[task.status]}
+                    />
+                    <span className="goal-batch-task-title" title={task.title}>
                       {task.title}
                     </span>
+                    {task.status === "succeeded" && !task.verified && (
+                      <small className="goal-batch-note">
+                        {text.verificationPending}
+                      </small>
+                    )}
                     {task.verified && (
-                      <span className="multi-agent-verified">
+                      <small className="goal-batch-verified">
                         {text.verified}
-                      </span>
+                      </small>
                     )}
                     {task.diffSummary !== undefined && (
-                      <small>{task.diffSummary || text.noChanges}</small>
+                      <small className="goal-batch-diff">
+                        {task.diffSummary || text.noChanges}
+                      </small>
+                    )}
+                    {task.error && (
+                      <small className="goal-error">{task.error}</small>
                     )}
                     {task.worktreePath && (
                       <code
-                        className="multi-agent-worktree"
+                        className="goal-batch-worktree"
                         title={task.worktreePath}
                       >
                         {task.worktreePath}
                       </code>
-                    )}
-                    {task.error && (
-                      <small className="multi-agent-error">{task.error}</small>
                     )}
                   </li>
                 ))}
               </ul>
             </section>
           ))}
-        </div>
+        </section>
       )}
       {subagents.length > 0 && (
-        <section className="multi-agent-batch" aria-label={text.subagents}>
-          <header>
-            <strong>{text.subagents}</strong>
+        <section className="goal-subagents" aria-label={text.subagents}>
+          <header className="goal-section-head">
+            <div>
+              <h3>{text.subagents}</h3>
+              <p>
+                {zh
+                  ? "模型派生的子代理；合并或丢弃就是批准动作。"
+                  : "Model-dispatched workers; merging or discarding is the approval."}
+              </p>
+            </div>
           </header>
           {agentError && (
-            <p className="multi-agent-error" role="alert">
+            <p className="goal-error" role="alert">
               {agentError}
             </p>
           )}
-          <ul aria-live="polite">
+          <ul className="goal-batch-tasks" aria-live="polite">
             {subagents.map((agent) => {
               const mergeable =
                 agent.status === "succeeded" && Boolean(agent.worktreePath);
               const busy = subagentBusy === agent.agentId;
               return (
-                <li key={agent.agentId} className="multi-agent-task">
-                  <span className={`multi-agent-status ${agent.status}`}>
-                    {agent.status}
-                  </span>
+                <li key={agent.agentId} className="goal-subagent">
+                  <StatusBadge
+                    status={badgeStatus(agent.status)}
+                    label={subagentStatusLabel(agent.status, zh)}
+                  />
                   <span
-                    className="multi-agent-task-title"
-                    title={agent.agentId}
+                    className="goal-batch-task-title"
+                    title={agent.worktreePath ?? agent.role}
                   >
-                    {agent.role} · {agent.agentId}
+                    {agent.role || (zh ? "子代理" : "Sub-agent")}
                   </span>
                   {agent.diffSummary !== undefined && (
-                    <small>
+                    <small className="goal-batch-diff">
                       {summarizeDiff(agent.diffSummary) || text.noChanges}
                     </small>
                   )}
+                  {agent.error && (
+                    <small className="goal-error">{agent.error}</small>
+                  )}
                   {agent.worktreePath && (
                     <code
-                      className="multi-agent-worktree"
+                      className="goal-batch-worktree"
                       title={agent.worktreePath}
                     >
                       {agent.worktreePath}
                     </code>
                   )}
-                  {agent.error && (
-                    <small className="multi-agent-error">{agent.error}</small>
-                  )}
-                  {mergeable && onMergeAgent && (
-                    <button
-                      type="button"
-                      disabled={busy}
-                      onClick={() => void agentAction(onMergeAgent, agent)}
-                    >
-                      {text.mergeAgent}
-                    </button>
-                  )}
-                  {agent.worktreePath &&
-                    agent.status !== "running" &&
-                    onDiscardAgent && (
-                      <button
-                        type="button"
+                  <div className="goal-subagent-actions">
+                    {mergeable && onMergeAgent && (
+                      <Button
+                        variant="primary"
+                        size="sm"
                         disabled={busy}
-                        onClick={() => void agentAction(onDiscardAgent, agent)}
+                        onClick={() => void agentAction(onMergeAgent, agent)}
                       >
-                        {text.discardAgent}
-                      </button>
+                        {text.mergeAgent}
+                      </Button>
                     )}
+                    {agent.worktreePath &&
+                      agent.status !== "running" &&
+                      onDiscardAgent && (
+                        <Button
+                          variant="ghost"
+                          size="sm"
+                          disabled={busy}
+                          onClick={() =>
+                            void agentAction(onDiscardAgent, agent)
+                          }
+                        >
+                          {text.discardAgent}
+                        </Button>
+                      )}
+                  </div>
                 </li>
               );
             })}

@@ -100,6 +100,70 @@ describe("narrowPermission", () => {
 });
 
 describe("SubagentService.spawn", () => {
+  it("persists a baseline and includes committed and untracked files in the parent result", async () => {
+    const env = await setup();
+    const service = new SubagentService({
+      store: env.store,
+      dataDir: env.dataDir,
+      coordinator: env.coordinator,
+      runs: {
+        start(sessionId) {
+          const run = env.store.createRun(sessionId);
+          env.store.updateRun(run.id, "running");
+          return { runId: run.id };
+        },
+        async abort(runId) {
+          env.store.updateRun(runId, "cancelled");
+        },
+      },
+      emit: () => undefined,
+      limits: { pollIntervalMs: 5, timeoutMs: 10000 },
+    });
+    const launched = await service.spawn(
+      { sessionId: env.parentSession.id, permissionMode: "auto" },
+      {
+        description: "review evidence",
+        prompt: "fixture",
+        subagent_type: "general-purpose",
+        run_in_background: true,
+      },
+    );
+    const record = service.get(launched.id);
+    if (!record?.worktreePath) throw new Error("missing worktree");
+    try {
+      expect(record.baselineRevision).toMatch(/^[a-f0-9]{40,64}$/);
+      expect(env.store.listSubagents()).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            id: record.id,
+            baselineRevision: record.baselineRevision,
+          }),
+        ]),
+      );
+      await fs.writeFile(
+        path.join(record.worktreePath, "committed.txt"),
+        "committed evidence\n",
+      );
+      await git(record.worktreePath, ["add", "committed.txt"]);
+      await git(record.worktreePath, ["commit", "-qm", "worker change"]);
+      await fs.writeFile(
+        path.join(record.worktreePath, "new file.txt"),
+        "untracked evidence\n",
+      );
+      env.store.updateRun(record.runId, "succeeded");
+      const [result] = await service.wait(env.parentSession.id, [record.id]);
+      expect(result?.changedFiles.sort()).toEqual([
+        "committed.txt",
+        "new file.txt",
+      ]);
+      expect(result?.diffSummary).toContain("committed evidence");
+      expect(result?.diffSummary).toContain("untracked evidence");
+    } finally {
+      env.store.updateRun(record.runId, "cancelled");
+      await service.wait(env.parentSession.id, [record.id]);
+    }
+  });
+
   it("runs explore synchronously in the parent cwd, read-only", async () => {
     const env = await setup();
     const calls: StartCall[] = [];

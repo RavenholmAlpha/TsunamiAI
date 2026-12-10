@@ -1,0 +1,342 @@
+import { useEffect, useState } from "react";
+import type {
+  EffectiveExecutionConfig,
+  Language,
+  PermissionMode,
+  ProviderConfig,
+  RunSummary,
+} from "../shared/contracts";
+import { Select } from "./ui/index.js";
+import {
+  TechnicalErrorDetails,
+  userFacingError,
+} from "./ui/TechnicalErrorDetails";
+import type { HistoryRequest } from "./useSessionHistory";
+
+const permissionLabels: Record<PermissionMode, [string, string]> = {
+  ask: ["逐次审批", "Ask before each operation"],
+  auto: ["自动审批（应用策略内）", "Auto-approve within application policy"],
+  full: ["完整应用权限", "Full application permissions"],
+  yolo: ["无应用权限限制", "No application permission restriction"],
+};
+function executionLabel(value: string, zh: boolean) {
+  return value === "trusted_local"
+    ? zh
+      ? "可信本机，无系统隔离"
+      : "Trusted local, no OS isolation"
+    : value === "isolated"
+      ? zh
+        ? "系统隔离（能力需验证）"
+        : "OS isolation (capability requires verification)"
+      : zh
+        ? "未知执行模式"
+        : "Unknown execution mode";
+}
+function sourceLabel(value: string, zh: boolean) {
+  return (
+    (
+      {
+        project: zh ? "项目继承" : "Project inherited",
+        parent: zh ? "父任务继承" : "Parent inherited",
+        explicit: zh ? "本次明确选择" : "Explicit selection",
+      } as Record<string, string>
+    )[value] ?? (zh ? "来源未知" : "Unknown source")
+  );
+}
+function backendLabel(value: string | undefined, zh: boolean) {
+  if (!value) return zh ? "未知" : "Unknown";
+  if (value === "none") return zh ? "无（未安装）" : "None installed";
+  if (value === "windows-appcontainer") return "Windows AppContainer";
+  return value;
+}
+function formatProbeTime(value: string | undefined, language: Language) {
+  if (!value) return "—";
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return value;
+  return date.toLocaleString(language === "zh-CN" ? "zh-CN" : "en-US", {
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+  });
+}
+function shortHash(value: string | undefined) {
+  if (!value) return "—";
+  return value.length > 16 ? value.slice(0, 16) + "…" : value;
+}
+function policyLabel(value: EffectiveExecutionConfig, zh: boolean) {
+  return {
+    permission: permissionLabels[value.permissionMode] ?? [
+      "未知权限",
+      "Unknown permission",
+    ],
+    execution: executionLabel(value.executionMode, zh),
+    source: sourceLabel(value.source, zh),
+    root: value.projectRoot,
+    model: value.model || (zh ? "模型未知" : "Model unknown"),
+    provider: value.providerId || (zh ? "供应方未知" : "Provider unknown"),
+    budget: [
+      [zh ? "步骤上限" : "Step limit", value.limits.steps],
+      [zh ? "Token上限" : "Token limit", value.limits.tokens],
+      [
+        zh ? "活跃时间上限" : "Active time limit",
+        value.limits.timeMs === undefined
+          ? undefined
+          : Math.round(value.limits.timeMs / 60000) + (zh ? " 分钟" : " min"),
+      ],
+      [zh ? "并发上限" : "Concurrency limit", value.limits.concurrency],
+    ].filter((item) => item[1] !== undefined),
+  };
+}
+
+function Chip({
+  label,
+  value,
+  tone,
+}: {
+  label: string;
+  value: string;
+  tone?: "warning";
+}) {
+  return (
+    <span className="policy-chip" data-tone={tone}>
+      <span className="policy-chip-key">{label}</span>
+      <span className="policy-chip-value" title={value}>
+        {value}
+      </span>
+    </span>
+  );
+}
+
+export function ExecutionPolicyBar({
+  language,
+  cwd,
+  permission,
+  provider,
+  mode,
+  onMode,
+  request,
+  run,
+}: {
+  language: Language;
+  cwd: string;
+  permission: PermissionMode;
+  provider?: ProviderConfig;
+  mode: "trusted_local" | "isolated";
+  onMode: (mode: "trusted_local" | "isolated") => void;
+  request: HistoryRequest;
+  run?: RunSummary;
+}) {
+  const zh = language === "zh-CN";
+  const [capability, setCapability] = useState<{
+    backend: string;
+    policyHash?: string;
+    probedAt?: string;
+    isolated: { available: boolean; reason?: string };
+  }>();
+  const [error, setError] = useState<string>();
+  const load = () => {
+    void request("executionCapabilities")
+      .then((value) => {
+        setCapability(value as typeof capability);
+        setError(undefined);
+      })
+      .catch((error) => setError(String(error)));
+  };
+  useEffect(load, [request]);
+  const config =
+    run?.effectiveConfigStatus === "known" ? run.effectiveConfig : undefined;
+  const labels = config ? policyLabel(config, zh) : undefined;
+  // A host that answers with an unexpected shape must not crash the shell; treat
+  // any missing probe payload as "unknown" instead of throwing on `.available`.
+  const isolated = capability?.isolated;
+  const isolationState = !isolated
+    ? "unknown"
+    : isolated.available
+      ? "available"
+      : "unavailable";
+  const isolationText =
+    isolationState === "unknown"
+      ? zh
+        ? "隔离能力未知"
+        : "Isolation unknown"
+      : isolationState === "available"
+        ? zh
+          ? "隔离可用"
+          : "Isolation available"
+        : zh
+          ? "隔离不可用"
+          : "Isolation unavailable";
+  const isolationReason = isolated?.reason
+    ? isolationState === "available"
+      ? zh
+        ? "已检测到可用的 OS 隔离后端。"
+        : "A usable OS isolation backend was detected."
+      : zh
+        ? "未检测到可用的 OS 隔离后端。"
+        : "No usable OS isolation backend was detected."
+    : zh
+      ? "尚未探测。"
+      : "Not probed yet.";
+  // One capability disclosure for the whole bar: rendered inside the persisted
+  // group when a run exists and inside the next request section otherwise.
+  const capabilityDetails = (
+    <details className="policy-capability-details policy-disclosure">
+      <summary>
+        <span className="policy-status" data-state={isolationState}>
+          <i className="policy-status-dot" aria-hidden="true" />
+          {isolationText}
+        </span>
+      </summary>
+      <div className="policy-panel">
+        <h4 className="policy-panel-title">
+          {zh ? "隔离能力探测" : "Isolation probe"}
+        </h4>
+        <dl className="policy-fields">
+          <dt>{zh ? "后端" : "Backend"}</dt>
+          <dd>{backendLabel(capability?.backend, zh)}</dd>
+          <dt>{zh ? "状态" : "Status"}</dt>
+          <dd>{isolationText}</dd>
+          <dt>{zh ? "说明" : "Detail"}</dt>
+          <dd className="policy-reason">{isolationReason}</dd>
+          <dt>policyHash</dt>
+          <dd>
+            <span className="policy-hash" title={capability?.policyHash ?? ""}>
+              {shortHash(capability?.policyHash)}
+            </span>
+          </dd>
+          <dt>{zh ? "探测时间" : "Probed at"}</dt>
+          <dd>{formatProbeTime(capability?.probedAt, language)}</dd>
+          <dt>{zh ? "工作目录" : "Working directory"}</dt>
+          <dd className="policy-mono">{cwd}</dd>
+        </dl>
+        <div className="policy-panel-actions">
+          <button type="button" className="policy-action" onClick={load}>
+            {zh ? "重新探测" : "Probe again"}
+          </button>
+          {isolated?.reason ? (
+            <details className="policy-technical">
+              <summary>{zh ? "原始响应" : "Raw response"}</summary>
+              <pre>{isolated.reason}</pre>
+            </details>
+          ) : null}
+        </div>
+        {error && (
+          <div className="policy-error" role="alert">
+            {userFacingError(
+              error,
+              language,
+              zh
+                ? "读取隔离能力失败。"
+                : "Could not read isolation capability.",
+            )}
+            <TechnicalErrorDetails value={error} language={language} />
+          </div>
+        )}
+      </div>
+    </details>
+  );
+  return (
+    <section
+      className="execution-policy compact"
+      aria-label={zh ? "执行策略" : "Execution policy"}
+    >
+      {run && (
+        <div className="persisted-policy-group">
+          <section
+            className="effective-policy"
+            aria-label={
+              zh ? "当前运行生效策略" : "Persisted policy for current run"
+            }
+          >
+            <h3>{zh ? "当前运行" : "Current run"}</h3>
+            {labels ? (
+              <div
+                className="policy-summary"
+                aria-label={zh ? "策略摘要" : "Policy summary"}
+              >
+                <Chip
+                  label={zh ? "权限" : "Permission"}
+                  value={labels.permission[zh ? 0 : 1]}
+                />
+                <Chip label={zh ? "模式" : "Mode"} value={labels.execution} />
+                <Chip label={zh ? "模型" : "Model"} value={labels.model} />
+                <Chip label={zh ? "来源" : "Source"} value={labels.source} />
+                <Chip
+                  label={zh ? "预算" : "Budget"}
+                  value={
+                    labels.budget
+                      .map(([name, value]) => name + ": " + String(value))
+                      .join(" · ") || (zh ? "未提供" : "Not supplied")
+                  }
+                />
+              </div>
+            ) : (
+              <p className="policy-unknown">
+                {zh
+                  ? "策略未知（旧记录或配置损坏）。不会用当前设置推测。"
+                  : "Policy unknown (legacy record or damaged configuration). Current settings are not used to infer it."}
+              </p>
+            )}
+            <div className="policy-disclosures">
+              {config && (
+                <details className="policy-persisted-details policy-disclosure">
+                  <summary>{zh ? "原始策略" : "Raw policy"}</summary>
+                  <div className="policy-panel">
+                    <pre>{JSON.stringify(config, null, 2)}</pre>
+                  </div>
+                </details>
+              )}
+              {capabilityDetails}
+            </div>
+          </section>
+        </div>
+      )}
+      <section
+        className="next-request-policy"
+        aria-label={zh ? "下次请求设置" : "Next request settings"}
+      >
+        <h3>{zh ? "下次请求设置" : "Next request settings"}</h3>
+        <div className="policy-summary">
+          <Chip
+            label={zh ? "模型" : "Model"}
+            value={provider?.modelId ?? (zh ? "未配置" : "Not configured")}
+          />
+          <Chip
+            label={zh ? "权限" : "Permission"}
+            value={permissionLabels[permission][zh ? 0 : 1]}
+            tone={
+              permission === "yolo" || permission === "full"
+                ? "warning"
+                : undefined
+            }
+          />
+          <label className="policy-chip policy-chip-select">
+            <span className="policy-chip-key">
+              {zh ? "执行模式" : "Execution mode"}
+            </span>
+            <Select
+              className="policy-meta-select"
+              value={mode}
+              onChange={(next) => onMode(next as typeof mode)}
+            >
+              <option value="trusted_local">
+                {executionLabel("trusted_local", zh)}
+              </option>
+              <option value="isolated" disabled={!isolated?.available}>
+                {executionLabel("isolated", zh)}
+                {!isolated?.available
+                  ? zh
+                    ? "（不可用）"
+                    : " (unavailable)"
+                  : ""}
+              </option>
+            </Select>
+          </label>
+        </div>
+        {!run && capabilityDetails}
+      </section>
+    </section>
+  );
+}

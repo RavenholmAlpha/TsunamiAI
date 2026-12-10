@@ -1,9 +1,11 @@
+import fs from "node:fs/promises";
+import path from "node:path";
 import { describe, expect, it } from "vitest";
 import {
   type SubagentResult,
   SubagentService,
 } from "../src/runtime/subagent-service.js";
-import { setup } from "./subagent-fixture.js";
+import { fakeRuns, setup } from "./subagent-fixture.js";
 
 type Env = Awaited<ReturnType<typeof setup>>;
 
@@ -52,6 +54,148 @@ async function settled(svc: SubagentService, id: string) {
 }
 
 describe("SubagentService.recover", () => {
+  it("counts recovered workers against the parent concurrency cap until completion", async () => {
+    const env = await setup();
+    const record = seedCrashed(env, "interrupted");
+    let starts = 0;
+    const runs = fakeRuns(env.store);
+    const svc = new SubagentService({
+      store: env.store,
+      dataDir: env.dataDir,
+      coordinator: env.coordinator,
+      runs: {
+        ...runs,
+        start: (...args) => {
+          starts++;
+          return runs.start(...args);
+        },
+      },
+      emit: () => undefined,
+      limits: { maxConcurrent: 1, pollIntervalMs: 5, timeoutMs: 5000 },
+    });
+    svc.recover((id) => {
+      env.store.updateRun(id, "running");
+    });
+    const pending = svc.spawn(
+      { sessionId: env.parentSession.id, permissionMode: "auto" },
+      { description: "queued", prompt: "fixture", subagent_type: "explore" },
+    );
+    try {
+      await new Promise((resolve) => setTimeout(resolve, 40));
+      expect(starts).toBe(0);
+    } finally {
+      env.store.updateRun(record.runId, "succeeded");
+      await pending;
+    }
+    expect((await pending).status).toBe("succeeded");
+    expect(starts).toBe(1);
+  });
+
+  it.each(["missing", "resume-error"] as const)(
+    "fails %s recovery without waiting for the run timeout",
+    async (failure) => {
+      const env = await setup();
+      const record = seedCrashed(env, "interrupted");
+      if (failure === "missing") {
+        record.runId = "missing-run";
+        env.store.saveSubagent(record);
+      }
+      const svc = service(env);
+      svc.recover(() => {
+        throw new Error("fixture resume failure");
+      });
+      const [result] = await svc.wait(env.parentSession.id, [record.id], 1000);
+      expect(result?.status).toBe("failed");
+      expect(result?.error).toMatch(
+        failure === "missing" ? /record is missing/ : /fixture resume failure/,
+      );
+    },
+  );
+
+  it("rehydrates completed workers for result review and merge without replay or duplicate notifications", async () => {
+    const env = await setup();
+    const original = new SubagentService({
+      store: env.store,
+      dataDir: env.dataDir,
+      coordinator: env.coordinator,
+      runs: fakeRuns(env.store, "persisted answer", async (cwd) => {
+        await fs.writeFile(
+          path.join(cwd, "recovered.txt"),
+          "recovered change\n",
+        );
+      }),
+      emit: () => undefined,
+      limits: { pollIntervalMs: 5 },
+    });
+    const result = (await original.spawn(
+      { sessionId: env.parentSession.id, permissionMode: "auto" },
+      {
+        description: "persistent worker",
+        prompt: "fixture",
+        subagent_type: "general-purpose",
+      },
+    )) as SubagentResult;
+    const events: string[] = [];
+    const restored = new SubagentService({
+      store: env.store,
+      dataDir: env.dataDir,
+      coordinator: env.coordinator,
+      runs: {
+        start: () => {
+          throw new Error("must not restart completed work");
+        },
+        abort: async () => undefined,
+      },
+      emit: (event) => events.push(event.type),
+    });
+    const resumed: string[] = [];
+    expect(restored.recover((id) => resumed.push(id))).toEqual([]);
+    expect(restored.recover((id) => resumed.push(id))).toEqual([]);
+    expect(resumed).toEqual([]);
+    expect(restored.list(env.parentSession.id)).toHaveLength(1);
+    const [answer] = await restored.wait(env.parentSession.id, [result.id]);
+    expect(answer?.answer).toBe("persisted answer");
+    expect(answer?.changedFiles).toContain("recovered.txt");
+    expect(
+      (await restored.reviewDiff(env.parentSession.id, result.id)).diff,
+    ).toContain("recovered change");
+    expect(restored.drainNotifications(env.parentSession.id)).toEqual([]);
+    expect(events).toEqual([]);
+    await expect(
+      restored.reviewDiff("other-parent", result.id),
+    ).rejects.toThrow(/not found/);
+    expect(
+      await restored.merge(env.parentSession.id, result.id, async () => true),
+    ).toMatchObject({ merged: true });
+    expect(
+      await fs.readFile(path.join(env.repo, "recovered.txt"), "utf8"),
+    ).toBe("recovered change\n");
+    const archived = await restored.reviewDiff(env.parentSession.id, result.id);
+    expect(archived.diff).toContain("recovered change");
+    expect(restored.get(result.id)?.worktreePath).toBeUndefined();
+    expect(restored.get(result.id)?.archivedReviewRevision).toBeDefined();
+    await fs.writeFile(
+      path.join(env.repo, "recovered.txt"),
+      "later parent edit\n",
+    );
+    const afterCleanupRestart = service(env);
+    afterCleanupRestart.recover(() => {
+      throw new Error("must not rerun");
+    });
+    const historical = await afterCleanupRestart.reviewDiff(
+      env.parentSession.id,
+      result.id,
+    );
+    expect(historical.diff).toBe(archived.diff);
+    expect(historical.currentTree).toBe(archived.currentTree);
+    const [historicalResult] = await afterCleanupRestart.wait(
+      env.parentSession.id,
+      [result.id],
+    );
+    expect(historicalResult?.changedFiles).toContain("recovered.txt");
+    expect(historicalResult?.diffSummary).not.toContain("later parent edit");
+  }, 30_000);
+
   it("restores records, resumes interrupted runs and still notifies the parent", async () => {
     const env = await setup();
     const record = seedCrashed(env, "interrupted");
@@ -87,5 +231,15 @@ describe("SubagentService.recover", () => {
       /outcome is uncertain/,
     );
     expect(env.store.listSubagents({ status: "running" })).toEqual([]);
+    const nextHost = service(env);
+    expect(
+      nextHost.recover(() => {
+        throw new Error("failed work must not resume");
+      }),
+    ).toEqual([]);
+    const [restored] = await nextHost.wait(env.parentSession.id, [record.id]);
+    expect(restored?.status).toBe("failed");
+    expect(restored?.error).toMatch(/outcome is uncertain/);
+    expect(nextHost.drainNotifications(env.parentSession.id)).toEqual([]);
   });
 });

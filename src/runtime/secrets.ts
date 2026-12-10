@@ -30,8 +30,7 @@ export class SecretStore {
   async set(ref: string, value: string): Promise<void> {
     await this.load();
     const encrypted = this.encrypt(value);
-    this.values.set(ref, encrypted);
-    await this.persist();
+    await this.persist((values) => values.set(ref, encrypted));
   }
   async get(ref: string): Promise<string | undefined> {
     await this.load();
@@ -40,8 +39,7 @@ export class SecretStore {
   }
   async delete(ref: string): Promise<void> {
     await this.load();
-    this.values.delete(ref);
-    await this.persist();
+    await this.persist((values) => values.delete(ref));
   }
   async has(ref: string): Promise<boolean> {
     await this.load();
@@ -49,42 +47,79 @@ export class SecretStore {
   }
 
   private load(): Promise<void> {
-    // Every caller awaits the same read, so none observes a half-loaded map.
-    this.loading ??= this.readFile();
+    // A failed read is retryable after the file or its permissions are repaired.
+    this.loading ??= this.readFile().catch((error: unknown) => {
+      this.loading = undefined;
+      throw error;
+    });
     return this.loading;
   }
 
   private async readFile(): Promise<void> {
+    let raw: string;
     try {
-      const raw = await fs.readFile(this.file, "utf8");
-      const parsed = JSON.parse(raw) as Record<string, EncryptedSecret>;
-      for (const [key, value] of Object.entries(parsed))
-        this.values.set(key, value);
-    } catch {
-      /* first run */
+      raw = await fs.readFile(this.file, "utf8");
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+      throw new Error(
+        "Cannot read credential store; existing data has been left unchanged.",
+      );
     }
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      throw new Error(
+        "Credential store contains invalid JSON; repair or restore it before saving credentials.",
+      );
+    }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed))
+      throw new Error(
+        "Credential store must be an object; existing data has been left unchanged.",
+      );
+    const records = Object.entries(parsed);
+    const validated = new Map<string, EncryptedSecret>();
+    for (const [key, value] of records) {
+      if (!isEncryptedSecret(value))
+        throw new Error(
+          "Credential store contains an invalid encrypted record; existing data has been left unchanged.",
+        );
+      validated.set(key, value);
+    }
+    // Publish only after every record validates, never a partial credential map.
+    for (const [key, value] of validated) this.values.set(key, value);
   }
 
-  private persist(): Promise<void> {
-    const next = this.writing.then(() => this.writeFile());
+  private persist(
+    mutate: (values: Map<string, EncryptedSecret>) => void,
+  ): Promise<void> {
+    const next = this.writing.then(async () => {
+      const snapshot = new Map(this.values);
+      mutate(snapshot);
+      await this.writeFile(snapshot);
+      this.values.clear();
+      for (const [key, value] of snapshot) this.values.set(key, value);
+    });
     // A failed write must not wedge later writes; the caller still sees it.
     this.writing = next.catch(() => undefined);
     return next;
   }
 
-  private async writeFile(): Promise<void> {
+  private async writeFile(
+    values: ReadonlyMap<string, EncryptedSecret>,
+  ): Promise<void> {
     await fs.mkdir(path.dirname(this.file), { recursive: true });
     // Write-then-rename so a crash mid-write never truncates every credential.
     const temp = `${this.file}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
-    await fs.writeFile(
-      temp,
-      JSON.stringify(Object.fromEntries(this.values), null, 2),
-      { encoding: "utf8", mode: 0o600 },
-    );
     try {
+      await fs.writeFile(
+        temp,
+        JSON.stringify(Object.fromEntries(values), null, 2),
+        { encoding: "utf8", mode: 0o600 },
+      );
       await fs.rename(temp, this.file);
     } catch (error) {
-      await fs.rm(temp, { force: true });
+      await fs.rm(temp, { force: true }).catch(() => undefined);
       throw error;
     }
   }
@@ -139,6 +174,23 @@ export class SecretStore {
       decipher.final(),
     ]).toString("utf8");
   }
+}
+
+function isEncryptedSecret(value: unknown): value is EncryptedSecret {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const record = value as Record<string, unknown>;
+  const base64 = (input: unknown): input is string =>
+    typeof input === "string" &&
+    Buffer.from(input, "base64").toString("base64") === input;
+  if (!base64(record.value)) return false;
+  if (record.mode === "electron") return record.value.length > 0;
+  return (
+    record.mode === "aes" &&
+    base64(record.iv) &&
+    base64(record.tag) &&
+    Buffer.from(record.iv, "base64").length === 12 &&
+    Buffer.from(record.tag, "base64").length === 16
+  );
 }
 
 /** Explicit opt-in for headless environments without an OS keyring. */

@@ -13,7 +13,9 @@ afterEach(async () => {
 });
 
 it("uses the Codex OAuth credential with Engine's Codex responses protocol", async () => {
-  const root = await fs.mkdtemp(path.join(os.tmpdir(), "tsunami-codex-engine-"));
+  const root = await fs.mkdtemp(
+    path.join(os.tmpdir(), "tsunami-codex-engine-"),
+  );
   roots.push(root);
   const token = [
     Buffer.from('{"alg":"none"}').toString("base64url"),

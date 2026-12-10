@@ -20,7 +20,7 @@ const desk: Workstation = {
 };
 
 describe("workstation relationship chart", () => {
-  it("labels the relationship and keeps a native navigation control", () => {
+  it("labels the relationship and keeps a labelled navigation combobox", () => {
     const html = renderToStaticMarkup(
       <WorkstationTreeChart
         canvas={buildWorkstationCanvas([desk])}
@@ -32,7 +32,22 @@ describe("workstation relationship chart", () => {
     );
     expect(html).toContain("Agent relationships");
     expect(html).toContain("Line = dispatched sub-agent");
-    expect(html).toContain('<select aria-label="Agent relationships"');
-    expect(html).toContain('<option value="s1">Build memory graph</option>');
+    expect(html).toContain('role="combobox"');
+    expect(html).toContain('aria-label="Agent relationships"');
+    expect(html).not.toContain("<select");
+  });
+
+  it("shows the selected agent in the navigation control", () => {
+    const html = renderToStaticMarkup(
+      <WorkstationTreeChart
+        canvas={buildWorkstationCanvas([desk])}
+        projectName="Tsunami"
+        title="Agent relationships"
+        relationLabel="Line = dispatched sub-agent"
+        selectedId="s1"
+        onSelect={() => {}}
+      />,
+    );
+    expect(html).toContain("Build memory graph");
   });
 });

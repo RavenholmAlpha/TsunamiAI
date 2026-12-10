@@ -152,7 +152,9 @@ export async function readSessionContextUsage(input: {
   }
   if (matches.length === 0) return base;
   if (matches.length !== 1)
-    throw new Error("Ambiguous Engine session ID: multiple matching transcripts");
+    throw new Error(
+      "Ambiguous Engine session ID: multiple matching transcripts",
+    );
   const records = matches[0];
   if (!records) return base;
   const entries = records

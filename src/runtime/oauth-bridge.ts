@@ -180,7 +180,9 @@ export function detectEngineOAuthLoader(
   const resourcesPath = (process as NodeJS.Process & { resourcesPath?: string })
     .resourcesPath;
   if (resourcesPath)
-    add(join(resourcesPath, "upstream", "tsunami-ai", "auth", "oauth", "load.js"));
+    add(
+      join(resourcesPath, "upstream", "tsunami-ai", "auth", "oauth", "load.js"),
+    );
   const roots = [
     resolve(engineRoot),
     resolve(process.cwd(), "engine"),
@@ -214,6 +216,13 @@ export function verifyCodexOAuthState(
   expected: string,
   received: string,
 ): boolean {
+  if (
+    !expected ||
+    expected.length !== received.length ||
+    !/^[A-Za-z0-9_-]+$/.test(expected) ||
+    !/^[A-Za-z0-9_-]+$/.test(received)
+  )
+    return false;
   const expectedBytes = Buffer.from(expected, "utf8");
   const receivedBytes = Buffer.from(received, "utf8");
   return (
@@ -244,6 +253,8 @@ export function buildCodexAuthorizationUrl(
  * Host-side bridge for Engine's real OpenAI Codex OAuth provider.
  * Credentials remain in SecretStore and are never returned in UI events.
  */
+export const MAX_PENDING_CREDENTIAL_SYNCS = 32;
+
 export class CodexOAuthBridge {
   private readonly secretStore: SecretStore;
   private readonly credentialRef: string;
@@ -253,13 +264,23 @@ export class CodexOAuthBridge {
   private loadingAuth: Promise<EngineOAuthAuth> | undefined;
   private refreshInFlight: Promise<CodexAuthResult> | undefined;
   private activeLogin: AbortController | undefined;
+  private loginPersistence: Promise<void> | undefined;
+  private refreshPersistence: Promise<void> | undefined;
+  private authorizationGeneration = 0;
+  private readonly syncPersistence = new Set<Promise<void>>();
+  private syncWork: Promise<void> = Promise.resolve();
+  private pendingSyncs = 0;
+  private activeLogouts = 0;
   private invalidatedReason?: string;
 
   constructor(options: CodexOAuthBridgeOptions) {
     this.options = options;
     this.secretStore = options.secretStore;
     this.credentialRef = options.credentialRef ?? CODEX_CREDENTIAL_REF;
-    this.availability = detectEngineOAuthLoader(options.engineRoot, options.loaderPath);
+    this.availability = detectEngineOAuthLoader(
+      options.engineRoot,
+      options.loaderPath,
+    );
   }
 
   get loaderStatus(): OAuthLoaderAvailability {
@@ -323,6 +344,18 @@ export class CodexOAuthBridge {
   async login(options: CodexLoginOptions = {}): Promise<CodexAuthResult> {
     const unavailable = await this.requireAvailable("login");
     if (unavailable) return unavailable;
+    if (this.activeLogouts > 0)
+      return {
+        ok: false,
+        status: await this.status(),
+        error: "ChatGPT logout is in progress",
+      };
+    if (this.refreshInFlight)
+      return {
+        ok: false,
+        status: await this.status(),
+        error: "ChatGPT refresh is already in progress",
+      };
     if (this.activeLogin)
       return {
         ok: false,
@@ -394,10 +427,15 @@ export class CodexOAuthBridge {
           }
         },
       });
-      await this.secretStore.set(
+      controller.signal.throwIfAborted();
+      if (!isOAuthCredential(credential) || credential.expires <= Date.now())
+        throw new Error("OAuth login returned an invalid credential");
+      this.loginPersistence = this.secretStore.set(
         this.credentialRef,
         JSON.stringify(credential),
       );
+      await this.loginPersistence;
+      controller.signal.throwIfAborted();
       this.invalidatedReason = undefined;
       this.emit({
         type: "login_succeeded",
@@ -415,7 +453,10 @@ export class CodexOAuthBridge {
       };
     } finally {
       options.signal?.removeEventListener("abort", onAbort);
-      if (this.activeLogin === controller) this.activeLogin = undefined;
+      if (this.activeLogin === controller) {
+        this.activeLogin = undefined;
+        this.loginPersistence = undefined;
+      }
     }
   }
 
@@ -426,6 +467,18 @@ export class CodexOAuthBridge {
   }
 
   async refresh(signal?: AbortSignal): Promise<CodexAuthResult> {
+    if (this.activeLogouts > 0)
+      return {
+        ok: false,
+        status: await this.status(),
+        error: "ChatGPT logout is in progress",
+      };
+    if (this.activeLogin)
+      return {
+        ok: false,
+        status: await this.status(),
+        error: "ChatGPT login is already in progress",
+      };
     if (this.refreshInFlight) return this.refreshInFlight;
     const work = this.performRefresh(signal);
     this.refreshInFlight = work;
@@ -437,6 +490,7 @@ export class CodexOAuthBridge {
   }
 
   private async performRefresh(signal?: AbortSignal): Promise<CodexAuthResult> {
+    const generation = this.authorizationGeneration;
     const unavailable = await this.requireAvailable("refresh");
     if (unavailable) return unavailable;
     const credential = await this.readCredential();
@@ -444,16 +498,32 @@ export class CodexOAuthBridge {
       return this.unauthorized("No ChatGPT/Codex OAuth credential is stored");
     this.emit({ type: "refresh_started" });
     try {
-      const refreshed = await (await this.loadAuth()).refresh(
+      signal?.throwIfAborted();
+      const auth = await this.loadAuth();
+      signal?.throwIfAborted();
+      if (generation !== this.authorizationGeneration)
+        throw new Error("ChatGPT authorization changed during refresh");
+      const refreshed = await auth.refresh(
         credential,
         signal ?? new AbortController().signal,
       );
       const current = await this.readCredential();
+      if (generation !== this.authorizationGeneration)
+        throw new Error("ChatGPT authorization changed during refresh");
       if (!current || current.refresh !== credential.refresh)
         return this.unauthorized(
           "ChatGPT authorization changed during refresh",
         );
-      await this.secretStore.set(this.credentialRef, JSON.stringify(refreshed));
+      signal?.throwIfAborted();
+      if (!isOAuthCredential(refreshed) || refreshed.expires <= Date.now())
+        throw new Error("OAuth refresh returned an invalid credential");
+      this.refreshPersistence = this.secretStore.set(
+        this.credentialRef,
+        JSON.stringify(refreshed),
+      );
+      await this.refreshPersistence;
+      if (generation !== this.authorizationGeneration)
+        throw new Error("ChatGPT authorization changed during refresh");
       this.invalidatedReason = undefined;
       this.emit({
         type: "refreshed",
@@ -463,6 +533,8 @@ export class CodexOAuthBridge {
       return { ok: true, status: await this.status() };
     } catch (error) {
       const reason = error instanceof Error ? error.message : String(error);
+      if (signal?.aborted || generation !== this.authorizationGeneration)
+        return { ok: false, status: await this.status(), error: reason };
       this.invalidatedReason = reason;
       this.emit({ type: "unauthorized", reason });
       this.emit({ type: "error", operation: "refresh", reason });
@@ -479,6 +551,8 @@ export class CodexOAuthBridge {
         },
         error: reason,
       };
+    } finally {
+      this.refreshPersistence = undefined;
     }
   }
 
@@ -523,15 +597,57 @@ export class CodexOAuthBridge {
     updated: unknown,
     previousRefresh: string,
   ): Promise<void> {
-    if (!isOAuthCredential(updated)) return;
+    if (this.activeLogouts > 0) return;
+    if (this.pendingSyncs >= MAX_PENDING_CREDENTIAL_SYNCS)
+      throw new Error("OAuth credential sync queue limit reached");
+    this.pendingSyncs++;
+    const generation = this.authorizationGeneration;
+    const work = this.syncWork
+      .then(() =>
+        this.performSyncCredential(updated, previousRefresh, generation),
+      )
+      .finally(() => {
+        this.pendingSyncs--;
+      });
+    this.syncWork = work.catch(() => undefined);
+    return work;
+  }
+
+  private async performSyncCredential(
+    updated: unknown,
+    previousRefresh: string,
+    generation: number,
+  ): Promise<void> {
+    if (generation !== this.authorizationGeneration) return;
+    if (
+      !isOAuthCredential(updated) ||
+      updated.expires <= Date.now() ||
+      this.activeLogouts > 0
+    )
+      return;
     const current = await this.readCredential();
+    if (generation !== this.authorizationGeneration || this.activeLogouts > 0)
+      return;
     if (!current || current.refresh !== previousRefresh) return;
     if (
       updated.refresh === current.refresh &&
-      updated.access === current.access
+      updated.access === current.access &&
+      updated.expires === current.expires &&
+      updated.accountId === current.accountId
     )
       return;
-    await this.secretStore.set(this.credentialRef, JSON.stringify(updated));
+    const persistence = this.secretStore.set(
+      this.credentialRef,
+      JSON.stringify(updated),
+    );
+    this.syncPersistence.add(persistence);
+    try {
+      await persistence;
+    } finally {
+      this.syncPersistence.delete(persistence);
+    }
+    if (generation !== this.authorizationGeneration || this.activeLogouts > 0)
+      return;
     this.invalidatedReason = undefined;
     this.emit({
       type: "refreshed",
@@ -541,26 +657,39 @@ export class CodexOAuthBridge {
   }
 
   async logout(): Promise<CodexAuthResult> {
-    const hadCredential = Boolean(await this.readCredential());
-    this.invalidatedReason = undefined;
+    this.activeLogouts++;
     try {
-      await this.secretStore.delete(this.credentialRef);
-      this.emit({ type: "logout" });
-      return { ok: true, status: await this.status() };
-    } catch (error) {
-      const reason = error instanceof Error ? error.message : String(error);
-      this.emit({ type: "error", operation: "logout", reason });
-      return {
-        ok: false,
-        status: {
-          provider: "openai-codex",
-          available: this.availability.available,
-          authorized: hadCredential,
-          state: this.availability.available ? "authorized" : "unavailable",
-          reason,
-        },
-        error: reason,
-      };
+      this.authorizationGeneration++;
+      this.activeLogin?.abort();
+      const writes = [
+        this.loginPersistence,
+        this.refreshPersistence,
+        ...this.syncPersistence,
+      ];
+      await Promise.all(writes.map((write) => write?.catch(() => undefined)));
+      const hadCredential = Boolean(await this.readCredential());
+      this.invalidatedReason = undefined;
+      try {
+        await this.secretStore.delete(this.credentialRef);
+        this.emit({ type: "logout" });
+        return { ok: true, status: await this.status() };
+      } catch (error) {
+        const reason = error instanceof Error ? error.message : String(error);
+        this.emit({ type: "error", operation: "logout", reason });
+        return {
+          ok: false,
+          status: {
+            provider: "openai-codex",
+            available: this.availability.available,
+            authorized: hadCredential,
+            state: this.availability.available ? "authorized" : "unavailable",
+            reason,
+          },
+          error: reason,
+        };
+      }
+    } finally {
+      this.activeLogouts--;
     }
   }
 
@@ -568,7 +697,8 @@ export class CodexOAuthBridge {
     operation: "login" | "refresh",
   ): Promise<CodexAuthResult | undefined> {
     if (this.availability.available) return undefined;
-    const reason = this.availability.reason ?? "Engine OAuth loader is unavailable";
+    const reason =
+      this.availability.reason ?? "Engine OAuth loader is unavailable";
     this.emit({ type: "unavailable", reason });
     return {
       ok: false,
@@ -611,7 +741,9 @@ export class CodexOAuthBridge {
         !isRecord(module) ||
         typeof module.loadOpenAICodexOAuth !== "function"
       )
-        throw new Error("Engine OAuth loader does not export loadOpenAICodexOAuth");
+        throw new Error(
+          "Engine OAuth loader does not export loadOpenAICodexOAuth",
+        );
       const auth = await (
         module.loadOpenAICodexOAuth as () => Promise<unknown>
       )();
@@ -637,7 +769,13 @@ export class CodexOAuthBridge {
   }
 
   private emit(event: CodexAuthEvent): void {
-    this.options.onEvent?.(event);
+    try {
+      void Promise.resolve(this.options.onEvent?.(event)).catch(
+        () => undefined,
+      );
+    } catch {
+      // Observer failures must not change authentication or cleanup semantics.
+    }
   }
 }
 

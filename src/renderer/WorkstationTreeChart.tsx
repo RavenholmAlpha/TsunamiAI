@@ -3,6 +3,7 @@ import { TooltipComponent } from "echarts/components";
 import * as echarts from "echarts/core";
 import { SVGRenderer } from "echarts/renderers";
 import { useEffect, useMemo, useRef, useState } from "react";
+import { Select } from "./ui/index.js";
 import type { WorkstationCanvas } from "./workstationCanvas.js";
 import {
   buildWorkstationTree,
@@ -242,10 +243,10 @@ export function WorkstationTreeChart({
           <strong>{title}</strong>
           <span>{relationLabel}</span>
         </div>
-        <select
+        <Select
           aria-label={jumpLabel ?? title}
           value={selectedId ?? ""}
-          onChange={(event) => onSelect(event.target.value)}
+          onChange={(next) => onSelect(next)}
         >
           <option value="">{jumpLabel ?? title}</option>
           {canvas.cards.map(({ desk }) => (
@@ -253,7 +254,7 @@ export function WorkstationTreeChart({
               {desk.title}
             </option>
           ))}
-        </select>
+        </Select>
       </div>
       <div className="workstations-tree-viewport">
         <div

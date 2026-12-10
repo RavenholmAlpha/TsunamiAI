@@ -3,9 +3,9 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { HostClient } from "../src/desktop/host-client.js";
+import { EngineAdapter } from "../src/runtime/engine-adapter.js";
 import { RuntimeHost } from "../src/runtime/host.js";
 import { CodexOAuthBridge } from "../src/runtime/oauth-bridge.js";
-import { EngineAdapter } from "../src/runtime/engine-adapter.js";
 import type { AppSnapshot } from "../src/shared/contracts.js";
 
 const roots: string[] = [];

@@ -16,6 +16,9 @@ type GoalRun = {
 };
 
 class FakeGoalStore {
+  readonly db = {
+    transaction: <T>(operation: () => T) => ({ immediate: operation }),
+  };
   private readonly goals = new Map<string, Goal>();
   private readonly runs = new Map<string, GoalRun>();
   readonly events: Array<{ type: string; payload: Record<string, unknown> }> =
@@ -124,6 +127,61 @@ describe("Goal runtime binding", () => {
     expect(goal.status).toBe("active");
     expect(store.getGoalRun("run_1")?.tokens).toBe(20);
     expect(goal.evidence).toContain("verified output");
+  });
+
+  it("does not lower cumulative usage when older reports arrive later", () => {
+    const store = new FakeGoalStore();
+    const controller = new GoalController(store as never);
+    controller.start("goal_1");
+    controller.attachRun("goal_1", "run_1");
+    controller.recordRunProgress("goal_1", "run_1", {
+      progress: "first",
+      tokens: 50,
+      durationMs: 100,
+    });
+    controller.recordRunProgress("goal_1", "run_1", {
+      progress: "older tokens",
+      tokens: 10,
+      durationMs: 120,
+    });
+    expect(store.getGoalRun("run_1")).toMatchObject({
+      tokens: 50,
+      durationMs: 120,
+    });
+    controller.recordRunProgress("goal_1", "run_1", {
+      progress: "older time",
+      tokens: 60,
+      durationMs: 5,
+    });
+    expect(store.getGoalRun("run_1")).toMatchObject({
+      tokens: 60,
+      durationMs: 120,
+    });
+  });
+
+  it("does not restore exhausted budget through a stale paused-run report", () => {
+    const store = new FakeGoalStore();
+    const controller = new GoalController(store as never);
+    controller.start("goal_1");
+    controller.attachRun("goal_1", "run_1");
+    controller.pause("goal_1");
+    controller.recordRunProgress("goal_1", "run_1", {
+      progress: "late usage",
+      tokens: 101,
+      durationMs: 100,
+      status: "succeeded",
+    });
+    controller.recordRunProgress("goal_1", "run_1", {
+      progress: "stale usage",
+      tokens: 1,
+      durationMs: 1,
+    });
+    expect(store.getGoalRun("run_1")).toMatchObject({
+      status: "succeeded",
+      tokens: 101,
+      durationMs: 100,
+    });
+    expect(controller.resume("goal_1").status).toBe("budget_exceeded");
   });
 
   it("blocks a goal when an attached run exceeds token budget", () => {

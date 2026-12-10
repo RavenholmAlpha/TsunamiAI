@@ -1,7 +1,51 @@
 import { describe, expect, it } from "vitest";
-import { parsePullRequests, summarizeChecks } from "../src/runtime/github.js";
+import {
+  parseCheckDetails,
+  parsePullRequests,
+  summarizeChecks,
+} from "../src/runtime/github.js";
 
 describe("github PR summaries", () => {
+  it("preserves check details and rejects malformed rows and unsafe links", () => {
+    const details = parseCheckDetails([
+      null,
+      1,
+      [],
+      {
+        name: "unit tests",
+        status: "COMPLETED",
+        conclusion: "FAILURE",
+        detailsUrl: "https://github.com/o/r/actions/runs/1",
+      },
+      {
+        context: "external CI",
+        state: "PENDING",
+        targetUrl: "https://ci.example.test/job/2",
+      },
+      { name: "unsafe", state: "SUCCESS", targetUrl: "javascript:alert(1)" },
+      {
+        name: "credentials",
+        state: "SUCCESS",
+        targetUrl: "https://user:secret@example.test",
+      },
+    ]);
+    expect(details).toHaveLength(4);
+    expect(details[0]).toMatchObject({
+      name: "unit tests",
+      state: "failed",
+      conclusion: "FAILURE",
+      url: "https://github.com/o/r/actions/runs/1",
+    });
+    expect(details[1]).toMatchObject({ name: "external CI", state: "pending" });
+    expect(details[2]?.url).toBeUndefined();
+    expect(details[3]?.url).toBeUndefined();
+    expect(summarizeChecks([null, []])).toEqual({
+      passed: 0,
+      failed: 0,
+      pending: 0,
+    });
+  });
+
   it("counts check runs and status contexts", () => {
     expect(
       summarizeChecks([

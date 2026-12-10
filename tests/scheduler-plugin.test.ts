@@ -95,7 +95,7 @@ describe("scheduler and plugin lifecycle", () => {
       manager.toggle("fixture-report", false);
       await expect(
         manager.invoke("fixture-report", { input: "blocked" }),
-      ).rejects.toThrow(/not installed or enabled/);
+      ).rejects.toThrow(/not enabled/);
       manager.toggle("fixture-report", true);
       await manager.uninstall("fixture-report");
       expect(manager.list()).toHaveLength(0);

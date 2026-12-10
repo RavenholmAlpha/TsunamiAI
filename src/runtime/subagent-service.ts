@@ -1,7 +1,9 @@
 import crypto from "node:crypto";
+import { realpath } from "node:fs/promises";
 import type { PermissionMode } from "../shared/contracts.js";
 import type { RunOverrides } from "./agent-engine.js";
 import { GitService } from "./git.js";
+import { acquireGitOperationLock } from "./git-operation-lock.js";
 import type { CoordinatorEvent, MultiAgentCoordinator } from "./multi-agent.js";
 import type { RuntimeStore } from "./store.js";
 import { loadRoles, type SubagentRole } from "./subagent-roles.js";
@@ -23,7 +25,13 @@ export interface SubagentRecord {
   projectId: string;
   worktreePath?: string;
   branch?: string;
+  baselineRevision?: string;
+  archivedReviewRevision?: string;
+  mergeApplied?: boolean;
+  mergedCommit?: string;
+  cleanupWarning?: string;
   status: SubagentStatus;
+  error?: string;
   /** Settings reused when send_message continues the same child session. */
   permissionMode: PermissionMode;
   readOnly: boolean;
@@ -39,6 +47,10 @@ export interface SubagentResult extends SubagentRecord {
   diffSummary: string;
   error?: string;
 }
+
+export type SubagentMergeResult =
+  | { merged: true; commit: string; cleanupWarning?: string }
+  | { merged: false; reason: string; conflicts?: string[] };
 
 export interface SpawnInput {
   description: string;
@@ -110,10 +122,63 @@ export interface SubagentServiceDeps {
  * git worktree through the coordinator.
  */
 export class SubagentService {
+  private stopping = false;
+  private stopTask?: Promise<void>;
+  private readonly lifetime = new Set<Promise<unknown>>();
+  private readonly lifetimeErrors: unknown[] = [];
+  private own<T>(task: Promise<T>): Promise<T> {
+    this.lifetime.add(task);
+    void task.then(
+      () => {
+        this.lifetime.delete(task);
+      },
+      (error) => {
+        this.lifetime.delete(task);
+        if (
+          this.stopping &&
+          !(
+            error instanceof Error &&
+            /^(Subagent service|Coordinator) stopping$/.test(error.message)
+          ) &&
+          !this.lifetimeErrors.includes(error)
+        )
+          this.lifetimeErrors.push(error);
+      },
+    );
+    return task;
+  }
+  stopAdmission(): void {
+    this.stopping = true;
+  }
+  shutdown(): Promise<void> {
+    this.stopAdmission();
+    this.stopTask ??= (async () => {
+      const cancellations = await Promise.allSettled(
+        [...this.records.values()]
+          .filter((record) => record.status === "running")
+          .map((record) => this.deps.runs.abort(record.runId)),
+      );
+      while (this.lifetime.size) await Promise.allSettled([...this.lifetime]);
+      await Promise.allSettled([...this.completions.values()]);
+      const failures = [
+        ...this.lifetimeErrors,
+        ...cancellations
+          .filter(
+            (result): result is PromiseRejectedResult =>
+              result.status === "rejected",
+          )
+          .map((result) => result.reason),
+      ];
+      if (failures.length)
+        throw new AggregateError(failures, "Subagent finalization failed");
+    })();
+    return this.stopTask;
+  }
   private readonly git = new GitService();
   private readonly records = new Map<string, SubagentRecord>();
   private readonly completions = new Map<string, Promise<SubagentResult>>();
   private readonly slots = new Map<string, Set<Promise<void>>>();
+  private readonly mergingWorkspaces = new Set<string>();
   /** Finished background agents not yet seen by their parent, per parent session. */
   private readonly notifications = new Map<
     string,
@@ -152,7 +217,14 @@ export class SubagentService {
     return undefined;
   }
 
-  async spawn(
+  spawn(
+    ...args: Parameters<SubagentService["spawnOwned"]>
+  ): ReturnType<SubagentService["spawnOwned"]> {
+    if (this.stopping)
+      return Promise.reject(new Error("Subagent service stopping"));
+    return this.own(this.spawnOwned(...args));
+  }
+  private async spawnOwned(
     parent: ParentContext,
     input: SpawnInput,
   ): Promise<SubagentResult | { id: string; status: "running" }> {
@@ -202,6 +274,12 @@ export class SubagentService {
         );
         ({ projectId, worktreePath, branch } = workspace);
       }
+      const baseline = worktreePath
+        ? await this.git.snapshot(worktreePath, `${id}-review-base`)
+        : undefined;
+      if (worktreePath && !baseline)
+        throw new Error("Cannot capture sub-agent review baseline");
+      if (this.stopping) throw new Error("Subagent service stopping");
       const session = store.createSession(
         projectId,
         input.description,
@@ -229,6 +307,7 @@ export class SubagentService {
         runId,
         projectId,
         ...(worktreePath ? { worktreePath, branch } : {}),
+        ...(baseline ? { baselineRevision: baseline.commit } : {}),
         status: "running",
         permissionMode,
         readOnly: role.readOnly,
@@ -250,7 +329,7 @@ export class SubagentService {
           ...(worktreePath ? { worktreePath } : {}),
         },
       });
-      const done = this.finish(record).finally(release);
+      const done = this.own(this.finish(record).finally(release));
       this.completions.set(id, done);
       if (input.run_in_background) return { id, status: "running" };
       return done;
@@ -274,8 +353,11 @@ export class SubagentService {
     timeoutMs = this.timeoutMs,
   ): Promise<SubagentResult[]> {
     const pending = ids.map((id) => {
-      this.owned(parentSessionId, id);
-      return this.completions.get(id) as Promise<SubagentResult>;
+      const record = this.owned(parentSessionId, id);
+      const completion = this.completions.get(id);
+      if (completion) return completion;
+      if (record.status !== "running") return this.readResult(record);
+      throw new Error("Sub-agent has no active completion handle");
     });
     let timer: NodeJS.Timeout | undefined;
     const timeout = new Promise<undefined>((resolve) => {
@@ -302,6 +384,58 @@ export class SubagentService {
     return results;
   }
 
+  /** Read a review page; continuation must refer to the same captured worktree. */
+  async reviewDiff(
+    parentSessionId: string,
+    id: string,
+    offset = 0,
+    limit = 6000,
+    expectedTree?: string,
+  ) {
+    const record = this.owned(parentSessionId, id);
+    if (!record.worktreePath && !record.archivedReviewRevision)
+      throw new Error("Only worktree sub-agents have review diffs");
+    if (record.status === "running")
+      throw new Error("Wait for the sub-agent to finish before reviewing");
+    if (
+      !Number.isSafeInteger(offset) ||
+      offset < 0 ||
+      !Number.isSafeInteger(limit) ||
+      limit < 2 ||
+      limit > 12000
+    )
+      throw new Error(
+        "Review offset must be non-negative and limit must be 2..12000 characters",
+      );
+    if (offset > 0 && !expectedTree)
+      throw new Error(
+        "Continuation pages require expected_tree from the preceding page",
+      );
+    const diff = await this.reviewSource(record);
+    if (!diff.ok || !diff.currentTree)
+      throw new Error(diff.stderr || "Review diff unavailable");
+    if (expectedTree && expectedTree !== diff.currentTree)
+      throw new Error(
+        "Review snapshot changed; restart at offset 0 without expected_tree",
+      );
+    const text = diff.stdout;
+    if (offset > text.length)
+      throw new Error("Review offset exceeds diff length");
+    let end = Math.min(offset + limit, text.length);
+    const last = text.charCodeAt(end - 1);
+    if (end < text.length && last >= 0xd800 && last <= 0xdbff) end--;
+    return {
+      agentId: id,
+      baselineRevision: record.baselineRevision,
+      currentTree: diff.currentTree,
+      offset,
+      totalCharacters: text.length,
+      diff: text.slice(offset, end),
+      ...(end < text.length ? { nextOffset: end } : {}),
+      verified: false,
+    };
+  }
+
   /** Take and clear the notifications waiting for a parent session. */
   drainNotifications(parentSessionId: string): string[] {
     const queue = this.notifications.get(parentSessionId) ?? [];
@@ -314,10 +448,33 @@ export class SubagentService {
     id: string,
     discard = false,
   ): Promise<SubagentRecord> {
+    this.owned(parentSessionId, id);
+    if (!discard) return this.cancelOwned(parentSessionId, id, false);
+    const root = await realpath(this.projectRootOf(parentSessionId));
+    const key = process.platform === "win32" ? root.toLowerCase() : root;
+    if (this.mergingWorkspaces.has(key))
+      throw new Error(
+        "Another merge or worktree cleanup is in progress for this workspace",
+      );
+    this.mergingWorkspaces.add(key);
+    let release: (() => Promise<void>) | undefined;
+    try {
+      release = await acquireGitOperationLock(root);
+      return await this.cancelOwned(parentSessionId, id, true);
+    } finally {
+      await release?.();
+      this.mergingWorkspaces.delete(key);
+    }
+  }
+
+  private async cancelOwned(
+    parentSessionId: string,
+    id: string,
+    discard: boolean,
+  ): Promise<SubagentRecord> {
     const record = this.owned(parentSessionId, id);
-    if (record.status === "running")
-      await this.deps.runs.abort(record.runId).catch(() => undefined);
-    await this.completions.get(id)?.catch(() => undefined);
+    if (record.status === "running") await this.deps.runs.abort(record.runId);
+    await this.completions.get(id);
     if (discard && record.worktreePath) {
       await this.removeWorkspace(parentSessionId, record);
       this.deps.emit({
@@ -337,26 +494,106 @@ export class SubagentService {
     parentSessionId: string,
     id: string,
     approve: () => Promise<boolean>,
-  ): Promise<
-    | { merged: true; commit: string }
-    | { merged: false; reason: string; conflicts?: string[] }
-  > {
+  ): Promise<SubagentMergeResult> {
+    this.owned(parentSessionId, id);
+    const root = await realpath(this.projectRootOf(parentSessionId));
+    const key = process.platform === "win32" ? root.toLowerCase() : root;
+    if (this.mergingWorkspaces.has(key))
+      return {
+        merged: false,
+        reason: "Another merge is in progress for this workspace",
+      };
+    this.mergingWorkspaces.add(key);
+    let release: (() => Promise<void>) | undefined;
+    try {
+      release = await acquireGitOperationLock(root);
+      return await this.mergeOwned(root, parentSessionId, id, approve);
+    } catch (error) {
+      return {
+        merged: false,
+        reason: error instanceof Error ? error.message : String(error),
+      };
+    } finally {
+      await release?.();
+      this.mergingWorkspaces.delete(key);
+    }
+  }
+
+  private async mergeOwned(
+    root: string,
+    parentSessionId: string,
+    id: string,
+    approve: () => Promise<boolean>,
+  ): Promise<SubagentMergeResult> {
     const record = this.owned(parentSessionId, id);
+    if (record.mergeApplied)
+      return {
+        merged: true,
+        commit: record.mergedCommit ?? "",
+        ...(record.cleanupWarning
+          ? { cleanupWarning: record.cleanupWarning }
+          : {}),
+      };
     if (!record.worktreePath || !record.branch)
       return { merged: false, reason: "Only worktree agents can be merged" };
     if (record.status === "running")
       return { merged: false, reason: "Sub-agent is still running" };
-    const root = this.projectRootOf(parentSessionId);
+    if (record.status !== "succeeded")
+      return {
+        merged: false,
+        reason: "Only successful sub-agents can be merged",
+      };
     if (!(await this.git.isClean(root)))
       return {
         merged: false,
         reason:
           "Parent working tree has uncommitted changes; commit or stash them first",
       };
-    // The worker leaves its edits uncommitted; commit them on its branch.
-    if (!(await this.git.isClean(record.worktreePath))) {
-      await this.git.run(record.worktreePath, ["add", "-A"]);
-      const commit = await this.git.run(record.worktreePath, [
+    const workerPath = record.worktreePath;
+    const branch = record.branch;
+    const beforeTree = await this.git.worktreeTree(workerPath);
+    const beforeHead = await this.git.run(root, ["rev-parse", "HEAD"]);
+    const beforeWorkerHead = await this.git.run(workerPath, [
+      "rev-parse",
+      "HEAD",
+    ]);
+    if (!beforeTree || !beforeHead.ok || !beforeWorkerHead.ok)
+      return {
+        merged: false,
+        reason: "Cannot capture merge approval baseline",
+      };
+    if ((await approve()) !== true)
+      return { merged: false, reason: "Merge was denied" };
+    const afterHead = await this.git.run(root, ["rev-parse", "HEAD"]);
+    const afterWorkerHead = await this.git.run(workerPath, [
+      "rev-parse",
+      "HEAD",
+    ]);
+    if (
+      !afterWorkerHead.ok ||
+      afterWorkerHead.stdout !== beforeWorkerHead.stdout ||
+      record.status !== "succeeded" ||
+      record.worktreePath !== workerPath ||
+      record.branch !== branch ||
+      !afterHead.ok ||
+      afterHead.stdout !== beforeHead.stdout ||
+      !(await this.git.isClean(root)) ||
+      (await this.git.worktreeTree(workerPath)) !== beforeTree
+    )
+      return {
+        merged: false,
+        reason:
+          "Workspace changed while awaiting approval; review and approve again",
+      };
+    // Stage and commit only after approval and the freshness check.
+    if (!(await this.git.isClean(workerPath))) {
+      const staged = await this.git.run(workerPath, ["add", "-A", "--", ":/"]);
+      if (!staged.ok)
+        return {
+          merged: false,
+          reason: staged.stderr.trim() || "Could not stage worker changes",
+        };
+      const commit = await this.git.run(workerPath, [
         "commit",
         "-qm",
         `tsunami: ${record.description}`,
@@ -367,9 +604,7 @@ export class SubagentService {
           reason: commit.stderr.trim() || "Could not commit worker changes",
         };
     }
-    if (!(await approve()))
-      return { merged: false, reason: "Merge was denied" };
-    const out = await this.git.merge(root, record.branch);
+    const out = await this.git.merge(root, branch);
     if (!out.ok)
       return {
         merged: false,
@@ -381,13 +616,36 @@ export class SubagentService {
     const head = (
       await this.git.run(root, ["rev-parse", "HEAD"])
     ).stdout.trim();
-    await this.removeWorkspace(parentSessionId, record);
+    record.mergeApplied = true;
+    record.mergedCommit = head;
+    this.deps.store.saveSubagent(record);
+    try {
+      await this.removeWorkspace(parentSessionId, record);
+      delete record.cleanupWarning;
+    } catch (error) {
+      record.cleanupWarning =
+        error instanceof Error ? error.message : String(error);
+    }
+    this.deps.store.saveSubagent(record);
     this.deps.emit({
       type: "multi_agent.merged",
       sessionId: record.sessionId,
-      payload: { agentId: id, parentSessionId, commit: head },
+      payload: {
+        agentId: id,
+        parentSessionId,
+        commit: head,
+        ...(record.cleanupWarning
+          ? { cleanupWarning: record.cleanupWarning }
+          : {}),
+      },
     });
-    return { merged: true, commit: head };
+    return {
+      merged: true,
+      commit: head,
+      ...(record.cleanupWarning
+        ? { cleanupWarning: record.cleanupWarning }
+        : {}),
+    };
   }
 
   private projectRootOf(sessionId: string): string {
@@ -405,9 +663,26 @@ export class SubagentService {
   ): Promise<void> {
     if (!record.worktreePath) return;
     const root = this.projectRootOf(parentSessionId);
-    await this.git.removeWorktree(root, record.worktreePath, true);
+    const archive = await this.git.snapshot(
+      record.worktreePath,
+      `${record.id}-archived-review`,
+    );
+    if (!archive)
+      throw new Error(
+        "Cannot archive review evidence; worktree was not removed",
+      );
+    record.archivedReviewRevision = archive.commit;
+    this.deps.store.saveSubagent(record);
+    const removed = await this.git.removeWorktree(
+      root,
+      record.worktreePath,
+      true,
+    );
+    if (!removed.ok)
+      throw new Error(removed.stderr || "Could not remove worker worktree");
     if (record.branch) await this.git.deleteBranch(root, record.branch);
     delete record.worktreePath;
+    delete record.cleanupWarning;
     this.deps.store.saveSubagent(record);
   }
 
@@ -416,8 +691,7 @@ export class SubagentService {
     await Promise.all(
       this.list(parentSessionId).map(async (child) => {
         await this.cancelChildren(child.sessionId);
-        if (child.status === "running")
-          await this.deps.runs.abort(child.runId).catch(() => undefined);
+        if (child.status === "running") await this.deps.runs.abort(child.runId);
       }),
     );
   }
@@ -430,10 +704,10 @@ export class SubagentService {
     const record = this.owned(parentSessionId, id);
     if (record.status === "running") {
       // Delivered as the next turn once the current one ends.
-      const next = (this.completions.get(id) ?? Promise.resolve())
-        .catch(() => undefined)
-        .then(() => this.continueRun(record, message));
-      this.completions.set(id, next);
+      const next = (this.completions.get(id) ?? Promise.resolve()).then(() =>
+        this.continueRun(record, message),
+      );
+      this.completions.set(id, this.own(next));
       return { id, status: "queued" };
     }
     return this.continueRun(record, message);
@@ -443,6 +717,11 @@ export class SubagentService {
     record: SubagentRecord,
     message: string,
   ): Promise<SubagentResult> {
+    if (this.stopping) throw new Error("Subagent service stopping");
+    if (record.mergeApplied)
+      throw new Error(
+        "Sub-agent was already merged; start a new agent for further changes",
+      );
     const { runId } = this.deps.runs.start(
       record.sessionId,
       message,
@@ -455,8 +734,9 @@ export class SubagentService {
     );
     record.runId = runId;
     record.status = "running";
+    delete record.error;
     this.deps.store.saveSubagent(record);
-    const done = this.finish(record);
+    const done = this.own(this.finish(record));
     this.completions.set(record.id, done);
     return done;
   }
@@ -520,17 +800,45 @@ export class SubagentService {
    */
   recover(resume: (runId: string) => void): string[] {
     const recovered: string[] = [];
-    for (const raw of this.deps.store.listSubagents({ status: "running" })) {
+    for (const raw of this.deps.store.listSubagents()) {
       const record = raw as SubagentRecord;
       if (this.records.has(record.id)) continue;
       this.records.set(record.id, record);
+      if (record.status !== "running") continue;
       const status = this.deps.store.getRun(record.runId)?.status;
-      if (status === "unknown") {
-        this.completions.set(record.id, this.finish(record, UNCERTAIN));
+      let completion: Promise<SubagentResult>;
+      if (!status) {
+        completion = this.finish(
+          record,
+          "Sub-agent run record is missing; execution was not resumed",
+        );
+      } else if (status === "unknown") {
+        completion = this.finish(record, UNCERTAIN);
       } else {
-        if (status === "interrupted") resume(record.runId);
-        this.completions.set(record.id, this.finish(record));
+        try {
+          if (status === "interrupted") resume(record.runId);
+          completion = this.finish(record);
+        } catch (error) {
+          completion = this.finish(
+            record,
+            "Sub-agent recovery failed: " +
+              (error instanceof Error ? error.message : String(error)),
+          );
+        }
       }
+      this.completions.set(record.id, this.own(completion));
+      const slots =
+        this.slots.get(record.parentSessionId) ?? new Set<Promise<void>>();
+      this.slots.set(record.parentSessionId, slots);
+      const occupied = completion.then(
+        () => {
+          slots.delete(occupied);
+        },
+        () => {
+          slots.delete(occupied);
+        },
+      );
+      slots.add(occupied);
       recovered.push(record.id);
     }
     return recovered;
@@ -549,7 +857,7 @@ export class SubagentService {
     }
     let error: string | undefined = forcedError;
     if (!TERMINAL.has(status ?? "")) {
-      await this.deps.runs.abort(record.runId).catch(() => undefined);
+      await this.deps.runs.abort(record.runId);
       record.status = "timed_out";
       error = "Sub-agent timed out";
     } else {
@@ -560,15 +868,11 @@ export class SubagentService {
             ? "cancelled"
             : "failed";
     }
+    if (error) record.error = error;
+    else delete record.error;
     store.saveSubagent(record);
-    const answer =
-      store
-        .listMessages(record.sessionId)
-        .filter((message) => message.role === "assistant" && !message.toolName)
-        .at(-1)?.text ?? "";
-    const { changedFiles, diffSummary } = record.worktreePath
-      ? await this.summarizeDiff(record.worktreePath)
-      : { changedFiles: [], diffSummary: "" };
+    const result = await this.readResult(record, error);
+    const { answer, diffSummary } = result;
     this.deps.emit({
       type:
         record.status === "succeeded"
@@ -584,13 +888,6 @@ export class SubagentService {
         ...(error ? { error } : {}),
       },
     });
-    const result: SubagentResult = {
-      ...record,
-      answer,
-      changedFiles,
-      diffSummary,
-      ...(error ? { error } : {}),
-    };
     if (record.background) {
       const queue = this.notifications.get(record.parentSessionId) ?? [];
       queue.push({
@@ -607,19 +904,63 @@ export class SubagentService {
     return result;
   }
 
-  /** Uncommitted worker changes, read without touching the index. */
+  private async readResult(
+    record: SubagentRecord,
+    error?: string,
+  ): Promise<SubagentResult> {
+    const answer =
+      this.deps.store
+        .listMessages(record.sessionId)
+        .filter((message) => message.role === "assistant" && !message.toolName)
+        .at(-1)?.text ?? "";
+    const changes =
+      record.worktreePath || record.archivedReviewRevision
+        ? await this.summarizeDiff(record)
+        : { changedFiles: [], diffSummary: "" };
+    return { ...record, answer, ...changes, ...(error ? { error } : {}) };
+  }
+
+  private reviewSource(record: SubagentRecord) {
+    return record.worktreePath
+      ? this.git.diffFromBaseline(record.worktreePath, record.baselineRevision)
+      : this.git.diffRevisions(
+          this.projectRootOf(record.parentSessionId),
+          record.baselineRevision,
+          record.archivedReviewRevision ?? "",
+        );
+  }
+
+  /** Full worker changes against launch revision, without touching the real index. */
   private async summarizeDiff(
-    worktreePath: string,
+    record: SubagentRecord,
   ): Promise<{ changedFiles: string[]; diffSummary: string }> {
-    const status = await this.git.run(worktreePath, ["status", "--porcelain"]);
-    const changedFiles = status.ok
-      ? status.stdout
-          .split(/\r?\n/)
-          .filter(Boolean)
-          .map((line) => line.slice(3))
-      : [];
-    const diff = await this.git.run(worktreePath, ["diff", "HEAD"]);
-    const text = diff.ok ? diff.stdout : "";
+    const diff = await this.reviewSource(record);
+    if (!diff.ok || !diff.currentTree)
+      return {
+        changedFiles: [],
+        diffSummary: `[Diff unavailable: ${diff.stderr || "cannot capture review evidence"}]`,
+      };
+    const names = await this.git.run(
+      record.worktreePath ?? this.projectRootOf(record.parentSessionId),
+      [
+        "diff",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--no-renames",
+        "--name-only",
+        "-z",
+        record.baselineRevision!,
+        diff.currentTree,
+        "--",
+      ],
+    );
+    if (!names.ok)
+      return {
+        changedFiles: [],
+        diffSummary: `[Diff unavailable: ${names.stderr}]`,
+      };
+    const changedFiles = names.stdout.split("\0").filter(Boolean);
+    const text = diff.stdout;
     return {
       changedFiles,
       diffSummary:

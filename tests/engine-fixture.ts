@@ -56,7 +56,9 @@ const server = http.createServer((request, response) => {
 await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
 const address = server.address();
 assert(address && typeof address === "object");
-const root = await fs.mkdtemp(path.join(os.tmpdir(), "tsunami-engine-fixture-"));
+const root = await fs.mkdtemp(
+  path.join(os.tmpdir(), "tsunami-engine-fixture-"),
+);
 const project = path.join(root, "project");
 await fs.mkdir(project, { recursive: true });
 const adapter = new EngineAdapter({
@@ -82,10 +84,9 @@ try {
   assert.equal(result.settled, true, result.error);
   assert.match(result.assistantText, /Engine RPC completed/);
   assert.equal(
-    (await fs.readFile(path.join(project, "engine-result.txt"), "utf8")).replace(
-      /\r\n/g,
-      "\n",
-    ),
+    (
+      await fs.readFile(path.join(project, "engine-result.txt"), "utf8")
+    ).replace(/\r\n/g, "\n"),
     "engine rpc result\n",
   );
   console.log(

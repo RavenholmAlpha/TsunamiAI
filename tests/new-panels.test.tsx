@@ -2,6 +2,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 import { CommandPalette } from "../src/renderer/CommandPalette.js";
 import { ErrorBoundary } from "../src/renderer/ErrorBoundary.js";
+import { PluginAvailabilityControls } from "../src/renderer/PluginAvailabilityControls.js";
 import { TerminalPanel } from "../src/renderer/TerminalPanel.js";
 import { WorktreePanel } from "../src/renderer/WorktreePanel.js";
 
@@ -9,6 +10,40 @@ const noopRequest = async () => [];
 const noopSubscribe = () => () => {};
 
 describe("new renderer panels", () => {
+  it("renders unavailable plugin capability and blocks enabling", () => {
+    const html = renderToStaticMarkup(
+      <PluginAvailabilityControls
+        language="en-US"
+        enabled={false}
+        unavailableCapabilities={["network", "process"]}
+        enableLabel="Enable"
+        disableLabel="Disable"
+        onToggle={() => undefined}
+      />,
+    );
+    expect(html).toContain(
+      "Unavailable: current isolation cannot enforce network, process",
+    );
+    expect(html).toContain('disabled=""');
+    expect(html).toContain(">Enable</button>");
+  });
+
+  it("keeps an unsupported enabled plugin disableable", () => {
+    const html = renderToStaticMarkup(
+      <PluginAvailabilityControls
+        language="zh-CN"
+        enabled
+        unavailableCapabilities={["process"]}
+        enableLabel="启用"
+        disableLabel="禁用"
+        onToggle={() => undefined}
+      />,
+    );
+    expect(html).toContain("无法运行：当前隔离不支持 process");
+    expect(html).toContain(">禁用</button>");
+    expect(html).not.toContain('disabled=""');
+  });
+
   it("renders the command palette only when open", () => {
     const closed = renderToStaticMarkup(
       <CommandPalette

@@ -17,7 +17,7 @@ interface RequestBody {
   tools?: Array<{ function: { name: string } }>;
 }
 
-async function fixture(restricted = false) {
+async function fixture(restricted = false, role = "explore") {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "subagent-host-"));
   roots.push(root);
   if (restricted) {
@@ -71,7 +71,7 @@ async function fixture(restricted = false) {
                   arguments: JSON.stringify({
                     description: "Child fixture",
                     prompt: "CHILD_TASK_MARKER",
-                    subagent_type: restricted ? "reader" : "explore",
+                    subagent_type: restricted ? "reader" : role,
                   }),
                 },
               },
@@ -163,6 +163,32 @@ async function bounded<T>(promise: Promise<T>): Promise<T> {
 }
 
 describe("Host subagent lifecycle", () => {
+  it("launches the verifier with read-only tools and evidence-review instructions", async () => {
+    const env = await fixture(false, "verifier");
+    try {
+      await bounded(env.childSeen);
+      const names =
+        env.childBody?.tools?.map((tool) => tool.function.name) ?? [];
+      expect(names).toContain("read");
+      for (const name of names)
+        expect([
+          "read",
+          "grep",
+          "find",
+          "ls",
+          "vault_snapshot",
+          "vault_search",
+          "vault_list_leases",
+        ]).toContain(name);
+      const messages = JSON.stringify(env.childBody?.messages);
+      expect(messages).toContain("independent read-only verification");
+      expect(messages).toContain("Remaining Verification");
+      expect(messages).toContain("you cannot execute tests in this role");
+    } finally {
+      await env.cleanup();
+    }
+  }, 20000);
+
   it("closes the child Engine connection when its run is cancelled through IPC", async () => {
     const env = await fixture();
     try {

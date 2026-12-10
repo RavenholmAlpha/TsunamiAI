@@ -15,14 +15,16 @@
     "check:upstream": "node scripts/fetch-upstream.mjs --check",
     "fetch:upstream": "node scripts/fetch-upstream.mjs --build",
     "test": "vitest run --config vitest.config.ts",
-    "build:renderer": "vite build",
+    "build:renderer": "node --max-old-space-size=6144 node_modules/vite/bin/vite.js build",
     "build:preload": "esbuild src/desktop/preload.ts --bundle --platform=node --format=cjs --external:electron --outfile=dist-electron/desktop/preload.cjs",
     "build:vault": "npm --prefix vault run build",
     "build:vault-bundle": "esbuild src/runtime/vault-bundle-entry.ts --bundle --platform=node --format=cjs --external:better-sqlite3 --outfile=dist-electron/vault-bundle.cjs",
     "build:electron": "tsc -p tsconfig.electron.json && npm run build:preload && npm run build:vault && npm run build:vault-bundle",
     "build:browser": "node scripts/stage-browser.mjs",
     "build": "npm run typecheck && npm run build:renderer && npm run build:electron && npm run build:browser",
-    "package": "npm run rebuild:electron && npm run build && electron-builder --win nsis",
+    "build:search-tools": "node scripts/stage-search-tools.mjs",
+    "build:update-key": "node scripts/stage-update-key.mjs",
+    "package": "npm run build:search-tools && npm run build:update-key && npm run rebuild:electron && npm run build && electron-builder --win nsis",
     "start": "electron .",
     "rebuild:electron": "electron-rebuild -f -w better-sqlite3,node-pty -v 38.3.0",
     "rebuild:node": "npm rebuild better-sqlite3 node-pty",
@@ -33,8 +35,11 @@
     "verify:engine": "tsx tests/engine-fixture.ts",
     "verify:vault": "tsx tests/vault-bundle.ts",
     "verify:packaged-host": "tsx tests/packaged-host.ts",
+    "verify:built-host": "node scripts/verify-built-host.mjs",
+    "verify:oauth-loader": "node node_modules/vitest/vitest.mjs run --config vitest.config.ts --maxWorkers=1 tests/oauth-bridge.test.ts -t \"packaged Engine OAuth loader|bundled Engine browser OAuth flow\"",
     "verify:mcp": "tsx tests/mcp-fixture.ts",
     "verify:fixture": "tsx tests/fixture-vertical.ts",
+    "verify:product": "node scripts/verify-product.mjs",
     "verify:node": "node scripts/verify-node.mjs",
     "verify:electron": "node scripts/verify-electron.mjs"
   },
@@ -47,6 +52,7 @@
     "electron-log": "5.4.3",
     "highlight.js": "11.11.1",
     "marked": "18.0.14",
+    "monaco-editor": "0.57.0",
     "node-pty": "^1.1.0",
     "playwright": "1.52.0",
     "react": "19.1.1",
@@ -91,6 +97,15 @@
       "node_modules/uuid/**/*"
     ],
     "extraResources": [
+      {
+        "from": "dist-update/update-public.pem",
+        "to": "update-public.pem"
+      },
+      {
+        "from": "dist-search-tools",
+        "to": "upstream/search-tools",
+        "filter": ["rg.exe", "fd.exe", "manifest.json", "LICENSES.txt"]
+      },
       {
         "from": "skills",
         "to": "upstream/skills"

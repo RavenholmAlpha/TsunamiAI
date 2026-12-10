@@ -1,6 +1,4 @@
-import fs from "node:fs/promises";
 import type { AddressInfo } from "node:net";
-import path from "node:path";
 import { type Browser, chromium, type Page } from "playwright";
 import { createServer, type ViteDevServer } from "vite";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -9,18 +7,25 @@ import {
   SUBMISSION_LOCK_PREFIX,
 } from "../src/renderer/messageSubmissions.js";
 import type { AppSnapshot } from "../src/shared/contracts.js";
+import {
+  prepareRound3Evidence,
+  round3EvidencePath,
+} from "./repair-round3-evidence";
 
 let server: ViteDevServer;
 let browser: Browser;
 let baseUrl: string;
 
 async function capture(page: Page, name: string) {
-  const directory = path.resolve("output/playwright/release-improvements");
-  await fs.mkdir(directory, { recursive: true });
-  await page.screenshot({ path: path.join(directory, name), fullPage: true });
+  await page.screenshot({ path: round3EvidencePath(name), fullPage: true });
 }
 
 const fixture: AppSnapshot = {
+  schemaVersion: 2,
+  hostEpoch: "release-fixture",
+  snapshotSequence: 0,
+  pendingApprovals: [],
+  activeRuns: [],
   host: { status: "ready", endpoint: "fixture", version: "0.1.0" },
   projects: [
     {
@@ -106,6 +111,7 @@ beforeAll(async () => {
   const port = (server.httpServer?.address() as AddressInfo).port;
   baseUrl = `http://127.0.0.1:${port}`;
   browser = await chromium.launch({ headless: true });
+  await prepareRound3Evidence();
 }, 30_000);
 
 afterAll(async () => {
@@ -134,6 +140,20 @@ async function openFixture(
       window.tsunami = {
         request: async (method, params = {}) => {
           if (method === "snapshot") return structuredClone(snapshot);
+          if (method === "listSessionMessages")
+            return {
+              items: snapshot.messages.filter(
+                (item) => item.sessionId === params.sessionId,
+              ),
+              hasMore: false,
+            };
+          if (method === "listInteractions") return [];
+          if (method === "getPlan") return null;
+          if (method === "executionCapabilities")
+            return {
+              backend: "none",
+              isolated: { available: false, reason: "Fixture: no OS backend" },
+            };
           if (method === "setSetting") {
             Object.assign(snapshot.settings, {
               [String(params.key)]: params.value,
@@ -146,6 +166,25 @@ async function openFixture(
           }
           if (method === "oauthStatus")
             return { available: true, authorized: false };
+          if (method === "listPullRequests")
+            return [
+              {
+                number: 7,
+                title: "Fixture review",
+                url: "https://example.test/pull/7",
+                headRefName: "fixture-review",
+                isDraft: false,
+                reviewDecision: "REVIEW_REQUIRED",
+                checks: { passed: 1, failed: 0, pending: 0 },
+                checkDetails: [
+                  {
+                    name: "unit tests",
+                    state: "passed",
+                    conclusion: "SUCCESS",
+                  },
+                ],
+              },
+            ];
           if (method === "sessionContext") return undefined;
           if (method === "listProjectFiles") return ["README.md", "src/app.ts"];
           if (method === "gitStatus") return "fatal: not a git repository";
@@ -262,6 +301,37 @@ describe("release workspace interactions", () => {
     }
   }, 15_000);
 
+  it("opens PR and CI directly from source control without replacing the conversation", async () => {
+    const page = await openFixture();
+    try {
+      await page.getByTitle("源代码管理", { exact: true }).click();
+      await page
+        .getByRole("button", { name: "拉取请求与 CI", exact: true })
+        .click();
+      await page.locator(".right-dock-content .pr-panel").waitFor();
+      await page
+        .getByRole("button", { name: "#7 Fixture review", exact: true })
+        .waitFor();
+      expect(
+        await page.locator(".right-dock-content [role=alert]").count(),
+      ).toBe(0);
+      expect(
+        await page
+          .locator(".conversation-column .composer textarea")
+          .isVisible(),
+      ).toBe(true);
+      expect(
+        await page
+          .locator(".right-dock-rail")
+          .getByRole("button", { name: "拉取请求", exact: true })
+          .getAttribute("aria-pressed"),
+      ).toBe("true");
+      await capture(page, "source-control-pr-dock.png");
+    } finally {
+      await page.context().close();
+    }
+  }, 15000);
+
   it("opens the file mention picker from the visible Files action", async () => {
     const page = await openFixture();
     try {
@@ -320,7 +390,13 @@ describe("release workspace interactions", () => {
       await page.locator(".conversation-column .send-button").click();
       await page.locator(".error-banner").waitFor();
       expect(await input.inputValue()).toBe("Do not lose this draft");
-      expect(await page.locator(".error-banner").innerText()).toContain(
+      const banner = page.locator(".error-banner");
+      expect(await banner.innerText()).toContain("请求失败。查看技术详情。");
+      const technical = banner.locator(".technical-error-details");
+      const summary = technical.locator("summary");
+      await summary.focus();
+      await page.keyboard.press("Enter");
+      expect(await technical.locator("pre").innerText()).toContain(
         "Fixture Host is unavailable",
       );
       expect(await page.locator(".message-queue-panel").count()).toBe(0);

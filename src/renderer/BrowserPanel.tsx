@@ -1,10 +1,18 @@
-import { useEffect, useRef, useState } from "react";
+import { type FormEvent, useEffect, useRef, useState } from "react";
 import type { BrowserActionInput, BrowserResult } from "../runtime/browser.js";
 import type {
   BrowserSurfaceApi,
   BrowserSurfaceState,
   Language,
 } from "../shared/contracts.js";
+import { AppIcon } from "./AppIcons";
+import {
+  Button,
+  EmptyState,
+  IconButton,
+  PanelHeader,
+  StatusBadge,
+} from "./ui/primitives";
 
 export type BrowserRequest =
   | ((
@@ -46,9 +54,9 @@ export interface BrowserPanelCopy {
   unsupported: string;
 }
 
-export const defaultBrowserPanelCopy: BrowserPanelCopy = {
+const englishBrowserPanelCopy: BrowserPanelCopy = {
   ariaLabel: "Browser",
-  title: "Browser session",
+  title: "Browser",
   close: "Close",
   url: "Browser URL",
   open: "Open",
@@ -63,6 +71,54 @@ export const defaultBrowserPanelCopy: BrowserPanelCopy = {
   unsupported:
     "Arbitrary browser script execution is not exposed by the Host; this panel supports typed actions only.",
 };
+
+const chineseBrowserPanelCopy: BrowserPanelCopy = {
+  ariaLabel: "浏览器",
+  title: "浏览器",
+  close: "关闭",
+  url: "浏览器网址",
+  open: "打开",
+  selector: "浏览器选择器",
+  text: "浏览器文本",
+  fillText: "要填入的文本",
+  snapshot: "快照",
+  navigate: "导航",
+  click: "点击",
+  fill: "填入",
+  content: "内容",
+  unsupported: "后台不开放任意浏览器脚本，仅支持类型化操作。",
+};
+
+export const defaultBrowserPanelCopy: BrowserPanelCopy =
+  englishBrowserPanelCopy;
+
+/** Copy for the panel when the host only passes `language`. */
+export function browserPanelCopyFor(language: Language): BrowserPanelCopy {
+  return language === "zh-CN"
+    ? chineseBrowserPanelCopy
+    : englishBrowserPanelCopy;
+}
+
+/**
+ * Hosts that localize through `copy`/`labels` do not always pass `language`;
+ * read the language back out of the copy so the panel's own strings agree with
+ * the ones it was handed instead of falling back to English mid-sentence.
+ */
+function copyLanguage(copy?: Partial<BrowserPanelCopy>): Language | undefined {
+  if (!copy) return undefined;
+  const sample = [
+    copy.ariaLabel,
+    copy.title,
+    copy.close,
+    copy.open,
+    copy.snapshot,
+    copy.content,
+    copy.unsupported,
+  ]
+    .filter(Boolean)
+    .join(" ");
+  return /[\u3400-\u9fff]/.test(sample) ? "zh-CN" : undefined;
+}
 
 export function buildBrowserAction(
   action: BrowserActionInput["action"],
@@ -102,8 +158,55 @@ function resultText(value: unknown): string {
     : (JSON.stringify(value, null, 2) ?? "");
 }
 
-function AgentBrowserPanel({ onRequest, labels, copy }: BrowserPanelProps) {
-  const textCopy = { ...defaultBrowserPanelCopy, ...labels, ...copy };
+/** Protocols the Host will actually load; everything else is refused. */
+const BROWSER_PROTOCOLS = new Set(["http:", "https:", "file:"]);
+
+/**
+ * Add the scheme a user tends to leave out, so `example.com` becomes a URL the
+ * Host accepts. Everything with a scheme is passed through untouched.
+ */
+export function normalizeBrowserUrl(value: string): string {
+  const trimmed = value.trim();
+  if (!trimmed) return "";
+  if (/^[a-z][a-z\d+.-]*:/i.test(trimmed) || /^[a-zA-Z]:[\\/]/.test(trimmed))
+    return trimmed;
+  return `https://${trimmed}`;
+}
+
+/**
+ * `null` when the address may be handed to the Host, otherwise a sentence for
+ * the user. Mirrors the runtime policy in `runtime/browser.ts` so a refused
+ * scheme never leaves the panel as a raw Host error.
+ */
+export function browserUrlIssue(
+  value: string,
+  language: Language = "en-US",
+): string | null {
+  const address = normalizeBrowserUrl(value);
+  if (!address) return null;
+  const zh = language === "zh-CN";
+  let protocol: string;
+  try {
+    protocol = new URL(address).protocol;
+  } catch {
+    return zh
+      ? "这个网址无法解析，请检查拼写。"
+      : "That address cannot be parsed.";
+  }
+  if (BROWSER_PROTOCOLS.has(protocol)) return null;
+  return zh
+    ? `只支持 http、https 或项目内的 file 地址（当前是 ${protocol}）。`
+    : `Only http, https, or project file addresses open here (got ${protocol}).`;
+}
+
+function AgentBrowserPanel({
+  onRequest,
+  labels,
+  copy,
+  language = "en-US",
+}: BrowserPanelProps) {
+  const zh = language === "zh-CN";
+  const textCopy = { ...browserPanelCopyFor(language), ...labels, ...copy };
   const [url, setUrl] = useState("");
   const [selector, setSelector] = useState("");
   const [text, setText] = useState("");
@@ -113,6 +216,7 @@ function AgentBrowserPanel({ onRequest, labels, copy }: BrowserPanelProps) {
   const [live, setLive] = useState(false);
   const [frame, setFrame] = useState<string>();
   const [frameError, setFrameError] = useState<string>();
+  const addressRef = useRef<HTMLInputElement>(null);
   const inFlight = useRef(false);
 
   const refreshFrame = async () => {
@@ -168,142 +272,255 @@ function AgentBrowserPanel({ onRequest, labels, copy }: BrowserPanelProps) {
   const action = (input: BrowserActionInput) =>
     run(() => onRequest("browserAction", input));
 
+  const urlIssue = browserUrlIssue(url, language);
+
+  const openAddress = (event: FormEvent) => {
+    event.preventDefault();
+    const address = normalizeBrowserUrl(url);
+    if (!address || browserUrlIssue(url, language)) return;
+    void run(() => onRequest("browserOpen", { url: address, headless: true }));
+  };
+
+  const resultOk = (result as BrowserResult | undefined)?.ok !== false;
+
   return (
     <section
       className="product-panel browser-panel"
       aria-label={textCopy.ariaLabel}
     >
-      <div className="product-panel-head">
-        <div>
-          <span className="eyebrow">BROWSER</span>
-          <h2>{textCopy.title}</h2>
+      <PanelHeader
+        className="browser-panel-head"
+        title={textCopy.title}
+        description={
+          zh
+            ? "当前环境不可用 · 仅支持类型化动作"
+            : "Unavailable here · typed actions only"
+        }
+        action={
+          <Button
+            type="button"
+            size="sm"
+            variant="ghost"
+            disabled={busy}
+            title={zh ? "关闭浏览器会话" : "Close the browser session"}
+            onClick={() => void run(() => onRequest("browserClose"))}
+          >
+            {textCopy.close}
+          </Button>
+        }
+      />
+      <div className="browser-panel-body">
+        <div className="browser-panel-status">
+          <span className="browser-panel-status-icon" aria-hidden="true">
+            <AppIcon name="browser" size={18} />
+          </span>
+          <EmptyState
+            className="browser-panel-status-body"
+            variant="disconnected"
+            title={zh ? "内置浏览器不可用" : "Built-in browser unavailable"}
+            description={
+              zh
+                ? "当前环境没有可用的浏览器画面。下方地址栏与动作仍可让代理在后台打开页面、取回快照与页面内容。"
+                : "There is no browser surface in this environment. The address bar and actions below still let the agent open pages and read snapshots or content."
+            }
+            action={
+              <Button
+                type="button"
+                size="sm"
+                onClick={() => addressRef.current?.focus()}
+              >
+                {zh ? "输入网址" : "Enter an address"}
+              </Button>
+            }
+          />
         </div>
-        <button
-          disabled={busy}
-          onClick={() => void run(() => onRequest("browserClose"))}
-        >
-          {textCopy.close}
-        </button>
+
+        <form className="browser-panel-address" onSubmit={openAddress}>
+          <AppIcon name="browser" size={14} />
+          <input
+            ref={addressRef}
+            aria-label={textCopy.url}
+            placeholder="https://example.com"
+            value={url}
+            spellCheck={false}
+            inputMode="url"
+            onChange={(event) => setUrl(event.target.value)}
+          />
+          <Button
+            type="submit"
+            size="sm"
+            variant="primary"
+            disabled={busy || !url.trim() || Boolean(urlIssue)}
+          >
+            {textCopy.open}
+          </Button>
+        </form>
+        {urlIssue && (
+          <p className="browser-panel-hint" role="alert">
+            {urlIssue}
+          </p>
+        )}
+
+        <div className="browser-panel-groups">
+          <section className="browser-panel-group">
+            <h3>{zh ? "页面" : "Page"}</h3>
+            <div className="browser-panel-actions">
+              <Button
+                type="button"
+                size="sm"
+                disabled={busy}
+                onClick={() => void action(buildBrowserAction("snapshot"))}
+              >
+                {textCopy.snapshot}
+              </Button>
+              <Button
+                type="button"
+                size="sm"
+                disabled={busy || !url.trim() || Boolean(urlIssue)}
+                onClick={() =>
+                  void action(
+                    buildBrowserAction("navigate", {
+                      url: normalizeBrowserUrl(url),
+                    }),
+                  )
+                }
+              >
+                {textCopy.navigate}
+              </Button>
+              <Button
+                type="button"
+                size="sm"
+                disabled={busy}
+                onClick={() =>
+                  void action(
+                    buildBrowserAction(
+                      "content",
+                      selector.trim() ? { selector: selector.trim() } : {},
+                    ),
+                  )
+                }
+              >
+                {textCopy.content}
+              </Button>
+              <Button
+                type="button"
+                size="sm"
+                aria-pressed={live}
+                onClick={() => setLive((current) => !current)}
+              >
+                {live
+                  ? zh
+                    ? "停止实时视图"
+                    : "Stop live view"
+                  : zh
+                    ? "实时视图"
+                    : "Live view"}
+              </Button>
+            </div>
+          </section>
+
+          <section className="browser-panel-group">
+            <h3>{zh ? "目标元素" : "Element"}</h3>
+            <div className="browser-panel-fields">
+              <input
+                aria-label={textCopy.selector}
+                placeholder={
+                  zh ? "CSS 选择器，如 #save" : "CSS selector, e.g. #save"
+                }
+                value={selector}
+                spellCheck={false}
+                onChange={(event) => setSelector(event.target.value)}
+              />
+              <input
+                aria-label={textCopy.text}
+                placeholder={textCopy.fillText}
+                value={text}
+                onChange={(event) => setText(event.target.value)}
+              />
+            </div>
+            <div className="browser-panel-actions">
+              <Button
+                type="button"
+                size="sm"
+                disabled={busy || !selector.trim()}
+                onClick={() =>
+                  void action(
+                    buildBrowserAction("click", { selector: selector.trim() }),
+                  )
+                }
+              >
+                {textCopy.click}
+              </Button>
+              <Button
+                type="button"
+                size="sm"
+                disabled={busy || !selector.trim()}
+                onClick={() =>
+                  void action(
+                    buildBrowserAction("fill", {
+                      selector: selector.trim(),
+                      text,
+                    }),
+                  )
+                }
+              >
+                {textCopy.fill}
+              </Button>
+            </div>
+          </section>
+        </div>
+
+        {error && (
+          <p className="inline-error" role="alert">
+            {zh ? "浏览器：" : "Browser: "}
+            {error}
+          </p>
+        )}
+
+        {live && (
+          <figure className="browser-live" aria-live="off">
+            {frame ? (
+              <img
+                src={frame}
+                alt={zh ? "实时视口截图" : "Live viewport frame"}
+              />
+            ) : (
+              <p className="browser-panel-note">
+                {zh ? "等待第一帧…" : "Waiting for the first frame…"}
+              </p>
+            )}
+            {frameError && (
+              <figcaption className="inline-error">{frameError}</figcaption>
+            )}
+          </figure>
+        )}
+
+        {result !== undefined && (
+          <div className="browser-panel-result">
+            <div className="browser-panel-result-head">
+              <span>{zh ? "动作结果" : "Action result"}</span>
+              <StatusBadge
+                status={resultOk ? "success" : "error"}
+                label={resultOk ? (zh ? "成功" : "OK") : zh ? "失败" : "Failed"}
+              />
+            </div>
+            <pre className="browser-result">
+              {resultText((result as BrowserResult)?.value ?? result)}
+            </pre>
+          </div>
+        )}
+
+        <details className="browser-panel-about">
+          <summary>{zh ? "技术详情" : "Technical details"}</summary>
+          <p>{textCopy.unsupported}</p>
+        </details>
       </div>
-      <div className="mcp-compose browser-compose">
-        <input
-          aria-label={textCopy.url}
-          placeholder="https://example.com"
-          value={url}
-          onChange={(event) => setUrl(event.target.value)}
-        />
-        <button
-          disabled={busy || !url.trim()}
-          onClick={() =>
-            void run(() =>
-              onRequest("browserOpen", { url: url.trim(), headless: true }),
-            )
-          }
-        >
-          {textCopy.open}
-        </button>
-        <input
-          aria-label={textCopy.selector}
-          placeholder={textCopy.selector}
-          value={selector}
-          onChange={(event) => setSelector(event.target.value)}
-        />
-        <input
-          aria-label={textCopy.text}
-          placeholder={textCopy.fillText}
-          value={text}
-          onChange={(event) => setText(event.target.value)}
-        />
-      </div>
-      <div className="product-row-actions">
-        <button
-          disabled={busy}
-          onClick={() => void action(buildBrowserAction("snapshot"))}
-        >
-          {textCopy.snapshot}
-        </button>
-        <button
-          disabled={busy || !url.trim()}
-          onClick={() =>
-            void action(buildBrowserAction("navigate", { url: url.trim() }))
-          }
-        >
-          {textCopy.navigate}
-        </button>
-        <button
-          disabled={busy || !selector.trim()}
-          onClick={() =>
-            void action(
-              buildBrowserAction("click", { selector: selector.trim() }),
-            )
-          }
-        >
-          {textCopy.click}
-        </button>
-        <button
-          disabled={busy || !selector.trim()}
-          onClick={() =>
-            void action(
-              buildBrowserAction("fill", { selector: selector.trim(), text }),
-            )
-          }
-        >
-          {textCopy.fill}
-        </button>
-        <button
-          type="button"
-          aria-pressed={live}
-          onClick={() => setLive((current) => !current)}
-        >
-          {live ? "Stop live view" : "Live view"}
-        </button>
-        <button
-          disabled={busy}
-          onClick={() =>
-            void action(
-              buildBrowserAction(
-                "content",
-                selector.trim() ? { selector: selector.trim() } : {},
-              ),
-            )
-          }
-        >
-          {textCopy.content}
-        </button>
-      </div>
-      {error && (
-        <p className="inline-error" role="alert">
-          Browser: {error}
-        </p>
-      )}
-      {live && (
-        <figure className="browser-live" aria-live="off">
-          {frame ? (
-            <img src={frame} alt="Live browser viewport" />
-          ) : (
-            <p className="panel-empty-text">Waiting for the first frame…</p>
-          )}
-          {frameError && (
-            <figcaption className="inline-error">{frameError}</figcaption>
-          )}
-        </figure>
-      )}
-      {result !== undefined && (
-        <pre className="browser-result">
-          {resultText((result as BrowserResult)?.value ?? result)}
-        </pre>
-      )}
-      <p className="panel-empty-text">{textCopy.unsupported}</p>
     </section>
   );
 }
 
 function browserAddress(value: string): string {
-  const trimmed = value.trim();
-  if (!trimmed) return "";
-  if (/^[a-z][a-z\d+.-]*:/i.test(trimmed) || /^[a-zA-Z]:[\\/]/.test(trimmed))
-    return trimmed;
-  return `https://${trimmed}`;
+  return normalizeBrowserUrl(value);
 }
 
 function NativeBrowserView({
@@ -383,6 +600,9 @@ function NativeBrowserView({
     }
   };
 
+  const newTab = () =>
+    void invoke(() => surface.createTab("https://example.com", projectId));
+
   const navigate = () => {
     const url = browserAddress(address);
     if (!url) return;
@@ -398,7 +618,11 @@ function NativeBrowserView({
       className="browser-native"
       aria-label={zh ? "网页浏览器" : "Web browser"}
     >
-      <div className="browser-native-tabs" role="tablist">
+      <div
+        className="browser-native-tabs"
+        role="tablist"
+        aria-label={zh ? "打开的标签" : "Open tabs"}
+      >
         {state.tabs.map((tab) => (
           <div
             key={tab.id}
@@ -412,31 +636,31 @@ function NativeBrowserView({
               onClick={() => void invoke(() => surface.selectTab(tab.id))}
             >
               {tab.loading && <span className="spinner" />}
+              <AppIcon name="browser" size={12} />
               <span>{tab.title || tab.url}</span>
             </button>
-            <button
-              type="button"
-              aria-label={zh ? "关闭标签" : "Close tab"}
+            <IconButton
+              label={zh ? "关闭标签" : "Close tab"}
               title={zh ? "关闭标签" : "Close tab"}
               onClick={() => void invoke(() => surface.closeTab(tab.id))}
             >
-              ×
-            </button>
+              <AppIcon name="close" size={12} />
+            </IconButton>
           </div>
         ))}
-        <button
-          type="button"
+        {state.tabs.length === 0 && (
+          <span className="browser-native-tabs-empty">
+            {zh ? "无打开的标签" : "No open tabs"}
+          </span>
+        )}
+        <IconButton
           className="browser-native-new"
-          aria-label={zh ? "新建标签" : "New tab"}
+          label={zh ? "新建标签" : "New tab"}
           title={zh ? "新建标签" : "New tab"}
-          onClick={() =>
-            void invoke(() =>
-              surface.createTab("https://example.com", projectId),
-            )
-          }
+          onClick={newTab}
         >
-          +
-        </button>
+          <AppIcon name="plus" size={14} />
+        </IconButton>
       </div>
       <form
         className="browser-native-toolbar"
@@ -445,46 +669,53 @@ function NativeBrowserView({
           navigate();
         }}
       >
-        <button
-          type="button"
-          disabled={!active?.canGoBack}
-          aria-label={zh ? "后退" : "Back"}
+        <IconButton
+          label={zh ? "后退" : "Back"}
           title={zh ? "后退" : "Back"}
+          disabled={!active?.canGoBack}
           onClick={() => active && void invoke(() => surface.back(active.id))}
         >
-          ←
-        </button>
-        <button
-          type="button"
-          disabled={!active?.canGoForward}
-          aria-label={zh ? "前进" : "Forward"}
+          <AppIcon name="arrowLeft" size={15} />
+        </IconButton>
+        <IconButton
+          label={zh ? "前进" : "Forward"}
           title={zh ? "前进" : "Forward"}
+          disabled={!active?.canGoForward}
           onClick={() =>
             active && void invoke(() => surface.forward(active.id))
           }
         >
-          →
-        </button>
-        <button
-          type="button"
-          disabled={!active}
-          aria-label={zh ? "刷新" : "Reload"}
+          <AppIcon name="arrowRight" size={15} />
+        </IconButton>
+        <IconButton
+          label={zh ? "刷新" : "Reload"}
           title={zh ? "刷新" : "Reload"}
+          disabled={!active}
           onClick={() => active && void invoke(() => surface.reload(active.id))}
         >
-          ↻
-        </button>
-        <input
-          type="text"
-          value={address}
-          onChange={(event) => setAddress(event.target.value)}
-          aria-label={zh ? "网页地址" : "Web address"}
-          placeholder="https://"
-          spellCheck={false}
-        />
-        <button type="submit" disabled={!address.trim()}>
+          <AppIcon name="refresh" size={14} />
+        </IconButton>
+        <div className="browser-native-address">
+          <AppIcon name="browser" size={13} />
+          <input
+            type="text"
+            value={address}
+            onChange={(event) => setAddress(event.target.value)}
+            aria-label={zh ? "网页地址" : "Web address"}
+            placeholder="https://"
+            spellCheck={false}
+          />
+        </div>
+        <Button
+          type="submit"
+          size="sm"
+          variant="primary"
+          disabled={
+            !address.trim() || Boolean(browserUrlIssue(address, language))
+          }
+        >
           {zh ? "前往" : "Go"}
-        </button>
+        </Button>
       </form>
       {(error || active?.error) && (
         <div className="browser-native-error" role="alert">
@@ -493,7 +724,31 @@ function NativeBrowserView({
       )}
       <div ref={viewportRef} className="browser-native-viewport">
         {!active && (
-          <p>{zh ? "输入地址以打开网页" : "Enter an address to open a page"}</p>
+          <div className="browser-panel-status browser-native-empty">
+            <span className="browser-panel-status-icon" aria-hidden="true">
+              <AppIcon name="browser" size={18} />
+            </span>
+            <EmptyState
+              className="browser-panel-status-body"
+              variant="disconnected"
+              title={zh ? "还没有打开的网页" : "No page open yet"}
+              description={
+                zh
+                  ? "在上方地址栏输入网址后按回车，或新建一个标签开始浏览。"
+                  : "Type an address above and press Enter, or open a new tab to start browsing."
+              }
+              action={
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="primary"
+                  onClick={newTab}
+                >
+                  {zh ? "新建标签" : "New tab"}
+                </Button>
+              }
+            />
+          </div>
         )}
       </div>
     </section>
@@ -506,30 +761,37 @@ export function BrowserPanel(props: BrowserPanelProps) {
     (typeof window !== "undefined"
       ? window.tsunami?.browserSurface
       : undefined);
-  const language = props.language ?? "en-US";
+  const language =
+    props.language ??
+    copyLanguage(props.copy) ??
+    copyLanguage(props.labels) ??
+    "en-US";
+  const zh = language === "zh-CN";
   const [mode, setMode] = useState<"web" | "agent">(surface ? "web" : "agent");
-  if (!surface) return <AgentBrowserPanel {...props} />;
+  if (!surface) return <AgentBrowserPanel {...props} language={language} />;
   return (
-    <section className="browser-workspace">
+    <section className="browser-workspace browser-panel">
       <div
         className="browser-mode-switch"
         role="group"
-        aria-label={language === "zh-CN" ? "浏览器模式" : "Browser mode"}
+        aria-label={zh ? "浏览器模式" : "Browser mode"}
       >
-        <button
+        <Button
           type="button"
+          size="sm"
           aria-pressed={mode === "web"}
           onClick={() => setMode("web")}
         >
-          {language === "zh-CN" ? "网页" : "Web view"}
-        </button>
-        <button
+          {zh ? "网页视图" : "Web view"}
+        </Button>
+        <Button
           type="button"
+          size="sm"
           aria-pressed={mode === "agent"}
           onClick={() => setMode("agent")}
         >
           AI preview
-        </button>
+        </Button>
       </div>
       {mode === "web" ? (
         <NativeBrowserView
@@ -538,7 +800,7 @@ export function BrowserPanel(props: BrowserPanelProps) {
           language={language}
         />
       ) : (
-        <AgentBrowserPanel {...props} />
+        <AgentBrowserPanel {...props} language={language} />
       )}
     </section>
   );

@@ -8,7 +8,11 @@ import type {
 } from "../shared/contracts.js";
 import App from "./App.js";
 import { ErrorBoundary } from "./ErrorBoundary";
+import { installRendererHostRequests } from "./host-request.js";
 import "./styles.css";
+import "./ui-polish.css";
+
+installRendererHostRequests();
 
 // ── Development Browser Fallback (When running directly in browser without Electron) ──
 if (typeof window !== "undefined" && !window.tsunami) {
@@ -109,6 +113,13 @@ if (typeof window !== "undefined" && !window.tsunami) {
           text: 'export const hello = "world";\n',
           truncated: false,
           size: 30,
+          mtimeMs: 0,
+        };
+      if (method === "writeProjectFile")
+        return {
+          path: String(params?.path ?? ""),
+          size: String(params?.text ?? "").length,
+          mtimeMs: 0,
         };
       if (method === "snapshot") {
         const snapshot: AppSnapshot = {
@@ -307,6 +318,141 @@ if (typeof window !== "undefined" && !window.tsunami) {
       }
       if (method === "testProvider") {
         return { ok: true, latencyMs: 128 };
+      }
+      if (method === "gitStatus") {
+        return [
+          "## main...origin/main [ahead 2, behind 1]",
+          "M  src/renderer/ui-polish.css",
+          "A  src/renderer/ui/Slider.tsx",
+          " M src/renderer/SourceControlView.tsx",
+          " M src/renderer/App.tsx",
+          " D src/renderer/legacy-git.ts",
+          "?? src/renderer/ui/Switch.tsx",
+        ].join("\n");
+      }
+      if (method === "gitLog") {
+        return [
+          "a4c9f12|Tsunami Dev|feat(ui): soften workspace spatial hierarchy and inset canvas| (HEAD -> main)|12 minutes ago|a4c9f128c7e4b2a9d1e0f3a4b5c6d7e8f9a0b1c2",
+          "7e82d04|Tsunami Dev|feat(ui): add Slider, Switch, and SegmentedControl primitives| (origin/main)|2 hours ago|7e82d041b9d2c3e4f5a6b7c8d9e0f1a2b3c4d5e6",
+          "3b19c88|Alex Chen|fix(model-picker): portal popover above workspace chrome||yesterday|3b19c889e0f1a2b3c4d5e6f7a8b9c0d1e2f3a4b5",
+          "9f04a21|Tsunami Dev|refactor(dock): align dual rails and smooth panel transitions||3 days ago|9f04a213c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9",
+        ].join("\n");
+      }
+      if (method === "gitBranches") {
+        return {
+          branches: [
+            { name: "main", current: true, isRemote: false },
+            { name: "feat/source-control-v2", current: false, isRemote: false },
+            { name: "fix/diff-hunk-staging", current: false, isRemote: false },
+            { name: "origin/main", current: false, isRemote: true },
+            { name: "origin/release-0.2", current: false, isRemote: true },
+          ],
+        };
+      }
+      if (method === "gitStashList") {
+        return {
+          stashes: [
+            {
+              ref: "stash@{0}",
+              message: "WIP: experimental command palette animations",
+              date: "3 hours ago",
+            },
+            {
+              ref: "stash@{1}",
+              message: "On main: draft dark theme elevation tokens",
+              date: "2 days ago",
+            },
+          ],
+        };
+      }
+      if (method === "gitShowCommit") {
+        const filePath =
+          typeof params?.filePath === "string" ? params.filePath : undefined;
+        if (filePath) {
+          return {
+            hash: String(params?.hash || "a4c9f12"),
+            shortHash: String(params?.hash || "a4c9f12").slice(0, 7),
+            author: "Tsunami Dev",
+            email: "dev@tsunami.local",
+            date: "2026-11-23 13:20",
+            subject: "feat(ui): soften workspace spatial hierarchy",
+            body: "",
+            files: [],
+            diff: [
+              `diff --git a/${filePath} b/${filePath}`,
+              `--- a/${filePath}`,
+              `+++ b/${filePath}`,
+              "@@ -18,7 +18,9 @@ :root {",
+              "   --radius-sm: 6px;",
+              "-  --radius-md: 8px;",
+              "-  --radius-lg: 12px;",
+              "+  --radius-md: 10px;",
+              "+  --radius-lg: 14px;",
+              "+  --hairline: color-mix(in srgb, var(--text) 7%, transparent);",
+              "   --shadow: var(--shadow-md);",
+              " }",
+            ].join("\n"),
+          };
+        }
+        return {
+          hash: String(params?.hash || "a4c9f128c7e4b2a9d1e0"),
+          shortHash: String(params?.hash || "a4c9f12").slice(0, 7),
+          author: "Tsunami Dev",
+          email: "dev@tsunami.local",
+          date: "2026-11-23 13:20:00 +0800",
+          subject:
+            "feat(ui): soften workspace spatial hierarchy and inset canvas",
+          body: "Replaces harsh 1px structural borders with translucent hairlines and floating inset workspace cards.",
+          files: [
+            {
+              path: "src/renderer/ui-polish.css",
+              status: "M",
+              added: 84,
+              removed: 21,
+            },
+            {
+              path: "src/renderer/ModelPicker.tsx",
+              status: "M",
+              added: 12,
+              removed: 6,
+            },
+            {
+              path: "src/renderer/ui/Slider.tsx",
+              status: "A",
+              added: 128,
+              removed: 0,
+            },
+          ],
+        };
+      }
+      if (method === "gitDiff" || method === "gitStashShow") {
+        const fp =
+          typeof params?.filePath === "string"
+            ? params.filePath
+            : "src/renderer/SourceControlView.tsx";
+        return [
+          `diff --git a/${fp} b/${fp}`,
+          `--- a/${fp}`,
+          `+++ b/${fp}`,
+          "@@ -42,9 +42,14 @@ export function SourceControlView(props) {",
+          '   const [commitMessage, setCommitMessage] = useState("");',
+          "-  const [showCommitMenu, setShowCommitMenu] = useState(false);",
+          '+  const [viewMode, setViewMode] = useState<"tree" | "list">("tree");',
+          "+  const [stashes, setStashes] = useState<GitStashItem[]>([]);",
+          "+  const [expandedCommit, setExpandedCommit] = useState<string | null>(null);",
+          "   const parsedStatus = useMemo(",
+          "     () => parseGitStatus(gitStatusRaw),",
+          "     [gitStatusRaw],",
+          "   );",
+          "@@ -112,6 +117,11 @@ export function SourceControlView(props) {",
+          "   const handleSync = async () => {",
+          "     if (!project?.id || syncing) return;",
+          "+    setSyncing(true);",
+          '+    await window.tsunami.request("gitPull", { projectId: project.id });',
+          '+    await window.tsunami.request("gitPush", { projectId: project.id });',
+          "+    refreshAll();",
+          "   };",
+        ].join("\n");
       }
       return { ok: true };
     },

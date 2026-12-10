@@ -4,6 +4,8 @@ import {
   DEFAULT_APPEARANCE_CONFIG,
   ensureTextContrast,
   getAppearanceColor,
+  getAppearanceSemanticColor,
+  getAppearanceSyntaxColor,
 } from "../src/renderer/AppearanceSettings.js";
 
 describe("appearance secondary text contrast", () => {
@@ -23,7 +25,7 @@ describe("appearance secondary text contrast", () => {
   for (const mode of ["light", "dark"] as const) {
     it(`derives readable muted and soft text in ${mode} mode`, () => {
       const surfaces = (
-        ["background", "sidebar", "surface", "surface2"] as const
+        ["background", "sidebar", "surface", "surface2", "surface3"] as const
       ).map((role) =>
         getAppearanceColor(DEFAULT_APPEARANCE_CONFIG, mode, role),
       );
@@ -43,5 +45,43 @@ describe("appearance secondary text contrast", () => {
         "muted",
       ),
     ).toBe("#CCCCCC");
+  });
+
+  // Light surfaces: card surface plus the derived sidebar used by code blocks
+  // (#EDF0F0). Dark surfaces: page background, surface and surface2 (the
+  // brightest surface a syntax/status colour is drawn on).
+  const textSurfaces = {
+    light: ["#FFFFFF", "#EDF0F0"],
+    dark: ["#0B1214", "#111A1C", "#232C2E"],
+  } as const;
+
+  it("keeps default syntax, diff and status colours at WCAG AA on code surfaces", () => {
+    for (const mode of ["light", "dark"] as const) {
+      const colours = [
+        ...(["keyword", "type", "property", "string", "number"] as const).map(
+          (role) =>
+            getAppearanceSyntaxColor(DEFAULT_APPEARANCE_CONFIG, mode, role),
+        ),
+        ...(
+          [
+            "success",
+            "warning",
+            "danger",
+            "info",
+            "diffAdded",
+            "diffDeleted",
+            "diffHunk",
+          ] as const
+        ).map((role) =>
+          getAppearanceSemanticColor(DEFAULT_APPEARANCE_CONFIG, mode, role),
+        ),
+      ];
+      for (const surface of textSurfaces[mode])
+        for (const colour of colours)
+          expect(
+            contrastRatio(colour, surface),
+            `${mode}: ${colour} on ${surface}`,
+          ).toBeGreaterThanOrEqual(4.5);
+    }
   });
 });

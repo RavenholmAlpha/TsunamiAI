@@ -61,13 +61,13 @@ export function classifyProviderError(message: string): ProviderErrorKind {
 
 /** Parse a retry-after hint (seconds) from an error message, in ms. */
 export function retryAfterMs(message: string): number | undefined {
-  const match = /retry[- ]after[^0-9]{0,4}(\d+(?:\.\d+)?)\s*(ms|s)?/i.exec(
-    message,
-  );
+  const match =
+    /retry[- ]after[^0-9+-]{0,4}([+-]?\d+(?:\.\d+)?)\s*(ms|s)?/i.exec(message);
   if (!match) return undefined;
   const value = Number(match[1]);
   if (!Number.isFinite(value) || value < 0) return undefined;
-  return match[2]?.toLowerCase() === "ms" ? value : value * 1000;
+  const milliseconds = match[2]?.toLowerCase() === "ms" ? value : value * 1000;
+  return Number.isFinite(milliseconds) ? milliseconds : undefined;
 }
 
 /**
@@ -81,11 +81,15 @@ export function backoffDelayMs(
   hintMs?: number,
   random: () => number = Math.random,
 ): number {
-  if (hintMs !== undefined) return Math.min(hintMs, policy.maxDelayMs);
-  const exp = Math.min(
-    policy.baseDelayMs * 2 ** Math.max(0, attempt - 1),
-    policy.maxDelayMs,
-  );
+  if (hintMs !== undefined && Number.isFinite(hintMs) && hintMs >= 0)
+    return Math.min(hintMs, policy.maxDelayMs);
+  const exp =
+    policy.baseDelayMs === 0
+      ? 0
+      : Math.min(
+          policy.baseDelayMs * 2 ** Math.max(0, attempt - 1),
+          policy.maxDelayMs,
+        );
   return Math.round(exp / 2 + (exp / 2) * random());
 }
 
@@ -93,6 +97,12 @@ export function backoffDelayMs(
 export function sleep(ms: number, signal?: AbortSignal): Promise<void> {
   return new Promise((resolve, reject) => {
     if (signal?.aborted) return reject(new Error("aborted"));
+    if (!Number.isFinite(ms) || ms < 0 || ms > 2_147_483_647)
+      return reject(
+        new RangeError(
+          "Retry delay must be between 0 and 2147483647 milliseconds",
+        ),
+      );
     const timer = setTimeout(() => {
       signal?.removeEventListener("abort", onAbort);
       resolve();

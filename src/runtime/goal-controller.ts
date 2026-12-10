@@ -1,4 +1,5 @@
 import type { Goal, GoalRunSummary } from "../shared/contracts.js";
+import { missingVerification, readGoalQuality } from "./goal-quality.js";
 import type { RuntimeStore } from "./store.js";
 
 export interface GoalRunProgress {
@@ -9,19 +10,38 @@ export interface GoalRunProgress {
   status?: GoalRunSummary["status"];
 }
 
+function normalizeEvidence(items: readonly string[]): string[] {
+  return [...new Set(items.map((item) => item.trim()).filter(Boolean))];
+}
+
 export class GoalController {
   private readonly noProgressByGoal = new Map<string, number>();
 
   constructor(private readonly store: RuntimeStore) {
     // Rehydrate the no-progress guard from durable goal events so a Host
     // restart cannot silently reset the three-attempt stop condition.
-    for (const event of store.listEvents(0, 100_000)) {
-      if (event.type !== "goal.tick" && event.type !== "goal.evidence")
-        continue;
-      const goalId = event.payload.goalId;
-      const count = event.payload.noProgressCount;
-      if (typeof goalId === "string" && typeof count === "number")
-        this.noProgressByGoal.set(goalId, Math.max(0, Math.floor(count)));
+    let afterSequence = 0;
+    while (true) {
+      const events = store.listEvents(afterSequence, 1000);
+      for (const event of events) {
+        if (
+          event.type !== "goal.tick" &&
+          event.type !== "goal.evidence" &&
+          event.type !== "goal.resumed"
+        )
+          continue;
+        const goalId = event.payload.goalId;
+        const count = event.payload.noProgressCount;
+        if (
+          typeof goalId === "string" &&
+          typeof count === "number" &&
+          Number.isSafeInteger(count) &&
+          count >= 0
+        )
+          this.noProgressByGoal.set(goalId, count);
+      }
+      if (events.length < 1000) break;
+      afterSequence = events[events.length - 1]!.sequence;
     }
   }
 
@@ -47,20 +67,30 @@ export class GoalController {
   resume(goalId: string): Goal {
     const current = this.require(goalId);
     if (current.status === "active") return current;
-    if (current.status !== "paused")
+    if (current.status !== "paused" && current.status !== "budget_exceeded")
       throw new Error(`Goal cannot resume from ${current.status}`);
     const runs = this.store.listGoalRuns(goalId);
-    const tokens = runs.reduce((total, run) => total + run.tokens, 0);
-    const durationMs = runs.reduce((total, run) => total + run.durationMs, 0);
+    const ledger = this.store.getDocument?.<
+      import("./goal-budget.js").GoalBudgetLedger
+    >("goal-budget", goalId);
+    const tokens = ledger
+      ? ledger.chargedTokens + ledger.reservedTokens
+      : runs.reduce((total, run) => total + run.tokens, 0);
+    const budgetLedger = this.store.getDocument?.<
+      import("./goal-budget.js").GoalBudgetLedger
+    >("goal-budget", goalId);
+    const durationMs =
+      budgetLedger?.activeMs ??
+      runs.reduce((total, run) => total + run.durationMs, 0);
     const exhausted =
       Math.max(
         current.continuationCount,
         runs.filter((run) => run.status !== "active").length,
       ) >= current.budget.steps
         ? "Goal continuation budget exceeded"
-        : tokens > current.budget.tokens
+        : tokens >= current.budget.tokens
           ? "Goal token budget exceeded"
-          : durationMs > current.budget.timeMs
+          : durationMs >= current.budget.timeMs
             ? "Goal time budget exceeded"
             : undefined;
     if (exhausted)
@@ -68,8 +98,34 @@ export class GoalController {
         status: "budget_exceeded",
         blockers: [...new Set([...current.blockers, exhausted])],
       });
+    const resumed = this.store.db
+      .transaction(() => {
+        const next = this.store.updateGoal(goalId, {
+          status: "active",
+          ...(current.status === "budget_exceeded"
+            ? {
+                blockers: current.blockers.filter(
+                  (item) =>
+                    ![
+                      "Goal shared budget exceeded",
+                      "Goal token budget exceeded",
+                      "Goal time budget exceeded",
+                      "Goal continuation budget exceeded",
+                    ].includes(item),
+                ),
+              }
+            : {}),
+        });
+        this.store.emit({
+          type: "goal.resumed",
+          projectId: current.projectId,
+          payload: { goalId, noProgressCount: 0 },
+        });
+        return next;
+      })
+      .immediate();
     this.noProgressByGoal.set(goalId, 0);
-    return this.store.updateGoal(goalId, { status: "active" });
+    return resumed;
   }
   cancel(goalId: string): Goal {
     const current = this.require(goalId);
@@ -88,33 +144,142 @@ export class GoalController {
     });
   }
   evidence(goalId: string, item: string): Goal {
+    item = item.trim();
+    if (!item) throw new Error("Goal evidence must not be blank");
     const current = this.require(goalId);
     if (current.status !== "active" && current.status !== "awaiting_approval")
       throw new Error(`Goal cannot accept evidence from ${current.status}`);
-    const next = this.store.updateGoal(goalId, {
-      evidence: [...new Set([...(current?.evidence ?? []), item])],
-      progress: item,
-    });
+    if (current.evidence.includes(item) && current.progress === item)
+      return current;
+    const next = this.store.db
+      .transaction(() => {
+        const updated = this.store.updateGoal(goalId, {
+          evidence: normalizeEvidence([...current.evidence, item]),
+          progress: item,
+        });
+        this.store.emit({
+          type: "goal.evidence",
+          projectId: current.projectId,
+          payload: { goalId, noProgressCount: 0, evidence: item },
+        });
+        return updated;
+      })
+      .immediate();
     this.noProgressByGoal.set(goalId, 0);
-    this.store.emit({
-      type: "goal.evidence",
-      projectId: current.projectId,
-      payload: { goalId, noProgressCount: 0, evidence: item },
-    });
     return next;
   }
-  complete(goalId: string, evidence: string[]): Goal {
+  complete(goalId: string, evidence: string[], currentDigest?: string): Goal {
     const current = this.require(goalId);
     if (current.status !== "active" && current.status !== "awaiting_approval")
       throw new Error(
         `Goal must be active to complete (currently ${current.status})`,
       );
-    if (evidence.length === 0 && current.evidence.length === 0)
+    const quality = readGoalQuality(this.store, current);
+    const digest = currentDigest ?? "";
+    const latestReview = quality.reviews
+      .filter(
+        (r) =>
+          r.criteriaRevision === quality.criteriaRevision &&
+          r.worktreeDigest === digest,
+      )
+      .at(-1);
+    if (
+      !digest ||
+      !quality.criteria.length ||
+      missingVerification(quality, digest).length ||
+      !latestReview?.independent ||
+      latestReview.verdict !== "pass" ||
+      latestReview.findings.length ||
+      current.blockers.length ||
+      this.store.listGoalRuns(goalId).some((r) => r.status === "active") ||
+      this.store.listActiveRuns(current.projectId).length ||
+      this.store
+        .listPendingApprovals()
+        .some((a) => a.projectId === current.projectId)
+    )
+      throw new Error(
+        "Goal completion requires evidence: current per-criterion verification records and independent passing review, without active work or blockers",
+      );
+    quality.completionKind = "verified";
+    const accepted = normalizeEvidence([
+      ...current.evidence,
+      ...evidence,
+      ...quality.verifications
+        .filter((r) => r.result === "pass")
+        .map((r) => r.outputRef),
+    ]);
+    if (accepted.length === 0)
       throw new Error("Goal completion requires evidence");
-    return this.store.updateGoal(goalId, {
-      status: "completed",
-      evidence: [...new Set([...current.evidence, ...evidence])],
-    });
+    return this.store.db
+      .transaction(() => {
+        this.store.saveDocument("goal-quality", goalId, quality);
+        return this.store.updateGoal(goalId, {
+          status: "completed",
+          evidence: accepted,
+        });
+      })
+      .immediate();
+  }
+  resolveBlockers(goalId: string, actor: string, reason: string): Goal {
+    const current = this.require(goalId);
+    if (current.status !== "blocked" || !actor.trim() || !reason.trim())
+      throw new Error(
+        "Resolving blockers requires a blocked goal, actor and reason",
+      );
+    return this.store.db
+      .transaction(() => {
+        this.store.emit({
+          type: "goal.blockers_resolved",
+          projectId: current.projectId,
+          payload: { goalId, actor, reason, blockers: current.blockers },
+        });
+        return this.store.updateGoal(goalId, {
+          status: "paused",
+          blockers: [],
+        });
+      })
+      .immediate();
+  }
+  acceptUnverified(goalId: string, actor: string, reason: string): Goal {
+    const current = this.require(goalId);
+    if (
+      !["active", "awaiting_approval"].includes(current.status) ||
+      !actor.trim() ||
+      !reason.trim()
+    )
+      throw new Error(
+        "Manual acceptance requires active goal, actor and reason",
+      );
+    if (
+      this.store.listGoalRuns(goalId).some((r) => r.status === "active") ||
+      this.store.listActiveRuns(current.projectId).length ||
+      this.store
+        .listPendingApprovals()
+        .some((a) => a.projectId === current.projectId)
+    )
+      throw new Error("Stop active work before accepting goal");
+    const quality = readGoalQuality(this.store, current);
+    quality.completionKind = "accepted_unverified";
+    quality.acceptanceDecision = {
+      actor,
+      reason,
+      timestamp: new Date().toISOString(),
+      missingCriteria: missingVerification(
+        quality,
+        quality.verifications.at(-1)?.worktreeDigest ?? "",
+      ),
+    };
+    return this.store.db
+      .transaction(() => {
+        this.store.saveDocument("goal-quality", goalId, quality);
+        this.store.emit({
+          type: "goal.accepted_unverified",
+          projectId: current.projectId,
+          payload: { goalId, ...quality.acceptanceDecision },
+        });
+        return this.store.updateGoal(goalId, { status: "completed" });
+      })
+      .immediate();
   }
   tick(goalId: string, progress: string, evidence: string[] = []): Goal {
     const current = this.require(goalId);
@@ -123,54 +288,61 @@ export class GoalController {
         `Goal tick requires an active goal (currently ${current.status})`,
       );
     const nextCount = current.continuationCount + 1;
-    const nextEvidence = [...new Set([...current.evidence, ...evidence])];
+    const previousEvidence = normalizeEvidence(current.evidence);
+    const nextEvidence = normalizeEvidence([...previousEvidence, ...evidence]);
     const madeProgress =
-      nextEvidence.length > current.evidence.length ||
+      nextEvidence.length > previousEvidence.length ||
       progress !== current.progress;
     const noProgressCount = madeProgress
       ? 0
       : (this.noProgressByGoal.get(goalId) ?? 0) + 1;
+    const committed = this.store.db
+      .transaction(() => {
+        let next: Goal;
+        if (noProgressCount >= 3) {
+          next = this.store.updateGoal(goalId, {
+            status: "blocked",
+            blockers: [
+              ...new Set([
+                ...current.blockers,
+                "No new evidence after three continuations",
+              ]),
+            ],
+            progress,
+            continuationCount: nextCount,
+          });
+        } else if (
+          Math.max(nextCount, this.consumedSteps(current)) >=
+          current.budget.steps
+        ) {
+          next = this.store.updateGoal(goalId, {
+            status: "budget_exceeded",
+            progress,
+            continuationCount: nextCount,
+            evidence: nextEvidence,
+          });
+        } else {
+          next = this.store.updateGoal(goalId, {
+            progress,
+            evidence: nextEvidence,
+            continuationCount: nextCount,
+          });
+        }
+        this.store.emit({
+          type: "goal.tick",
+          projectId: current.projectId,
+          payload: {
+            goalId,
+            noProgressCount,
+            progress,
+            continuationCount: nextCount,
+          },
+        });
+        return next;
+      })
+      .immediate();
     this.noProgressByGoal.set(goalId, noProgressCount);
-    let next: Goal;
-    if (noProgressCount >= 3) {
-      next = this.store.updateGoal(goalId, {
-        status: "blocked",
-        blockers: [
-          ...new Set([
-            ...current.blockers,
-            "No new evidence after three continuations",
-          ]),
-        ],
-        progress,
-        continuationCount: nextCount,
-      });
-    } else if (
-      Math.max(nextCount, this.consumedSteps(current)) >= current.budget.steps
-    ) {
-      next = this.store.updateGoal(goalId, {
-        status: "budget_exceeded",
-        progress,
-        continuationCount: nextCount,
-        evidence: nextEvidence,
-      });
-    } else {
-      next = this.store.updateGoal(goalId, {
-        progress,
-        evidence: nextEvidence,
-        continuationCount: nextCount,
-      });
-    }
-    this.store.emit({
-      type: "goal.tick",
-      projectId: current.projectId,
-      payload: {
-        goalId,
-        noProgressCount,
-        progress,
-        continuationCount: nextCount,
-      },
-    });
-    return next;
+    return committed;
   }
 
   attachRun(goalId: string, runId: string): GoalRunSummary {
@@ -190,13 +362,17 @@ export class GoalController {
       throw new Error("Goal continuation budget is reserved by in-flight runs");
     if (activeRuns.length >= goal.budget.concurrency)
       throw new Error("Goal concurrency budget exceeded");
-    const run = this.store.attachGoalRun(goalId, runId);
-    this.store.emit({
-      type: "goal.run.attached",
-      projectId: goal.projectId,
-      payload: { goalId, runId },
-    });
-    return run;
+    return this.store.db
+      .transaction(() => {
+        const run = this.store.attachGoalRun(goalId, runId);
+        this.store.emit({
+          type: "goal.run.attached",
+          projectId: goal.projectId,
+          payload: { goalId, runId },
+        });
+        return run;
+      })
+      .immediate();
   }
 
   recordRunProgress(
@@ -204,75 +380,115 @@ export class GoalController {
     runId: string,
     progress: GoalRunProgress,
   ): Goal {
-    const goal = this.require(goalId);
-    const attached = this.store.getGoalRun(runId);
-    if (!attached || attached.goalId !== goalId)
-      throw new Error("Goal run is not attached to this goal");
-    const run = this.store.updateGoalRun(runId, {
-      // A late report or manual note must not reopen a completed run.
-      status:
-        attached.status === "active"
-          ? (progress.status ?? attached.status)
-          : attached.status,
-      tokens:
-        progress.tokens === undefined
-          ? attached.tokens
-          : Math.max(0, Math.floor(progress.tokens)),
-      durationMs:
-        progress.durationMs === undefined
-          ? attached.durationMs
-          : Math.max(0, Math.floor(progress.durationMs)),
-      progress: progress.progress,
-      evidence: [...new Set(progress.evidence ?? attached.evidence)],
-    });
-    this.store.emit({
-      type: "goal.run.progress",
-      projectId: goal.projectId,
-      payload: {
-        goalId,
-        runId,
-        tokens: run.tokens,
-        durationMs: run.durationMs,
-        status: run.status,
-      },
-    });
-    const evidence = [...new Set([...goal.evidence, ...run.evidence])];
-    if (goal.status !== "active")
-      return this.store.updateGoal(goalId, {
-        progress: run.progress,
-        evidence,
-      });
-    const allRuns = this.store.listGoalRuns(goalId);
-    const totalTokens = allRuns.reduce((sum, item) => sum + item.tokens, 0);
-    const totalDuration = allRuns.reduce(
-      (sum, item) => sum + item.durationMs,
-      0,
-    );
-    if (
-      totalTokens > goal.budget.tokens ||
-      totalDuration > goal.budget.timeMs
-    ) {
-      return this.store.updateGoal(goalId, {
-        status: "budget_exceeded",
-        progress: progress.progress,
-        evidence,
-        blockers: [
-          ...new Set([
-            ...goal.blockers,
-            totalTokens > goal.budget.tokens
-              ? "Goal token budget exceeded"
-              : "Goal time budget exceeded",
-          ]),
-        ],
-      });
+    for (const [name, value] of [
+      ["tokens", progress.tokens],
+      ["durationMs", progress.durationMs],
+    ] as const) {
+      if (
+        value !== undefined &&
+        (typeof value !== "number" ||
+          !Number.isFinite(value) ||
+          value < 0 ||
+          value > Number.MAX_SAFE_INTEGER)
+      )
+        throw new RangeError(
+          `Goal run ${name} must be a finite non-negative safe-range number`,
+        );
     }
-    // Durable run status deduplicates terminal callbacks even after a restart.
-    if (attached.status !== "active" || run.status === "active")
-      return this.store.updateGoal(goalId, {
-        progress: run.progress,
-        evidence,
-      });
-    return this.tick(goalId, run.progress, run.evidence);
+    const previousCount = this.noProgressByGoal.get(goalId);
+    try {
+      return this.store.db
+        .transaction(() => {
+          const goal = this.require(goalId);
+          const attached = this.store.getGoalRun(runId);
+          if (!attached || attached.goalId !== goalId)
+            throw new Error("Goal run is not attached to this goal");
+          const run = this.store.updateGoalRun(runId, {
+            // A late report or manual note must not reopen a completed run.
+            status:
+              attached.status === "active"
+                ? (progress.status ?? attached.status)
+                : attached.status,
+            tokens:
+              progress.tokens === undefined
+                ? attached.tokens
+                : Math.max(attached.tokens, 0, Math.floor(progress.tokens)),
+            durationMs:
+              progress.durationMs === undefined
+                ? attached.durationMs
+                : Math.max(
+                    attached.durationMs,
+                    0,
+                    Math.floor(progress.durationMs),
+                  ),
+            progress: progress.progress,
+            evidence: normalizeEvidence([
+              ...attached.evidence,
+              ...(progress.evidence ?? []),
+            ]),
+          });
+          this.store.emit({
+            type: "goal.run.progress",
+            projectId: goal.projectId,
+            payload: {
+              goalId,
+              runId,
+              tokens: run.tokens,
+              durationMs: run.durationMs,
+              status: run.status,
+            },
+          });
+          const evidence = normalizeEvidence([
+            ...goal.evidence,
+            ...run.evidence,
+          ]);
+          if (goal.status !== "active")
+            return this.store.updateGoal(goalId, {
+              progress: run.progress,
+              evidence,
+            });
+          const allRuns = this.store.listGoalRuns(goalId);
+          const ledger = this.store.getDocument?.<
+            import("./goal-budget.js").GoalBudgetLedger
+          >("goal-budget", goalId);
+          const totalTokens = ledger
+            ? ledger.chargedTokens + ledger.reservedTokens
+            : allRuns.reduce((sum, item) => sum + item.tokens, 0);
+          const totalDuration = ledger
+            ? ledger.activeMs
+            : allRuns.reduce((sum, item) => sum + item.durationMs, 0);
+          if (
+            totalTokens > goal.budget.tokens ||
+            totalDuration > goal.budget.timeMs
+          ) {
+            return this.store.updateGoal(goalId, {
+              status: "budget_exceeded",
+              progress: progress.progress,
+              evidence,
+              blockers: [
+                ...new Set([
+                  ...goal.blockers,
+                  totalTokens > goal.budget.tokens
+                    ? "Goal token budget exceeded"
+                    : "Goal time budget exceeded",
+                ]),
+              ],
+            });
+          }
+          // Durable run status deduplicates terminal callbacks even after a restart.
+          if (attached.status !== "active" || run.status === "active")
+            return this.store.updateGoal(goalId, {
+              progress: run.progress,
+              evidence,
+            });
+          return this.tick(goalId, run.progress, run.evidence);
+        })
+        .immediate();
+    } catch (error) {
+      if (previousCount === undefined) this.noProgressByGoal.delete(goalId);
+      else this.noProgressByGoal.set(goalId, previousCount);
+      throw error;
+    }
   }
 
   recoverRuns(): void {
@@ -297,21 +513,32 @@ export class GoalController {
             durationMs: runtime.durationMs,
           });
         } else {
-          this.store.updateGoalRun(attached.runId, {
-            status: runtime.status === "cancelled" ? "cancelled" : "failed",
-            progress,
-            ...(runtime.tokens !== undefined ? { tokens: runtime.tokens } : {}),
-            ...(runtime.durationMs !== undefined
-              ? { durationMs: runtime.durationMs }
-              : {}),
-          });
-          const current = this.require(goal.id);
-          this.store.updateGoal(goal.id, {
-            ...(["active", "awaiting_approval"].includes(current.status)
-              ? { status: "paused" as const }
-              : {}),
-            blockers: [...new Set([...current.blockers, progress])],
-          });
+          this.store.db
+            .transaction(() => {
+              this.store.updateGoalRun(attached.runId, {
+                status: runtime.status === "cancelled" ? "cancelled" : "failed",
+                progress,
+                ...(runtime.tokens !== undefined
+                  ? { tokens: Math.max(attached.tokens, runtime.tokens) }
+                  : {}),
+                ...(runtime.durationMs !== undefined
+                  ? {
+                      durationMs: Math.max(
+                        attached.durationMs,
+                        runtime.durationMs,
+                      ),
+                    }
+                  : {}),
+              });
+              const current = this.require(goal.id);
+              this.store.updateGoal(goal.id, {
+                ...(["active", "awaiting_approval"].includes(current.status)
+                  ? { status: "paused" as const }
+                  : {}),
+                blockers: [...new Set([...current.blockers, progress])],
+              });
+            })
+            .immediate();
         }
       }
     }

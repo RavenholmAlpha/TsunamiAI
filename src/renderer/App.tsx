@@ -1,4 +1,12 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  Fragment,
+  memo,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import {
   parseVaultToolsConfig,
   serializeVaultToolsConfig,
@@ -22,6 +30,7 @@ import type {
   Session,
   SessionMetaPatch,
   ThemeMode,
+  ToolState,
 } from "../shared/contracts.js";
 import {
   type ContextMode,
@@ -36,10 +45,21 @@ import {
   DEFAULT_APPEARANCE_CONFIG,
   normalizeAppearanceConfig,
 } from "./AppearanceSettings";
-import { AppIcon } from "./AppIcons";
+import { AppIcon, type AppIconName } from "./AppIcons";
+import { ApprovalCenter } from "./ApprovalCenter";
 import type { ArtifactPanelCopy } from "./ArtifactPanel";
 import { isNearBottom, reduceApprovals, removeApproval } from "./approvalQueue";
 import { BrowserPanel, type BrowserPanelCopy } from "./BrowserPanel";
+import {
+  branchBodySha256,
+  clearPendingBranch,
+  type PendingBranch,
+  parseForkTarget,
+  persistPendingBranch,
+  readPendingBranch,
+  readPendingBranches,
+} from "./branchOperations";
+import { CollaborationPanel } from "./CollaborationPanel";
 import { CommandPalette } from "./CommandPalette";
 import {
   bytesToBase64,
@@ -49,11 +69,16 @@ import {
 } from "./composerInput";
 import { groupTranscript } from "./conversation";
 import { GoalDialog, McpAddDialog, SkillInstallDialog } from "./dialogs";
+import { ExecutionPolicyBar } from "./ExecutionPolicyBar";
+import { formatDuration, formatTokens } from "./format";
 import { GoalPanel, type GoalPanelCopy } from "./GoalPanel";
 import { parseGitStatus } from "./gitUtils";
+import { MaintenanceSettings } from "./MaintenanceSettings";
 import { MarkdownMessage } from "./MarkdownMessage";
 import { McpSettings, type McpSettingsCopy } from "./McpSettings";
-import { MemoryPanel, type MemoryPanelCopy } from "./MemoryPanel";
+import { MemoryDashboard } from "./MemoryDashboard";
+import type { MemoryPanelCopy } from "./MemoryPanel";
+import { MessageContentReader } from "./MessageContentReader";
 import { MessageQueuePanel } from "./MessageQueuePanel";
 import { ModelManagement } from "./ModelManagement";
 import { ModelPicker } from "./ModelPicker";
@@ -65,9 +90,14 @@ import {
   removeMessageSubmission,
 } from "./messageSubmissions";
 import { INITIAL_WINDOW, WINDOW_PAGE, windowMessages } from "./messageWindow";
-import { PullRequestPanel } from "./PullRequestPanel";
+import { PluginAvailabilityControls } from "./PluginAvailabilityControls.js";
 import { RightDock } from "./RightDock";
-import type { DockPanelId } from "./rightDockState";
+import {
+  DOCK_MIN_WIDTH,
+  type DockPanelId,
+  dockMaxWidth,
+  normalizeDockPanel,
+} from "./rightDockState";
 import { SchedulePanel, type SchedulePanelCopy } from "./SchedulePanel";
 import { DiffViewer, SourceControlView } from "./SourceControlView";
 import { useSessionDrafts } from "./sessionDrafts";
@@ -83,18 +113,29 @@ import {
   type StreamingText,
   streamingForSession,
 } from "./streaming";
-import { TerminalPanel } from "./TerminalPanel";
+import { TaskWorkflowNav } from "./TaskWorkflowNav";
 import { TickScrollbar } from "./TickScrollbar";
 import { parseToolCall, type ToolCallView } from "./toolCards";
 import { UnconfirmedSubmissionPanel } from "./UnconfirmedSubmissionPanel";
-import { ConfirmDialog, useConfirm, useModalDialog } from "./ui";
-import { ContextMenu, type ContextMenuItem } from "./ui/ContextMenu";
-import { VaultGraphPanel, type VaultGraphPanelCopy } from "./VaultGraphPanel";
 import {
-  WorkstationPanel,
-  type WorkstationPanelCopy,
-} from "./WorkstationPanel";
-import { WorktreePanel } from "./WorktreePanel";
+  ConfirmDialog,
+  EmptyState,
+  SegmentedControl,
+  Select,
+  Switch,
+  useConfirm,
+  useModalDialog,
+} from "./ui";
+import { ContextMenu, type ContextMenuItem } from "./ui/ContextMenu";
+import {
+  operationMetadata,
+  TechnicalErrorDetails,
+  userFacingError,
+} from "./ui/TechnicalErrorDetails";
+import { type HistoryRequest, useSessionHistory } from "./useSessionHistory";
+import type { VaultGraphPanelCopy } from "./VaultGraphPanel";
+import type { WorkstationPanelCopy } from "./WorkstationPanel";
+import { recoverApprovals } from "./workspaceRecovery";
 import { resolveWorkspaceSelection } from "./workspaceState";
 
 const copy = {
@@ -155,6 +196,31 @@ const copy = {
     artifacts: "工件",
     emptySession: "这个会话还没有消息",
     hostReady: "后台已连接",
+    automationsHint: "按计划运行模板任务；新建后需要先完成配置才会启用。",
+    mcpHint: "连接 MCP 服务器，为 agent 提供工具、资源与提示。",
+    skillsHint: "管理项目与全局技能，可单独启用或停用。",
+    pluginsHint: "安装并启用本地插件；权限由插件清单声明。",
+    statsHint: "当前工作区的运行统计，数据来自 Host 事件汇总。",
+    statTokens: "Token 用量",
+    statDurationMs: "总耗时（毫秒）",
+    statsUnavailable: "统计不可用",
+    statsLoading: "正在读取统计…",
+    statUnknown: "—",
+    modelsFetchFailed: "未能从上游获取到模型列表",
+    hideValue: "隐藏",
+    showValue: "显示",
+    protocolCapability: "协议能力",
+    protocolNative: "Responses 原生",
+    protocolChat: "Chat Completions 协议",
+    providerNameOptional: "供应商名称（自动保存时使用，可选）",
+    providerNamePlaceholder: "例如：openai-compatible",
+    modelList: "模型列表",
+    modelsUnit: "个模型",
+    upstreamDraftHint:
+      "上游结果仅填入当前草稿，可在保存前删除、补充或调整模型。",
+    fetching: "获取中…",
+    fromUpstream: "从上游获取",
+    optionalSuffix: "（可选）",
     hostDisconnected: "后台断开",
     light: "浅色",
     dark: "深色",
@@ -173,10 +239,12 @@ const copy = {
     createGoal: "创建目标",
     goalPlaceholder: "要持续完成的目标…",
     running: "执行中",
+    queued: "排队中",
     waiting: "等待审批",
     completed: "已完成",
     failed: "失败",
     stopped: "已停止",
+    stopTask: "停止当前任务",
     tool: "工具",
     approval: "需要审批",
     approve: "允许",
@@ -362,6 +430,35 @@ const copy = {
     artifacts: "Artifacts",
     emptySession: "No messages in this session",
     hostReady: "Host connected",
+    automationsHint:
+      "Run template tasks on a schedule; configure one before enabling it.",
+    mcpHint:
+      "Connect MCP servers to give the agent tools, resources and prompts.",
+    skillsHint: "Enable or disable project and global skills individually.",
+    pluginsHint:
+      "Install and enable local plugins; permissions are declared by the manifest.",
+    statsHint:
+      "Runtime statistics for this workspace, aggregated from Host events.",
+    statTokens: "Token usage",
+    statDurationMs: "Total duration (ms)",
+    statsUnavailable: "Statistics unavailable",
+    statsLoading: "Loading statistics…",
+    statUnknown: "—",
+    modelsFetchFailed: "Could not fetch the model list from upstream",
+    hideValue: "Hide",
+    showValue: "Show",
+    protocolCapability: "Protocol capability",
+    protocolNative: "Responses native",
+    protocolChat: "Chat Completions",
+    providerNameOptional: "Provider name (used for auto-save, optional)",
+    providerNamePlaceholder: "e.g. openai-compatible",
+    modelList: "Model list",
+    modelsUnit: "models",
+    upstreamDraftHint:
+      "Upstream results only fill this draft; edit or remove models before saving.",
+    fetching: "Fetching…",
+    fromUpstream: "Fetch from upstream",
+    optionalSuffix: " (optional)",
     hostDisconnected: "Host disconnected",
     light: "Light",
     dark: "Dark",
@@ -381,10 +478,12 @@ const copy = {
     createGoal: "Create goal",
     goalPlaceholder: "A goal to keep working on…",
     running: "Running",
+    queued: "Queued",
     waiting: "Waiting for approval",
     completed: "Completed",
     failed: "Failed",
     stopped: "Stopped",
+    stopTask: "Stop current task",
     tool: "Tool",
     approval: "Approval required",
     approve: "Allow",
@@ -573,6 +672,8 @@ export const localizedPanelCopy: Record<Language, LocalizedPanelCopy> = {
       batchRunning: "运行中",
       batchDone: "已结束",
       verified: "已验证",
+      verificationPending: "待验证",
+      mergeCleanupPending: "已合并，清理待处理",
       noChanges: "无改动",
       taskStatus: {
         pending: "等待",
@@ -978,6 +1079,18 @@ export function isComposerSendDisabled(
 }
 
 /**
+ * Permission modes are ordered: a run request may be stricter than the project
+ * ceiling but never looser. The UI needs the same ordering to know when a user
+ * choice has to update the project policy explicitly.
+ */
+const PERMISSION_RANK: Record<PermissionMode, number> = {
+  ask: 0,
+  auto: 1,
+  full: 2,
+  yolo: 3,
+};
+
+/**
  * The concrete operation behind an approval request: the command, or the
  * target path, or a compact JSON of the arguments. A human cannot judge a risk
  * sentence without seeing what will actually run.
@@ -1004,8 +1117,9 @@ function subscribeHostEvents(listener: (event: RunEvent) => void): () => void {
 function requestDockHost(
   method: string,
   params?: Record<string, unknown>,
+  options?: import("../shared/request-policy.js").HostRequestOptions,
 ): Promise<unknown> {
-  return window.tsunami.request(method as never, params);
+  return window.tsunami.request(method as never, params, options);
 }
 
 export default function App() {
@@ -1032,28 +1146,56 @@ export default function App() {
     "appearance" | "theme" | "models" | "general"
   >("appearance");
   const [selectedProject, setSelectedProject] = useState<string>();
-  const [selectedSession, setSelectedSession] = useState<string>();
+  const [selectedSession, setSelectedSession] = useState<string | undefined>(
+    () =>
+      new URLSearchParams(window.location.hash.slice(1)).get("session") ??
+      undefined,
+  );
   const selectionRef = useRef({
     projectId: selectedProject,
     sessionId: selectedSession,
   });
+  /** Last project/mode pair we aligned, so refresh cannot loop on the request. */
+  const permissionSyncRef = useRef<string | undefined>(undefined);
   selectionRef.current = {
     projectId: selectedProject,
     sessionId: selectedSession,
   };
+  /*
+   * Auxiliary pages own their scroll container. Reusing the previous page's
+   * offset leaves the new heading hidden under the topbar, which read as a
+   * broken layout in the skills/mcp/statistics views. Every route entry starts
+   * at the top.
+   */
+  useEffect(() => {
+    const frame = requestAnimationFrame(() => {
+      for (const element of document.querySelectorAll<HTMLElement>(".aux-view"))
+        element.scrollTop = 0;
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [view, settingsTab]);
   const workspaceSelection = resolveWorkspaceSelection(
     snapshot,
     selectionRef.current,
   );
-  const { input, setInput, attachedFiles, setAttachedFiles, acceptSubmission } =
-    useSessionDrafts(workspaceSelection.sessionId, () =>
-      setError(
-        language === "zh-CN"
-          ? "无法保存或恢复草稿，请检查本地存储空间。"
-          : "Could not save or restore the draft. Check local storage space.",
-      ),
-    );
+  const {
+    input,
+    setInput,
+    setSessionInput,
+    attachedFiles,
+    setAttachedFiles,
+    acceptSubmission,
+  } = useSessionDrafts(workspaceSelection.sessionId, () =>
+    setError(
+      language === "zh-CN"
+        ? "无法保存或恢复草稿，请检查本地存储空间。"
+        : "Could not save or restore the draft. Check local storage space.",
+    ),
+  );
   const [mode, setMode] = useState<AgentMode>("execute");
+  const [executionMode, setExecutionMode] = useState<
+    "trusted_local" | "isolated"
+  >("trusted_local");
   // Below 800px the sidebar is an overlay (styles.css), so it starts closed
   // there and must not cover the composer on first paint.
   const narrowQuery = "(max-width: 800px)";
@@ -1073,7 +1215,7 @@ export default function App() {
           return parsed;
         }
       }
-    } catch {}
+    } catch { }
     return 300;
   });
   const [isResizingSidebar, setIsResizingSidebar] = useState(false);
@@ -1099,7 +1241,7 @@ export default function App() {
         setSidebarWidth(finalWidth);
         try {
           localStorage.setItem("tsunami_sidebar_width", String(finalWidth));
-        } catch {}
+        } catch { }
         window.removeEventListener("mousemove", onMouseMove);
         window.removeEventListener("mouseup", onMouseUp);
       };
@@ -1128,18 +1270,7 @@ export default function App() {
   const [rightPanel, setRightPanel] = useState<DockPanelId | undefined>(() => {
     try {
       const saved = localStorage.getItem("tsunami_right_dock_panel");
-      return saved &&
-        [
-          "chat",
-          "terminal",
-          "files",
-          "browser",
-          "changes",
-          "runs",
-          "artifacts",
-        ].includes(saved)
-        ? (saved as DockPanelId)
-        : undefined;
+      return normalizeDockPanel(saved);
     } catch {
       return undefined;
     }
@@ -1150,7 +1281,9 @@ export default function App() {
         localStorage.getItem("tsunami_right_dock_width") ?? "",
         10,
       );
-      return Number.isFinite(saved) && saved >= 280 && saved <= 720
+      return Number.isFinite(saved) &&
+        saved >= DOCK_MIN_WIDTH &&
+        saved <= dockMaxWidth("files")
         ? saved
         : 380;
     } catch {
@@ -1163,6 +1296,10 @@ export default function App() {
   const [activeDiffFile, setActiveDiffFile] = useState<string | null>(null);
   const [activeDiffContent, setActiveDiffContent] = useState<string>("");
   const [activeDiffStaged, setActiveDiffStaged] = useState<boolean>(false);
+  const [activeDiffSubtitle, setActiveDiffSubtitle] = useState<
+    string | undefined
+  >(undefined);
+  const [activeDiffReadOnly, setActiveDiffReadOnly] = useState<boolean>(false);
   const [gitStatusOutput, setGitStatusOutput] = useState<string>("");
   const [gitLogOutput, setGitLogOutput] = useState<string>("");
   const [gitLoading, setGitLoading] = useState<boolean>(false);
@@ -1181,7 +1318,10 @@ export default function App() {
   const { confirm, dialog: confirmDialog } = useConfirm();
   const [error, setError] = useState<string>();
   const [approvalQueue, setApprovalQueue] = useState<readonly RunEvent[]>([]);
-  const approval = approvalQueue[0];
+  const refreshBuffers = useRef(new Set<RunEvent[]>());
+  const refreshVersion = useRef(0);
+  const hostEpoch = useRef<string | undefined>(undefined);
+  const [connection, setConnection] = useState("loading");
   const previewUrls = useRef(new Set<string>());
   useEffect(
     () => () => {
@@ -1237,12 +1377,12 @@ export default function App() {
   const [showArchived, setShowArchived] = useState(false);
   const closeSessionMenu = useCallback(() => setSessionMenu(undefined), []);
   // Windows opened via "Open in → New window" carry #session=<id>&standalone=1.
-  const standaloneSessionId = useMemo(() => {
+  const [standaloneSessionId, setStandaloneSessionId] = useState(() => {
     const params = new URLSearchParams(window.location.hash.slice(1));
     return params.get("standalone") === "1"
       ? (params.get("session") ?? undefined)
       : undefined;
-  }, []);
+  });
   useEffect(() => {
     if (!standaloneSessionId) return;
     setSelectedSession(standaloneSessionId);
@@ -1262,7 +1402,7 @@ export default function App() {
     "loading" | "ready" | "empty"
   >("empty");
   const contextRequestRef = useRef(0);
-  const contextLoadRef = useRef<() => void>(() => {});
+  const contextLoadRef = useRef<() => void>(() => { });
   const t = copy[language];
 
   useEffect(() => {
@@ -1277,8 +1417,17 @@ export default function App() {
   }, [rightPanel, rightDockWidth]);
 
   const refresh = useCallback(async () => {
+    const version = ++refreshVersion.current;
+    const buffer: RunEvent[] = [];
+    refreshBuffers.current.add(buffer);
     try {
       const value = (await window.tsunami.request("snapshot")) as AppSnapshot;
+      if (version !== refreshVersion.current) return;
+      if (hostEpoch.current && value.hostEpoch !== hostEpoch.current)
+        setEvents([]);
+      hostEpoch.current = value.hostEpoch;
+      setApprovalQueue(recoverApprovals(value, buffer));
+      setConnection(value.schemaVersion === 2 ? "ready" : "unsupported");
       setSnapshot(value);
       for (const submission of Object.values(
         readMessageSubmissions(window.localStorage),
@@ -1334,6 +1483,30 @@ export default function App() {
       const selection = resolveWorkspaceSelection(value, selectionRef.current);
       setSelectedProject(selection.projectId);
       setSelectedSession(selection.sessionId);
+      // The owner's saved default outranks a project that was created before the
+      // default was set (all early projects were created as "auto"). Align the
+      // selected project once per mode change so a saved YOLO default is not
+      // silently capped back to auto on every launch.
+      const currentProject = value.projects.find(
+        (item) => item.id === selection.projectId,
+      );
+      const storedMode = value.settings.permissionMode;
+      if (
+        currentProject &&
+        PERMISSION_RANK[storedMode] >
+        PERMISSION_RANK[currentProject.permissionMode]
+      ) {
+        const syncKey = `${currentProject.id}:${storedMode}`;
+        if (permissionSyncRef.current !== syncKey) {
+          permissionSyncRef.current = syncKey;
+          void window.tsunami
+            .request("setProjectPermission", {
+              projectId: currentProject.id,
+              permissionMode: storedMode,
+            })
+            .catch(() => { });
+        }
+      }
       setActiveProviderId((current) => {
         if (
           current &&
@@ -1348,7 +1521,12 @@ export default function App() {
       });
       setError(undefined);
     } catch (reason) {
-      setError(reason instanceof Error ? reason.message : String(reason));
+      if (version === refreshVersion.current) {
+        setConnection("offline");
+        setError(reason instanceof Error ? reason.message : String(reason));
+      }
+    } finally {
+      refreshBuffers.current.delete(buffer);
     }
   }, [acceptSubmission]);
   useEffect(() => {
@@ -1411,12 +1589,19 @@ export default function App() {
   }, [rightPanel]);
 
   useEffect(() => {
-    void refresh();
     const unsubscribe = window.tsunami.onEvent((event) => {
+      for (const buffer of refreshBuffers.current) buffer.push(event);
       setStreaming((current) => reduceStreaming(current, event));
       if (isBufferedEvent(event))
         setEvents((current) => [...current.slice(-199), event]);
       setApprovalQueue((current) => reduceApprovals(current, event));
+      if (
+        event.type === "host.ready" ||
+        event.type === "host.reconnected" ||
+        event.type === "replay.gap" ||
+        event.type === "approval.created"
+      )
+        void refresh();
       notifyIfBackground(event);
       if (
         [
@@ -1509,7 +1694,17 @@ export default function App() {
         });
       }
     });
-    return unsubscribe;
+    void refresh();
+    const reconnect = () => void refresh();
+    window.addEventListener("online", reconnect);
+    window.addEventListener("focus", reconnect);
+    const timer = window.setInterval(reconnect, 15000);
+    return () => {
+      unsubscribe();
+      window.removeEventListener("online", reconnect);
+      window.removeEventListener("focus", reconnect);
+      window.clearInterval(timer);
+    };
   }, [refresh, applyOAuthStatus]);
   useEffect(() => {
     const isDark =
@@ -1556,11 +1751,38 @@ export default function App() {
         key: "permissionMode",
         value: permission,
       }),
-    ]).catch(() => {});
+    ]).catch(() => { });
   }, [language, permission, theme]);
 
   const project = snapshot?.projects.find(
     (item) => item.id === workspaceSelection.projectId,
+  );
+
+  /**
+   * Permission controls are owner actions. Execution config never lets a run
+   * request exceed the project's stored ceiling, so picking a looser mode (e.g.
+   * YOLO on a project created as "auto") must raise the project policy first —
+   * otherwise the run is silently capped and approvals keep appearing.
+   */
+  const applyPermission = useCallback(
+    async (mode: PermissionMode) => {
+      setPermission(mode);
+      if (!project) return;
+      if (PERMISSION_RANK[mode] <= PERMISSION_RANK[project.permissionMode])
+        return;
+      try {
+        await window.tsunami.request("setProjectPermission", {
+          projectId: project.id,
+          permissionMode: mode,
+        });
+        await refresh();
+      } catch (reason) {
+        // Keep the UI honest: the run would still be capped by the old policy.
+        setPermission(project.permissionMode);
+        setError(reason instanceof Error ? reason.message : String(reason));
+      }
+    },
+    [project, refresh],
   );
 
   const refreshGitStatus = useCallback(async () => {
@@ -1608,11 +1830,15 @@ export default function App() {
       if (!filePath) {
         setActiveDiffFile(null);
         setActiveDiffStaged(false);
+        setActiveDiffSubtitle(undefined);
+        setActiveDiffReadOnly(false);
         setActiveDiffContent("");
         return;
       }
       setActiveDiffFile(filePath);
       setActiveDiffStaged(staged);
+      setActiveDiffSubtitle(undefined);
+      setActiveDiffReadOnly(false);
       if (!project?.id) return;
       try {
         const diff = await window.tsunami.request("gitDiff", {
@@ -1637,6 +1863,9 @@ export default function App() {
   );
   useEffect(() => {
     if (!project || !session || standaloneSessionId) return;
+    const params = new URLSearchParams(window.location.hash.slice(1));
+    params.set("session", session.id);
+    window.history.replaceState(null, "", "#" + params.toString());
     void Promise.all([
       window.tsunami.request("setSetting", {
         key: "lastProjectId",
@@ -1654,27 +1883,32 @@ export default function App() {
   const currentContextMode: ContextMode = isContextMode(session?.contextMode)
     ? session.contextMode
     : "native";
+  const history = useSessionHistory(
+    requestDockHost,
+    project?.id,
+    session?.id,
+    snapshot?.messages,
+  );
   const messages = useMemo(() => {
-    const list =
-      snapshot?.messages.filter((item) => item.sessionId === session?.id) ?? [];
+    const list = history.items;
     return [...list].sort((a, b) => {
       const timeDiff =
         new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime();
       if (timeDiff !== 0) return timeDiff;
-      return a.id.localeCompare(b.id);
+      return 0;
     });
-  }, [snapshot?.messages, session?.id]);
-  const currentRun = snapshot?.runs.find(
+  }, [history.items]);
+  const currentRun = (snapshot?.activeRuns ?? snapshot?.runs)?.find(
     (run) =>
       run.sessionId === session?.id &&
       ["queued", "running", "waiting"].includes(run.status),
   );
   const isAgentRunning = Boolean(
     (isSending && session && inFlightSubmissions.current.has(session.id)) ||
-      currentRun ||
-      (session &&
-        (session.status === "running" || session.status === "waiting")) ||
-      (session && runningSessionIds.has(session.id)),
+    currentRun ||
+    (session &&
+      (session.status === "running" || session.status === "waiting")) ||
+    (session && runningSessionIds.has(session.id)),
   );
   const queuedMessages = (snapshot?.queuedMessages ?? []).filter(
     (item) => item.sessionId === session?.id,
@@ -1694,35 +1928,327 @@ export default function App() {
    * message, switch to the fork and put the message back in the composer.
    */
   // Stable identity so memoized MessageRows do not re-render on every change.
-  const branchRef = useRef<(id: string, text: string) => void>(() => {});
+  const branchRef = useRef<(id: string, text: string) => void>(() => { });
   const stableBranch = useCallback(
     (id: string, text: string) => branchRef.current(id, text),
     [],
   );
-  const branchFromMessage = useCallback(
-    async (messageId: string, text: string) => {
-      if (!session) return;
-      const keepUserTurns = messages
-        .slice(
-          0,
-          messages.findIndex((item) => item.id === messageId),
+  const branchInFlight = useRef(false);
+  const branchMessagesRef = useRef(messages);
+  branchMessagesRef.current = messages;
+  const restoreBranchTarget = useCallback(
+    async (record: PendingBranch) => {
+      if (
+        !record.target ||
+        record.target.parentSessionId !== record.sourceSessionId
+      )
+        return false;
+      const sourceMessage = branchMessagesRef.current.find(
+        (item) =>
+          item.id === record.sourceMessageId &&
+          item.sessionId === record.sourceSessionId,
+      );
+      if (sourceMessage) {
+        const version =
+          sourceMessage.content?.state === "partial"
+            ? sourceMessage.content.sha256
+            : await branchBodySha256(sourceMessage.text);
+        if (
+          version !== record.bodySha256 ||
+          (await branchBodySha256(record.text)) !== record.bodySha256
         )
-        .filter((item) => item.role === "user").length;
+          return false;
+      }
+      const versionProbe = (await window.tsunami.request("readMessageContent", {
+        projectId: record.sourceProjectId,
+        sessionId: record.sourceSessionId,
+        messageId: record.sourceMessageId,
+        expectedSha256: record.bodySha256,
+        byteOffset: 0,
+        byteLimit: 4096,
+      })) as { sha256?: string; messageId?: string; sessionId?: string };
+      if (
+        versionProbe.sha256 !== record.bodySha256 ||
+        versionProbe.messageId !== record.sourceMessageId ||
+        versionProbe.sessionId !== record.sourceSessionId
+      )
+        return false;
+      const stillOnSource =
+        selectionRef.current.sessionId === record.sourceSessionId;
       try {
-        const fork = (await window.tsunami.request("forkSession", {
-          sessionId: session.id,
-          keepUserTurns,
-        })) as Session;
-        await refresh();
-        setSelectedSession(fork.id);
-        setInput(text);
+        setSessionInput(record.target.id, record.text);
       } catch (reason) {
         setError(reason instanceof Error ? reason.message : String(reason));
+        return false;
+      }
+      record.outcome = "succeeded";
+      persistPendingBranch(window.localStorage, record);
+      if (stillOnSource) {
+        selectionRef.current = {
+          projectId: record.target.projectId,
+          sessionId: record.target.id,
+        };
+        const params = new URLSearchParams(window.location.hash.slice(1));
+        params.set("session", record.target.id);
+        window.history.replaceState(null, "", "#" + params.toString());
+        if (standaloneSessionId === record.sourceSessionId)
+          setStandaloneSessionId(record.target.id);
+        await refresh();
+        if (
+          selectionRef.current.sessionId === record.target.id ||
+          selectionRef.current.sessionId === record.sourceSessionId
+        ) {
+          setSelectedProject(record.target.projectId);
+          setSelectedSession(record.target.id);
+        }
+      }
+      try {
+        clearPendingBranch(window.localStorage, record);
+      } catch {
+        /* Durable target remains safe to recover on reload. */
+      }
+      return true;
+    },
+    [refresh, setSessionInput, standaloneSessionId],
+  );
+  const reconcileBranch = useCallback(
+    async (record: PendingBranch, retryNotStarted: boolean) => {
+      if (record.target) return restoreBranchTarget(record);
+      let operation: { outcome: string; result?: unknown };
+      try {
+        operation = (await window.tsunami.request("getOperation", {
+          operationId: record.operationId,
+        })) as { outcome: string; result?: unknown };
+      } catch {
+        record.outcome = "unknown";
+        persistPendingBranch(window.localStorage, record);
+        setError(
+          language === "zh-CN"
+            ? "分支操作对账暂不可用，已保留原操作；未创建新分支。"
+            : "Branch reconciliation is temporarily unavailable. The original operation is retained; no new fork was created.",
+        );
+        return false;
+      }
+      if (operation.outcome === "succeeded") {
+        const target = parseForkTarget(
+          operation.result,
+          record.sourceSessionId,
+        );
+        if (!target || target.projectId !== record.sourceProjectId) {
+          record.outcome = "unknown";
+          persistPendingBranch(window.localStorage, record);
+          return false;
+        }
+        record.target = target;
+        record.outcome = "succeeded";
+        persistPendingBranch(window.localStorage, record);
+        return restoreBranchTarget(record);
+      }
+      if (operation.outcome === "not_started") {
+        record.outcome = "not_started";
+        persistPendingBranch(window.localStorage, record);
+        if (!retryNotStarted) return false;
+        return submitBranch(record);
+      }
+      if (operation.outcome === "failed") {
+        record.outcome = "failed";
+        persistPendingBranch(window.localStorage, record);
+        clearPendingBranch(window.localStorage, record);
+        setError(
+          language === "zh-CN"
+            ? "创建分支操作明确失败，可以重新尝试。"
+            : "Fork operation definitively failed; it can be tried again.",
+        );
+        return false;
+      }
+      record.outcome = operation.outcome === "pending" ? "prepared" : "unknown";
+      persistPendingBranch(window.localStorage, record);
+      setError(
+        language === "zh-CN"
+          ? "分支操作结果仍未知，已保留原操作；刷新状态后可安全继续。"
+          : "Fork outcome remains unknown. Its operation identity is retained; reconcile before continuing.",
+      );
+      return false;
+    },
+    [restoreBranchTarget, language],
+  );
+  const submitBranch = async (record: PendingBranch): Promise<boolean> => {
+    try {
+      const result = await window.tsunami.request("forkSession", {
+        sessionId: record.sourceSessionId,
+        keepUserTurns: record.keepUserTurns,
+        operationId: record.operationId,
+      });
+      const target = parseForkTarget(result, record.sourceSessionId);
+      if (!target || target.projectId !== record.sourceProjectId)
+        throw new Error("Fork result did not match its source session.");
+      record.target = target;
+      record.outcome = "succeeded";
+      persistPendingBranch(window.localStorage, record);
+      return restoreBranchTarget(record);
+    } catch (reason) {
+      const metadata = operationMetadata(reason);
+      if (
+        metadata?.operationId &&
+        metadata.operationId !== record.operationId
+      ) {
+        setError(reason instanceof Error ? reason.message : String(reason));
+        return false;
+      }
+      const status = metadata?.outcome;
+      if (status === "not_started") {
+        record.outcome = "not_started";
+        persistPendingBranch(window.localStorage, record);
+        setError(reason instanceof Error ? reason.message : String(reason));
+        return false;
+      }
+      record.outcome = "unknown";
+      persistPendingBranch(window.localStorage, record);
+      return reconcileBranch(record, false);
+    }
+  };
+  const branchFromMessage = useCallback(
+    async (messageId: string, text: string) => {
+      if (!session || branchInFlight.current) return;
+      branchInFlight.current = true;
+      const source = session;
+      try {
+        const bodySha256 = await branchBodySha256(text);
+        let record = readPendingBranch(
+          window.localStorage,
+          source.id,
+          messageId,
+        );
+        if (record) {
+          if (
+            record.sourceProjectId !== source.projectId ||
+            record.bodySha256 !== bodySha256 ||
+            record.text !== text
+          ) {
+            setError(
+              language === "zh-CN"
+                ? "该消息的分支操作版本已变化；保留旧操作以防重复创建。"
+                : "This message's branch version changed; the previous operation is retained to prevent a duplicate fork.",
+            );
+            return;
+          }
+          if (record.target) {
+            await restoreBranchTarget(record);
+            return;
+          }
+          await reconcileBranch(record, true);
+          return;
+        }
+        const messageIndex = messages.findIndex(
+          (item) =>
+            item.id === messageId &&
+            item.sessionId === source.id &&
+            item.role === "user",
+        );
+        if (messageIndex < 0) {
+          setError(
+            language === "zh-CN"
+              ? "无法验证源消息身份，未创建分支。"
+              : "Could not verify the source message; no fork was started.",
+          );
+          return;
+        }
+        const sourceMessage = messages[messageIndex]!;
+        const sourceVersion =
+          sourceMessage.content?.state === "partial"
+            ? sourceMessage.content.sha256
+            : await branchBodySha256(sourceMessage.text);
+        if (sourceVersion !== bodySha256) {
+          setError(
+            language === "zh-CN"
+              ? "源消息正文版本已变化，未创建分支。"
+              : "The source message body version changed; no fork was started.",
+          );
+          return;
+        }
+        const keepUserTurns = messages
+          .slice(0, messageIndex)
+          .filter((item) => item.role === "user").length;
+        record = {
+          version: 1,
+          sourceProjectId: source.projectId,
+          sourceSessionId: source.id,
+          sourceMessageId: messageId,
+          bodySha256,
+          text,
+          keepUserTurns,
+          operationId: crypto.randomUUID(),
+          outcome: "prepared",
+        };
+        persistPendingBranch(window.localStorage, record);
+        await submitBranch(record);
+      } catch (reason) {
+        setError(reason instanceof Error ? reason.message : String(reason));
+      } finally {
+        branchInFlight.current = false;
       }
     },
-    [session, messages, refresh],
+    [session, messages, restoreBranchTarget, reconcileBranch, language],
   );
   branchRef.current = (id, text) => void branchFromMessage(id, text);
+  useEffect(() => {
+    if (
+      !session ||
+      branchInFlight.current ||
+      (standaloneSessionId && standaloneSessionId !== session.id)
+    )
+      return;
+    let active = true;
+    void (async () => {
+      let pending: PendingBranch[];
+      try {
+        pending = readPendingBranches(window.localStorage);
+      } catch (reason) {
+        setError(reason instanceof Error ? reason.message : String(reason));
+        return;
+      }
+      for (const record of pending) {
+        if (!active || record.sourceSessionId !== session.id) continue;
+        const found = messages.find(
+          (item) =>
+            item.id === record.sourceMessageId &&
+            item.sessionId === session.id &&
+            item.role === "user",
+        );
+        if (!found) continue;
+        const sourceVersion =
+          found.content?.state === "partial"
+            ? found.content.sha256
+            : await branchBodySha256(found.text);
+        if (sourceVersion !== record.bodySha256) {
+          setError(
+            language === "zh-CN"
+              ? "待恢复分支对应的源消息版本已变化，未应用旧草稿。"
+              : "The source message changed since this branch operation; its old draft was not applied.",
+          );
+          continue;
+        }
+        branchInFlight.current = true;
+        try {
+          if (record.target) await restoreBranchTarget(record);
+          else await reconcileBranch(record, false);
+        } catch (reason) {
+          setError(reason instanceof Error ? reason.message : String(reason));
+        } finally {
+          branchInFlight.current = false;
+        }
+      }
+    })();
+    return () => {
+      active = false;
+    };
+  }, [
+    session?.id,
+    messages,
+    restoreBranchTarget,
+    reconcileBranch,
+    standaloneSessionId,
+  ]);
   const rewindRun = useCallback(
     async (runId: string) => {
       const zh = language === "zh-CN";
@@ -1824,12 +2350,46 @@ export default function App() {
     }
   }, [selectedSession]);
 
+  // A pending approval is a blocking question, but the transcript keeps pinning
+  // itself to the newest output. Reveal the approval card once per request so it
+  // cannot arrive off-screen.
+  const approvalRevealRef = useRef<string | undefined>(undefined);
+  useEffect(() => {
+    const first = approvalQueue[0];
+    const id = first ? String(first.payload.approvalId ?? "") : "";
+    if (!id) {
+      approvalRevealRef.current = undefined;
+      return;
+    }
+    if (approvalRevealRef.current === id) return;
+    approvalRevealRef.current = id;
+    stickToBottomRef.current = false;
+    let timer: number | undefined;
+    const raf = requestAnimationFrame(() => {
+      scrollContainerRef.current?.scrollTo({ top: 0, behavior: "smooth" });
+      // The transcript grows underneath as history lands and scroll anchoring
+      // can pull the view back down; re-assert once the layout settles.
+      timer = window.setTimeout(() => {
+        stickToBottomRef.current = false;
+        if (scrollContainerRef.current)
+          scrollContainerRef.current.scrollTop = 0;
+      }, 320);
+    });
+    return () => {
+      cancelAnimationFrame(raf);
+      if (timer !== undefined) window.clearTimeout(timer);
+    };
+  }, [approvalQueue]);
+
   async function addProject(): Promise<void> {
     const rootPath = await window.tsunami.pickProject();
     if (!rootPath) return;
     try {
       const created = (await window.tsunami.request("createProject", {
         rootPath,
+        // New projects inherit the owner's current default instead of the
+        // engine default, so a fresh project can actually run in YOLO mode.
+        permissionMode: permission,
       })) as Project;
       const createdSession = await window.tsunami.request("createSession", {
         projectId: created.id,
@@ -1955,6 +2515,7 @@ export default function App() {
           prompt,
           mode,
           permissionMode: permission,
+          executionMode,
           providerId: activeProviderId,
           providerVersion: provider ? providerRevision(provider) : undefined,
           attachmentIds,
@@ -2000,12 +2561,12 @@ export default function App() {
           index === 0
             ? { ...firstData, modelId }
             : {
-                id: `provider-${crypto.randomUUID()}`,
-                sourceProviderId: saved?.id,
-                modelId,
-                /* Every model of the batch carries the chosen window. */
-                ...(contextWindow === undefined ? {} : { contextWindow }),
-              },
+              id: `provider-${crypto.randomUUID()}`,
+              sourceProviderId: saved?.id,
+              modelId,
+              /* Every model of the batch carries the chosen window. */
+              ...(contextWindow === undefined ? {} : { contextWindow }),
+            },
         )) as ProviderConfig;
       }
       if (!saved) return;
@@ -2095,12 +2656,17 @@ export default function App() {
       setError(reason instanceof Error ? reason.message : String(reason));
     }
   }
-  async function createGoal(): Promise<void> {
-    if (!project || !input.trim()) return;
+  async function createGoal(options?: {
+    objective: string;
+    acceptanceCriteria: string[];
+    budget: import("../shared/contracts").Goal["budget"];
+  }): Promise<void> {
+    if (!project || !(options?.objective ?? input).trim()) return;
     await window.tsunami.request("createGoal", {
       projectId: project.id,
-      objective: input.trim(),
-      acceptanceCriteria: [],
+      objective: options?.objective ?? input.trim(),
+      acceptanceCriteria: options?.acceptanceCriteria ?? [],
+      ...(options ? { budget: options.budget } : {}),
     });
     setInput("");
     setShowGoal(false);
@@ -2263,12 +2829,12 @@ export default function App() {
           },
           ...(target.group
             ? [
-                {
-                  label: zh ? "移出分组" : "Remove from group",
-                  onSelect: () =>
-                    void updateSessionMeta(target.id, { group: null }),
-                },
-              ]
+              {
+                label: zh ? "移出分组" : "Remove from group",
+                onSelect: () =>
+                  void updateSessionMeta(target.id, { group: null }),
+              },
+            ]
             : []),
         ],
       },
@@ -2414,21 +2980,6 @@ export default function App() {
     }
   }
 
-  async function resolveApproval(
-    allowed: boolean,
-    remember = false,
-  ): Promise<void> {
-    if (!approval) return;
-    const approvalId = approval.payload.approvalId;
-    await window.tsunami.request("approve", {
-      approvalId: String(approvalId ?? ""),
-      allowed,
-      ...(remember ? { remember: true } : {}),
-    });
-    setApprovalQueue((current) => removeApproval(current, approvalId));
-  }
-
-  /* --- Skills actions --- */
   async function installSkill(data: {
     source: string;
     scope: string;
@@ -2536,7 +3087,7 @@ export default function App() {
     }
     void window.tsunami
       .request("setSetting", { key: "lastProjectId", value: id })
-      .catch(() => {});
+      .catch(() => { });
   }
 
   if (!snapshot && !error)
@@ -2546,6 +3097,42 @@ export default function App() {
         <span className="loading-dot" />
       </div>
     );
+  const workflowNav = (
+    <TaskWorkflowNav
+      language={language}
+      pending={approvalQueue.length}
+      active={
+        view === "goals"
+          ? "verification"
+          : rightPanel === "artifacts"
+            ? "delivery"
+            : rightPanel === "changes" || sidebarTab === "changes"
+              ? "changes"
+              : "task"
+      }
+      onSelect={(id) => {
+        if (id === "verification") {
+          setView("goals");
+          return;
+        }
+        setView("workspace");
+        if (id === "pending") {
+          requestAnimationFrame(() => {
+            const banner =
+              document.querySelector<HTMLElement>(".approval-banner");
+            if (!banner) return;
+            banner.setAttribute("tabindex", "-1");
+            banner.scrollIntoView({ block: "nearest" });
+            banner.focus({ preventScroll: true });
+          });
+        } else if (id === "changes") {
+          setSidebarTab("changes");
+          setSidebarOpen(true);
+        } else if (id === "delivery") setRightPanel("artifacts");
+        else setRightPanel(undefined);
+      }}
+    />
+  );
   return (
     <div className="window-frame">
       {/* ─── Custom Titlebar ─── */}
@@ -2581,24 +3168,41 @@ export default function App() {
             className={`host-dot ${snapshot?.host.status === "ready" ? "ready" : ""}`}
             title={
               snapshot?.host.status === "ready"
-                ? t.hostReady
+                ? snapshot.host.securityWarnings?.length
+                  ? `${t.hostReady}\n${snapshot.host.securityWarnings.join("\n")}`
+                  : t.hostReady
                 : t.hostDisconnected
             }
           />
         </div>
         <div className="titlebar-drag-region">
-          {project && (
+          <button
+            type="button"
+            className="titlebar-command-trigger ui-focus-ring"
+            onClick={() => setPaletteOpen(true)}
+            title={
+              language === "zh-CN"
+                ? "打开命令面板 (Ctrl+K)"
+                : "Open command palette (Ctrl+K)"
+            }
+          >
+            <AppIcon name="search" size={12} />
             <span className="titlebar-title-text">
-              {project.name}
-              {session
-                ? ` — ${getSessionDisplayTitle(
+              {project
+                ? `${project.name}${session
+                  ? ` — ${getSessionDisplayTitle(
                     session,
                     snapshot?.messages,
                     language === "zh-CN" ? "新会话" : "New session",
                   )}`
-                : ""}
+                  : ""
+                }`
+                : language === "zh-CN"
+                  ? "搜索命令或会话…"
+                  : "Search commands or sessions…"}
             </span>
-          )}
+            <kbd className="titlebar-command-kbd">Ctrl K</kbd>
+          </button>
         </div>
         <div className="titlebar-controls">
           <button
@@ -2665,15 +3269,19 @@ export default function App() {
       <div
         className={`app-shell ${sidebarOpen ? "" : "sidebar-collapsed"} ${isResizingSidebar ? "is-resizing" : ""}`}
       >
-        {/* ─── Sidebar ─── */}
-        {sidebarOpen && (
+        {/* ─── Sidebar (keeps Activity Bar docked on desktop when drawer collapses) ─── */}
+        {(sidebarOpen || !isNarrow) && (
           <aside
-            className="sidebar"
-            style={{
-              width: `${sidebarWidth}px`,
-              minWidth: `${sidebarWidth}px`,
-              maxWidth: `${sidebarWidth}px`,
-            }}
+            className={`sidebar${sidebarOpen ? "" : " sidebar-rail-only"}`}
+            style={
+              sidebarOpen
+                ? {
+                  width: `${sidebarWidth}px`,
+                  minWidth: `${sidebarWidth}px`,
+                  maxWidth: `${sidebarWidth}px`,
+                }
+                : undefined
+            }
           >
             {/* VS Code Style Activity Bar */}
             <div
@@ -2684,10 +3292,19 @@ export default function App() {
               <div className="activity-bar-group">
                 <button
                   type="button"
-                  className={`activity-bar-btn ${sidebarTab === "explorer" && view === "workspace" ? "active" : ""}`}
+                  className={`activity-bar-btn ${sidebarOpen && sidebarTab === "explorer" && view === "workspace" ? "active" : ""}`}
                   onClick={() => {
-                    setSidebarTab("explorer");
-                    if (view !== "workspace") setView("workspace");
+                    if (
+                      sidebarOpen &&
+                      sidebarTab === "explorer" &&
+                      view === "workspace"
+                    ) {
+                      setSidebarOpen(false);
+                    } else {
+                      setSidebarTab("explorer");
+                      setSidebarOpen(true);
+                      if (view !== "workspace") setView("workspace");
+                    }
                   }}
                   title={
                     language === "zh-CN" ? "资源管理器 (项目)" : "Explorer"
@@ -2698,10 +3315,19 @@ export default function App() {
 
                 <button
                   type="button"
-                  className={`activity-bar-btn ${sidebarTab === "changes" && view === "workspace" ? "active" : ""}`}
+                  className={`activity-bar-btn ${sidebarOpen && sidebarTab === "changes" && view === "workspace" ? "active" : ""}`}
                   onClick={() => {
-                    setSidebarTab("changes");
-                    if (view !== "workspace") setView("workspace");
+                    if (
+                      sidebarOpen &&
+                      sidebarTab === "changes" &&
+                      view === "workspace"
+                    ) {
+                      setSidebarOpen(false);
+                    } else {
+                      setSidebarTab("changes");
+                      setSidebarOpen(true);
+                      if (view !== "workspace") setView("workspace");
+                    }
                   }}
                   title={language === "zh-CN" ? "源代码管理" : "Source Control"}
                 >
@@ -2734,13 +3360,13 @@ export default function App() {
                   className={`activity-bar-btn ${view === "browser" ? "active" : ""}`}
                   onClick={() => setView("browser")}
                   title={
-                    language === "zh-CN" ? "终端与浏览器" : "Terminal & browser"
+                    language === "zh-CN" ? "内置浏览器" : "Built-in browser"
                   }
                   aria-label={
-                    language === "zh-CN" ? "终端与浏览器" : "Terminal & browser"
+                    language === "zh-CN" ? "内置浏览器" : "Built-in browser"
                   }
                 >
-                  <AppIcon name="terminal" />
+                  <AppIcon name="browser" />
                 </button>
                 <button
                   type="button"
@@ -2762,310 +3388,361 @@ export default function App() {
             </div>
 
             {/* Sidebar Content Pane */}
-            <div
-              className={`sidebar-pane ${sidebarTab === "changes" ? "sc-active" : ""}`}
-            >
-              {sidebarTab === "explorer" ? (
-                <div className="project-section">
-                  <div className="project-section-header">
-                    <div className="section-label">
-                      <span>{t.projects}</span>
-                      <small className="session-count">
-                        {snapshot?.projects.length || ""}
-                      </small>
-                    </div>
-                    <button
-                      type="button"
-                      className="add-project-btn"
-                      onClick={addProject}
-                      title={t.addProject}
-                    >
-                      ＋
-                    </button>
-                  </div>
-                  <input
-                    type="search"
-                    className="session-search"
-                    value={sessionFilter}
-                    onChange={(event) => setSessionFilter(event.target.value)}
-                    placeholder={
-                      language === "zh-CN" ? "搜索会话…" : "Search sessions…"
-                    }
-                    aria-label={
-                      language === "zh-CN" ? "搜索会话" : "Search sessions"
-                    }
-                  />
-                  <button
-                    type="button"
-                    className={`session-archive-toggle${showArchived ? " active" : ""}`}
-                    aria-pressed={showArchived}
-                    onClick={() => setShowArchived((value) => !value)}
-                  >
-                    {showArchived
-                      ? language === "zh-CN"
-                        ? "← 返回会话"
-                        : "← Back to sessions"
-                      : `${language === "zh-CN" ? "已归档" : "Archived"} (${
-                          snapshot?.sessions.filter((s) => s.archived).length ??
-                          0
-                        })`}
-                  </button>
-                  <div className="project-tree-scroll">
-                    {(snapshot?.projects ?? []).map((item) => {
-                      const query = sessionFilter.trim().toLowerCase();
-                      const children = (
-                        snapshot?.sessions.filter(
-                          (s) =>
-                            s.projectId === item.id &&
-                            // Sub-agent sessions live in their parent's dock panel.
-                            !s.parentSessionId &&
-                            Boolean(s.archived) === showArchived &&
-                            (!query ||
-                              getSessionDisplayTitle(s, snapshot?.messages, "")
-                                .toLowerCase()
-                                .includes(query)),
-                        ) ?? []
-                      )
-                        .slice()
-                        .sort(
-                          (a, b) =>
-                            Number(Boolean(b.pinned)) -
-                              Number(Boolean(a.pinned)) ||
-                            (a.group ?? "").localeCompare(b.group ?? ""),
-                        );
-                      if (query && children.length === 0) return null;
-                      const expanded =
-                        Boolean(query) ||
-                        (expandedProjects[item.id] ??
-                          item.id === selectedProject);
-                      return (
-                        <div className="project-tree-node" key={item.id}>
-                          <div className="project-node-row">
-                            <button
-                              type="button"
-                              className={`project-tree-project ${item.id === selectedProject ? "selected" : ""}`}
-                              onClick={() => {
-                                setExpandedProjects((current) => ({
-                                  ...current,
-                                  [item.id]: !expanded,
-                                }));
-                                selectProject(item.id);
-                              }}
-                              title={item.rootPath}
-                            >
-                              <span className="tree-chevron">
-                                {expanded ? "⌄" : "›"}
-                              </span>
-                              <span className="project-avatar-small">
-                                {item.name.slice(0, 1).toUpperCase()}
-                              </span>
-                              <span className="truncate">{item.name}</span>
-                              <small>{children.length || ""}</small>
-                            </button>
-                            <button
-                              type="button"
-                              className="project-row-add-session-btn"
-                              title={t.newSession}
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                void newSession(item.id);
-                              }}
-                            >
-                              ＋
-                            </button>
-                          </div>
-                          {expanded && (
-                            <div className="project-tree-sessions">
-                              {children.map((child) =>
-                                renamingSession?.id === child.id ? (
-                                  <form
-                                    key={child.id}
-                                    className="session-rename"
-                                    onSubmit={(event) => {
-                                      event.preventDefault();
-                                      void renameSession(
-                                        child.id,
-                                        renamingSession.title,
-                                      );
-                                    }}
-                                  >
-                                    <input
-                                      ref={(el) => el?.focus()}
-                                      value={renamingSession.title}
-                                      aria-label={
-                                        language === "zh-CN"
-                                          ? "会话名称"
-                                          : "Session name"
-                                      }
-                                      onChange={(event) =>
-                                        setRenamingSession({
-                                          id: child.id,
-                                          title: event.target.value,
-                                        })
-                                      }
-                                      onKeyDown={(event) => {
-                                        if (event.key === "Escape")
-                                          setRenamingSession(undefined);
-                                      }}
-                                      onBlur={() =>
-                                        setRenamingSession(undefined)
-                                      }
-                                    />
-                                  </form>
-                                ) : (
-                                  <div
-                                    className="session-item-row"
-                                    key={child.id}
-                                    onContextMenu={(event) => {
-                                      event.preventDefault();
-                                      setSessionMenu({
-                                        x: event.clientX,
-                                        y: event.clientY,
-                                        sessionId: child.id,
-                                      });
-                                    }}
-                                  >
-                                    <button
-                                      type="button"
-                                      className={`session-item ${child.id === session?.id ? "selected" : ""}${child.unread ? " unread" : ""}${sessionMenu?.sessionId === child.id ? " menu-open" : ""}`}
-                                      onClick={() => {
-                                        setSelectedProject(item.id);
-                                        setSelectedSession(child.id);
-                                        setActiveDiffFile(null);
-                                        setView("workspace");
-                                        if (child.unread)
-                                          void updateSessionMeta(child.id, {
-                                            unread: false,
-                                          });
-                                      }}
-                                    >
-                                      <span
-                                        className={`status-pill ${child.status}`}
-                                      />
-                                      {child.pinned && (
-                                        <span
-                                          className="session-pin"
-                                          aria-label={
-                                            language === "zh-CN"
-                                              ? "已置顶"
-                                              : "Pinned"
-                                          }
-                                        >
-                                          ⌃
-                                        </span>
-                                      )}
-                                      {child.group && (
-                                        <span className="session-group-tag">
-                                          {child.group}
-                                        </span>
-                                      )}
-                                      <span className="truncate">
-                                        {getSessionDisplayTitle(
-                                          child,
-                                          snapshot?.messages,
-                                          language === "zh-CN"
-                                            ? "新会话"
-                                            : "New session",
-                                        )}
-                                      </span>
-                                    </button>
-                                    <span className="session-item-actions">
-                                      <button
-                                        type="button"
-                                        aria-label={
-                                          language === "zh-CN"
-                                            ? "重命名"
-                                            : "Rename"
-                                        }
-                                        title={
-                                          language === "zh-CN"
-                                            ? "重命名"
-                                            : "Rename"
-                                        }
-                                        onClick={() =>
-                                          setRenamingSession({
-                                            id: child.id,
-                                            title: getSessionDisplayTitle(
-                                              child,
-                                              snapshot?.messages,
-                                              "",
-                                            ),
-                                          })
-                                        }
-                                      >
-                                        <span aria-hidden="true">✎</span>
-                                      </button>
-                                      <button
-                                        type="button"
-                                        aria-label={
-                                          language === "zh-CN"
-                                            ? "删除会话"
-                                            : "Delete session"
-                                        }
-                                        title={
-                                          language === "zh-CN"
-                                            ? "删除会话"
-                                            : "Delete session"
-                                        }
-                                        onClick={() =>
-                                          setDeletingSessionId(child.id)
-                                        }
-                                      >
-                                        <span aria-hidden="true">×</span>
-                                      </button>
-                                    </span>
-                                  </div>
-                                ),
-                              )}
-                              {children.length === 0 && (
-                                <button
-                                  type="button"
-                                  className="session-item-empty"
-                                  onClick={() => void newSession(item.id)}
-                                >
-                                  <span aria-hidden="true">＋</span>{" "}
-                                  {t.newSession}
-                                </button>
-                              )}
-                            </div>
-                          )}
+            {sidebarOpen && (
+              <>
+                <div
+                  className={`sidebar-pane ${sidebarTab === "changes" ? "sc-active" : ""}`}
+                >
+                  {sidebarTab === "explorer" ? (
+                    <div className="project-section">
+                      <div className="project-section-header">
+                        <div className="section-label">
+                          <span>{t.projects}</span>
+                          <small className="session-count">
+                            {snapshot?.projects.length || ""}
+                          </small>
                         </div>
-                      );
-                    })}
-                    {snapshot?.projects.length === 0 && (
+                        <button
+                          type="button"
+                          className="add-project-btn"
+                          onClick={addProject}
+                          title={t.addProject}
+                        >
+                          <AppIcon name="plus" size={15} />
+                        </button>
+                      </div>
+                      <input
+                        type="search"
+                        className="session-search"
+                        value={sessionFilter}
+                        onChange={(event) => setSessionFilter(event.target.value)}
+                        placeholder={
+                          language === "zh-CN" ? "搜索会话…" : "Search sessions…"
+                        }
+                        aria-label={
+                          language === "zh-CN" ? "搜索会话" : "Search sessions"
+                        }
+                      />
                       <button
                         type="button"
-                        className="project-tree-add"
-                        onClick={addProject}
+                        className={`session-archive-toggle${showArchived ? " active" : ""}`}
+                        aria-pressed={showArchived}
+                        onClick={() => setShowArchived((value) => !value)}
                       >
-                        <span aria-hidden="true">＋</span> {t.addProject}
+                        {showArchived
+                          ? language === "zh-CN"
+                            ? "← 返回会话"
+                            : "← Back to sessions"
+                          : `${language === "zh-CN" ? "已归档" : "Archived"} (${snapshot?.sessions.filter((s) => s.archived).length ??
+                          0
+                          })`}
                       </button>
-                    )}
-                  </div>
+                      <div className="project-tree-scroll">
+                        {(snapshot?.projects ?? []).map((item) => {
+                          const query = sessionFilter.trim().toLowerCase();
+                          const children = (
+                            snapshot?.sessions.filter(
+                              (s) =>
+                                s.projectId === item.id &&
+                                // Sub-agent sessions live in their parent's dock panel.
+                                !s.parentSessionId &&
+                                Boolean(s.archived) === showArchived &&
+                                (!query ||
+                                  getSessionDisplayTitle(s, snapshot?.messages, "")
+                                    .toLowerCase()
+                                    .includes(query)),
+                            ) ?? []
+                          )
+                            .slice()
+                            .sort(
+                              (a, b) =>
+                                Number(Boolean(b.pinned)) -
+                                Number(Boolean(a.pinned)) ||
+                                (a.group ?? "").localeCompare(b.group ?? ""),
+                            );
+                          if (query && children.length === 0) return null;
+                          const expanded =
+                            Boolean(query) ||
+                            (expandedProjects[item.id] ??
+                              item.id === selectedProject);
+                          return (
+                            <div className="project-tree-node" key={item.id}>
+                              <div className="project-node-row">
+                                <button
+                                  type="button"
+                                  className={`project-tree-project ${item.id === selectedProject ? "selected" : ""}`}
+                                  onClick={() => {
+                                    setExpandedProjects((current) => ({
+                                      ...current,
+                                      [item.id]: !expanded,
+                                    }));
+                                    selectProject(item.id);
+                                  }}
+                                  title={item.rootPath}
+                                >
+                                  <span className="tree-chevron">
+                                    <AppIcon
+                                      name={
+                                        expanded ? "chevronDown" : "chevronRight"
+                                      }
+                                      size={14}
+                                    />
+                                  </span>
+                                  <span className="project-avatar-small">
+                                    {item.name.slice(0, 1).toUpperCase()}
+                                  </span>
+                                  <span className="truncate">{item.name}</span>
+                                  <small>{children.length || ""}</small>
+                                </button>
+                                <button
+                                  type="button"
+                                  className="project-row-add-session-btn"
+                                  title={t.newSession}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    void newSession(item.id);
+                                  }}
+                                >
+                                  <AppIcon name="plus" size={14} />
+                                </button>
+                              </div>
+                              {expanded && (
+                                <div className="project-tree-sessions">
+                                  {children.map((child, index) => {
+                                    const previous = children[index - 1];
+                                    const sectionLabel = child.pinned
+                                      ? previous?.pinned
+                                        ? undefined
+                                        : language === "zh-CN"
+                                          ? "置顶"
+                                          : "Pinned"
+                                      : child.group &&
+                                        previous?.group !== child.group
+                                        ? child.group
+                                        : undefined;
+                                    return (
+                                      <Fragment key={child.id}>
+                                        {sectionLabel && (
+                                          <div className="session-group-row">
+                                            <span>{sectionLabel}</span>
+                                            <small>
+                                              {
+                                                children.filter((entry) =>
+                                                  child.pinned
+                                                    ? entry.pinned
+                                                    : entry.group === child.group,
+                                                ).length
+                                              }
+                                            </small>
+                                          </div>
+                                        )}
+                                        {renamingSession?.id === child.id ? (
+                                          <form
+                                            key={child.id}
+                                            className="session-rename"
+                                            onSubmit={(event) => {
+                                              event.preventDefault();
+                                              void renameSession(
+                                                child.id,
+                                                renamingSession.title,
+                                              );
+                                            }}
+                                          >
+                                            <input
+                                              ref={(el) => el?.focus()}
+                                              value={renamingSession.title}
+                                              aria-label={
+                                                language === "zh-CN"
+                                                  ? "会话名称"
+                                                  : "Session name"
+                                              }
+                                              onChange={(event) =>
+                                                setRenamingSession({
+                                                  id: child.id,
+                                                  title: event.target.value,
+                                                })
+                                              }
+                                              onKeyDown={(event) => {
+                                                if (event.key === "Escape")
+                                                  setRenamingSession(undefined);
+                                              }}
+                                              onBlur={() =>
+                                                setRenamingSession(undefined)
+                                              }
+                                            />
+                                          </form>
+                                        ) : (
+                                          <div
+                                            className="session-item-row"
+                                            key={child.id}
+                                            onContextMenu={(event) => {
+                                              event.preventDefault();
+                                              setSessionMenu({
+                                                x: event.clientX,
+                                                y: event.clientY,
+                                                sessionId: child.id,
+                                              });
+                                            }}
+                                          >
+                                            <button
+                                              type="button"
+                                              className={`session-item ${child.id === session?.id ? "selected" : ""}${child.unread ? " unread" : ""}${sessionMenu?.sessionId === child.id ? " menu-open" : ""}`}
+                                              onClick={() => {
+                                                setSelectedProject(item.id);
+                                                setSelectedSession(child.id);
+                                                setActiveDiffFile(null);
+                                                setView("workspace");
+                                                if (child.unread)
+                                                  void updateSessionMeta(child.id, {
+                                                    unread: false,
+                                                  });
+                                              }}
+                                            >
+                                              <span
+                                                className={`status-pill ${child.status}`}
+                                              />
+                                              {child.pinned && (
+                                                <span
+                                                  className="session-pin"
+                                                  aria-label={
+                                                    language === "zh-CN"
+                                                      ? "已置顶"
+                                                      : "Pinned"
+                                                  }
+                                                >
+                                                  <AppIcon name="pin" size={11} />
+                                                </span>
+                                              )}
+                                              <span className="truncate">
+                                                {getSessionDisplayTitle(
+                                                  child,
+                                                  snapshot?.messages,
+                                                  language === "zh-CN"
+                                                    ? "新会话"
+                                                    : "New session",
+                                                )}
+                                              </span>
+                                            </button>
+                                            <span className="session-item-actions">
+                                              <button
+                                                type="button"
+                                                aria-label={
+                                                  language === "zh-CN"
+                                                    ? "重命名"
+                                                    : "Rename"
+                                                }
+                                                title={
+                                                  language === "zh-CN"
+                                                    ? "重命名"
+                                                    : "Rename"
+                                                }
+                                                onClick={() =>
+                                                  setRenamingSession({
+                                                    id: child.id,
+                                                    title: getSessionDisplayTitle(
+                                                      child,
+                                                      snapshot?.messages,
+                                                      "",
+                                                    ),
+                                                  })
+                                                }
+                                              >
+                                                <AppIcon name="pencil" size={13} />
+                                              </button>
+                                              <button
+                                                type="button"
+                                                aria-label={
+                                                  language === "zh-CN"
+                                                    ? "删除会话"
+                                                    : "Delete session"
+                                                }
+                                                title={
+                                                  language === "zh-CN"
+                                                    ? "删除会话"
+                                                    : "Delete session"
+                                                }
+                                                onClick={() =>
+                                                  setDeletingSessionId(child.id)
+                                                }
+                                              >
+                                                <AppIcon name="x" size={14} />
+                                              </button>
+                                            </span>
+                                          </div>
+                                        )}
+                                      </Fragment>
+                                    );
+                                  })}
+                                  {children.length === 0 && (
+                                    <button
+                                      type="button"
+                                      className="session-item-empty"
+                                      onClick={() => void newSession(item.id)}
+                                    >
+                                      <AppIcon name="plus" size={14} />
+                                      {t.newSession}
+                                    </button>
+                                  )}
+                                </div>
+                              )}
+                            </div>
+                          );
+                        })}
+                        {snapshot?.projects.length === 0 && (
+                          <button
+                            type="button"
+                            className="project-tree-add"
+                            onClick={addProject}
+                          >
+                            <AppIcon name="plus" size={14} /> {t.addProject}
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  ) : (
+                    <SourceControlView
+                      project={project}
+                      gitStatusRaw={gitStatusOutput}
+                      gitLogRaw={gitLogOutput}
+                      loading={gitLoading}
+                      selectedFile={activeDiffFile}
+                      onSelectFile={handleSelectDiffFile}
+                      onOpenCustomDiff={(payload) => {
+                        setActiveDiffFile(payload.title);
+                        setActiveDiffSubtitle(payload.subtitle);
+                        setActiveDiffReadOnly(Boolean(payload.readOnly));
+                        setActiveDiffStaged(false);
+                        setActiveDiffContent(payload.diffText);
+                      }}
+                      onRevealFile={(relPath) => {
+                        if (!project) return;
+                        void window.tsunami.revealProjectFile(
+                          project.rootPath,
+                          relPath,
+                        );
+                      }}
+                      onRefresh={refreshGitStatus}
+                      onOpenPullRequests={() => {
+                        setView("workspace");
+                        setRightPanel("pull-requests");
+                        if (isNarrow) setSidebarOpen(false);
+                      }}
+                      language={language}
+                      aiCommitMessages={snapshot?.settings.aiCommitMessages === "1"}
+                    />
+                  )}
                 </div>
-              ) : (
-                <SourceControlView
-                  project={project}
-                  gitStatusRaw={gitStatusOutput}
-                  gitLogRaw={gitLogOutput}
-                  loading={gitLoading}
-                  selectedFile={activeDiffFile}
-                  onSelectFile={handleSelectDiffFile}
-                  onRefresh={refreshGitStatus}
-                  language={language}
-                  aiCommitMessages={snapshot?.settings.aiCommitMessages === "1"}
+                <div
+                  className={`sidebar-resizer ${isResizingSidebar ? "resizing" : ""}`}
+                  onMouseDown={handleSidebarResizeStart}
+                  title={
+                    language === "zh-CN"
+                      ? "拖拽调整侧边栏宽度"
+                      : "Drag to resize sidebar"
+                  }
                 />
-              )}
-            </div>
-            <div
-              className={`sidebar-resizer ${isResizingSidebar ? "resizing" : ""}`}
-              onMouseDown={handleSidebarResizeStart}
-              title={
-                language === "zh-CN"
-                  ? "拖拽调整侧边栏宽度"
-                  : "Drag to resize sidebar"
-              }
-            />
+              </>
+            )}
           </aside>
         )}
         {isNarrow && sidebarOpen && (
@@ -3092,7 +3769,7 @@ export default function App() {
                         language === "zh-CN" ? "显示侧边栏" : "Show sidebar"
                       }
                     >
-                      ☰
+                      <AppIcon name="panelLeft" size={16} />
                     </button>
                   )}
                   <button
@@ -3137,118 +3814,36 @@ export default function App() {
                   </strong>
                 </div>
                 <div className="top-actions">
-                  <div className="topbar-tabs-segment" role="tablist">
-                    <button
-                      type="button"
-                      role="tab"
-                      aria-selected={settingsTab === "appearance"}
-                      className={`topbar-tab-pill ${settingsTab === "appearance" ? "active" : ""}`}
-                      onClick={() => setSettingsTab("appearance")}
-                    >
-                      <svg
-                        width="13"
-                        height="13"
-                        viewBox="0 0 24 24"
-                        fill="none"
-                        stroke="currentColor"
-                        strokeWidth="2"
-                        strokeLinecap="round"
-                        strokeLinejoin="round"
-                        aria-hidden="true"
-                      >
-                        <circle cx="13.5" cy="6.5" r=".5" fill="currentColor" />
-                        <circle
-                          cx="17.5"
-                          cy="10.5"
-                          r=".5"
-                          fill="currentColor"
-                        />
-                        <circle cx="8.5" cy="7.5" r=".5" fill="currentColor" />
-                        <circle cx="6.5" cy="12.5" r=".5" fill="currentColor" />
-                        <path d="M12 2C6.5 2 2 6.5 2 12s4.5 10 10 10c.926 0 1.648-.746 1.648-1.688 0-.437-.18-.835-.437-1.125-.29-.289-.438-.652-.438-1.125a1.64 1.64 0 0 1 1.668-1.668h1.996c3.051 0 5.555-2.503 5.555-5.554C21.965 6.012 17.461 2 12 2z" />
-                      </svg>
-                      <span>{t.appearance}</span>
-                    </button>
-                    <button
-                      type="button"
-                      role="tab"
-                      aria-selected={settingsTab === "theme"}
-                      className={`topbar-tab-pill ${settingsTab === "theme" ? "active" : ""}`}
-                      onClick={() => setSettingsTab("theme")}
-                    >
-                      <svg
-                        width="13"
-                        height="13"
-                        viewBox="0 0 24 24"
-                        fill="none"
-                        stroke="currentColor"
-                        strokeWidth="2"
-                        strokeLinecap="round"
-                        strokeLinejoin="round"
-                        aria-hidden="true"
-                      >
-                        <path d="m12 19 7-7 3 3-7 7-3-3z" />
-                        <path d="m18 13-1.5-7.5L2 2l3.5 14.5L13 18l5-5z" />
-                        <path d="m2 2 7.586 7.586" />
-                        <circle cx="11" cy="11" r="2" />
-                      </svg>
-                      <span>{t.themeStudio}</span>
-                    </button>
-                    <button
-                      type="button"
-                      role="tab"
-                      aria-selected={settingsTab === "models"}
-                      className={`topbar-tab-pill ${settingsTab === "models" ? "active" : ""}`}
-                      onClick={() => setSettingsTab("models")}
-                    >
-                      <svg
-                        width="13"
-                        height="13"
-                        viewBox="0 0 24 24"
-                        fill="none"
-                        stroke="currentColor"
-                        strokeWidth="2"
-                        strokeLinecap="round"
-                        strokeLinejoin="round"
-                        aria-hidden="true"
-                      >
-                        <rect x="4" y="4" width="16" height="16" rx="2" />
-                        <rect x="9" y="9" width="6" height="6" />
-                        <line x1="9" y1="1" x2="9" y2="4" />
-                        <line x1="15" y1="1" x2="15" y2="4" />
-                        <line x1="9" y1="20" x2="9" y2="23" />
-                        <line x1="15" y1="20" x2="15" y2="23" />
-                        <line x1="20" y1="9" x2="23" y2="9" />
-                        <line x1="20" y1="14" x2="23" y2="14" />
-                        <line x1="1" y1="9" x2="4" y2="9" />
-                        <line x1="1" y1="14" x2="4" y2="14" />
-                      </svg>
-                      <span>{t.models}</span>
-                    </button>
-                    <button
-                      type="button"
-                      role="tab"
-                      aria-selected={settingsTab === "general"}
-                      className={`topbar-tab-pill ${settingsTab === "general" ? "active" : ""}`}
-                      onClick={() => setSettingsTab("general")}
-                    >
-                      <svg
-                        width="13"
-                        height="13"
-                        viewBox="0 0 24 24"
-                        fill="none"
-                        stroke="currentColor"
-                        strokeWidth="2"
-                        strokeLinecap="round"
-                        strokeLinejoin="round"
-                        aria-hidden="true"
-                      >
-                        <circle cx="12" cy="12" r="3" />
-                        <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z" />
-                      </svg>
-                      <span>{t.general}</span>
-                    </button>
-                  </div>
+                  <SegmentedControl
+                    role="tablist"
+                    size="sm"
+                    className="topbar-tabs-segment"
+                    value={settingsTab}
+                    onChange={setSettingsTab}
+                    aria-label={t.settings}
+                    options={[
+                      {
+                        value: "appearance",
+                        label: t.appearance,
+                        icon: <AppIcon name="sparkles" size={13} />,
+                      },
+                      {
+                        value: "theme",
+                        label: t.themeStudio,
+                        icon: <AppIcon name="pencil" size={13} />,
+                      },
+                      {
+                        value: "models",
+                        label: t.models,
+                        icon: <AppIcon name="brain" size={13} />,
+                      },
+                      {
+                        value: "general",
+                        label: t.general,
+                        icon: <AppIcon name="settings" size={13} />,
+                      },
+                    ]}
+                  />
                 </div>
               </>
             ) : view !== "workspace" ? (
@@ -3263,7 +3858,7 @@ export default function App() {
                         language === "zh-CN" ? "显示侧边栏" : "Show sidebar"
                       }
                     >
-                      ☰
+                      <AppIcon name="panelLeft" size={16} />
                     </button>
                   )}
                   <button
@@ -3293,30 +3888,7 @@ export default function App() {
                     {getAuxiliaryViewTitle(view, t, language)}
                   </strong>
                 </div>
-                <div className="top-actions">
-                  <button
-                    type="button"
-                    className="topbar-return-btn"
-                    onClick={() => setView("workspace")}
-                    title={t.backToWorkspace}
-                  >
-                    <svg
-                      width="12"
-                      height="12"
-                      viewBox="0 0 24 24"
-                      fill="none"
-                      stroke="currentColor"
-                      strokeWidth="2.5"
-                      strokeLinecap="round"
-                      strokeLinejoin="round"
-                      aria-hidden="true"
-                    >
-                      <line x1="18" y1="6" x2="6" y2="18" />
-                      <line x1="6" y1="6" x2="18" y2="18" />
-                    </svg>
-                    <span>{language === "zh-CN" ? "返回对话" : "Done"}</span>
-                  </button>
-                </div>
+                {view === "goals" && workflowNav}
               </>
             ) : (
               <>
@@ -3330,7 +3902,7 @@ export default function App() {
                         language === "zh-CN" ? "显示侧边栏" : "Show sidebar"
                       }
                     >
-                      ☰
+                      <AppIcon name="panelLeft" size={16} />
                     </button>
                   )}
                   <button
@@ -3368,6 +3940,7 @@ export default function App() {
                     </>
                   )}
                 </div>
+                {project ? workflowNav : null}
                 <div className="top-actions">
                   {/* Model quick-switch */}
                   <ModelPicker
@@ -3381,91 +3954,18 @@ export default function App() {
                       setView("settings");
                     }}
                   />
-                  <button
-                    type="button"
-                    className={`quiet-button sc-nav-btn ${sidebarTab === "changes" && sidebarOpen ? "active" : ""}`}
-                    onClick={() => {
-                      if (view !== "workspace") setView("workspace");
-                      if (!sidebarOpen) {
-                        setSidebarOpen(true);
-                        setSidebarTab("changes");
-                      } else if (sidebarTab === "changes") {
-                        setSidebarTab("explorer");
-                      } else {
-                        setSidebarTab("changes");
-                      }
-                    }}
-                    title={t.changes}
-                  >
-                    <svg
-                      width="14"
-                      height="14"
-                      viewBox="0 0 16 16"
-                      fill="currentColor"
-                    >
-                      <path
-                        fillRule="evenodd"
-                        clipRule="evenodd"
-                        d="M11.75 1.5a2.25 2.25 0 1 0-1.748 3.666 4.25 4.25 0 0 1-3.415 3.395 2.25 2.25 0 1 0-1.087 1.488V5.951A2.25 2.25 0 1 0 4 3.75a2.25 2.25 0 0 0 1.5 2.122v4.256A2.25 2.25 0 1 0 6.913 11.8a5.75 5.75 0 0 0 4.337-4.55 2.25 2.25 0 1 0 .5-4.75zM4 2.5a1.25 1.25 0 1 1 0 2.5 1.25 1.25 0 0 1 0-2.5zm1.25 11a1.25 1.25 0 1 1-2.5 0 1.25 1.25 0 0 1 2.5 0zm6.5-9.75a1.25 1.25 0 1 1 0-2.5 1.25 1.25 0 0 1 0 2.5z"
-                      />
-                    </svg>
-                    <span>{t.changes}</span>
-                    {uncommittedCount > 0 && (
-                      <span className="sc-badge-bubble">
-                        {uncommittedCount}
-                      </span>
-                    )}
-                  </button>
-                  <button
-                    type="button"
-                    className={`quiet-button ${rightPanel === "files" ? "active" : ""}`}
-                    onClick={() => {
-                      if (view !== "workspace") setView("workspace");
-                      setRightPanel((prev) =>
-                        prev === "files" ? undefined : "files",
-                      );
-                    }}
-                  >
-                    {t.files}
-                  </button>
-                  <button
-                    type="button"
-                    className={`quiet-button ${rightPanel === "runs" ? "active" : ""}`}
-                    onClick={() => {
-                      if (view !== "workspace") setView("workspace");
-                      setRightPanel((prev) =>
-                        prev === "runs" ? undefined : "runs",
-                      );
-                    }}
-                  >
-                    {currentRun ? (
-                      <>
-                        <span className="spinner" /> {t.running}
-                      </>
-                    ) : (
-                      t.runDetails
-                    )}
-                  </button>
-                  <button
-                    type="button"
-                    className={`quiet-button ${rightPanel === "artifacts" ? "active" : ""}`}
-                    onClick={() => {
-                      if (view !== "workspace") setView("workspace");
-                      setRightPanel((prev) =>
-                        prev === "artifacts" ? undefined : "artifacts",
-                      );
-                    }}
-                  >
-                    {t.artifacts}
-                  </button>
                 </div>
               </>
             )}
           </header>
-          {(currentRun || approval) && (
+          {currentRun && (
             <RunStatusBar
               run={currentRun}
-              approval={approval}
+              approval={approvalQueue.find(
+                (item) =>
+                  item.sessionId === session?.id &&
+                  item.runId === currentRun.id,
+              )}
               t={t}
               onOpenRuns={() => {
                 if (view !== "workspace") setView("workspace");
@@ -3474,17 +3974,72 @@ export default function App() {
               onAbort={
                 currentRun
                   ? () =>
-                      void window.tsunami.request("abortRun", {
+                    void window.tsunami
+                      .request("abortRun", {
                         runId: currentRun.id,
                       })
+                      .then(() => refresh())
+                      .catch((reason) =>
+                        setError(
+                          (language === "zh-CN"
+                            ? "停止结果未知，请查询运行状态："
+                            : "Stop outcome unknown. Query run status: ") +
+                          String(reason),
+                        ),
+                      )
                   : undefined
               }
             />
           )}
+          {connection !== "ready" && (
+            <div className="error-banner" role="status">
+              {language === "zh-CN"
+                ? connection === "offline"
+                  ? "运行时连接不可用，执行结果可能未知。"
+                  : connection === "unsupported"
+                    ? "旧版运行时不支持可靠恢复，审批已禁用。"
+                    : "正在连接运行时…"
+                : connection === "offline"
+                  ? "Runtime unavailable; execution outcomes may be unknown."
+                  : connection === "unsupported"
+                    ? "Runtime does not support reliable recovery. Approval disabled."
+                    : "Connecting to runtime…"}
+              <button onClick={() => void refresh()}>{t.refresh}</button>
+            </div>
+          )}
           {error && (
-            <div className="error-banner">
+            <div className="error-banner" role="alert">
               <span>!</span>
-              {error}
+              <span>{userFacingError(error, language)}</span>
+              {operationMetadata(error)?.operationId && (
+                <button
+                  onClick={() => {
+                    const operationId = operationMetadata(error)!.operationId!;
+                    void window.tsunami
+                      .request("getOperation", { operationId })
+                      .then((value) => {
+                        const outcome = (value as { outcome: string }).outcome;
+                        setError(
+                          (language === "zh-CN"
+                            ? "查询到操作状态："
+                            : "Operation status: ") + outcome,
+                        );
+                      })
+                      .catch(() =>
+                        setError(
+                          language === "zh-CN"
+                            ? "无法查询操作状态，可能仍未知。"
+                            : "Could not query operation status; it may remain unknown.",
+                        ),
+                      );
+                  }}
+                >
+                  {language === "zh-CN"
+                    ? "查询操作状态"
+                    : "Query operation status"}
+                </button>
+              )}
+              <TechnicalErrorDetails value={error} language={language} />
               <button onClick={() => void refresh()}>{t.refresh}</button>
             </div>
           )}
@@ -3589,7 +4144,7 @@ export default function App() {
                   id === "full" ||
                   id === "yolo"
                 )
-                  setPermission(id);
+                  void applyPermission(id);
                 else if (id === "context") setView("workspace");
                 else setView(id as View);
               }
@@ -3613,54 +4168,6 @@ export default function App() {
             }
             onCancel={() => setDeletingSessionId(undefined)}
           />
-          {approval && (
-            <div className="approval-banner" role="alert">
-              <span aria-hidden="true">!</span>
-              <div>
-                <strong>
-                  {t.approval}
-                  {approvalQueue.length > 1
-                    ? ` (1/${approvalQueue.length})`
-                    : ""}
-                  {typeof approval.payload.tool === "string"
-                    ? ` · ${approval.payload.tool}`
-                    : ""}
-                </strong>
-                <small>{String(approval.payload.risk ?? "")}</small>
-                {approvalDetail(approval.payload.args) && (
-                  <code className="approval-banner-args">
-                    {approvalDetail(approval.payload.args)}
-                  </code>
-                )}
-              </div>
-              <button
-                className="secondary-button"
-                onClick={() => void resolveApproval(false)}
-              >
-                {t.rejectRun}
-              </button>
-              <button
-                type="button"
-                className="secondary-button"
-                title={
-                  language === "zh-CN"
-                    ? "本会话内同一工具（命令按程序名）不再询问；越出项目根目录或组合命令仍会询问"
-                    : "Stop asking for this tool (commands match by program) in this session; out-of-project and chained commands still ask"
-                }
-                onClick={() => void resolveApproval(true, true)}
-              >
-                {language === "zh-CN"
-                  ? "本会话始终允许"
-                  : "Always allow in session"}
-              </button>
-              <button
-                className="primary-button"
-                onClick={() => void resolveApproval(true)}
-              >
-                {t.approveRun}
-              </button>
-            </div>
-          )}
           {view !== "workspace" ? (
             <AuxiliaryView
               view={view}
@@ -3673,7 +4180,7 @@ export default function App() {
               appearanceConfig={appearanceConfig}
               setAppearanceConfig={setAppearanceConfig}
               permission={permission}
-              setPermission={setPermission}
+              setPermission={applyPermission}
               settingsTab={settingsTab}
               setSettingsTab={setSettingsTab}
               onProvider={() => {
@@ -3713,7 +4220,8 @@ export default function App() {
               onOAuth={loginChatGpt}
               onGoalRequest={async (method, params) => {
                 const value = await window.tsunami.request(method, params);
-                await refresh();
+                if (!["getGoalBudget", "listGoalRuns"].includes(method))
+                  await refresh();
                 return value;
               }}
               onRunSchedule={async (scheduleId) => {
@@ -3736,6 +4244,7 @@ export default function App() {
                     onAdd={addProject}
                     onProvider={() => setShowProvider(true)}
                     hasProvider={Boolean(snapshot?.providers.length)}
+                    hostStatus={snapshot?.host.status}
                   />
                 ) : (
                   <>
@@ -3746,39 +4255,47 @@ export default function App() {
                       </div>
                       <div className="conversation-header-modes">
                         <div className="header-mode-group">
-                          <span className="header-mode-label">
-                            {t.agentMode}
-                          </span>
-                          <div className="mode-segment">
-                            <button
-                              className={mode === "plan" ? "selected" : ""}
-                              onClick={() => setMode("plan")}
-                            >
-                              {t.plan}
-                            </button>
-                            <button
-                              className={mode === "execute" ? "selected" : ""}
-                              onClick={() => setMode("execute")}
-                            >
-                              {t.execute}
-                            </button>
-                            <button
-                              className={mode === "goal" ? "selected" : ""}
-                              onClick={() => setMode("goal")}
-                            >
-                              {t.goal}
-                            </button>
-                          </div>
+                          <SegmentedControl
+                            size="sm"
+                            className="mode-segment"
+                            role="group"
+                            aria-label={t.agentMode}
+                            value={mode}
+                            onChange={setMode}
+                            options={[
+                              { value: "plan", label: t.plan },
+                              { value: "execute", label: t.execute },
+                              { value: "goal", label: t.goal },
+                            ]}
+                          />
                         </div>
                       </div>
                     </section>
+                    <ExecutionPolicyBar
+                      run={currentRun}
+                      language={language}
+                      cwd={project.rootPath}
+                      permission={permission}
+                      provider={snapshot?.providers.find(
+                        (item) => item.id === activeProviderId,
+                      )}
+                      mode={executionMode}
+                      onMode={setExecutionMode}
+                      request={requestDockHost}
+                    />
                     {activeDiffFile ? (
                       <DiffViewer
                         filePath={activeDiffFile}
+                        subtitle={activeDiffSubtitle}
                         isStaged={activeDiffStaged}
+                        readOnly={activeDiffReadOnly}
                         diffText={activeDiffContent}
                         language={language}
-                        onClose={() => setActiveDiffFile(null)}
+                        onClose={() => {
+                          setActiveDiffFile(null);
+                          setActiveDiffSubtitle(undefined);
+                          setActiveDiffReadOnly(false);
+                        }}
                         onStage={() => {
                           void window.tsunami
                             .request("gitStage", {
@@ -3822,11 +4339,25 @@ export default function App() {
                               );
                             });
                         }}
-                        onDiscard={() => {
+                        onDiscard={async () => {
+                          const file = activeDiffFile;
+                          if (!file) return;
+                          const ok = await confirm({
+                            title:
+                              language === "zh-CN"
+                                ? `确定要放弃对 "${file}" 的更改吗？未跟踪文件会被永久删除，无法恢复。`
+                                : `Discard changes in "${file}"? Untracked files are deleted permanently and cannot be recovered.`,
+                            danger: true,
+                            confirmLabel:
+                              language === "zh-CN" ? "放弃更改" : "Discard",
+                            cancelLabel:
+                              language === "zh-CN" ? "取消" : "Cancel",
+                          });
+                          if (!ok) return;
                           void window.tsunami
                             .request("gitDiscard", {
                               projectId: project?.id,
-                              filePath: activeDiffFile,
+                              filePath: file,
                             })
                             .then(() => {
                               setActiveDiffFile(null);
@@ -3842,122 +4373,181 @@ export default function App() {
                             ref={scrollContainerRef}
                           >
                             <div className="conversation-content">
-                              {messages.length === 0 && (
-                                <div className="empty-session">
-                                  <svg
-                                    className="empty-wave"
-                                    viewBox="0 0 120 40"
-                                    aria-hidden="true"
-                                  >
-                                    <path d="M0 26 Q15 10 30 26 T60 26 T90 26 T120 26" />
-                                    <path d="M0 32 Q15 18 30 32 T60 32 T90 32 T120 32" />
-                                  </svg>
-                                  <h2>{t.emptySession}</h2>
-                                  <p>{t.welcomeBody}</p>
+                              {approvalQueue.length > 0 && (
+                                <div className="transcript-approvals">
+                                  <ApprovalCenter
+                                    items={approvalQueue}
+                                    projects={snapshot?.projects ?? []}
+                                    language={language}
+                                    request={requestDockHost}
+                                    onResolved={(id) =>
+                                      setApprovalQueue((queue) =>
+                                        removeApproval(queue, id),
+                                      )
+                                    }
+                                    onSource={(projectId, sessionId) => {
+                                      setSelectedProject(projectId);
+                                      setSelectedSession(sessionId);
+                                      setView("workspace");
+                                    }}
+                                  />
+                                </div>
+                              )}
+                              {session && (
+                                <CollaborationPanel
+                                  key={session.id}
+                                  projectId={project.id}
+                                  sessionId={session.id}
+                                  language={language}
+                                  request={requestDockHost}
+                                  subscribe={subscribeHostEvents}
+                                  onExecute={async (plan, operationId) => {
+                                    await window.tsunami.request(
+                                      "sendMessage",
+                                      {
+                                        operationId,
+                                        sessionId: session.id,
+                                        projectId: project.id,
+                                        prompt: plan.text,
+                                        mode: "execute",
+                                        permissionMode: permission,
+                                        providerId: activeProviderId,
+                                        executionMode,
+                                        planId: plan.id,
+                                        planVersion: plan.version,
+                                        planDigest: plan.digest,
+                                      },
+                                    );
+                                    await refresh();
+                                  }}
+                                />
+                              )}
+                              {history.phase !== "ready" && (
+                                <div
+                                  className={
+                                    "history-status" +
+                                    (history.error ? " error" : "")
+                                  }
+                                  role={history.error ? "alert" : "status"}
+                                >
+                                  {!history.error && (
+                                    <span
+                                      className="history-spinner"
+                                      aria-hidden="true"
+                                    />
+                                  )}
+                                  <span>
+                                    {history.error ??
+                                      (language === "zh-CN"
+                                        ? "正在加载会话记录…"
+                                        : "Loading session history…")}
+                                  </span>
+                                  {history.error && (
+                                    <button
+                                      type="button"
+                                      className="load-older"
+                                      onClick={() => history.loadMore()}
+                                    >
+                                      {t.refresh}
+                                    </button>
+                                  )}
+                                </div>
+                              )}
+                              {history.hasMore && windowed.hidden === 0 && (
+                                <button
+                                  type="button"
+                                  className="load-older"
+                                  disabled={history.phase === "loading"}
+                                  onClick={() => {
+                                    const el = scrollContainerRef.current;
+                                    const height = el?.scrollHeight ?? 0;
+                                    const top = el?.scrollTop ?? 0;
+                                    void history.loadMore().then(() =>
+                                      requestAnimationFrame(() => {
+                                        if (el)
+                                          el.scrollTop =
+                                            top + el.scrollHeight - height;
+                                      }),
+                                    );
+                                  }}
+                                >
+                                  {language === "zh-CN"
+                                    ? "加载更早记录"
+                                    : "Load earlier messages"}
+                                </button>
+                              )}
+                              {messages.length === 0 &&
+                                history.phase === "ready" && (
+                                  <div className="empty-session">
+                                    <svg
+                                      className="empty-wave"
+                                      viewBox="0 0 120 40"
+                                      aria-hidden="true"
+                                    >
+                                      <path d="M0 26 Q15 10 30 26 T60 26 T90 26 T120 26" />
+                                      <path d="M0 32 Q15 18 30 32 T60 32 T90 32 T120 32" />
+                                    </svg>
+                                    <h2>{t.emptySession}</h2>
+                                    <p>{t.welcomeBody}</p>
 
-                                  <div className="empty-session-context-picker">
-                                    <div className="context-picker-title">
-                                      <span>
+                                    <details className="compact-context">
+                                      <summary>
                                         {language === "zh-CN"
-                                          ? "会话上下文模式"
-                                          : "Session Context Mode"}
-                                      </span>
-                                      <small>
-                                        {language === "zh-CN"
-                                          ? "开始对话后上下文模式将固定，不可中途更改"
-                                          : "Context mode is locked once dialogue begins"}
-                                      </small>
-                                    </div>
-                                    <div className="context-picker-cards">
-                                      <button
-                                        type="button"
-                                        className={`context-picker-card ${currentContextMode === "native" ? "selected" : ""}`}
-                                        onClick={() =>
-                                          void selectContextMode("native")
+                                          ? "上下文策略"
+                                          : "Context strategy"}
+                                        : {currentContextMode}
+                                      </summary>
+                                      <Select
+                                        aria-label={
+                                          language === "zh-CN"
+                                            ? "上下文策略"
+                                            : "Context strategy"
                                         }
-                                      >
-                                        <div className="picker-card-header">
-                                          <span className="picker-card-tag native">
-                                            {t.contextModeNative}
-                                          </span>
-                                          {currentContextMode === "native" && (
-                                            <span className="picker-card-check">
-                                              ✓
-                                            </span>
-                                          )}
-                                        </div>
-                                        <strong>
-                                          {language === "zh-CN"
-                                            ? "原生上下文模式"
-                                            : "Native Context"}
-                                        </strong>
-                                        <p>
-                                          {language === "zh-CN"
-                                            ? "标准完整上下文传输，保留全部历史对话。适用于常规任务与轻量对话。"
-                                            : "Standard full context passing, preserving complete dialogue history."}
-                                        </p>
-                                      </button>
-                                      <button
-                                        type="button"
-                                        className={`context-picker-card ${currentContextMode === "smooth" ? "selected" : ""}`}
-                                        onClick={() =>
-                                          void selectContextMode("smooth")
-                                        }
-                                      >
-                                        <div className="picker-card-header">
-                                          <span className="picker-card-tag smooth">
-                                            {t.contextModeSmooth}
-                                          </span>
-                                          {currentContextMode === "smooth" && (
-                                            <span className="picker-card-check">
-                                              ✓
-                                            </span>
-                                          )}
-                                        </div>
-                                        <strong>
-                                          {language === "zh-CN"
-                                            ? "平滑上下文模式"
-                                            : "Smooth Context"}
-                                        </strong>
-                                        <p>
-                                          {language === "zh-CN"
-                                            ? "智能渐进式压缩与平滑滑动窗口，防止超长会话溢出。适用于复杂、长效、多步骤工程。"
-                                            : "Intelligent progressive compression and sliding window to prevent overflow."}
-                                        </p>
-                                      </button>
-                                    </div>
-                                  </div>
-
-                                  <div className="quick-starts">
-                                    {QUICK_STARTS.map((item) => (
-                                      <button
-                                        key={item.id}
-                                        type="button"
-                                        className="quick-start-card"
-                                        onClick={() =>
-                                          setInput(
-                                            language === "zh-CN"
-                                              ? item.promptZh
-                                              : item.promptEn,
+                                        value={currentContextMode}
+                                        onChange={(next) =>
+                                          void selectContextMode(
+                                            next as ContextMode,
                                           )
                                         }
                                       >
-                                        <span
-                                          className="quick-start-icon"
-                                          aria-hidden="true"
+                                        <option value="native">
+                                          {t.contextModeNative}
+                                        </option>
+                                        <option value="smooth">
+                                          {t.contextModeSmooth}
+                                        </option>
+                                      </Select>
+                                    </details>
+                                    <div className="quick-starts">
+                                      {QUICK_STARTS.map((item) => (
+                                        <button
+                                          key={item.id}
+                                          type="button"
+                                          className="quick-start-card"
+                                          onClick={() =>
+                                            setInput(
+                                              language === "zh-CN"
+                                                ? item.promptZh
+                                                : item.promptEn,
+                                            )
+                                          }
                                         >
-                                          {item.icon}
-                                        </span>
-                                        <strong>
-                                          {language === "zh-CN"
-                                            ? item.titleZh
-                                            : item.titleEn}
-                                        </strong>
-                                      </button>
-                                    ))}
+                                          <span
+                                            className="quick-start-icon"
+                                            aria-hidden="true"
+                                          >
+                                            {item.icon}
+                                          </span>
+                                          <strong>
+                                            {language === "zh-CN"
+                                              ? item.titleZh
+                                              : item.titleEn}
+                                          </strong>
+                                        </button>
+                                      ))}
+                                    </div>
                                   </div>
-                                </div>
-                              )}
+                                )}
                               {windowed.hidden > 0 && (
                                 <button
                                   type="button"
@@ -3985,6 +4575,9 @@ export default function App() {
                                   <MessageRow
                                     key={block.message.id}
                                     message={block.message}
+                                    projectId={project.id}
+                                    request={requestDockHost}
+                                    onRefresh={() => void history.reload()}
                                     t={t}
                                     canBranch={
                                       block.message.role === "user" &&
@@ -4018,11 +4611,12 @@ export default function App() {
                                 >
                                   <div className="message-meta">
                                     <span className="role-dot assistant" />
-                                    <span className="role-name">TSUNAMI</span>
+                                    <span className="role-name">Tsunami</span>
                                   </div>
                                   <div className="message-body">
                                     <MarkdownMessage
                                       content={streamingText.text}
+                                      language={language}
                                     />
                                   </div>
                                 </article>
@@ -4032,13 +4626,24 @@ export default function App() {
                                   <span className="spinner" />
                                   <span>{t.running}</span>
                                   <button
+                                    type="button"
                                     onClick={() =>
-                                      void window.tsunami.request("abortRun", {
-                                        runId: currentRun.id,
-                                      })
+                                      void window.tsunami
+                                        .request("abortRun", {
+                                          runId: currentRun.id,
+                                        })
+                                        .then(() => refresh())
+                                        .catch((reason) =>
+                                          setError(
+                                            (language === "zh-CN"
+                                              ? "停止结果未知，请查询运行状态："
+                                              : "Stop outcome unknown. Query run status: ") +
+                                            String(reason),
+                                          ),
+                                        )
                                     }
                                   >
-                                    {t.stopped}
+                                    {t.stopTask}
                                   </button>
                                 </div>
                               )}
@@ -4048,6 +4653,7 @@ export default function App() {
                           <TickScrollbar
                             containerRef={scrollContainerRef}
                             messages={messages}
+                            language={language}
                           />
                           {splitSessionId &&
                             splitSessionId !== session?.id &&
@@ -4118,7 +4724,10 @@ export default function App() {
                                         className={`message-row ${m.role}`}
                                       >
                                         <div className="message-body">
-                                          <MarkdownMessage content={m.text} />
+                                          <MarkdownMessage
+                                            content={m.text}
+                                            language={language}
+                                          />
                                         </div>
                                       </div>
                                     ))}
@@ -4128,7 +4737,22 @@ export default function App() {
                             })()}
                         </div>
                         <MessageQueuePanel
-                          messages={queuedMessages}
+                          messages={queuedMessages.map((message) => {
+                            if (message.prompt.length <= 2048) return message;
+                            const end = /[\uD800-\uDBFF]/.test(
+                              message.prompt[2047]!,
+                            )
+                              ? 2047
+                              : 2048;
+                            return {
+                              ...message,
+                              prompt:
+                                message.prompt.slice(0, end) +
+                                (language === "zh-CN"
+                                  ? "…（预览）"
+                                  : "… (preview)"),
+                            };
+                          })}
                           language={language}
                           onAction={async (method, id) => {
                             await window.tsunami.request(method, { id });
@@ -4139,9 +4763,9 @@ export default function App() {
                           submission={
                             session
                               ? Object.values(unconfirmedSubmissions).find(
-                                  (submission) =>
-                                    submission.sessionId === session.id,
-                                )
+                                (submission) =>
+                                  submission.sessionId === session.id,
+                              )
                               : undefined
                           }
                           language={language}
@@ -4171,13 +4795,14 @@ export default function App() {
                           }}
                         />
                         <Composer
+                          key={session?.id}
                           input={input}
                           setInput={setInput}
                           send={send}
                           mode={mode}
                           setMode={setMode}
                           permission={permission}
-                          setPermission={setPermission}
+                          setPermission={applyPermission}
                           t={t}
                           language={language}
                           contextReport={contextReport}
@@ -4217,24 +4842,26 @@ export default function App() {
                   </>
                 )}
               </div>
-              <RightDock
-                activePanel={rightPanel}
-                onPanelChange={(panel) => setRightPanel(panel)}
-                onClose={() => setRightPanel(undefined)}
-                width={rightDockWidth}
-                onWidthChange={setRightDockWidth}
-                isNarrow={isNarrow}
-                projectId={project?.id}
-                sessionId={session?.id}
-                project={project}
-                snapshot={snapshot}
-                language={language}
-                request={requestDockHost}
-                subscribe={subscribeHostEvents}
-                onChatSend={sendDockPrompt}
-                chatDisabled={!session || !snapshot?.providers.length}
-                onOpenSession={(childId) => setSelectedSession(childId)}
-              />
+              {project && (
+                <RightDock
+                  activePanel={rightPanel}
+                  onPanelChange={(panel) => setRightPanel(panel)}
+                  onClose={() => setRightPanel(undefined)}
+                  width={rightDockWidth}
+                  onWidthChange={setRightDockWidth}
+                  isNarrow={isNarrow}
+                  projectId={project?.id}
+                  sessionId={session?.id}
+                  project={project}
+                  snapshot={snapshot}
+                  language={language}
+                  request={requestDockHost}
+                  subscribe={subscribeHostEvents}
+                  onChatSend={sendDockPrompt}
+                  chatDisabled={!session || !snapshot?.providers.length}
+                  onOpenSession={(childId) => setSelectedSession(childId)}
+                />
+              )}
             </div>
           )}
         </main>
@@ -4291,11 +4918,13 @@ function Welcome({
   onAdd,
   onProvider,
   hasProvider,
+  hostStatus,
 }: {
   t: Copy;
   onAdd: () => void;
   onProvider: () => void;
   hasProvider: boolean;
+  hostStatus?: "starting" | "ready" | "degraded";
 }) {
   const steps = getOnboardingStepStates(hasProvider);
   const stepCopy: Record<OnboardingStepId, { title: string; body: string }> = {
@@ -4306,23 +4935,12 @@ function Welcome({
 
   return (
     <div className="welcome">
-      <div className="welcome-symbol">T</div>
-      <h1 style={{ fontSize: "clamp(22px, 3vw, 30px)", marginBottom: 8 }}>
-        {t.setupTitle}
-      </h1>
+      <div className="welcome-symbol" aria-hidden="true">
+        T
+      </div>
+      <h1>{t.setupTitle}</h1>
       <p>{t.setupBody}</p>
-      <ol
-        aria-label={t.setupTitle}
-        style={{
-          display: "grid",
-          gap: 8,
-          width: "min(560px, 100%)",
-          margin: "24px 0 0",
-          padding: 0,
-          listStyle: "none",
-          textAlign: "left",
-        }}
-      >
+      <ol className="welcome-steps" aria-label={t.setupTitle}>
         {steps.map((step, index) => {
           const content = stepCopy[step.id];
           const isComplete = step.status === "complete";
@@ -4332,49 +4950,18 @@ function Welcome({
               key={step.id}
               data-setup-step={step.id}
               data-setup-status={step.status}
-              style={{
-                display: "flex",
-                alignItems: "flex-start",
-                gap: 10,
-                padding: "10px 12px",
-                border: "1px solid var(--line)",
-                borderRadius: 9,
-                background: isCurrent ? "var(--surface)" : "transparent",
-              }}
+              className={`welcome-step${isCurrent ? " is-current" : ""}${isComplete ? " is-complete" : ""}`}
             >
-              <span
-                aria-hidden="true"
-                style={{
-                  display: "grid",
-                  placeItems: "center",
-                  width: 22,
-                  height: 22,
-                  flexShrink: 0,
-                  borderRadius: "50%",
-                  background: isComplete
-                    ? "var(--accent)"
-                    : isCurrent
-                      ? "var(--accent-soft)"
-                      : "var(--surface-2)",
-                  color: isComplete
-                    ? "var(--on-accent, #fff)"
-                    : "var(--accent-strong)",
-                  fontSize: 11,
-                  fontWeight: 700,
-                }}
-              >
+              <span className="welcome-step-index" aria-hidden="true">
                 {isComplete ? "✓" : index + 1}
               </span>
-              <span style={{ display: "grid", gap: 3, minWidth: 0 }}>
-                <strong style={{ fontSize: 12 }}>{content.title}</strong>
-                <small style={{ color: "var(--muted)", lineHeight: 1.45 }}>
-                  {content.body}
-                </small>
+              <span className="welcome-step-body">
+                <strong>{content.title}</strong>
+                <small>{content.body}</small>
                 {step.id === "provider" && !hasProvider && (
                   <button
                     type="button"
-                    className="secondary-button"
-                    style={{ justifySelf: "start", marginTop: 4 }}
+                    className="ui-button ui-button-secondary ui-button-sm welcome-step-action"
                     onClick={onProvider}
                   >
                     {t.configure}
@@ -4383,17 +4970,11 @@ function Welcome({
                 {step.id === "project" && (
                   <button
                     type="button"
-                    className="primary-button"
-                    style={{ justifySelf: "start", marginTop: 4 }}
+                    className="ui-button ui-button-primary ui-button-sm welcome-step-action"
                     onClick={onAdd}
                   >
-                    <span aria-hidden="true">＋</span> {t.addProject}
+                    <AppIcon name="plus" size={14} /> {t.addProject}
                   </button>
-                )}
-                {step.id === "first-task" && (
-                  <small style={{ color: "var(--soft)", marginTop: 2 }}>
-                    {t.setupReadyHint}
-                  </small>
                 )}
               </span>
             </li>
@@ -4401,8 +4982,8 @@ function Welcome({
         })}
       </ol>
       <div className="welcome-note">
-        <span className="host-dot ready" />
-        {t.connectHint}
+        <span className={`host-dot${hostStatus === "ready" ? " ready" : ""}`} />
+        {hostStatus === "ready" ? t.hostReady : t.connectHint}
       </div>
     </div>
   );
@@ -4413,11 +4994,17 @@ const MessageRow = memo(MessageRowImpl);
 
 function MessageRowImpl({
   message,
+  projectId,
+  request,
+  onRefresh,
   t,
   canBranch = false,
   onBranch,
 }: {
   message: AppSnapshot["messages"][number];
+  projectId: string;
+  request: HistoryRequest;
+  onRefresh: () => void;
   t: Copy;
   canBranch?: boolean;
   onBranch?: (messageId: string, text: string) => void;
@@ -4425,9 +5012,16 @@ function MessageRowImpl({
   const isUser = message.role === "user";
   const zh = t.you === "你";
   const [copied, setCopied] = useState(false);
+  const [fullText, setFullText] = useState<string>();
+  const displayText = fullText ?? message.text;
+  const partial = message.content?.state === "partial";
+  const largeVerifiedText =
+    fullText !== undefined &&
+    new TextEncoder().encode(fullText).byteLength > 64 * 1024;
   const copyMessage = () => {
+    if (partial && fullText === undefined) return;
     void navigator.clipboard
-      ?.writeText(message.text)
+      ?.writeText(displayText)
       .then(() => {
         setCopied(true);
         setTimeout(() => setCopied(false), 1500);
@@ -4436,10 +5030,12 @@ function MessageRowImpl({
   };
   const toolCall = useMemo(
     () =>
-      message.role === "assistant" && message.toolState === "prepared"
-        ? parseToolCall(message.text, message.toolName)
+      !partial &&
+        message.role === "assistant" &&
+        message.toolState === "prepared"
+        ? parseToolCall(displayText, message.toolName)
         : undefined,
-    [message.role, message.toolState, message.text, message.toolName],
+    [message.role, message.toolState, displayText, message.toolName, partial],
   );
   return (
     <article
@@ -4455,7 +5051,7 @@ function MessageRowImpl({
             ? t.you
             : message.role === "tool"
               ? `${t.tool}${message.toolName ? ` · ${message.toolName}` : ""}`
-              : "TSUNAMI"}
+              : "Tsunami"}
         </span>
         <time>
           {new Date(message.createdAt).toLocaleTimeString([], {
@@ -4469,6 +5065,7 @@ function MessageRowImpl({
               type="button"
               className="message-action"
               onClick={copyMessage}
+              disabled={partial && fullText === undefined}
               aria-label={zh ? "复制消息" : "Copy message"}
             >
               {copied ? (zh ? "已复制" : "Copied") : zh ? "复制" : "Copy"}
@@ -4477,7 +5074,8 @@ function MessageRowImpl({
               <button
                 type="button"
                 className="message-action"
-                onClick={() => onBranch(message.id, message.text)}
+                disabled={partial && fullText === undefined}
+                onClick={() => onBranch(message.id, displayText)}
                 title={
                   zh
                     ? "从这条消息之前分叉出新会话，并把它放回输入框以便修改后重发"
@@ -4494,18 +5092,34 @@ function MessageRowImpl({
         className={`message-body ${message.toolState ? `tool-${message.toolState}` : ""}`}
       >
         {message.toolState && (
-          <span className="tool-state">{message.toolState}</span>
+          <span className={`tool-state ${message.toolState}`}>
+            {toolStateLabel(message.toolState, zh)}
+          </span>
         )}
-        {message.role === "tool" ? (
+        {partial && fullText === undefined ? (
+          <p className="message-partial-preview">{message.text}</p>
+        ) : message.role === "tool" ? (
           <ToolResultCard
-            text={message.text}
+            text={displayText}
             failed={message.toolState === "failed"}
+            zh={zh}
           />
         ) : toolCall ? (
           <ToolCallCard call={toolCall} />
-        ) : (
-          <MarkdownMessage content={message.text} />
+        ) : largeVerifiedText ? null : (
+          <MarkdownMessage
+            content={displayText}
+            language={zh ? "zh-CN" : "en-US"}
+          />
         )}
+        <MessageContentReader
+          message={message}
+          projectId={projectId}
+          language={zh ? "zh-CN" : "en-US"}
+          request={request}
+          onContent={setFullText}
+          onRefresh={onRefresh}
+        />
         {isUser && message.attachments && message.attachments.length > 0 && (
           <div className="message-attachments">
             {message.attachments.map((attachment) => (
@@ -4637,36 +5251,14 @@ function TurnActivity({
         )}
       </summary>
       <div className="turn-activity-body">
-        {calls.map((pair) => {
-          const parsed = parseToolCall(pair.call.text, pair.call.toolName);
-          return (
-            <div
-              key={pair.call.id}
-              className={`turn-activity-call${pair.result ? "" : " running"}`}
-              aria-busy={pair.result ? undefined : true}
-            >
-              {parsed ? (
-                <ToolCallCard call={parsed} />
-              ) : (
-                <div className="tool-card">
-                  <div className="tool-card-summary">
-                    {pair.call.toolName ?? pair.call.text}
-                  </div>
-                </div>
-              )}
-              {pair.result && (
-                <ToolResultCard
-                  text={pair.result.text}
-                  failed={pair.result.toolState === "failed"}
-                  durationMs={
-                    Date.parse(pair.result.createdAt) -
-                    Date.parse(pair.call.createdAt)
-                  }
-                />
-              )}
-            </div>
-          );
-        })}
+        {calls.map((pair) => (
+          <ToolStepCard
+            key={pair.call.id}
+            call={pair.call}
+            result={pair.result}
+            zh={zh}
+          />
+        ))}
       </div>
       {changes.length > 0 && (
         <ul
@@ -4724,6 +5316,84 @@ const QUICK_STARTS = [
 ] as const;
 
 /* ─── Tool cards ─── */
+/** One row per tool call: the call and its result share a single disclosure. */
+function ToolStepCard({
+  call,
+  result,
+  zh,
+}: {
+  call: AppSnapshot["messages"][number];
+  result?: AppSnapshot["messages"][number];
+  zh: boolean;
+}) {
+  const parsed = parseToolCall(call.text, call.toolName);
+  const failed = result?.toolState === "failed";
+  const state = !result ? "running" : failed ? "failed" : "done";
+  const output = result?.text ?? "";
+  const lineCount = output ? output.split("\n").length : 0;
+  const duration = result
+    ? formatToolDuration(
+      Date.parse(result.createdAt) - Date.parse(call.createdAt),
+    )
+    : null;
+  const hasDiff = Boolean(parsed?.diff?.length);
+  return (
+    <div
+      className={`turn-activity-call${result ? "" : " running"}`}
+      aria-busy={result ? undefined : true}
+    >
+      <details className={`tool-card tool-step ${state}`} open={failed}>
+        <summary>
+          <span className={`tool-status-dot ${state}`} aria-hidden="true" />
+          <span className="tool-card-name">
+            {parsed?.tool ?? call.toolName ?? call.text}
+          </span>
+          {parsed?.summary && (
+            <code className="tool-card-summary">{parsed.summary}</code>
+          )}
+          <span className="tool-card-meta">
+            {lineCount > 1 && (
+              <span className="tool-card-count">
+                {lineCount} {zh ? "行" : "lines"}
+              </span>
+            )}
+            {duration && <span className="tool-card-duration">{duration}</span>}
+            {failed && (
+              <span className="tool-card-state">{zh ? "失败" : "Failed"}</span>
+            )}
+          </span>
+        </summary>
+        <div className="tool-step-body">
+          {hasDiff ? (
+            <pre className="tool-diff" aria-label={`${parsed!.tool} diff`}>
+              {parsed!.diff!.map((line, index) => (
+                <span key={index} className={`diff-${line.kind}`}>
+                  {line.kind === "add"
+                    ? "+ "
+                    : line.kind === "del"
+                      ? "- "
+                      : "  "}
+                  {line.text}
+                  {"\n"}
+                </span>
+              ))}
+            </pre>
+          ) : parsed ? (
+            <pre className="tool-card-args">
+              {JSON.stringify(parsed.args, null, 2)}
+            </pre>
+          ) : null}
+          {result && (
+            <pre className={`tool-card-output${failed ? " failed" : ""}`}>
+              {output || (zh ? "（无输出）" : "(no output)")}
+            </pre>
+          )}
+        </div>
+      </details>
+    </div>
+  );
+}
+
 function ToolCallCard({ call }: { call: ToolCallView }) {
   const hasDiff = Boolean(call.diff?.length);
   return (
@@ -4753,29 +5423,19 @@ function ToolCallCard({ call }: { call: ToolCallView }) {
   );
 }
 
-/** Formats a tool duration compactly: 840ms, 3.2s, 1m 04s. */
-export function formatToolDuration(ms: number): string | null {
-  if (!Number.isFinite(ms) || ms < 0) return null;
-  if (ms < 1000) return `${Math.round(ms)}ms`;
-  if (ms < 60_000) return `${(ms / 1000).toFixed(1)}s`;
-  const minutes = Math.floor(ms / 60_000);
-  const seconds = Math.round((ms % 60_000) / 1000);
-  return `${minutes}m ${String(seconds).padStart(2, "0")}s`;
-}
-
 function ToolResultCard({
   text,
   failed,
-  durationMs,
+  zh,
 }: {
   text: string;
   failed: boolean;
-  durationMs?: number;
+  zh: boolean;
 }) {
   const lines = text.split("\n");
-  const preview = lines.slice(0, 1).join("").slice(0, 160) || "(no output)";
-  const duration =
-    durationMs === undefined ? null : formatToolDuration(durationMs);
+  const preview =
+    lines.slice(0, 1).join("").slice(0, 160) ||
+    (zh ? "（无输出）" : "(no output)");
   return (
     <details
       className={`tool-card result${failed ? " failed" : ""}`}
@@ -4788,13 +5448,38 @@ function ToolResultCard({
         />
         <span className="tool-card-summary">{preview}</span>
         {lines.length > 1 && (
-          <span className="tool-card-count">{lines.length} lines</span>
+          <span className="tool-card-count">
+            {lines.length} {zh ? "行" : "lines"}
+          </span>
         )}
-        {duration && <span className="tool-card-duration">{duration}</span>}
       </summary>
       <pre className="tool-card-output">{text}</pre>
     </details>
   );
+}
+
+function toolStateLabel(state: ToolState, zh: boolean): string {
+  const labels: Record<ToolState, [string, string]> = {
+    prepared: ["已准备", "Prepared"],
+    running: ["运行中", "Running"],
+    succeeded: ["已完成", "Done"],
+    failed: ["失败", "Failed"],
+    cancelled: ["已取消", "Cancelled"],
+    interrupted: ["已中断", "Interrupted"],
+    unknown: ["状态未知", "Unknown"],
+  };
+  const [zhLabel, enLabel] = labels[state];
+  return zh ? zhLabel : enLabel;
+}
+
+/** Formats a tool duration compactly: 840ms, 3.2s, 1m 04s. */
+export function formatToolDuration(ms: number): string | null {
+  if (!Number.isFinite(ms) || ms < 0) return null;
+  if (ms < 1000) return `${Math.round(ms)}ms`;
+  if (ms < 60_000) return `${(ms / 1000).toFixed(1)}s`;
+  const minutes = Math.floor(ms / 60_000);
+  const seconds = Math.round((ms % 60_000) / 1000);
+  return `${minutes}m ${String(seconds).padStart(2, "0")}s`;
 }
 
 /** Desktop notification for events worth attention while TSUNAMI is unfocused. */
@@ -4842,15 +5527,17 @@ function RunStatusBar({
   onOpenRuns: () => void;
   onAbort?: () => void;
 }) {
-  const waiting = run?.status === "waiting" || Boolean(approval);
+  const waiting =
+    run?.status === "waiting" ||
+    Boolean(approval && approval.runId === run?.id);
   const status = waiting
     ? t.waiting
     : run?.status === "queued"
-      ? t.running
+      ? t.queued
       : t.running;
   return (
     <div
-      className={`run-status-bar ${waiting ? "waiting" : "running"}`}
+      className={`run-status-bar ${waiting ? "waiting" : run?.status === "queued" ? "queued" : "running"}`}
       role="status"
     >
       <span className="run-status-indicator" aria-hidden="true" />
@@ -4870,13 +5557,13 @@ function RunStatusBar({
       <button type="button" className="run-status-action" onClick={onOpenRuns}>
         {t.runDetails}
       </button>
-      {onAbort && !waiting && (
+      {onAbort && (
         <button
           type="button"
           className="run-status-action danger"
           onClick={onAbort}
         >
-          {t.stopped}
+          {t.stopTask}
         </button>
       )}
     </div>
@@ -4970,25 +5657,39 @@ function EventRow({
     return null;
   if (event.type === "context.smooth.skipped") return null;
   const payload = event.payload;
+  const zh = t.you === "你";
+  const isProvider = event.type === "provider.status";
+  const tone =
+    event.type.endsWith(".failed") || event.type === "tool.error"
+      ? "danger"
+      : event.type === "approval.created" || isProvider
+        ? "warning"
+        : event.type.endsWith(".started")
+          ? "running"
+          : "done";
   return (
-    <div className={`event-row ${event.type}`}>
-      <span className="event-icon">
+    <div className={`event-row ${event.type} tone-${tone}`}>
+      <span className="event-icon" aria-hidden="true">
         {isSmoothEvent
           ? "≈"
-          : event.type === "approval.created"
+          : event.type === "approval.created" || isProvider
             ? "!"
-            : event.type.startsWith("tool.")
-              ? "▸"
-              : "·"}
+            : tone === "danger"
+              ? "✕"
+              : tone === "running"
+                ? "•"
+                : "✓"}
       </span>
-      <span>
+      <span className="event-label">
         {isVaultEvent
           ? "VAULT session linked"
           : isSmoothEvent
             ? (smoothEventLabels[event.type] ?? t.contextTitle)
             : event.type === "approval.created"
               ? t.approval
-              : `${t.tool} ${String(payload.tool ?? payload.status ?? "")}`}
+              : isProvider
+                ? `${zh ? "模型服务" : "Provider"} · ${String(payload.status ?? "")}`
+                : `${t.tool} ${String(payload.tool ?? payload.status ?? "")}`}
       </span>
       <span className="event-detail">
         {typeof payload.result === "string"
@@ -5002,6 +5703,124 @@ function EventRow({
                 : ""}
       </span>
     </div>
+  );
+}
+
+function LargeDraftEditor({
+  text,
+  onChange,
+  onSubmit,
+  language,
+}: {
+  text: string;
+  onChange: (value: string) => void;
+  onSubmit: () => void;
+  language: Language;
+}) {
+  const host = useRef<HTMLDivElement>(null);
+  const current = useRef({ text, onChange, onSubmit });
+  current.current = { text, onChange, onSubmit };
+  const composing = useRef(false);
+  const localEdits = useRef(new Set<string>());
+  const editor = useRef<
+    import("monaco-editor").editor.IStandaloneCodeEditor | undefined
+  >(undefined);
+  const [error, setEditorError] = useState<string>();
+  useEffect(() => {
+    let disposed = false;
+    let cleanup: (() => void) | undefined;
+    void import("./monacoSetup")
+      .then(({ monaco }) => {
+        if (disposed || !host.current) return;
+        const model = monaco.editor.createModel(
+          current.current.text,
+          "plaintext",
+        );
+        model.setEOL(monaco.editor.EndOfLineSequence.LF);
+        const instance = monaco.editor.create(host.current, {
+          model,
+          automaticLayout: true,
+          wordWrap: "on",
+          wrappingStrategy: "simple",
+          minimap: { enabled: false },
+          lineNumbers: "off",
+          glyphMargin: false,
+          folding: false,
+          scrollBeyondLastLine: false,
+          fontSize: 13,
+          stopRenderingLineAfter: -1,
+          largeFileOptimizations: true,
+          unicodeHighlight: {
+            ambiguousCharacters: false,
+            invisibleCharacters: false,
+            nonBasicASCII: false,
+          },
+          ariaLabel:
+            language === "zh-CN" ? "消息正文编辑器" : "Message body editor",
+          theme:
+            document.documentElement.dataset.theme === "dark"
+              ? "vs-dark"
+              : "vs",
+        });
+        editor.current = instance;
+        const change = model.onDidChangeContent(() => {
+          const value = model.getValue();
+          localEdits.current.add(value);
+          current.current.onChange(value);
+        });
+        cleanup = () => {
+          change.dispose();
+          instance.dispose();
+          model.dispose();
+          editor.current = undefined;
+          localEdits.current.clear();
+        };
+      })
+      .catch((reason) => {
+        if (!disposed) setEditorError(String(reason));
+      });
+    return () => {
+      disposed = true;
+      cleanup?.();
+    };
+  }, [language]);
+  useEffect(() => {
+    const model = editor.current?.getModel();
+    if (!model) return;
+    if (model.getValue() === text) {
+      localEdits.current.clear();
+    } else if (!localEdits.current.has(text)) {
+      // Do not apply stale React echoes over newer model edits and undo groups.
+      localEdits.current.clear();
+      model.setValue(text);
+    }
+  }, [text]);
+  return (
+    <>
+      <div
+        className="large-draft-editor"
+        ref={host}
+        onCompositionStartCapture={() => {
+          composing.current = true;
+        }}
+        onCompositionEndCapture={() => {
+          composing.current = false;
+        }}
+        onKeyDownCapture={(event) => {
+          if (
+            event.key !== "Enter" ||
+            event.shiftKey ||
+            composing.current ||
+            event.nativeEvent.isComposing
+          )
+            return;
+          event.preventDefault();
+          event.stopPropagation();
+          current.current.onSubmit();
+        }}
+      />
+      {error && <div role="alert">{error}</div>}
+    </>
   );
 }
 
@@ -5064,6 +5883,9 @@ function Composer({
   projectId?: string;
 }) {
   const [caret, setCaret] = useState(0);
+  const largeEditorActivated = useRef(false);
+  if (input.length > 64 * 1024) largeEditorActivated.current = true;
+  const useLargeEditor = largeEditorActivated.current;
   const [projectFiles, setProjectFiles] = useState<{
     projectId?: string;
     files: readonly string[];
@@ -5291,6 +6113,9 @@ function Composer({
             </div>
           )}
           <textarea
+            className={useLargeEditor ? "large-draft-value" : undefined}
+            aria-hidden={useLargeEditor || undefined}
+            tabIndex={useLargeEditor ? -1 : undefined}
             ref={textareaRef}
             value={input}
             onChange={(event) => {
@@ -5343,7 +6168,7 @@ function Composer({
                     slashMatches.length === 0
                       ? 0
                       : (current - 1 + slashMatches.length) %
-                        slashMatches.length,
+                      slashMatches.length,
                   );
                   return;
                 }
@@ -5441,6 +6266,30 @@ function Composer({
             }
             rows={3}
           />
+          {useLargeEditor && (
+            <LargeDraftEditor
+              text={input}
+              onChange={(value) => {
+                setHistoryIndex(undefined);
+                setInput(value);
+              }}
+              onSubmit={() => {
+                if (
+                  isComposerSendDisabled(
+                    input,
+                    disabled,
+                    false,
+                    attachedFiles.length,
+                  ) ||
+                  attachedFiles.some((file) => file.id.startsWith("pending_"))
+                )
+                  return;
+                setHistoryIndex(undefined);
+                void (mode === "goal" ? onGoal() : send());
+              }}
+              language={language}
+            />
+          )}
           <div className="composer-toolbar">
             <div className="toolbar-left">
               <button
@@ -5450,8 +6299,14 @@ function Composer({
                 aria-label={t.attach}
                 title={t.attach}
               >
-                <span aria-hidden="true">＋</span>
+                <AppIcon name="paperclip" size={16} />
               </button>
+              {isAgentRunning && (
+                <span className="composer-running" role="status">
+                  <span className="composer-running-dot" aria-hidden="true" />
+                  {t.running}
+                </span>
+              )}
               {queuedCount > 0 && (
                 <span className="composer-queued" role="status">
                   {language === "zh-CN"
@@ -5466,35 +6321,55 @@ function Composer({
                 aria-controls="composer-advanced-controls"
                 onClick={() => setShowAdvanced((current) => !current)}
               >
-                {t.composerAdvanced} {showAdvanced ? "⌃" : "⌄"}
+                {t.composerAdvanced}
+                <AppIcon
+                  name={showAdvanced ? "chevronUp" : "chevronDown"}
+                  size={13}
+                />
               </button>
             </div>
-            <button
-              className={`send-button ${isAgentRunning ? "running-lock" : ""}`}
-              onClick={() => void (mode === "goal" ? onGoal() : send())}
-              disabled={
-                isComposerSendDisabled(
-                  input,
-                  disabled,
-                  false,
-                  attachedFiles.length,
-                ) ||
-                attachedFiles.some((file) => file.id.startsWith("pending_"))
-              }
-              title={isAgentRunning ? t.running : undefined}
-            >
-              {isAgentRunning && !input.trim() ? (
-                <>
-                  <span className="button-spinner" />
-                  <span>{t.running}</span>
-                </>
-              ) : (
-                <>
-                  {t.send}
-                  <span>↵</span>
-                </>
-              )}
-            </button>
+            <div className="toolbar-right">
+              <ContextStripTrigger
+                report={contextReport}
+                state={contextState}
+                isOpen={showContextExpanded}
+                onToggle={() => setShowContextExpanded((prev) => !prev)}
+                t={t}
+                language={language}
+              />
+              <button
+                className={`send-button ${isAgentRunning ? "running-lock" : ""}`}
+                onClick={() => void (mode === "goal" ? onGoal() : send())}
+                disabled={
+                  isComposerSendDisabled(
+                    input,
+                    disabled,
+                    false,
+                    attachedFiles.length,
+                  ) ||
+                  attachedFiles.some((file) => file.id.startsWith("pending_"))
+                }
+                title={
+                  isAgentRunning
+                    ? language === "zh-CN"
+                      ? "运行中：输入内容后发送会进入排队"
+                      : "Running: sending while busy queues the message"
+                    : undefined
+                }
+              >
+                {isAgentRunning && input.trim() ? (
+                  <>
+                    {language === "zh-CN" ? "排队发送" : "Queue"}
+                    <AppIcon name="arrowUp" size={14} />
+                  </>
+                ) : (
+                  <>
+                    {t.send}
+                    <AppIcon name="arrowUp" size={14} />
+                  </>
+                )}
+              </button>
+            </div>
           </div>
           {controlGroups.advanced.length > 0 && (
             <div
@@ -5529,27 +6404,25 @@ function Composer({
                   @ {t.files}
                 </button>
                 <span className="toolbar-separator" />
-                <select
+                <Select
                   value={mode}
-                  onChange={(event) => setMode(event.target.value as AgentMode)}
+                  onChange={(next) => setMode(next as AgentMode)}
                   aria-label={t.agentMode}
                 >
                   <option value="plan">{t.plan}</option>
                   <option value="execute">{t.execute}</option>
                   <option value="goal">{t.goal}</option>
-                </select>
-                <select
+                </Select>
+                <Select
                   value={permission}
-                  onChange={(event) =>
-                    setPermission(event.target.value as PermissionMode)
-                  }
+                  onChange={(next) => setPermission(next as PermissionMode)}
                   aria-label={t.permission}
                 >
                   <option value="ask">{t.ask}</option>
                   <option value="auto">{t.auto}</option>
                   <option value="full">{t.full}</option>
                   <option value="yolo">{t.yolo}</option>
-                </select>
+                </Select>
                 <span className="toolbar-separator" />
                 <ModelPicker
                   providers={providers}
@@ -5566,14 +6439,6 @@ function Composer({
             </div>
           )}
         </div>
-        <ContextStripTrigger
-          report={contextReport}
-          state={contextState}
-          isOpen={showContextExpanded}
-          onToggle={() => setShowContextExpanded((prev) => !prev)}
-          t={t}
-          language={language}
-        />
       </div>
       <div className="composer-hint">
         <span className="composer-hint-key">/</span>{" "}
@@ -5815,9 +6680,9 @@ function SessionContextMeter({
 
   const phaseLabel = report.phase
     ? {
-        global: t.contextPhaseGlobal,
-        transition: t.contextPhaseTransition,
-      }[report.phase]
+      global: t.contextPhaseGlobal,
+      transition: t.contextPhaseTransition,
+    }[report.phase]
     : undefined;
 
   /* Categories ordered cleanly matching the track from left to right */
@@ -5878,10 +6743,10 @@ function SessionContextMeter({
           aria-label={`${t.contextTitle} ${usage}`}
           {...(window
             ? {
-                "aria-valuenow": Math.min(used, window),
-                "aria-valuemin": 0,
-                "aria-valuemax": window,
-              }
+              "aria-valuenow": Math.min(used, window),
+              "aria-valuemin": 0,
+              "aria-valuemax": window,
+            }
             : {})}
           title={`${t.contextUsed} ${approx}${format(used)} · total ${approx}${format(report.total)}`}
         >
@@ -6042,33 +6907,28 @@ function ContextStripTrigger({
       aria-expanded={isOpen}
       title={`${tooltipTitle} (${tooltipSub}) · ${isOpen ? t.contextCollapse : t.contextExpand}`}
     >
-      <div className="context-strip-icon" aria-hidden="true">
-        {smooth ? "⇋" : "◈"}
-      </div>
-
-      <div className="context-strip-track" aria-hidden="true">
-        <div
-          className="context-strip-fill"
-          style={{ height: `${displayPercent}%` }}
+      <svg
+        className="context-strip-ring"
+        viewBox="0 0 20 20"
+        width={18}
+        height={18}
+        aria-hidden="true"
+      >
+        <circle className="context-strip-ring-track" cx="10" cy="10" r="7.5" />
+        <circle
+          className="context-strip-ring-fill"
+          cx="10"
+          cy="10"
+          r="7.5"
+          pathLength={100}
+          strokeDasharray={`${displayPercent} 100`}
         />
-        {smooth &&
-          categories &&
-          categories.slidingWindow > 0 &&
-          percent !== undefined && (
-            <div
-              className="context-strip-sliding-indicator"
-              style={{
-                bottom: `${Math.max(0, Math.min(96, displayPercent - 4))}%`,
-              }}
-            />
-          )}
-      </div>
+      </svg>
 
       <div className="context-strip-percent">{percentLabel}</div>
 
       <div className="context-strip-tooltip" role="tooltip">
         <div className="context-strip-tooltip-title">
-          <span className="tooltip-icon">{smooth ? "⇋" : "◈"}</span>
           <span>{tooltipTitle}</span>
         </div>
         <div className="context-strip-tooltip-sub">{tooltipSub}</div>
@@ -6081,7 +6941,7 @@ function ContextStripTrigger({
           </div>
         )}
         <div className="context-strip-tooltip-action">
-          {isOpen ? `▲ ${t.contextCollapse}` : `▼ ${t.contextExpand}`}
+          {isOpen ? t.contextCollapse : t.contextExpand}
         </div>
       </div>
     </button>
@@ -6162,26 +7022,18 @@ function AuxiliaryView({
     method: "browser" | "device_code",
     credentialRef?: string,
   ) => Promise<boolean>;
-  onGoalRequest: (
-    method:
-      | "startGoal"
-      | "pauseGoal"
-      | "resumeGoal"
-      | "cancelGoal"
-      | "goalEvidence"
-      | "completeGoal"
-      | "attachGoalRun"
-      | "recordGoalRunProgress"
-      | "listGoalRuns",
-    params: Record<string, unknown>,
-  ) => Promise<unknown>;
+  onGoalRequest: import("./GoalPanel").GoalRequest;
   onRunSchedule: (scheduleId: string) => Promise<void>;
   settingsTab?: "appearance" | "theme" | "models" | "general";
   setSettingsTab?: (tab: "appearance" | "theme" | "models" | "general") => void;
 }) {
   const [scheduleInput, setScheduleInput] = useState("");
   const [scheduleBusy, setScheduleBusy] = useState(false);
+  const [scheduleTokens, setScheduleTokens] = useState(100000);
+  const [scheduleError, setScheduleError] = useState<string>();
   const [stats, setStats] = useState<RuntimeStats>();
+  const [statsError, setStatsError] = useState<string>();
+  const [statsLoading, setStatsLoading] = useState(false);
   const [vaultToolsConfig, setVaultToolsConfig] = useState<VaultToolsConfig>(
     () => parseVaultToolsConfig(snapshot?.settings.vaultTools),
   );
@@ -6199,73 +7051,213 @@ function AuxiliaryView({
     await onRefresh();
   };
   const currentSettingsTab = settingsTab ?? "appearance";
+  const loadStats = useCallback(async (): Promise<void> => {
+    setStatsLoading(true);
+    setStatsError(undefined);
+    try {
+      const value = await window.tsunami.request(
+        "runtimeStats",
+        projectId ? { projectId } : {},
+      );
+      setStats(value as RuntimeStats);
+    } catch (error) {
+      setStatsError(error instanceof Error ? error.message : String(error));
+    } finally {
+      setStatsLoading(false);
+    }
+  }, [projectId]);
   useEffect(() => {
     if (view !== "stats") return;
-    void window.tsunami
-      .request("runtimeStats", projectId ? { projectId } : {})
-      .then((value) => setStats(value as RuntimeStats));
-  }, [projectId, view]);
+    void loadStats();
+  }, [view, loadStats]);
 
   /* ─ Stats view ─ */
-  if (view === "stats")
+  if (view === "stats") {
+    const statZh = language === "zh-CN";
+    const totalRuns = stats?.runs ?? 0;
+    const successRate =
+      stats && totalRuns > 0
+        ? Math.round((stats.succeeded / totalRuns) * 100)
+        : undefined;
+    const kpis: {
+      id: string;
+      icon: AppIconName;
+      label: string;
+      value: string;
+      hint: string;
+    }[] = [
+        {
+          id: "runs",
+          icon: "runs",
+          label: statZh ? "总运行" : "Runs",
+          value: typeof stats?.runs === "number" ? String(stats.runs) : "—",
+          hint: statZh
+            ? `成功 ${stats?.succeeded ?? 0} · 失败 ${stats?.failed ?? 0}`
+            : `${stats?.succeeded ?? 0} succeeded · ${stats?.failed ?? 0} failed`,
+        },
+        {
+          id: "success",
+          icon: "check",
+          label: statZh ? "成功率" : "Success rate",
+          value: successRate === undefined ? "—" : `${successRate}%`,
+          hint: statZh
+            ? `${stats?.interrupted ?? 0} 次中断 · ${stats?.cancelled ?? 0} 次取消`
+            : `${stats?.interrupted ?? 0} interrupted · ${stats?.cancelled ?? 0} cancelled`,
+        },
+        {
+          id: "tokens",
+          icon: "sparkles",
+          label: t.statTokens,
+          value: formatTokens(stats?.tokens),
+          hint: statZh ? "按 Provider 上报累计" : "Reported by providers",
+        },
+        {
+          id: "duration",
+          icon: "calendarClock",
+          label: statZh ? "总运行时长" : "Total run time",
+          value: formatDuration(stats?.durationMs),
+          hint: statZh
+            ? "不含等待审批的空闲时间"
+            : "Excludes time waiting for approval",
+        },
+        {
+          id: "tools",
+          icon: "terminal",
+          label: statZh ? "工具调用" : "Tool calls",
+          value:
+            typeof stats?.toolEvents === "number"
+              ? stats.toolEvents.toLocaleString("en-US")
+              : "—",
+          hint: statZh ? "跨全部运行累计" : "Across all runs",
+        },
+        {
+          id: "approvals",
+          icon: "agents",
+          label: statZh ? "审批次数" : "Approvals",
+          value:
+            typeof stats?.approvals === "number"
+              ? stats.approvals.toLocaleString("en-US")
+              : "—",
+          hint: statZh ? "人工与自动审批合计" : "Human and policy approvals",
+        },
+      ];
     return (
-      <div className="aux-view">
+      <div className="aux-view stats-view">
         <div className="aux-head">
           <div className="aux-head-title-row">
             <div>
-              <span className="eyebrow">TSUNAMI</span>
               <h1>{t.stats}</h1>
+              <p>{t.statsHint}</p>
             </div>
             <button
               type="button"
-              className="aux-back-btn"
-              onClick={() => onNavigate("workspace")}
-              title={t.backToWorkspace}
+              className="ui-button ui-button-secondary ui-button-sm"
+              onClick={() => void loadStats()}
+              disabled={statsLoading}
             >
-              <svg
-                width="14"
-                height="14"
-                viewBox="0 0 24 24"
-                fill="none"
-                stroke="currentColor"
-                strokeWidth="2.2"
-                strokeLinecap="round"
-                strokeLinejoin="round"
-                aria-hidden="true"
-              >
-                <line x1="19" y1="12" x2="5" y2="12" />
-                <polyline points="12 19 5 12 12 5" />
-              </svg>
-              <span>{t.backToWorkspace}</span>
+              <AppIcon name="refresh" size={13} />
+              {t.refresh}
             </button>
           </div>
-          <p>{t.connectHint}</p>
         </div>
-        <div className="settings-grid">
-          {[
-            [t.running, stats?.runs ?? 0],
-            [t.completed, stats?.succeeded ?? 0],
-            [t.failed, stats?.failed ?? 0],
-            [t.tool, stats?.toolEvents ?? 0],
-            ["Tokens", stats?.tokens ?? 0],
-            ["Duration (ms)", stats?.durationMs ?? 0],
-            [t.approval, stats?.approvals ?? 0],
-          ].map(([label, value]) => (
-            <section className="settings-card" key={String(label)}>
-              <h3>{String(label)}</h3>
-              <strong className="stat-value">{String(value)}</strong>
+        {statsError && (
+          <div className="error-banner" role="alert">
+            <span>!</span>
+            <span>
+              {t.statsUnavailable}
+              {statsError ? `: ${statsError}` : ""}
+            </span>
+            <button type="button" onClick={() => void loadStats()}>
+              {t.refresh}
+            </button>
+          </div>
+        )}
+        {statsLoading && !stats ? (
+          <p className="panel-empty-text" role="status">
+            {t.statsLoading}
+          </p>
+        ) : !stats ? (
+          <EmptyState
+            title={statZh ? "还没有统计数据" : "No statistics yet"}
+            description={
+              statZh
+                ? "完成一次运行后，这里会汇总耗时、Token 与审批情况。"
+                : "Run a task and this page summarises duration, tokens, and approvals."
+            }
+            action={
+              <button
+                type="button"
+                className="ui-button ui-button-primary ui-button-sm"
+                onClick={() => void loadStats()}
+              >
+                {t.refresh}
+              </button>
+            }
+          />
+        ) : (
+          <>
+            <div className="stat-kpi-grid">
+              {kpis.map((kpi) => (
+                <section className="stat-kpi-card" key={kpi.id}>
+                  <header>
+                    <span className="stat-kpi-icon" aria-hidden="true">
+                      <AppIcon name={kpi.icon} size={14} />
+                    </span>
+                    <h3>{kpi.label}</h3>
+                  </header>
+                  <strong className="stat-kpi-value">{kpi.value}</strong>
+                  <p>{kpi.hint}</p>
+                </section>
+              ))}
+            </div>
+            <section className="settings-card stat-distribution">
+              <div className="settings-card-heading-row">
+                <div>
+                  <h3>{statZh ? "运行结果分布" : "Run outcomes"}</h3>
+                  <p className="settings-card-hint">
+                    {statZh
+                      ? "按最终状态统计，最后一次刷新来自 Host 事件汇总。"
+                      : "Counted by final status, aggregated from host events."}
+                  </p>
+                </div>
+              </div>
+              {[
+                [statZh ? "成功" : "Succeeded", stats.succeeded, "ok"],
+                [statZh ? "失败" : "Failed", stats.failed, "error"],
+                [statZh ? "中断" : "Interrupted", stats.interrupted, "waiting"],
+                [statZh ? "已取消" : "Cancelled", stats.cancelled, "idle"],
+              ].map(([label, value, tone]) => {
+                const count = Number(value) || 0;
+                const share = totalRuns > 0 ? (count / totalRuns) * 100 : 0;
+                return (
+                  <div className="stat-distribution-row" key={String(label)}>
+                    <span className="stat-distribution-label">{label}</span>
+                    <span className="stat-distribution-track">
+                      <span
+                        className="stat-distribution-fill"
+                        data-tone={String(tone)}
+                        style={{ width: `${share}%` }}
+                      />
+                    </span>
+                    <span className="stat-distribution-value">
+                      {count}
+                      <small>{Math.round(share)}%</small>
+                    </span>
+                  </div>
+                );
+              })}
             </section>
-          ))}
-        </div>
+          </>
+        )}
       </div>
     );
+  }
 
   /* ─ Settings view (with Appearance, Models, General tabs) ─ */
   if (view === "settings")
     return (
       <div className="aux-view settings-aux-view">
         <div className="aux-head">
-          <span className="eyebrow">TSUNAMI</span>
           <h1>{t.settings}</h1>
           <p>{t.connectHint}</p>
         </div>
@@ -6296,9 +7288,14 @@ function AuxiliaryView({
         )}
 
         {currentSettingsTab === "general" && (
-          <div className="settings-grid">
+          <div className="settings-grid general-settings-grid">
             <section className="settings-card">
               <h3>{t.language}</h3>
+              <p className="settings-card-hint">
+                {language === "zh-CN"
+                  ? "界面与错误提示使用的语言，立即生效。"
+                  : "Language for the interface and error messages. Applied immediately."}
+              </p>
               <div className="choice-row">
                 <button
                   type="button"
@@ -6318,6 +7315,11 @@ function AuxiliaryView({
             </section>
             <section className="settings-card">
               <h3>{t.permission}</h3>
+              <p className="settings-card-hint">
+                {language === "zh-CN"
+                  ? "应用内审批规则，不是操作系统沙箱。修改后会同时更新当前项目的权限上限，否则运行请求会被项目策略拦回。"
+                  : "An in-app approval policy, not an OS sandbox. Changing it also raises the current project's ceiling; otherwise run requests are capped by the stored project policy."}
+              </p>
               <div className="choice-row permission-choice-row">
                 <button
                   type="button"
@@ -6349,38 +7351,46 @@ function AuxiliaryView({
                 </button>
               </div>
             </section>
-            <section className="settings-card">
-              <h3>
-                {language === "zh-CN" ? "Git 提交说明" : "Git commit messages"}
-              </h3>
-              <p className="settings-card-hint">
-                {language === "zh-CN"
-                  ? "开启后，源代码管理里的生成按钮会用当前模型根据差异起草提交说明。关闭时使用本地规则。"
-                  : "When on, the source control generate button drafts the message from the diff with the active model. Off uses a local rule."}
-              </p>
-              <button
-                type="button"
-                className={
-                  snapshot?.settings.aiCommitMessages === "1" ? "selected" : ""
-                }
-                onClick={() =>
-                  void window.tsunami
-                    .request("setSetting", {
-                      key: "aiCommitMessages",
-                      value:
-                        snapshot?.settings.aiCommitMessages === "1" ? "0" : "1",
-                    })
-                    .then(() => onRefresh())
-                }
-              >
-                {snapshot?.settings.aiCommitMessages === "1"
-                  ? language === "zh-CN"
-                    ? "AI 起草已开启"
-                    : "AI drafts on"
-                  : language === "zh-CN"
-                    ? "AI 起草已关闭"
-                    : "AI drafts off"}
-              </button>
+            <section className="settings-card full-width">
+              <div className="settings-card-heading-row">
+                <div>
+                  <h3>
+                    {language === "zh-CN"
+                      ? "Git 提交说明"
+                      : "Git commit messages"}
+                  </h3>
+                  <p className="settings-card-hint">
+                    {language === "zh-CN"
+                      ? "开启后，源代码管理里的生成按钮会用当前模型根据差异起草提交说明。关闭时使用本地规则。"
+                      : "When on, the source control generate button drafts the message from the diff with the active model. Off uses a local rule."}
+                  </p>
+                </div>
+                <Switch
+                  checked={snapshot?.settings.aiCommitMessages === "1"}
+                  aria-label={
+                    language === "zh-CN"
+                      ? "AI 起草提交说明"
+                      : "AI commit drafts"
+                  }
+                  label={
+                    snapshot?.settings.aiCommitMessages === "1"
+                      ? language === "zh-CN"
+                        ? "AI 起草"
+                        : "AI drafts"
+                      : language === "zh-CN"
+                        ? "本地规则"
+                        : "Local rule"
+                  }
+                  onChange={(next) =>
+                    void window.tsunami
+                      .request("setSetting", {
+                        key: "aiCommitMessages",
+                        value: next ? "1" : "0",
+                      })
+                      .then(() => onRefresh())
+                  }
+                />
+              </div>
             </section>
             <section className="settings-card full-width vault-tools-settings-card">
               <div className="settings-card-heading-row">
@@ -6396,24 +7406,29 @@ function AuxiliaryView({
                       : "Control whether the agent reads shared state, claims scopes, and records traceable results."}
                   </p>
                 </div>
-                <button
-                  type="button"
-                  className={vaultToolsConfig.enabled ? "selected" : ""}
-                  onClick={() =>
+                <Switch
+                  checked={vaultToolsConfig.enabled}
+                  aria-label={
+                    language === "zh-CN"
+                      ? "VAULT Agent 工具开关"
+                      : "Toggle VAULT Agent tools"
+                  }
+                  label={
+                    vaultToolsConfig.enabled
+                      ? language === "zh-CN"
+                        ? "已启用"
+                        : "Enabled"
+                      : language === "zh-CN"
+                        ? "已停用"
+                        : "Disabled"
+                  }
+                  onChange={(next) =>
                     void updateVaultToolsConfig({
                       ...vaultToolsConfig,
-                      enabled: !vaultToolsConfig.enabled,
+                      enabled: next,
                     })
                   }
-                >
-                  {vaultToolsConfig.enabled
-                    ? language === "zh-CN"
-                      ? "已启用"
-                      : "Enabled"
-                    : language === "zh-CN"
-                      ? "已停用"
-                      : "Disabled"}
-                </button>
+                />
               </div>
               <div className="vault-tools-grid">
                 {(
@@ -6527,6 +7542,12 @@ function AuxiliaryView({
                 </button>
               </div>
             </section>
+            <MaintenanceSettings
+              language={language}
+              request={(method, params) =>
+                window.tsunami.request(method, params ?? {})
+              }
+            />
           </div>
         )}
 
@@ -6558,92 +7579,103 @@ function AuxiliaryView({
         <div className="aux-head">
           <div className="aux-head-title-row">
             <div>
-              <span className="eyebrow">WORKSPACE</span>
               <h1>{t.skills}</h1>
+              <p>
+                {language === "zh-CN"
+                  ? "安装和管理 Skills。支持本地目录或固定 Git commit；启用后才进入 agent 的可用工具。"
+                  : "Install and manage Skills from local directories or pinned Git commits. Only enabled skills reach the agent."}
+              </p>
             </div>
-            <button
-              type="button"
-              className="aux-back-btn"
-              onClick={() => onNavigate("workspace")}
-              title={t.backToWorkspace}
-            >
-              <svg
-                width="14"
-                height="14"
-                viewBox="0 0 24 24"
-                fill="none"
-                stroke="currentColor"
-                strokeWidth="2.2"
-                strokeLinecap="round"
-                strokeLinejoin="round"
-                aria-hidden="true"
+            <div className="aux-head-actions">
+              <button
+                type="button"
+                className="ui-button ui-button-secondary ui-button-sm"
+                onClick={() => void onRefresh()}
               >
-                <line x1="19" y1="12" x2="5" y2="12" />
-                <polyline points="12 19 5 12 12 5" />
-              </svg>
-              <span>{t.backToWorkspace}</span>
-            </button>
+                <AppIcon name="refresh" size={13} />
+                {t.refresh}
+              </button>
+              <button
+                type="button"
+                className="ui-button ui-button-primary ui-button-sm"
+                onClick={onShowSkillInstall}
+              >
+                <AppIcon name="plus" size={13} /> {t.installSkill}
+              </button>
+            </div>
           </div>
-          <p>
-            {language === "zh-CN"
-              ? "安装和管理 Skills。支持本地目录或固定 Git commit。"
-              : "Install and manage Skills. Supports local directories or pinned Git commits."}
-          </p>
         </div>
-        <div className="automation-compose">
-          <button className="primary-button" onClick={onShowSkillInstall}>
-            <span aria-hidden="true">＋</span> {t.installSkill}
-          </button>
-          <button className="secondary-button" onClick={() => void onRefresh()}>
-            {t.refresh}
-          </button>
-        </div>
-        <div className="aux-list">
-          {snapshot?.skills && snapshot.skills.length > 0 ? (
-            snapshot.skills.map((skill) => (
+        {snapshot?.skills && snapshot.skills.length > 0 ? (
+          <div className="aux-list">
+            {snapshot.skills.map((skill) => (
               <div className="aux-item skill-item" key={skill.id}>
-                <span className="aux-item-icon">✦</span>
+                <span className="aux-item-icon">
+                  <AppIcon name="sparkles" size={15} />
+                </span>
                 <div className="aux-item-body">
-                  <strong>{skill.name}</strong>
-                  <small>{skill.description || skill.path}</small>
-                  <div className="skill-meta">
-                    <span className={`tag ${skill.scope}`}>
+                  <div className="aux-item-title">
+                    <strong>{skill.name}</strong>
+                    <span className="aux-chip">
                       {skill.scope === "global" ? t.global : t.project}
                     </span>
-                    <span className={`tag ${skill.enabled ? "on" : "off"}`}>
+                    <span
+                      className="aux-status"
+                      data-tone={skill.enabled ? "ok" : "idle"}
+                    >
+                      <i aria-hidden="true" />
                       {skill.enabled ? t.enabled : t.disabled}
                     </span>
                   </div>
+                  <small>{skill.description || skill.path}</small>
+                  <code className="aux-item-path" title={skill.path}>
+                    {skill.path}
+                  </code>
                 </div>
                 <div className="aux-item-actions">
                   <button
-                    className="quiet-button"
+                    type="button"
+                    className="ui-button ui-button-secondary ui-button-sm"
                     onClick={() => void onToggleSkill(skill.id, !skill.enabled)}
                   >
                     {skill.enabled ? t.disable : t.enable}
                   </button>
                   <button
-                    className="quiet-button"
+                    type="button"
+                    className="ui-button ui-button-ghost ui-button-sm"
                     onClick={() => void onDiagnoseSkill(skill.id)}
                   >
                     {t.diagnose}
                   </button>
                   <button
-                    className="quiet-button danger"
+                    type="button"
+                    className="ui-button ui-button-ghost ui-button-sm aux-danger"
                     onClick={() => void onUninstallSkill(skill.id)}
                   >
                     {t.uninstallSkill}
                   </button>
                 </div>
               </div>
-            ))
-          ) : (
-            <div className="empty-card">
-              <span>✦</span>
-              <p>{t.noSkills}</p>
-            </div>
-          )}
-        </div>
+            ))}
+          </div>
+        ) : (
+          <EmptyState
+            title={t.noSkills}
+            description={
+              language === "zh-CN"
+                ? "从本地目录或固定 Git commit 安装，启用后 agent 才会调用。"
+                : "Install from a local directory or a pinned Git commit; the agent only sees enabled skills."
+            }
+            action={
+              <button
+                type="button"
+                className="ui-button ui-button-primary ui-button-sm"
+                onClick={onShowSkillInstall}
+              >
+                <AppIcon name="plus" size={13} /> {t.installSkill}
+              </button>
+            }
+          />
+        )}
       </div>
     );
 
@@ -6654,42 +7686,19 @@ function AuxiliaryView({
         <div className="aux-head">
           <div className="aux-head-title-row">
             <div>
-              <span className="eyebrow">WORKSPACE</span>
               <h1>{t.mcp}</h1>
+              <p>
+                {language === "zh-CN"
+                  ? "管理 Model Context Protocol 服务。支持 stdio、Streamable HTTP 和 SSE，连接状态与工具数量实时显示。"
+                  : "Manage Model Context Protocol servers over stdio, Streamable HTTP, and SSE. Connection state and tool counts are live."}
+              </p>
             </div>
-            <button
-              type="button"
-              className="aux-back-btn"
-              onClick={() => onNavigate("workspace")}
-              title={t.backToWorkspace}
-            >
-              <svg
-                width="14"
-                height="14"
-                viewBox="0 0 24 24"
-                fill="none"
-                stroke="currentColor"
-                strokeWidth="2.2"
-                strokeLinecap="round"
-                strokeLinejoin="round"
-                aria-hidden="true"
-              >
-                <line x1="19" y1="12" x2="5" y2="12" />
-                <polyline points="12 19 5 12 12 5" />
-              </svg>
-              <span>{t.backToWorkspace}</span>
-            </button>
           </div>
-          <p>
-            {language === "zh-CN"
-              ? "管理 Model Context Protocol 服务。支持 stdio、Streamable HTTP 和 SSE。"
-              : "Manage Model Context Protocol servers. Supports stdio, Streamable HTTP, and SSE."}
-          </p>
         </div>
         <McpSettings
           copy={localizedPanelCopy[language].mcp}
           servers={snapshot?.mcpServers ?? []}
-          onRequest={(method, params) => window.tsunami.request(method, params)}
+          onRequest={requestDockHost}
           onChanged={onRefresh}
         />
       </div>
@@ -6703,11 +7712,17 @@ function AuxiliaryView({
           goals={snapshot?.goals ?? []}
           projectId={projectId}
           onRequest={onGoalRequest}
-          onMultiAgent={async (targetProjectId, tasks, permissionMode) =>
+          onMultiAgent={async (
+            targetProjectId,
+            tasks,
+            _permissionMode,
+            options,
+          ) =>
             window.tsunami.request("runMultiAgent", {
               projectId: targetProjectId,
               tasks: tasks.map((prompt) => ({ prompt })),
-              permissionMode,
+              providerId: activeProviderId,
+              ...(options ?? {}),
               ...(session ? { parentSessionId: session.id } : {}),
             })
           }
@@ -6725,54 +7740,33 @@ function AuxiliaryView({
 
   if (view === "memory")
     return (
-      <div className="aux-view">
-        <h1 className="sr-only">
-          {localizedPanelCopy[language].workstations.ariaLabel}
-        </h1>
-        <WorkstationPanel
-          copy={localizedPanelCopy[language].workstations}
-          projectId={projectId}
-          request={(method, params) => window.tsunami.request(method, params)}
-        />
-        <WorktreePanel
+      <div className="aux-view aux-view-wide">
+        <MemoryDashboard
+          language={language}
           projectId={projectId}
           rootPath={
             snapshot?.projects.find((item) => item.id === projectId)?.rootPath
           }
-          language={language}
-          request={(method, params) => window.tsunami.request(method, params)}
-        />
-        <MemoryPanel
-          copy={localizedPanelCopy[language].memory}
-          projectId={projectId}
-          onRequest={(method, params) => window.tsunami.request(method, params)}
-        />
-        <VaultGraphPanel
-          copy={localizedPanelCopy[language].vaultGraph}
-          projectId={projectId}
-          onRequest={(method, params) => window.tsunami.request(method, params)}
+          copy={localizedPanelCopy[language]}
+          request={requestDockHost}
         />
       </div>
     );
 
   if (view === "browser")
     return (
-      <div className="aux-view">
-        <PullRequestPanel
-          projectId={projectId}
-          language={language}
-          request={(method, params) => window.tsunami.request(method, params)}
-          openExternal={(url) => void window.tsunami.openExternal(url)}
-        />
-        <TerminalPanel
-          projectId={projectId}
-          language={language}
-          request={(method, params) => window.tsunami.request(method, params)}
-          subscribe={subscribeHostEvents}
-        />
+      <div className="aux-view browser-view">
+        <div className="aux-head">
+          <h1>{language === "zh-CN" ? "内置浏览器" : "Browser"}</h1>
+          <p>
+            {language === "zh-CN"
+              ? "在工作区内打开网页；Agent 的浏览器工具读写同一个页面。"
+              : "Open pages inside the workspace; the agent's browser tools use the same page."}
+          </p>
+        </div>
         <BrowserPanel
           copy={localizedPanelCopy[language].browser}
-          onRequest={(method, params) => window.tsunami.request(method, params)}
+          onRequest={requestDockHost}
         />
       </div>
     );
@@ -6784,12 +7778,7 @@ function AuxiliaryView({
       : view === "plugins"
         ? t.plugins
         : t.memory;
-  const items =
-    view === "automations"
-      ? snapshot?.schedules
-      : view === "plugins"
-        ? snapshot?.plugins
-        : [];
+  const pluginsList = snapshot?.plugins ?? [];
   async function createSchedule(): Promise<void> {
     if (!projectId || !scheduleInput.trim()) return;
     setScheduleBusy(true);
@@ -6799,8 +7788,14 @@ function AuxiliaryView({
         name: scheduleInput.trim().slice(0, 60),
         template: scheduleInput.trim(),
         intervalMs: 60 * 60 * 1000,
+        providerId: activeProviderId,
+        enabled: false,
+        limits: { tokens: scheduleTokens },
       });
       setScheduleInput("");
+      await onRefresh();
+    } catch (error) {
+      setScheduleError(String(error));
     } finally {
       setScheduleBusy(false);
     }
@@ -6810,122 +7805,173 @@ function AuxiliaryView({
       <div className="aux-head">
         <div className="aux-head-title-row">
           <div>
-            <span className="eyebrow">WORKSPACE</span>
             <h1>{title}</h1>
+            <p>
+              {{
+                automations: t.automationsHint,
+                mcp: t.mcpHint,
+                skills: t.skillsHint,
+                plugins: t.pluginsHint,
+              }[view as "automations" | "mcp" | "skills" | "plugins"] ??
+                t.connectHint}
+            </p>
           </div>
-          <button
-            type="button"
-            className="aux-back-btn"
-            onClick={() => onNavigate("workspace")}
-            title={t.backToWorkspace}
-          >
-            <svg
-              width="14"
-              height="14"
-              viewBox="0 0 24 24"
-              fill="none"
-              stroke="currentColor"
-              strokeWidth="2.2"
-              strokeLinecap="round"
-              strokeLinejoin="round"
-              aria-hidden="true"
-            >
-              <line x1="19" y1="12" x2="5" y2="12" />
-              <polyline points="12 19 5 12 12 5" />
-            </svg>
-            <span>{t.backToWorkspace}</span>
-          </button>
+          {view === "plugins" && (
+            <div className="aux-head-actions">
+              <button
+                type="button"
+                className="ui-button ui-button-secondary ui-button-sm"
+                onClick={() => void onRefresh()}
+              >
+                <AppIcon name="refresh" size={13} />
+                {t.refresh}
+              </button>
+              <button
+                type="button"
+                className="ui-button ui-button-primary ui-button-sm"
+                onClick={() => void onInstallPlugin()}
+              >
+                <AppIcon name="plus" size={13} /> {t.installPlugin}
+              </button>
+            </div>
+          )}
         </div>
-        <p>{view === "plugins" ? t.connectHint : t.connectHint}</p>
       </div>
-      {view === "automations" && projectId && (
-        <div className="automation-compose">
-          <input
-            value={scheduleInput}
-            onChange={(event) => setScheduleInput(event.target.value)}
-            placeholder={t.inputPlaceholder}
-          />
-          <button
-            className="primary-button"
-            disabled={scheduleBusy || !scheduleInput.trim()}
-            onClick={() => void createSchedule()}
-          >
-            {t.schedule}
-          </button>
-        </div>
-      )}
-      {view === "plugins" && (
-        <div className="automation-compose">
-          <button
-            className="primary-button"
-            onClick={() => void onInstallPlugin()}
-          >
-            <span aria-hidden="true">＋</span> {t.installPlugin}
-          </button>
-        </div>
+      {view === "automations" && (
+        <section className="automation-form" aria-label={t.schedule}>
+          {projectId && (
+            <div className="automation-form-row">
+              <label className="field field-grow">
+                <span className="field-label">
+                  {language === "zh-CN" ? "要做的工作" : "Task"}
+                </span>
+                <input
+                  value={scheduleInput}
+                  onChange={(event) => setScheduleInput(event.target.value)}
+                  placeholder={t.inputPlaceholder}
+                />
+              </label>
+              <label className="field field-budget">
+                <span className="field-label">
+                  {language === "zh-CN" ? "Token 预算" : "Token budget"}
+                </span>
+                <input
+                  type="number"
+                  min="1"
+                  step="1"
+                  value={scheduleTokens}
+                  onChange={(event) =>
+                    setScheduleTokens(Number(event.target.value))
+                  }
+                />
+              </label>
+              <button
+                className="ui-button ui-button-primary ui-button-md"
+                disabled={
+                  scheduleBusy ||
+                  !scheduleInput.trim() ||
+                  !Number.isSafeInteger(scheduleTokens) ||
+                  scheduleTokens < 1
+                }
+                onClick={() => void createSchedule()}
+              >
+                <AppIcon name="calendarClock" size={14} /> {t.schedule}
+              </button>
+            </div>
+          )}
+          <p className="field-hint">
+            {language === "zh-CN"
+              ? "新任务保存后默认停用。模型和权限沿用项目设置，启用前请确认。"
+              : "New automations are saved disabled. They inherit the project's model and permissions; review them before enabling."}
+          </p>
+          {scheduleError && (
+            <div className="field-error" role="alert">
+              {scheduleError}
+            </div>
+          )}
+        </section>
       )}
       {view === "automations" ? (
         <SchedulePanel
           copy={localizedPanelCopy[language].schedule}
           schedules={snapshot?.schedules ?? []}
+          providers={snapshot?.providers ?? []}
           onRun={onRunSchedule}
-          onRequest={(method, params) => window.tsunami.request(method, params)}
+          onRequest={requestDockHost}
           onChanged={onRefresh}
         />
-      ) : (
+      ) : pluginsList.length ? (
         <div className="aux-list">
-          {items?.length ? (
-            items.map((item) => (
-              <div className="aux-item" key={(item as { id: string }).id}>
-                <span className="aux-item-icon">◌</span>
-                <div>
-                  <strong>
-                    {(
-                      item as {
-                        name?: string;
-                        objective?: string;
-                        key?: string;
-                      }
-                    ).name ??
-                      (item as { objective?: string }).objective ??
-                      (item as { key?: string }).key}
-                  </strong>
-                  <small>
-                    {(
-                      item as {
-                        description?: string;
-                        status?: string;
-                        content?: string;
-                      }
-                    ).description ??
-                      (item as { status?: string }).status ??
-                      (item as { content?: string }).content}
-                  </small>
-                </div>
-                {view === "plugins" && (
-                  <button
-                    className="secondary-button"
-                    onClick={() =>
-                      void onTogglePlugin(
-                        String((item as { id: string }).id),
-                        !(item as { enabled: boolean }).enabled,
-                      )
-                    }
+          {pluginsList.map((plugin) => (
+            <div className="aux-item plugin-item" key={plugin.id}>
+              <span className="aux-item-icon">
+                <AppIcon name="sparkles" size={15} />
+              </span>
+              <div className="aux-item-body">
+                <div className="aux-item-title">
+                  <strong>{plugin.name}</strong>
+                  <span className="aux-chip">v{plugin.version}</span>
+                  <span
+                    className="aux-status"
+                    data-tone={plugin.enabled ? "ok" : "idle"}
                   >
-                    {(item as { enabled: boolean }).enabled
-                      ? t.disable
-                      : t.enable}
-                  </button>
-                )}
+                    <i aria-hidden="true" />
+                    {plugin.enabled ? t.enabled : t.disabled}
+                  </span>
+                </div>
+                <small title={plugin.path}>{plugin.path}</small>
+                <div className="aux-item-chips">
+                  {(
+                    (plugin.manifest?.capabilities as string[] | undefined) ??
+                    []
+                  ).map((capability) => (
+                    <span
+                      className="aux-chip"
+                      key={capability}
+                      data-tone={
+                        plugin.unavailableCapabilities?.includes(capability)
+                          ? "warning"
+                          : undefined
+                      }
+                    >
+                      {capability}
+                    </span>
+                  ))}
+                </div>
               </div>
-            ))
-          ) : (
-            <div className="empty-card">
-              <span>◌</span>
-              <p>{view === "plugins" ? t.installPlugin : t.connectHint}</p>
+              <div className="aux-item-actions plugin-actions">
+                <PluginAvailabilityControls
+                  language={language}
+                  enabled={plugin.enabled}
+                  unavailableCapabilities={plugin.unavailableCapabilities ?? []}
+                  enableLabel={t.enable}
+                  disableLabel={t.disable}
+                  onToggle={() =>
+                    void onTogglePlugin(plugin.id, !plugin.enabled)
+                  }
+                />
+              </div>
             </div>
-          )}
+          ))}
         </div>
+      ) : (
+        <EmptyState
+          title={language === "zh-CN" ? "还没有插件" : "No plugins yet"}
+          description={
+            language === "zh-CN"
+              ? "插件以当前 Windows 用户权限运行，安装前请确认来源与清单声明的能力。"
+              : "Plugins run with your Windows account. Review the source and declared capabilities before installing."
+          }
+          action={
+            <button
+              type="button"
+              className="ui-button ui-button-primary ui-button-sm"
+              onClick={() => void onInstallPlugin()}
+            >
+              <AppIcon name="plus" size={13} /> {t.installPlugin}
+            </button>
+          }
+        />
       )}
     </div>
   );
@@ -6978,7 +8024,6 @@ function ProviderDialog({
   oauthDeviceCode?: { userCode: string; verificationUri: string };
 }) {
   const [showApiKey, setShowApiKey] = useState(false);
-  const [useWebSocket, setUseWebSocket] = useState(false);
   const [modelsText, setModelsText] = useState(() => {
     if (existing) {
       const groupModels = configuredModels
@@ -6996,19 +8041,17 @@ function ProviderDialog({
       return existing.modelId;
     }
     if (source?.modelId) return "";
-    return "gpt-6-sol\ncodex-auto-review\ngpt-6-astra\ngpt-5.5\ngpt-5.6-terra\ngpt-5.6-sol";
+    return "";
   });
   const [protocol, setProtocol] = useState<ProviderProtocol>(
     existing?.protocol ?? source?.protocol ?? "openai-responses",
   );
-  const [name, setName] = useState(
-    existing?.name ?? source?.name ?? "ravenhash",
-  );
+  const [name, setName] = useState(existing?.name ?? source?.name ?? "");
   const [baseUrl, setBaseUrl] = useState(
-    existing?.baseUrl ?? source?.baseUrl ?? "https://ai.ravenhash.org/v1",
+    existing?.baseUrl ?? source?.baseUrl ?? "",
   );
   const [modelId, setModelId] = useState(
-    existing?.modelId ?? (source ? "" : "gpt-6-sol"),
+    existing?.modelId ?? (source ? "" : ""),
   );
   /* Kept as text so an empty field can mean "unknown" instead of 0. */
   const [contextWindowInput, setContextWindowInput] = useState(() => {
@@ -7071,7 +8114,7 @@ function ProviderDialog({
         setModelsText(models.map((m) => m.id).join("\n"));
         setModelId(models[0]?.id || "");
       } else {
-        setModelsError("未能从上游获取到模型列表");
+        setModelsError(t.modelsFetchFailed);
       }
     } catch (reason) {
       setModelsError(reason instanceof Error ? reason.message : String(reason));
@@ -7085,20 +8128,23 @@ function ProviderDialog({
     contextWindowInput.trim() !== "" && parsedContextWindow === undefined;
 
   const providerData = () => {
+    const fallbackModelId = modelId.trim();
     const modelIds =
       parsedModelList.length > 0
         ? parsedModelList
-        : [modelId.trim() || "gpt-6-sol"];
+        : fallbackModelId
+          ? [fallbackModelId]
+          : [];
     const data: Record<string, unknown> = {
       id: draftId,
       ...(source ? { sourceProviderId: source.id } : {}),
       ...(protocol === "openai-codex"
         ? { credentialRef: codexCredentialRef }
         : {}),
-      name: name.trim() || "ravenhash",
+      name: name.trim() || t.providerName,
       protocol,
       baseUrl: baseUrl.trim(),
-      modelId: modelIds[0]!,
+      modelId: modelIds[0] ?? "",
       modelIds,
       apiKey: apiKey || undefined,
       tools: true,
@@ -7162,7 +8208,7 @@ function ProviderDialog({
             aria-label={t.close}
             onClick={closeDialog}
           >
-            <span aria-hidden="true">×</span>
+            <AppIcon name="x" size={14} />
           </button>
         </div>
 
@@ -7181,7 +8227,7 @@ function ProviderDialog({
                 type="button"
                 className="eye-btn-icon"
                 onClick={() => setShowApiKey(!showApiKey)}
-                title={showApiKey ? "隐藏" : "显示"}
+                title={showApiKey ? t.hideValue : t.showValue}
               >
                 {showApiKey ? (
                   <svg
@@ -7225,24 +8271,24 @@ function ProviderDialog({
           <input
             value={baseUrl}
             onChange={(event) => setBaseUrl(event.target.value)}
-            placeholder="https://ai.ravenhash.org/v1"
+            placeholder="https://api.example.com/v1"
             readOnly={protocol === "openai-codex" || Boolean(source)}
           />
         </div>
 
         {/* 3. Protocol Capability Segmented Control */}
         <div className="provider-form-item">
-          <label className="provider-form-label">协议能力</label>
+          <label className="provider-form-label">{t.protocolCapability}</label>
           <div className="protocol-segmented">
             <button
               type="button"
               className={`protocol-pill ${protocol === "openai-responses" ? "active" : ""}`}
               onClick={() => {
                 setProtocol("openai-responses");
-                if (!isEdit) setName("ravenhash");
+                if (!isEdit) setName("");
               }}
             >
-              Responses 原生
+              {t.protocolNative}
             </button>
             <button
               type="button"
@@ -7252,7 +8298,7 @@ function ProviderDialog({
                 if (!isEdit) setName("OpenAI Chat");
               }}
             >
-              Chat Completions 协议
+              {t.protocolChat}
             </button>
             <button
               type="button"
@@ -7289,36 +8335,15 @@ function ProviderDialog({
           </div>
         </div>
 
-        {/* 4. WebSocket Transmission Switch Card */}
-        {protocol.startsWith("openai") && (
-          <div className="websocket-card-item">
-            <div className="websocket-text">
-              <strong>允许 {name || "供应商"} 使用 Responses WebSocket</strong>
-              <p>
-                仅在供应商明确支持 Responses WebSocket 时开启；连接方式可通过
-                Codex 或代理服务日志确认。
-              </p>
-            </div>
-            <label className="toggle-switch-ui">
-              <input
-                type="checkbox"
-                checked={useWebSocket}
-                onChange={(e) => setUseWebSocket(e.target.checked)}
-              />
-              <span className="switch-slider-round" />
-            </label>
-          </div>
-        )}
-
         {/* 5. Provider Name (Optional) */}
         <div className="provider-form-item">
           <label className="provider-form-label">
-            供应商名称（自动保存时使用，可选）
+            {t.providerNameOptional}
           </label>
           <input
             value={name}
             onChange={(event) => setName(event.target.value)}
-            placeholder="ravenhash"
+            placeholder={t.providerNamePlaceholder}
             readOnly={Boolean(source)}
           />
         </div>
@@ -7326,9 +8351,9 @@ function ProviderDialog({
         {/* 6. Models Batch Textarea Box */}
         <div className="models-box-card">
           <div className="models-box-head">
-            <strong>模型列表</strong>
+            <strong>{t.modelList}</strong>
             <span className="models-pill-badge">
-              {parsedModelList.length} 个模型
+              {parsedModelList.length} {t.modelsUnit}
             </span>
           </div>
           <textarea
@@ -7340,14 +8365,9 @@ function ProviderDialog({
               const first = e.target.value.split("\n")[0]?.trim();
               if (first) setModelId(first);
             }}
-            placeholder={
-              "gpt-6-sol\ncodex-auto-review\ngpt-6-astra\ngpt-5.5\ngpt-5.6-terra\ngpt-5.6-sol"
-            }
           />
           <div className="models-box-bottom">
-            <span className="models-box-caption">
-              上游结果仅填入当前草稿，可在保存前删除、补充或调整模型。
-            </span>
+            <span className="models-box-caption">{t.upstreamDraftHint}</span>
             <button
               type="button"
               className="fetch-upstream-action-btn"
@@ -7370,7 +8390,7 @@ function ProviderDialog({
                 <polyline points="1 20 1 14 7 14" />
                 <path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15" />
               </svg>
-              <span>{modelsLoading ? "获取中..." : "从上游获取"}</span>
+              <span>{modelsLoading ? t.fetching : t.fromUpstream}</span>
             </button>
           </div>
           {modelsError && (
@@ -7383,7 +8403,8 @@ function ProviderDialog({
         {/* 7. Context Window (Optional) */}
         <div className="provider-form-item">
           <label className="provider-form-label">
-            {t.contextWindowLabel} (可选)
+            {t.contextWindowLabel}
+            {t.optionalSuffix}
           </label>
           <input
             type="number"
@@ -7476,6 +8497,7 @@ function ProviderDialog({
               oauthPending ||
               contextWindowInvalid ||
               parsedModelList.length === 0 ||
+              (!baseUrl.trim() && protocol !== "openai-codex") ||
               (protocol === "openai-codex" &&
                 !oauthStatus?.authorized &&
                 oauthStatus?.state !== "expired")

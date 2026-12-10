@@ -9,6 +9,7 @@ export const SUBAGENT_TOOL_NAMES = [
   "wait_agents",
   "cancel_agent",
   "merge_agent",
+  "review_agent",
 ] as const;
 
 function requireString(args: Record<string, unknown>, key: string): string {
@@ -37,7 +38,9 @@ export function createSubagentToolProvider(
           description: [
             "Launch a sub-agent to handle a task autonomously. Returns its final answer.",
             "Agents with worktree isolation work on their own git branch; review the returned diff and use merge_agent to bring changes back.",
+            "Use review_agent to page through a finished worktree agent's full diff when the returned summary is truncated.",
             "Set run_in_background to continue working; you will be notified when it finishes.",
+            "For independent review, use verifier and include acceptance criteria, changed paths, the diff and test evidence. The verifier cannot run tests and its response is not automatic approval to merge.",
             "Available agent types:",
             roles,
           ].join("\n"),
@@ -92,7 +95,7 @@ export function createSubagentToolProvider(
         {
           name: "cancel_agent",
           description:
-            "Stop one of your running sub-agents. With discard: true, also delete its worktree and branch.",
+            "Stop one of your running sub-agents. With discard: true, delete its worktree and branch only after explicit approval; uncommitted changes may be lost.",
           parameters: {
             type: "object",
             properties: {
@@ -112,9 +115,56 @@ export function createSubagentToolProvider(
             required: ["id"],
           },
         },
+        {
+          name: "review_agent",
+          description:
+            "Read a page of a finished worktree sub-agent's complete diff against its launch baseline. Includes committed and untracked files. Start at offset 0, then pass nextOffset and currentTree as expected_tree. If the snapshot changed, restart. This does not run tests or approve a merge.",
+          parameters: {
+            type: "object",
+            properties: {
+              id: {
+                type: "string",
+                description: "agentId owned by this parent",
+              },
+              offset: {
+                type: "integer",
+                minimum: 0,
+                description:
+                  "UTF-16 character offset; use nextOffset from preceding page",
+              },
+              limit: { type: "integer", minimum: 2, maximum: 12000 },
+              expected_tree: {
+                type: "string",
+                description:
+                  "currentTree from preceding page; required when offset > 0",
+              },
+            },
+            required: ["id"],
+          },
+        },
       ];
     },
     async callTool(name, args) {
+      if (name === "review_agent") {
+        if (args.offset !== undefined && typeof args.offset !== "number")
+          throw new Error("offset must be a number");
+        if (args.limit !== undefined && typeof args.limit !== "number")
+          throw new Error("limit must be a number");
+        if (
+          args.expected_tree !== undefined &&
+          typeof args.expected_tree !== "string"
+        )
+          throw new Error("expected_tree must be a string");
+        return reply(
+          await service.reviewDiff(
+            parent.sessionId,
+            requireString(args, "id"),
+            args.offset as number | undefined,
+            args.limit as number | undefined,
+            args.expected_tree as string | undefined,
+          ),
+        );
+      }
       if (name === "send_message")
         return reply(
           await service.sendMessage(
@@ -136,11 +186,40 @@ export function createSubagentToolProvider(
       }
       if (name === "cancel_agent") {
         const id = requireString(args, "id");
-        return reply(
-          args.discard === true
-            ? await service.cancel(parent.sessionId, id, true)
-            : await service.cancel(parent.sessionId, id),
-        );
+        if (args.discard === true) {
+          const record = service.get(id);
+          if (!record || record.parentSessionId !== parent.sessionId)
+            throw new Error("Sub-agent not found: " + id);
+          const target = {
+            id,
+            runId: record.runId,
+            worktreePath: record.worktreePath,
+            branch: record.branch,
+          };
+          const allowed = approve
+            ? await approve({
+                tool: "discard_agent",
+                args: target,
+                risk: "Deletes the sub-agent worktree and branch, including uncommitted changes.",
+              })
+            : false;
+          if (allowed !== true)
+            return reply({ discarded: false, reason: "Discard was denied" });
+          const current = service.get(id);
+          if (
+            !current ||
+            current.parentSessionId !== parent.sessionId ||
+            current.runId !== target.runId ||
+            current.worktreePath !== target.worktreePath ||
+            current.branch !== target.branch
+          )
+            return reply({
+              discarded: false,
+              reason: "Sub-agent changed while awaiting approval; review again",
+            });
+          return reply(await service.cancel(parent.sessionId, id, true));
+        }
+        return reply(await service.cancel(parent.sessionId, id));
       }
       if (name === "merge_agent") {
         const id = requireString(args, "id");

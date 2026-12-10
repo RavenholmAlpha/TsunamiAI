@@ -62,6 +62,8 @@ const schedule: ScheduleSummary = {
 const root = createRoot(document.getElementById("root")!);
 const request = async (method: string, params: Record<string, unknown>) => {
   if (method === "listGoalRuns") return runs;
+  if (method === "getGoalBudget")
+    return { activeMs: 0, chargedTokens: 0, reservedTokens: 0, calls: [] };
   window.panelFixture.requests.push({ method, params });
   if (window.panelFixture.pending)
     await new Promise<void>((resolve) => {

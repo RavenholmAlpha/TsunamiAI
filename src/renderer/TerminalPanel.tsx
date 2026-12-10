@@ -1,8 +1,14 @@
-import { FitAddon } from "@xterm/addon-fit";
-import { Terminal as XTerm } from "@xterm/xterm";
-import "@xterm/xterm/css/xterm.css";
-import { useCallback, useEffect, useRef, useState } from "react";
+import type { FitAddon } from "@xterm/addon-fit";
+import type { Terminal as XTerm } from "@xterm/xterm";
+import {
+  type ComponentProps,
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+} from "react";
 import type { Language, RunEvent } from "../shared/contracts";
+import { AppIcon } from "./AppIcons";
 
 /** Output kept in the fallback view; xterm keeps its own bounded scrollback. */
 export const MAX_VIEW_CHARS = 200_000;
@@ -40,7 +46,20 @@ interface XTermEntry {
 
 let sessionSeq = 1;
 
-export function TerminalPanel({
+/** Tab label without the panel title it already sits under ("终端 1" → "1"). */
+function terminalTabName(title: string): string {
+  return title.replace(/^(终端|Terminal)\s*/u, "") || title;
+}
+
+export function TerminalPanel(
+  props: ComponentProps<typeof ProjectTerminalPanel>,
+) {
+  return (
+    <ProjectTerminalPanel key={props.projectId ?? "no-project"} {...props} />
+  );
+}
+
+function ProjectTerminalPanel({
   projectId,
   language,
   request,
@@ -58,6 +77,26 @@ export function TerminalPanel({
   const [history, setHistory] = useState<string[]>([]);
   const [historyAt, setHistoryAt] = useState<number>();
   const [xtermError, setXtermError] = useState<string>();
+  const [runtime, setRuntime] = useState<{
+    XTerm: typeof XTerm;
+    FitAddon: typeof FitAddon;
+  }>();
+  useEffect(() => {
+    let mounted = true;
+    void import("./terminal-runtime.js")
+      .then((module) => {
+        if (mounted) setRuntime(module);
+      })
+      .catch((reason: unknown) => {
+        if (mounted)
+          setXtermError(
+            reason instanceof Error ? reason.message : String(reason),
+          );
+      });
+    return () => {
+      mounted = false;
+    };
+  }, []);
   const terminalHostsRef = useRef(new Map<string, HTMLDivElement>());
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const sessionsRef = useRef(sessions);
@@ -106,7 +145,7 @@ export function TerminalPanel({
 
   useEffect(() => {
     const host = activeId ? terminalHostsRef.current.get(activeId) : undefined;
-    if (!host || !activeId) return;
+    if (!host || !activeId || !runtime) return;
     for (const [id, entry] of entriesRef.current) {
       entry.resize?.disconnect();
       entry.resize = undefined;
@@ -137,7 +176,7 @@ export function TerminalPanel({
     const session = sessionsRef.current.find((item) => item.id === activeId);
     if (!session) return;
     try {
-      const terminal = new XTerm({
+      const terminal = new runtime.XTerm({
         convertEol: false,
         cursorBlink: true,
         scrollback: 5_000,
@@ -147,7 +186,7 @@ export function TerminalPanel({
           cursor: "#69c2ff",
         },
       });
-      const fit = new FitAddon();
+      const fit = new runtime.FitAddon();
       terminal.loadAddon(fit);
       terminal.open(host);
       fit.fit();
@@ -156,7 +195,8 @@ export function TerminalPanel({
         terminal,
         fit,
         data: terminal.onData((data) => {
-          if (!session.live) return;
+          if (!sessionsRef.current.find((item) => item.id === activeId)?.live)
+            return;
           void request("terminalWrite", { terminalId: activeId, data });
         }),
       };
@@ -185,7 +225,7 @@ export function TerminalPanel({
     } catch (reason) {
       setXtermError(reason instanceof Error ? reason.message : String(reason));
     }
-  }, [activeId, request]);
+  }, [activeId, request, runtime]);
 
   useEffect(
     () => () => {
@@ -309,45 +349,65 @@ export function TerminalPanel({
   return (
     <section className="terminal-panel" aria-label={zh ? "终端" : "Terminal"}>
       <div className="terminal-header">
-        <div className="terminal-tabs" role="tablist">
+        <div
+          className="terminal-tabs"
+          role="tablist"
+          aria-label={zh ? "终端会话" : "Terminal sessions"}
+        >
           {sessions.map((session) => (
-            <button
+            <div
               key={session.id}
-              type="button"
-              role="tab"
-              aria-selected={session.id === activeId}
-              className={`terminal-tab${session.id === activeId ? " active" : ""}`}
-              onClick={() => setActiveId(session.id)}
+              className="terminal-tab-item"
+              role="presentation"
             >
-              <span
-                className={`terminal-tab-dot${session.live ? " live" : ""}`}
-              />
-              <span>{session.title}</span>
-              <span
+              <button
+                type="button"
+                role="tab"
+                aria-selected={session.id === activeId}
+                className={`terminal-tab${session.id === activeId ? " active" : ""}`}
+                title={session.title}
+                onClick={() => setActiveId(session.id)}
+              >
+                <span
+                  className={`terminal-tab-dot${session.live ? " live" : ""}`}
+                />
+                <span className="terminal-tab-name">
+                  {terminalTabName(session.title)}
+                </span>
+              </button>
+              <button
+                type="button"
                 className="terminal-tab-close"
-                role="button"
-                aria-label={zh ? "关闭" : "Close"}
+                aria-label={
+                  zh ? `关闭 ${session.title}` : `Close ${session.title}`
+                }
+                title={zh ? "关闭终端" : "Close terminal"}
                 onClick={(event) => {
                   event.stopPropagation();
                   closeSession(session.id);
                 }}
               >
-                ×
-              </span>
-            </button>
+                <AppIcon name="close" size={11} />
+              </button>
+            </div>
           ))}
           <button
             type="button"
             className="terminal-new"
             onClick={() => void openShell()}
             disabled={!projectId}
+            title={zh ? "新建终端" : "New terminal"}
           >
-            ＋ {zh ? "新建" : "New"}
+            <AppIcon name="plus" size={14} />
+            <span>{zh ? "新建" : "New"}</span>
           </button>
         </div>
         <div className="terminal-header-actions">
           <button
             type="button"
+            className="ui-icon-button ui-icon-button-sm"
+            aria-label={zh ? "清空终端" : "Clear terminal"}
+            title={zh ? "清空" : "Clear"}
             onClick={() => {
               if (!active) return;
               entriesRef.current.get(active.id)?.terminal.clear();
@@ -355,17 +415,19 @@ export function TerminalPanel({
             }}
             disabled={!active}
           >
-            {zh ? "清空" : "Clear"}
+            <AppIcon name="trash" size={14} />
           </button>
           {active?.live && (
             <button
               type="button"
-              className="danger"
+              className="ui-icon-button ui-icon-button-sm danger"
+              aria-label={zh ? "停止终端" : "Kill terminal"}
+              title={zh ? "停止" : "Stop"}
               onClick={() =>
                 void request("terminalKill", { terminalId: active.id })
               }
             >
-              {zh ? "停止" : "Kill"}
+              <AppIcon name="stop" size={14} />
             </button>
           )}
         </div>

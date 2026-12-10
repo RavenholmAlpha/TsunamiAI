@@ -1,10 +1,15 @@
 import path from "node:path";
 import type {
   AgentMode,
+  EffectiveExecutionConfig,
   PermissionMode,
   RunSummary,
 } from "../shared/contracts.js";
 import { AgentEngine, type ApprovalRequest } from "./agent-engine.js";
+import {
+  resolveExecutionConfig,
+  validateExecutionConfig,
+} from "./execution-config.js";
 import { GitService } from "./git.js";
 import type { CodexOAuthBridge } from "./oauth-bridge.js";
 import type { SecretStore } from "./secrets.js";
@@ -13,6 +18,7 @@ import type { RuntimeStore } from "./store.js";
 import type { VaultAdapter } from "./vault-adapter.js";
 
 export interface AgentTaskSpec {
+  executionConfig?: EffectiveExecutionConfig;
   id: string;
   title: string;
   prompt: string;
@@ -31,6 +37,8 @@ export interface AgentTaskResult {
   error?: string;
   diff?: string;
   verified?: boolean;
+  diffAvailable?: boolean;
+  baselineTree?: string;
 }
 
 export interface CoordinatorEvent {
@@ -111,6 +119,56 @@ export function normalizeTaskSpecs(raw: readonly unknown[]): AgentTaskSpec[] {
 }
 
 export class MultiAgentCoordinator {
+  private stopping = false;
+  private stopTask?: Promise<void>;
+  private readonly lifetime = new Set<Promise<unknown>>();
+  private readonly lifetimeErrors: unknown[] = [];
+  private own<T>(task: Promise<T>): Promise<T> {
+    this.lifetime.add(task);
+    void task.then(
+      () => {
+        this.lifetime.delete(task);
+      },
+      (error) => {
+        this.lifetime.delete(task);
+        if (
+          this.stopping &&
+          !(
+            error instanceof Error && error.message === "Coordinator stopping"
+          ) &&
+          !this.lifetimeErrors.includes(error)
+        )
+          this.lifetimeErrors.push(error);
+      },
+    );
+    return task;
+  }
+  stopAdmission(): void {
+    this.stopping = true;
+  }
+  shutdown(): Promise<void> {
+    this.stopAdmission();
+    this.stopTask ??= (async () => {
+      const cancellations = await Promise.allSettled(
+        [...this.workers.values()].map((worker) =>
+          worker.engine?.abort(worker.result.runId),
+        ),
+      );
+      while (this.lifetime.size) await Promise.allSettled([...this.lifetime]);
+      const failures = [
+        ...this.lifetimeErrors,
+        ...cancellations
+          .filter(
+            (result): result is PromiseRejectedResult =>
+              result.status === "rejected",
+          )
+          .map((result) => result.reason),
+      ];
+      if (failures.length)
+        throw new AggregateError(failures, "Coordinator finalization failed");
+    })();
+    return this.stopTask;
+  }
   private readonly git = new GitService();
   private readonly workers = new Map<string, WorkerRecord>();
   private readonly batches = new Map<string, Set<string>>();
@@ -145,10 +203,17 @@ export class MultiAgentCoordinator {
    * tasks are not launched until their predecessors reached a terminal state.
    * The promise resolves after all workers have completed and been reviewed.
    */
-  async run(
+  run(
+    ...args: Parameters<MultiAgentCoordinator["runOwned"]>
+  ): Promise<AgentTaskResult[]> {
+    if (this.stopping) return Promise.reject(new Error("Coordinator stopping"));
+    return this.own(this.runOwned(...args));
+  }
+
+  private async runOwned(
     projectId: string,
     tasks: AgentTaskSpec[],
-    permissionMode: PermissionMode = "auto",
+    permissionMode: PermissionMode = "ask",
     /** Session that dispatched this batch; each worker becomes its child. */
     parentSessionId?: string,
     batchId = `multi_${cryptoRandomId()}`,
@@ -156,6 +221,15 @@ export class MultiAgentCoordinator {
     restored?: Map<string, AgentTaskResult>,
   ): Promise<AgentTaskResult[]> {
     const parent = this.requireProject(projectId);
+    const config = resolveExecutionConfig(this.store, projectId, {
+      permissionMode,
+      parentSessionId,
+    });
+    permissionMode = config.permissionMode;
+    tasks = tasks.map((task) => ({
+      ...task,
+      executionConfig: task.executionConfig ?? config,
+    }));
     this.validateTasks(tasks);
     if (tasks.length === 0) return [];
     const depth = this.checkDepth(parentSessionId);
@@ -242,6 +316,7 @@ export class MultiAgentCoordinator {
       ) {
         let dispatched = false;
         for (const task of tasks) {
+          if (this.stopping) throw new Error("Coordinator stopping");
           if (
             states.get(task.id) !== "pending" ||
             active.size >= this.options.maxConcurrency
@@ -341,23 +416,25 @@ export class MultiAgentCoordinator {
             : { status: state.status as AgentTaskResult["status"] }),
         });
       }
-      void this.run(
-        group.projectId,
-        tasks,
-        group.permissionMode,
-        group.parentSessionId,
-        group.id,
-        restored,
-      ).catch((error: unknown) => {
-        this.emit({
-          type: "multi_agent.aborted",
-          projectId: group.projectId,
-          payload: {
-            batchId: group.id,
-            error: error instanceof Error ? error.message : String(error),
-          },
-        });
-      });
+      this.own(
+        this.run(
+          group.projectId,
+          tasks,
+          group.permissionMode,
+          group.parentSessionId,
+          group.id,
+          restored,
+        ).catch((error: unknown) => {
+          this.emit({
+            type: "multi_agent.aborted",
+            projectId: group.projectId,
+            payload: {
+              batchId: group.id,
+              error: error instanceof Error ? error.message : String(error),
+            },
+          });
+        }),
+      );
       this.emit({
         type: "multi_agent.recovered",
         projectId: group.projectId,
@@ -443,31 +520,43 @@ export class MultiAgentCoordinator {
   start(
     projectId: string,
     tasks: AgentTaskSpec[],
-    permissionMode: PermissionMode = "auto",
+    permissionMode: PermissionMode = "ask",
     parentSessionId?: string,
   ): { batchId: string; taskIds: string[] } {
+    if (this.stopping) throw new Error("Coordinator stopping");
     this.requireProject(projectId);
     this.validateTasks(tasks);
     if (tasks.length === 0) throw new Error("No multi-agent tasks to run");
     this.checkDepth(parentSessionId);
     const batchId = `multi_${cryptoRandomId()}`;
-    void this.run(
-      projectId,
-      tasks,
-      permissionMode,
-      parentSessionId,
-      batchId,
-    ).catch((error: unknown) => {
-      this.emit({
-        type: "multi_agent.aborted",
+    this.own(
+      this.run(
         projectId,
-        payload: {
-          batchId,
-          error: error instanceof Error ? error.message : String(error),
-        },
-      });
-    });
+        tasks,
+        permissionMode,
+        parentSessionId,
+        batchId,
+      ).catch((error: unknown) => {
+        this.emit({
+          type: "multi_agent.aborted",
+          projectId,
+          payload: {
+            batchId,
+            error: error instanceof Error ? error.message : String(error),
+          },
+        });
+      }),
+    );
     return { batchId, taskIds: tasks.map((task) => task.id) };
+  }
+
+  async abortRun(runId: string): Promise<boolean> {
+    const worker = [...this.workers.values()].find(
+      (record) => record.result.runId === runId,
+    );
+    if (!worker?.engine) return false;
+    await worker.engine.abort(runId);
+    return true;
   }
 
   private requireProject(projectId: string): {
@@ -501,11 +590,15 @@ export class MultiAgentCoordinator {
   async review(batchId: string, taskId: string): Promise<AgentTaskResult> {
     const worker = this.workers.get(workerKey(batchId, taskId));
     if (!worker) throw new Error("Task not found");
-    const diff = await this.git.diff(worker.result.worktreePath);
+    const diff = await this.git.diffFromBaseline(
+      worker.result.worktreePath,
+      worker.result.baselineTree,
+    );
     return {
       ...worker.result,
       diff: diff.ok ? diff.stdout : diff.stderr,
-      verified: diff.ok && worker.result.status === "succeeded",
+      verified: false,
+      diffAvailable: diff.ok,
     };
   }
 
@@ -513,7 +606,13 @@ export class MultiAgentCoordinator {
    * Create an isolated git worktree plus the child project that owns it.
    * The batch is part of the path and branch: two batches may reuse a task id.
    */
-  async createWorkspace(
+  createWorkspace(
+    ...args: Parameters<MultiAgentCoordinator["createWorkspaceOwned"]>
+  ): ReturnType<MultiAgentCoordinator["createWorkspaceOwned"]> {
+    if (this.stopping) return Promise.reject(new Error("Coordinator stopping"));
+    return this.own(this.createWorkspaceOwned(...args));
+  }
+  private async createWorkspaceOwned(
     parentProjectId: string,
     batchId: string,
     taskId: string,
@@ -532,11 +631,13 @@ export class MultiAgentCoordinator {
       path.join(this.dataDir, "worktrees", parent.id, batchId, taskId),
       branchName,
     );
+    if (this.stopping) throw new Error("Coordinator stopping");
     const childProject = this.store.createProject({
       rootPath: worktree.path,
       name: `${parent.name} · ${title}`,
       permissionMode,
     });
+    this.store.registerWorkerProject(childProject.id, parent.id);
     return {
       projectId: childProject.id,
       worktreePath: worktree.path,
@@ -568,6 +669,9 @@ export class MultiAgentCoordinator {
       worktreePath,
     };
     try {
+      if (task.executionConfig?.providerId)
+        validateExecutionConfig(this.store, task.executionConfig);
+      permissionMode = task.executionConfig?.permissionMode ?? permissionMode;
       const workspace = await this.createWorkspace(
         parent.id,
         batchId,
@@ -578,6 +682,7 @@ export class MultiAgentCoordinator {
       );
       const worktree = { path: workspace.worktreePath };
       const childProject = { id: workspace.projectId };
+      if (this.stopping) throw new Error("Coordinator stopping");
       const session = this.store.createSession(
         childProject.id,
         task.title,
@@ -585,12 +690,16 @@ export class MultiAgentCoordinator {
         undefined,
         parentSessionId,
       );
+      const baselineTree = await this.git.worktreeTree(worktree.path);
+      if (!baselineTree)
+        throw new Error("Cannot capture worker review baseline");
       const engine = this.createEngine();
       const run = engine.start(
         session.id,
         task.prompt,
         "execute" as AgentMode,
         permissionMode,
+        task.executionConfig?.providerId,
       );
       const result: AgentTaskResult = {
         taskId: task.id,
@@ -598,6 +707,7 @@ export class MultiAgentCoordinator {
         sessionId: session.id,
         runId: run.id,
         worktreePath: worktree.path,
+        baselineTree,
       };
       this.emit({
         type: "multi_agent.dispatched",
@@ -641,10 +751,15 @@ export class MultiAgentCoordinator {
   ): Promise<void> {
     return (async () => {
       const status = await this.waitForTerminal(result.runId);
-      const diff = await this.git.diff(result.worktreePath);
+      const diff = await this.git.diffFromBaseline(
+        result.worktreePath,
+        result.baselineTree,
+      );
       result.status = status;
       result.diff = diff.ok ? diff.stdout : diff.stderr;
-      result.verified = status === "succeeded" && diff.ok;
+      // A successful run and readable diff are not test or review evidence.
+      result.verified = false;
+      result.diffAvailable = diff.ok;
       this.emit({
         type:
           status === "succeeded"
@@ -659,6 +774,8 @@ export class MultiAgentCoordinator {
           status,
           worktreePath: result.worktreePath,
           verified: result.verified,
+          diffAvailable: result.diffAvailable,
+          baselineTree: result.baselineTree,
           diff: result.diff,
         },
       });
@@ -684,7 +801,7 @@ export class MultiAgentCoordinator {
     const worker = [...this.workers.values()].find(
       (candidate) => candidate.result.runId === runId,
     );
-    await worker?.engine?.abort(runId).catch(() => undefined);
+    await worker?.engine?.abort(runId);
     if (worker) worker.result.error = "Sub-agent timed out";
     return "unknown";
   }

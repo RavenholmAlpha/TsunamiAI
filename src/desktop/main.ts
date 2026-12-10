@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process";
+import crypto from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -9,12 +10,15 @@ import {
   ipcMain,
   Menu,
   nativeImage,
+  screen,
   session,
   shell,
   Tray,
   WebContentsView,
 } from "electron";
-import { isHostMethod, RuntimeHost, readHostInfo } from "../runtime/host.js";
+import { isHostMethod, RuntimeHost } from "../runtime/host.js";
+import { takePendingInstall } from "../runtime/update-manager.js";
+import { selectUpdatePublicKey } from "../runtime/update-public-key.js";
 import type { AppSnapshot, HostMethod } from "../shared/contracts.js";
 import { isSafeExternalUrl } from "../shared/safe-url.js";
 import {
@@ -22,8 +26,13 @@ import {
   type BrowserViewLike,
   type BrowserWindowLike,
 } from "./browser-surface.js";
-import { HostClient, waitForHost } from "./host-client.js";
+import { connectOrLaunchHost, HostClient } from "./host-client.js";
 import { trayIcon } from "./tray-icon.js";
+import {
+  loadWindowState,
+  resizeRight,
+  saveWindowState,
+} from "./window-state.js";
 
 const currentDir = path.dirname(fileURLToPath(import.meta.url));
 const appIconPath = path.join(
@@ -35,6 +44,24 @@ const appIconPath = path.join(
 if (!app.isPackaged) {
   app.name = "tsunami-dev";
 }
+/** Development override only; packaged builds are pinned to their bundled key. */
+async function readUpdatePublicKey(): Promise<string | undefined> {
+  let bundled: string | undefined;
+  try {
+    bundled = await fs.readFile(
+      path.join(process.resourcesPath, "update-public.pem"),
+      "utf8",
+    );
+  } catch {
+    bundled = undefined;
+  }
+  return selectUpdatePublicKey(
+    app.isPackaged,
+    process.env.TSUNAMI_UPDATE_PUBLIC_KEY,
+    bundled,
+  );
+}
+
 const isHostProcess = process.argv.includes("--host");
 const dataDirArg = process.argv
   .find((arg) => arg.startsWith("--data-dir="))
@@ -55,15 +82,32 @@ if (isHostProcess) {
       const dataDir = dataDirArg
         ? path.resolve(dataDirArg)
         : app.getPath("userData");
-      const host = new RuntimeHost(dataDir);
+      const host = new RuntimeHost(dataDir, undefined, {
+        manifestPublicKey: await readUpdatePublicKey(),
+        // Packaged builds must never install an unsigned update.
+        requireSignature: app.isPackaged,
+      });
       await host.start();
+      let stopped = false;
       const stop = () => {
-        void host.stop().finally(() => app.quit());
+        void host.stop().then(
+          () => {
+            stopped = true;
+            app.quit();
+          },
+          (error) => {
+            console.error("Host finalization failed", error);
+            app.exit(1);
+          },
+        );
       };
       process.once("SIGTERM", stop);
       process.once("SIGINT", stop);
-      app.on("before-quit", () => {
-        void host.stop();
+      app.on("before-quit", (event) => {
+        if (!stopped) {
+          event.preventDefault();
+          stop();
+        }
       });
     })
     .catch((error) => {
@@ -102,6 +146,21 @@ if (isHostProcess) {
         });
         app.on("before-quit", () => {
           isQuitting = true;
+          // Hand a prepared, re-verified installer to the OS as we exit.
+          const pending = app.isPackaged
+            ? takePendingInstall(dataDir)
+            : undefined;
+          if (pending) {
+            try {
+              spawn(pending.artifactPath, [], {
+                detached: true,
+                stdio: "ignore",
+                windowsHide: false,
+              }).unref();
+            } catch (error) {
+              console.error("[Main] Launching update installer failed:", error);
+            }
+          }
           if (!app.isPackaged && hostProcess && !hostProcess.killed) {
             try {
               hostProcess.kill();
@@ -123,9 +182,16 @@ if (isHostProcess) {
 }
 
 function createWindow(): void {
+  const stateDir = app.getPath("userData");
+  const saved = loadWindowState(
+    stateDir,
+    screen.getAllDisplays().map((display) => display.workArea),
+    { width: 1024, height: 680 },
+  );
   mainWindow = new BrowserWindow({
-    width: 1440,
-    height: 900,
+    width: saved?.bounds.width ?? 1440,
+    height: saved?.bounds.height ?? 900,
+    ...(saved ? { x: saved.bounds.x, y: saved.bounds.y } : {}),
     minWidth: 1024,
     minHeight: 680,
     title: "TSUNAMI",
@@ -190,7 +256,13 @@ function createWindow(): void {
       );
     },
   );
+  if (saved?.maximized) mainWindow.maximize();
   mainWindow.on("close", (event) => {
+    if (mainWindow && !mainWindow.isDestroyed())
+      saveWindowState(stateDir, {
+        bounds: mainWindow.getNormalBounds(),
+        maximized: mainWindow.isMaximized(),
+      });
     if (!isQuitting) {
       if (!app.isPackaged) {
         isQuitting = true;
@@ -285,40 +357,22 @@ function createTray(): void {
 }
 
 async function ensureHost(dataDir: string): Promise<void> {
-  if (!app.isPackaged) {
-    try {
-      const info = await readHostInfo(dataDir);
-      if (info?.pid && info.pid !== process.pid) {
-        try {
-          process.kill(info.pid);
-        } catch {
-          /* already dead */
-        }
-      }
-    } catch {
-      /* ignore */
-    }
-  } else {
-    try {
-      await waitForHost(dataDir, 300);
-      return;
-    } catch {
-      /* spawn below */
-    }
-  }
-  const args = app.isPackaged
-    ? ["--host", `--data-dir=${dataDir}`]
-    : [app.getAppPath(), "--host", `--data-dir=${dataDir}`];
-  hostProcess = spawn(process.execPath, args, {
-    detached: app.isPackaged,
-    stdio: "ignore",
-    windowsHide: true,
-    env: { ...process.env, TSUNAMI_HOST: "1" },
+  await connectOrLaunchHost(dataDir, () => {
+    const args = app.isPackaged
+      ? ["--host", `--data-dir=${dataDir}`]
+      : [app.getAppPath(), "--host", `--data-dir=${dataDir}`];
+    hostProcess = spawn(process.execPath, args, {
+      detached: app.isPackaged,
+      stdio: "ignore",
+      windowsHide: true,
+      env: { ...process.env, TSUNAMI_HOST: "1" },
+    });
+    if (app.isPackaged) hostProcess.unref();
+    return new Promise<void>((resolve, reject) => {
+      hostProcess!.once("spawn", resolve);
+      hostProcess!.once("error", reject);
+    });
   });
-  if (app.isPackaged) {
-    hostProcess.unref();
-  }
-  await waitForHost(dataDir, 20_000);
 }
 
 function registerIpc(): void {
@@ -396,9 +450,59 @@ function registerIpc(): void {
       throw new Error("Invalid browser visibility");
     surface.setVisible(visible);
   });
+  type RequestState = {
+    pending: Map<string, AbortController>;
+    cancelled: Set<string>;
+    completed: Set<string>;
+  };
+  const requestStates = new Map<number, RequestState>();
+  const stateFor = (sender: Electron.WebContents): RequestState => {
+    let state = requestStates.get(sender.id);
+    if (state) return state;
+    state = { pending: new Map(), cancelled: new Set(), completed: new Set() };
+    const owned = state;
+    const clear = () => {
+      for (const controller of owned.pending.values()) controller.abort();
+      owned.pending.clear();
+      owned.cancelled.clear();
+      owned.completed.clear();
+    };
+    sender.on("did-start-navigation", (_event, _url, inPlace, mainFrame) => {
+      if (mainFrame && !inPlace) clear();
+    });
+    sender.once("destroyed", () => {
+      clear();
+      requestStates.delete(sender.id);
+    });
+    requestStates.set(sender.id, state);
+    return state;
+  };
+  const remember = (set: Set<string>, id: string) => {
+    set.add(id);
+    if (set.size > 1024) set.delete(set.values().next().value!);
+  };
+  ipcMain.on("tsunami:cancel-request", (event, requestId: unknown) => {
+    assertTrustedRenderer(event.sender);
+    if (typeof requestId !== "string" || !requestId || requestId.length > 200)
+      return;
+    const state = stateFor(event.sender);
+    if (state.completed.has(requestId)) return;
+    const controller = state.pending.get(requestId);
+    if (controller) controller.abort();
+    else remember(state.cancelled, requestId);
+  });
   ipcMain.handle(
     "tsunami:request",
-    async (event, method: HostMethod, params?: Record<string, unknown>) => {
+    async (
+      event,
+      method: HostMethod,
+      params?: Record<string, unknown>,
+      options: {
+        requestId?: string;
+        operationId?: string;
+        timeoutMs?: number;
+      } = {},
+    ) => {
       assertTrustedRenderer(event.sender);
       if (!isHostMethod(method)) throw new Error("Unsupported host method");
       if (
@@ -407,7 +511,31 @@ function registerIpc(): void {
       )
         throw new Error("Invalid params");
       if (!hostClient) throw new Error("Runtime Host is not ready");
-      return hostClient.request(method, params);
+      const requestId =
+        typeof options.requestId === "string"
+          ? options.requestId
+          : crypto.randomUUID();
+      if (!requestId || requestId.length > 200)
+        throw new Error("Invalid requestId");
+      const state = stateFor(event.sender);
+      if (state.pending.has(requestId) || state.completed.has(requestId))
+        throw new Error("Duplicate requestId");
+      const controller = new AbortController();
+      if (state.cancelled.delete(requestId)) controller.abort();
+      state.pending.set(requestId, controller);
+      try {
+        return await hostClient.request(method, params, {
+          requestId,
+          operationId: options.operationId,
+          timeoutMs: options.timeoutMs,
+          signal: controller.signal,
+        });
+      } finally {
+        if (state.pending.get(requestId) === controller) {
+          state.pending.delete(requestId);
+          remember(state.completed, requestId);
+        }
+      }
     },
   );
   ipcMain.handle("tsunami:pick-project", async (event) => {
@@ -539,6 +667,25 @@ function registerIpc(): void {
   ipcMain.handle("tsunami:window-is-maximized", async (event) => {
     assertTrustedRenderer(event.sender);
     return senderWindow(event.sender)?.isMaximized() ?? false;
+  });
+  ipcMain.handle("tsunami:window-grow-right", async (event, delta: unknown) => {
+    assertTrustedRenderer(event.sender);
+    const win = senderWindow(event.sender);
+    if (
+      !win ||
+      typeof delta !== "number" ||
+      !Number.isFinite(delta) ||
+      Math.abs(delta) > 4000 ||
+      win.isMaximized() ||
+      win.isFullScreen()
+    )
+      return 0;
+    const bounds = win.getBounds();
+    const { workArea } = screen.getDisplayMatching(bounds);
+    const [minWidth] = win.getMinimumSize();
+    const next = resizeRight(bounds, workArea, delta, minWidth || 0);
+    if (next.applied !== 0) win.setBounds(next.bounds);
+    return next.applied;
   });
   ipcMain.handle("tsunami:quit-ui", async (event) => {
     assertTrustedRenderer(event.sender);

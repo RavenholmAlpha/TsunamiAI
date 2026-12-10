@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -6,6 +7,20 @@ import { promisify } from "node:util";
 import type { RunChange } from "../shared/contracts.js";
 
 const execFileAsync = promisify(execFile);
+
+export function buildGitEnvironment(
+  inherited: NodeJS.ProcessEnv,
+  overrides: NodeJS.ProcessEnv = {},
+): NodeJS.ProcessEnv {
+  const result: NodeJS.ProcessEnv = {};
+  for (const [key, value] of Object.entries(inherited))
+    if (!/^GIT_/i.test(key)) result[key] = value;
+  for (const [key, value] of Object.entries(overrides)) {
+    if (!/^GIT_/i.test(key) || key.toUpperCase() === "GIT_INDEX_FILE")
+      result[key] = value;
+  }
+  return result;
+}
 
 export interface GitResult {
   ok: boolean;
@@ -30,13 +45,22 @@ export class GitService {
     try {
       const result = await execFileAsync(
         process.platform === "win32" ? "git.exe" : "git",
-        args,
+        [
+          "--no-pager",
+          "-c",
+          "core.fsmonitor=false",
+          "-c",
+          "core.pager=cat",
+          "-c",
+          "diff.external=",
+          ...args,
+        ],
         {
           cwd,
           windowsHide: true,
           timeout: timeoutMs,
           maxBuffer: 8_000_000,
-          ...(env ? { env: { ...process.env, ...env } } : {}),
+          env: buildGitEnvironment(process.env, env),
         },
       );
       return {
@@ -65,7 +89,76 @@ export class GitService {
     return this.run(cwd, ["status", "--short", "--branch"]);
   }
   async diff(cwd: string, staged = false): Promise<GitResult> {
-    return this.run(cwd, staged ? ["diff", "--cached"] : ["diff"]);
+    return this.run(cwd, [
+      "diff",
+      "--no-ext-diff",
+      "--no-textconv",
+      ...(staged ? ["--cached"] : []),
+    ]);
+  }
+
+  /** Includes committed, staged and untracked changes without altering the real index. */
+  async diffFromBaseline(
+    cwd: string,
+    baseline: string | undefined,
+  ): Promise<GitResult & { currentTree?: string }> {
+    if (!baseline || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i.test(baseline))
+      return {
+        ok: false,
+        stdout: "",
+        stderr: "Missing or invalid worktree baseline",
+        exitCode: 1,
+      };
+    const current = await this.worktreeTree(cwd);
+    if (!current)
+      return {
+        ok: false,
+        stdout: "",
+        stderr: "Cannot capture current worktree for review",
+        exitCode: 1,
+      };
+    const result = await this.run(cwd, [
+      "diff",
+      "--no-ext-diff",
+      "--no-textconv",
+      "--no-renames",
+      baseline,
+      current,
+      "--",
+    ]);
+    return { ...result, currentTree: current };
+  }
+
+  async diffRevisions(
+    cwd: string,
+    baseline: string | undefined,
+    revision: string,
+  ): Promise<GitResult & { currentTree?: string }> {
+    const oid = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i;
+    if (!baseline || !oid.test(baseline) || !oid.test(revision))
+      return {
+        ok: false,
+        stdout: "",
+        stderr: "Invalid review revision",
+        exitCode: 1,
+      };
+    const tree = await this.run(cwd, [
+      "rev-parse",
+      "--verify",
+      `${revision}^{tree}`,
+    ]);
+    if (!tree.ok) return tree;
+    const currentTree = tree.stdout.trim();
+    const diff = await this.run(cwd, [
+      "diff",
+      "--no-ext-diff",
+      "--no-textconv",
+      "--no-renames",
+      baseline,
+      currentTree,
+      "--",
+    ]);
+    return { ...diff, currentTree };
   }
 
   async checkpoint(
@@ -74,15 +167,34 @@ export class GitService {
   ): Promise<{ ok: boolean; ref?: string; message: string }> {
     const base = await this.run(cwd, ["rev-parse", "HEAD"]);
     if (!base.ok) return { ok: false, message: base.stderr };
-    const patch = await this.run(cwd, ["diff", "HEAD"]);
+    const patch = await this.run(cwd, [
+      "diff",
+      "--binary",
+      "--no-color",
+      "--src-prefix=a/",
+      "--dst-prefix=b/",
+      "--output-indicator-new=+",
+      "--output-indicator-old=-",
+      "--output-indicator-context= ",
+      "--no-ext-diff",
+      "--no-textconv",
+      base.stdout.trim(),
+      "--",
+    ]);
+    if (!patch.ok)
+      return {
+        ok: false,
+        message:
+          patch.stderr.trim() || "Cannot create checkpoint: git diff failed",
+      };
     const file = path.join(
       cwd,
       ".tsunami",
       "checkpoints",
-      `${Date.now()}-${safeName(label)}.patch`,
+      `${Date.now()}-${safeName(label)}-${randomUUID()}.patch`,
     );
     await fs.mkdir(path.dirname(file), { recursive: true });
-    await fs.writeFile(file, patch.stdout, "utf8");
+    await fs.writeFile(file, patch.stdout, { encoding: "utf8", flag: "wx" });
     return { ok: true, ref: base.stdout.trim(), message: file };
   }
 
@@ -94,9 +206,26 @@ export class GitService {
     const root = path.resolve(cwd);
     if (!target.startsWith(`${root}${path.sep}`))
       return { ok: false, message: "Checkpoint is outside the project" };
-    const patch = await fs.readFile(target, "utf8");
+    const [realRoot, realTarget] = await Promise.all([
+      fs.realpath(root),
+      fs.realpath(target),
+    ]);
+    const relative = path.relative(realRoot, realTarget);
+    if (
+      relative === ".." ||
+      relative.startsWith(`..${path.sep}`) ||
+      path.isAbsolute(relative)
+    )
+      return { ok: false, message: "Checkpoint resolves outside the project" };
+    if (!(await fs.stat(realTarget)).isFile())
+      return { ok: false, message: "Checkpoint must be a regular file" };
+    const patch = await fs.readFile(realTarget, "utf8");
     if (!patch.trim()) return { ok: true, message: "Checkpoint was empty" };
-    const result = await this.run(cwd, ["apply", "--reverse", target], 120_000);
+    const result = await this.run(
+      cwd,
+      ["apply", "--reverse", realTarget],
+      120_000,
+    );
     return result.ok
       ? { ok: true, message: "Checkpoint reverse applied" }
       : { ok: false, message: result.stderr };
@@ -111,10 +240,14 @@ export class GitService {
   async snapshot(
     cwd: string,
     label: string,
-  ): Promise<{ ref: string; commit: string } | undefined> {
+  ): Promise<
+    { ref: string; commit: string; filtersBypassed?: boolean } | undefined
+  > {
     const inside = await this.run(cwd, ["rev-parse", "--is-inside-work-tree"]);
     if (!inside.ok || inside.stdout.trim() !== "true") return undefined;
-    const tree = await this.worktreeTree(cwd);
+    const filterConfig = await this.snapshotFilterOverrides(cwd);
+    if (!filterConfig) return undefined;
+    const tree = await this.worktreeTree(cwd, filterConfig);
     if (!tree) return undefined;
     const head = await this.run(cwd, ["rev-parse", "--verify", "-q", "HEAD"]);
     const parent = head.ok ? head.stdout.trim() : "";
@@ -134,7 +267,13 @@ export class GitService {
     const sha = commit.stdout.trim();
     const ref = `refs/tsunami/checkpoints/${safeName(label)}`;
     const update = await this.run(cwd, ["update-ref", ref, sha]);
-    return update.ok ? { ref, commit: sha } : undefined;
+    return update.ok
+      ? {
+          ref,
+          commit: sha,
+          ...(filterConfig.length ? { filtersBypassed: true } : {}),
+        }
+      : undefined;
   }
 
   /**
@@ -152,6 +291,13 @@ export class GitService {
         message: "Not a TSUNAMI checkpoint ref",
         removed: [],
       };
+    const filters = await this.snapshotFilterOverrides(cwd);
+    if (!filters)
+      return {
+        ok: false,
+        message: "Cannot safely inspect Git filters for checkpoint restore",
+        removed: [],
+      };
     const target = await this.run(cwd, [
       "rev-parse",
       "--verify",
@@ -160,7 +306,7 @@ export class GitService {
     ]);
     if (!target.ok)
       return { ok: false, message: "Checkpoint not found", removed: [] };
-    const current = await this.worktreeTree(cwd);
+    const current = await this.worktreeTree(cwd, filters);
     if (!current)
       return { ok: false, message: "Cannot read working tree", removed: [] };
     const added = await this.run(cwd, [
@@ -181,6 +327,7 @@ export class GitService {
       await fs.rm(absolute, { force: true });
     }
     const restore = await this.run(cwd, [
+      ...filters,
       ...RAW_BYTES,
       "restore",
       `--source=${ref}`,
@@ -195,22 +342,103 @@ export class GitService {
   }
 
   /** Write the current working tree into a throwaway index and return its tree. */
-  async worktreeTree(cwd: string): Promise<string | undefined> {
+  async worktreeTree(
+    cwd: string,
+    configuredFilters?: string[],
+  ): Promise<string | undefined> {
     const dir = await fs.mkdtemp(path.join(os.tmpdir(), "tsunami-index-"));
     const env = { GIT_INDEX_FILE: path.join(dir, "index") };
     try {
-      const add = await this.run(
-        cwd,
-        [...RAW_BYTES, "add", "-A", "--", ":/"],
-        120_000,
-        env,
-      );
-      if (!add.ok) return undefined;
-      const tree = await this.run(cwd, ["write-tree"], 120_000, env);
-      return tree.ok ? tree.stdout.trim() : undefined;
+      if (process.platform !== "win32") await fs.chmod(dir, 0o700);
+      // Preserve tracking information: gitignore never excludes already tracked files.
+      const index = await this.run(cwd, ["rev-parse", "--git-path", "index"]);
+      if (!index.ok) return undefined;
+      const filterConfig =
+        configuredFilters ?? (await this.snapshotFilterOverrides(cwd));
+      if (!filterConfig) return undefined;
+      try {
+        await fs.copyFile(
+          path.resolve(cwd, index.stdout.trim()),
+          env.GIT_INDEX_FILE,
+        );
+        if (process.platform !== "win32")
+          await fs.chmod(env.GIT_INDEX_FILE, 0o600);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      }
+      const first = await this.captureWorktreeTree(cwd, env, filterConfig);
+      if (!first) return undefined;
+      const second = await this.captureWorktreeTree(cwd, env, filterConfig);
+      if (second !== first) return undefined;
+      return second;
     } finally {
       await fs.rm(dir, { recursive: true, force: true });
     }
+  }
+
+  private async snapshotFilterOverrides(
+    cwd: string,
+  ): Promise<string[] | undefined> {
+    const configured = await this.run(cwd, [
+      "config",
+      "--null",
+      "--name-only",
+      "--get-regexp",
+      "^filter\\..*\\.(clean|process|smudge)$",
+    ]);
+    if (!configured.ok) {
+      if (configured.exitCode === 1 && !configured.stdout && !configured.stderr)
+        return [];
+      return undefined;
+    }
+    if (configured.stdout && !configured.stdout.endsWith("\0"))
+      return undefined;
+    const names = new Set<string>();
+    for (const key of configured.stdout.split("\0").filter(Boolean)) {
+      const match = /^filter\.(.+)\.(?:clean|process|smudge)$/is.exec(key);
+      if (!match?.[1]) return undefined;
+      names.add(match[1]);
+      if (names.size > 128) return undefined;
+    }
+    return [...names].flatMap((name) => [
+      "-c",
+      `filter.${name}.clean=`,
+      "-c",
+      `filter.${name}.process=`,
+      "-c",
+      `filter.${name}.smudge=`,
+      "-c",
+      `filter.${name}.required=false`,
+    ]);
+  }
+
+  private async captureWorktreeTree(
+    cwd: string,
+    env: NodeJS.ProcessEnv,
+    filterConfig: string[],
+  ): Promise<string | undefined> {
+    const add = await this.run(
+      cwd,
+      [...filterConfig, ...RAW_BYTES, "add", "-A", "--", ":/"],
+      120_000,
+      env,
+    );
+    if (!add.ok) return undefined;
+    // Rehash tracked content: copied stat metadata may cache CRLF/LF-normalized blobs.
+    const rehash = await this.run(
+      cwd,
+      [...filterConfig, ...RAW_BYTES, "add", "--renormalize", "--", ":/"],
+      120_000,
+      env,
+    );
+    if (!rehash.ok) return undefined;
+    const tree = await this.run(
+      cwd,
+      [...filterConfig, ...RAW_BYTES, "write-tree"],
+      120_000,
+      env,
+    );
+    return tree.ok ? tree.stdout.trim() : undefined;
   }
 
   async createWorktree(
@@ -244,22 +472,72 @@ export class GitService {
     cwd: string,
     branch: string,
   ): Promise<{ ok: true } | { ok: false; conflicts: string[]; error: string }> {
+    if (!branch.trim() || branch.startsWith("-") || /[\r\n\0]/.test(branch))
+      return { ok: false, conflicts: [], error: "Invalid merge branch" };
+    const gitDir = await this.run(cwd, ["rev-parse", "--absolute-git-dir"]);
+    if (!gitDir.ok) return { ok: false, conflicts: [], error: gitDir.stderr };
+    for (const marker of [
+      "MERGE_HEAD",
+      "CHERRY_PICK_HEAD",
+      "REVERT_HEAD",
+      "rebase-merge",
+      "rebase-apply",
+      "sequencer",
+    ]) {
+      try {
+        await fs.lstat(path.join(gitDir.stdout.trim(), marker));
+        return {
+          ok: false,
+          conflicts: [],
+          error:
+            "An existing Git operation is in progress; resolve it before merging",
+        };
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT")
+          return {
+            ok: false,
+            conflicts: [],
+            error: "Cannot inspect existing Git operation state",
+          };
+      }
+    }
+    const target = await this.run(cwd, [
+      "rev-parse",
+      "--verify",
+      "--end-of-options",
+      `${branch}^{commit}`,
+    ]);
+    if (!target.ok) return { ok: false, conflicts: [], error: target.stderr };
+    const targetCommit = target.stdout.trim();
     const result = await this.run(
       cwd,
-      ["merge", "--no-ff", "--no-edit", branch],
+      ["merge", "--no-ff", "--no-edit", targetCommit],
       120_000,
     );
     if (result.ok) return { ok: true };
     const unmerged = await this.run(cwd, [
       "diff",
+      "--no-ext-diff",
+      "--no-textconv",
       "--name-only",
       "--diff-filter=U",
     ]);
-    await this.run(cwd, ["merge", "--abort"]);
+    const mergeHead = await this.run(cwd, [
+      "rev-parse",
+      "--verify",
+      "-q",
+      "MERGE_HEAD",
+    ]);
+    let rollbackError = "";
+    if (mergeHead.ok && mergeHead.stdout.trim() === targetCommit) {
+      const aborted = await this.run(cwd, ["merge", "--abort"]);
+      if (!aborted.ok)
+        rollbackError = `\nMerge abort failed: ${aborted.stderr.trim()}`;
+    }
     return {
       ok: false,
       conflicts: unmerged.stdout.split(/\r?\n/).filter(Boolean),
-      error: result.stderr.trim(),
+      error: result.stderr.trim() + rollbackError,
     };
   }
 
@@ -310,6 +588,8 @@ export async function collectRunChanges(
   const [numstat, names, untracked] = await Promise.all([
     git.run(rootPath, [
       "diff",
+      "--no-ext-diff",
+      "--no-textconv",
       "--no-renames",
       "--numstat",
       "-z",
@@ -318,6 +598,8 @@ export async function collectRunChanges(
     ]),
     git.run(rootPath, [
       "diff",
+      "--no-ext-diff",
+      "--no-textconv",
       "--no-renames",
       "--name-status",
       "-z",

@@ -28,6 +28,29 @@ describe("subagent roles", () => {
     });
   });
 
+  it("ships a verifier with read-only tools and no command or delegation ability", () => {
+    const role = BUILTIN_ROLES.verifier;
+    expect(role).toMatchObject({
+      isolation: "shared",
+      readOnly: true,
+      canSpawn: false,
+    });
+    expect(role?.tools).toContain("read");
+    for (const tool of [
+      "write",
+      "edit",
+      "bash",
+      "powershell",
+      "agent",
+      "merge_agent",
+    ])
+      expect(role?.tools).not.toContain(tool);
+    expect(role?.instructions).toContain(
+      "you cannot execute tests in this role",
+    );
+    expect(role?.instructions).toContain("Remaining Verification");
+  });
+
   it("parses frontmatter and keeps the body as instructions", () => {
     const role = parseRoleFile(
       "---\nname: reviewer\ndescription: Reviews\ntools: read, grep\nisolation: shared\n---\nBe strict.\n",

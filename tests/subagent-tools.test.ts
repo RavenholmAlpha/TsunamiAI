@@ -35,6 +35,50 @@ describe("composeToolProviders", () => {
     await expect(composed?.callTool("z", {})).rejects.toThrow(/not available/);
   });
 
+  it("rejects duplicates instead of silently selecting a provider", async () => {
+    const composed = composeToolProviders(
+      provider("same", "A"),
+      provider("same", "B"),
+    );
+    await expect(composed?.listTools()).rejects.toThrow(/duplicate/);
+    await expect(composed?.callTool("same", {})).rejects.toThrow(
+      /not available/,
+    );
+  });
+
+  it("keeps the previous complete routing table after discovery failure or cancellation", async () => {
+    let phase = "initial";
+    const controller = new AbortController();
+    const first: McpAgentToolProvider = {
+      listTools: async () => [
+        {
+          name: phase === "initial" ? "old" : "new",
+          description: "",
+          parameters: {},
+        },
+      ],
+      callTool: async () => "original provider",
+    };
+    const second: McpAgentToolProvider = {
+      listTools: async () => {
+        if (phase === "failed") throw new Error("discovery failed");
+        if (phase === "cancelled") controller.abort();
+        return [];
+      },
+      callTool: async () => "unused",
+    };
+    const composed = composeToolProviders(first, second)!;
+    await composed.listTools();
+    phase = "failed";
+    await expect(composed.listTools()).rejects.toThrow("discovery failed");
+    expect(await composed.callTool("old", {})).toBe("original provider");
+    await expect(composed.callTool("new", {})).rejects.toThrow(/not available/);
+    phase = "cancelled";
+    await expect(composed.listTools(controller.signal)).rejects.toThrow();
+    expect(await composed.callTool("old", {})).toBe("original provider");
+    expect(() => composed.callTool("old", {}, controller.signal)).toThrow();
+  });
+
   it("returns undefined when no provider is present", () => {
     expect(composeToolProviders(undefined)).toBeUndefined();
   });
@@ -176,6 +220,7 @@ describe("subagent tool provider", () => {
       "wait_agents",
       "cancel_agent",
       "merge_agent",
+      "review_agent",
     ]);
     await tools.callTool("wait_agents", { ids: ["a"] });
     await tools.callTool("send_message", { to: "a", message: "more" });
@@ -190,6 +235,69 @@ describe("subagent tool provider", () => {
     );
   });
 
+  it("gates destructive discard while keeping plain cancellation available", async () => {
+    const record = {
+      id: "a",
+      parentSessionId: "s1",
+      runId: "r1",
+      worktreePath: "/worker",
+      branch: "worker",
+    };
+    const cancellations: unknown[][] = [];
+    const service = {
+      roles: () => [],
+      get: () => record,
+      cancel: async (...args: unknown[]) => {
+        cancellations.push(args);
+        return { id: "a" };
+      },
+    } as unknown as SubagentService;
+    const parent = { sessionId: "s1", permissionMode: "auto" as const };
+    const denied = createSubagentToolProvider(
+      service,
+      parent,
+      "/r",
+      async () => false,
+    );
+    expect(
+      await denied.callTool("cancel_agent", { id: "a", discard: true }),
+    ).toMatchObject({ structuredContent: { discarded: false } });
+    const absent = createSubagentToolProvider(service, parent, "/r");
+    expect(
+      await absent.callTool("cancel_agent", { id: "a", discard: true }),
+    ).toMatchObject({ structuredContent: { discarded: false } });
+    expect(cancellations).toEqual([]);
+    await absent.callTool("cancel_agent", { id: "a" });
+    expect(cancellations).toEqual([["s1", "a"]]);
+    const stale = createSubagentToolProvider(
+      service,
+      parent,
+      "/r",
+      async (request) => {
+        expect(request.tool).toBe("discard_agent");
+        expect(request.args).toMatchObject({
+          worktreePath: "/worker",
+          branch: "worker",
+        });
+        record.runId = "new-run";
+        return true;
+      },
+    );
+    expect(
+      await stale.callTool("cancel_agent", { id: "a", discard: true }),
+    ).toMatchObject({
+      structuredContent: {
+        discarded: false,
+        reason: expect.stringMatching(/changed/),
+      },
+    });
+    expect(cancellations).toHaveLength(1);
+    record.parentSessionId = "other";
+    await expect(
+      stale.callTool("cancel_agent", { id: "a", discard: true }),
+    ).rejects.toThrow(/not found/);
+  });
+
   it("merge_agent asks the approver and denies without one", async () => {
     const approvals: string[] = [];
     const service = {
@@ -199,6 +307,13 @@ describe("subagent tool provider", () => {
         _id: string,
         approve: () => Promise<boolean>,
       ) => ({ merged: await approve() }),
+      get: () => ({
+        id: "a",
+        parentSessionId: "s1",
+        runId: "r1",
+        worktreePath: "/worker",
+        branch: "worker",
+      }),
       cancel: async (...args: unknown[]) => ({ args }),
     } as unknown as SubagentService;
     const parent = { sessionId: "s1", permissionMode: "auto" as const };

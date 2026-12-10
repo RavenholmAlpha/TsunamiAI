@@ -114,6 +114,13 @@ export interface SessionMetaPatch {
 }
 
 export interface Message {
+  content?: {
+    state: "partial";
+    utf8Bytes: number;
+    sha256: string;
+    readMethod: "readMessageContent";
+    chunkByteLimit: number;
+  };
   id: string;
   sessionId: string;
   role: "user" | "assistant" | "tool" | "system";
@@ -280,7 +287,75 @@ export interface ProviderQuotaInfo {
   error?: string;
 }
 
+export interface InteractionRequest {
+  id: string;
+  revision: number;
+  projectId: string;
+  sessionId: string;
+  runId: string;
+  method: "input" | "select" | "multiselect";
+  title: string;
+  options: string[];
+  required: boolean;
+  status: "pending" | "answered" | "cancelled" | "expired" | "interrupted";
+  createdAt: string;
+  expiresAt: string;
+  answer?: string | string[];
+}
+export interface PlanVersion {
+  id: string;
+  projectId: string;
+  sessionId: string;
+  version: number;
+  text: string;
+  digest: string;
+  status: "proposed" | "approved" | "rejected" | "consumed";
+  actor?: string;
+  decidedAt?: string;
+}
+
+export interface VerificationRecord {
+  id: string;
+  criterionId: string;
+  criteriaRevision: string;
+  result: "pass" | "fail" | "not_run";
+  runId: string;
+  command: string;
+  exitCode: number | null;
+  startedAt: string;
+  endedAt: string;
+  outputRef: string;
+  summary: string;
+  worktreeDigest: string;
+  source: string;
+}
+export interface ReviewRecord {
+  id: string;
+  reviewer: string;
+  independent: boolean;
+  verdict: "pass" | "needs_revision" | "reject";
+  findings: string[];
+  criteriaRevision: string;
+  worktreeDigest: string;
+  timestamp: string;
+}
+export interface GoalQuality {
+  criteriaRevision: string;
+  criteria: { id: string; text: string }[];
+  verifications: VerificationRecord[];
+  reviews: ReviewRecord[];
+  completionKind?: "verified" | "accepted_unverified" | "legacy_unverified";
+  acceptanceDecision?: {
+    actor: string;
+    reason: string;
+    timestamp: string;
+    missingCriteria: string[];
+  };
+}
+
 export interface Goal {
+  quality?: GoalQuality;
+  allowedActions?: string[];
   id: string;
   projectId: string;
   objective: string;
@@ -320,7 +395,27 @@ export interface GoalRunSummary {
   endedAt?: string;
 }
 
+export interface EffectiveExecutionConfig {
+  revision: 1;
+  projectRoot: string;
+  permissionMode: PermissionMode;
+  executionMode: "trusted_local" | "isolated";
+  providerId?: string;
+  providerConfigRevision?: string;
+  model?: string;
+  parentConfigRevision?: string;
+  source: "project" | "parent" | "explicit";
+  limits: {
+    steps?: number;
+    tokens?: number;
+    timeMs?: number;
+    concurrency?: number;
+  };
+}
+
 export interface ScheduleSummary {
+  executionConfig?: EffectiveExecutionConfig;
+  configurationStatus?: "ready" | "needs_configuration";
   id: string;
   projectId: string;
   name: string;
@@ -347,6 +442,9 @@ export interface MemorySummary {
 }
 
 export interface RunSummary {
+  /** Read-only persisted launch-policy snapshot, never current project defaults. */
+  effectiveConfig?: EffectiveExecutionConfig;
+  effectiveConfigStatus?: "known" | "unknown";
   id: string;
   sessionId: string;
   userMessageId?: string;
@@ -369,6 +467,8 @@ export interface RunSummary {
 }
 
 export interface QueuedMessageInput {
+  executionMode?: "trusted_local" | "isolated";
+  effectiveConfig?: EffectiveExecutionConfig;
   id: string;
   sessionId: string;
   prompt: string;
@@ -409,12 +509,65 @@ export interface RunEvent {
   payload: Record<string, unknown>;
 }
 
+export interface ApprovalSummary {
+  id: string;
+  revision: number;
+  projectId?: string;
+  sessionId: string;
+  runId: string;
+  agentId?: string;
+  parentSessionId?: string;
+  cwd?: string;
+  scope: "once" | "session";
+  tool: string;
+  args: Record<string, unknown>;
+  risk: string;
+  status: "pending" | "approved" | "denied" | "interrupted";
+  allowed?: boolean;
+  createdAt: string;
+  resolvedAt?: string;
+}
+
+export interface MessageContentRequest {
+  projectId: string;
+  sessionId: string;
+  messageId: string;
+  byteOffset?: number;
+  byteLimit?: number;
+  expectedSha256: string;
+}
+export interface MessageContentChunk {
+  messageId: string;
+  sessionId: string;
+  text: string;
+  byteOffset: number;
+  nextByteOffset: number;
+  utf8Bytes: number;
+  sha256: string;
+  complete: boolean;
+}
+export interface SessionMessagePage {
+  byteLimit?: number;
+  serializedBytes?: number;
+  items: Message[];
+  nextCursor?: string;
+  hasMore: boolean;
+}
+
 export interface AppSnapshot {
+  historyDelivery?: { mode: "paged"; complete: boolean; byteLimit: number };
+  schemaVersion?: 2;
+  hostEpoch?: string;
+  snapshotSequence?: number;
+  replayGap?: boolean;
+  pendingApprovals?: ApprovalSummary[];
+  activeRuns?: RunSummary[];
   host: {
     status: "starting" | "ready" | "degraded";
     pid?: number;
     endpoint: string;
     version: string;
+    securityWarnings?: string[];
   };
   projects: Project[];
   sessions: Session[];
@@ -483,13 +636,34 @@ export interface PluginSummary {
   path: string;
   enabled: boolean;
   manifest: Record<string, unknown>;
+  unavailableCapabilities?: string[];
 }
 
 export type HostMethod =
+  | "listInteractions"
+  | "answerInteraction"
+  | "proposePlan"
+  | "getPlan"
+  | "decidePlan"
+  | "getGoalBudget"
+  | "recordGoalVerification"
+  | "recordGoalReview"
+  | "resolveGoalBlockers"
+  | "acceptGoalUnverified"
+  | "getOperation"
+  | "getApproval"
+  | "resolveApproval"
+  | "readMessageContent"
+  | "listSessionMessages"
+  | "getSession"
+  | "getRun"
+  | "listActiveRuns"
+  | "executionCapabilities"
   | "sessionContext"
   | "resetSmoothContext"
   | "snapshot"
   | "createProject"
+  | "setProjectPermission"
   | "createSession"
   | "forkSession"
   | "setSessionContextMode"
@@ -508,21 +682,34 @@ export type HostMethod =
   | "gitStatus"
   | "gitDiff"
   | "gitLog"
+  | "gitShowCommit"
   | "gitCommit"
+  | "gitAmend"
+  | "gitUndoCommit"
   | "gitDiscard"
   | "gitDiscardAll"
   | "gitInit"
   | "gitStage"
   | "listPullRequests"
+  | "createPullRequest"
   | "gitApplyHunk"
   | "gitStageAll"
   | "gitUnstage"
   | "gitUnstageAll"
+  | "gitFetch"
   | "gitPull"
   | "gitPush"
   | "gitBranches"
   | "gitCheckout"
   | "gitCreateBranch"
+  | "gitDeleteBranch"
+  | "gitMergeBranch"
+  | "gitStashList"
+  | "gitStashPush"
+  | "gitStashApply"
+  | "gitStashPop"
+  | "gitStashDrop"
+  | "gitStashShow"
   | "gitCheckpoint"
   | "gitRevertCheckpoint"
   | "rewindRun"
@@ -569,6 +756,7 @@ export type HostMethod =
   | "listProjectFiles"
   | "listProjectTree"
   | "readProjectFile"
+  | "writeProjectFile"
   | "deleteSession"
   | "listAttachments"
   | "browserOpen"
@@ -654,9 +842,12 @@ export interface BrowserSurfaceApi {
 }
 
 export interface IpcApi {
+  /** Serializable transport-only cancellation; AbortSignal stays in the page. */
+  cancelRequest?(requestId: string): void;
   request(
     method: HostMethod,
     params?: Record<string, unknown>,
+    options?: import("./request-policy.js").HostRequestOptions,
   ): Promise<unknown>;
   onEvent(listener: (event: RunEvent) => void): () => void;
   pickProject(): Promise<string | undefined>;
@@ -673,6 +864,8 @@ export interface IpcApi {
   minimizeWindow?(): Promise<void>;
   maximizeWindow?(): Promise<void>;
   isWindowMaximized?(): Promise<boolean>;
+  /** Widen (or narrow, when negative) the window on its right side; resolves to the width change actually applied. */
+  growWindowRight?(delta: number): Promise<number>;
   onWindowStateChange?(listener: (isMaximized: boolean) => void): () => void;
   browserSurface?: BrowserSurfaceApi;
 }

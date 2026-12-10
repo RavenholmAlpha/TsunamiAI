@@ -145,17 +145,20 @@ describe("MCP host lifecycle", () => {
       await manager.connect(fixtureConfig());
       const bridge = new McpToolBridge(manager);
       const tools = await bridge.listTools();
+      const echoName = tools.find((tool) => tool.mcpToolName === "echo")?.name;
+      expect(echoName).toMatch(/^mcp_fixture_echo_[a-f0-9]{32}$/);
+      if (!echoName) throw new Error("Missing echo declaration");
       expect(tools).toEqual(
         expect.arrayContaining([
           expect.objectContaining({
-            name: "mcp_fixture_echo",
+            name: echoName,
             description: "Echo text",
             parameters: expect.any(Object),
           }),
         ]),
       );
       const result = await bridge.callTool(
-        "mcp_fixture_echo",
+        echoName,
         { text: "hello" },
         new AbortController().signal,
       );
@@ -166,11 +169,7 @@ describe("MCP host lifecycle", () => {
       const controller = new AbortController();
       controller.abort();
       await expect(
-        bridge.callTool(
-          "mcp_fixture_echo",
-          { text: "cancelled" },
-          controller.signal,
-        ),
+        bridge.callTool(echoName, { text: "cancelled" }, controller.signal),
       ).rejects.toThrow();
     } finally {
       await manager.disconnectAll();

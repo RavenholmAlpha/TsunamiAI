@@ -88,6 +88,7 @@ async function setupHost(root: string, url: string) {
     protocol: "openai-chat",
     baseUrl: url,
     modelId: "fixture",
+    contextWindow: 8192,
     apiKey: "fixture",
     tools: true,
     enabled: true,

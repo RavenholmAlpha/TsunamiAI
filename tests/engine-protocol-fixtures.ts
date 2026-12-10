@@ -326,7 +326,9 @@ for (const protocol of [
   await runProtocol(protocol);
 
 async function runAuthFailure(): Promise<void> {
-  const root = await fs.mkdtemp(path.join(os.tmpdir(), "tsunami-engine-error-"));
+  const root = await fs.mkdtemp(
+    path.join(os.tmpdir(), "tsunami-engine-error-"),
+  );
   const projectRoot = path.join(root, "project");
   await fs.mkdir(projectRoot);
   const server = http.createServer((_request, response) => {

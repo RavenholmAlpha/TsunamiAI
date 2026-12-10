@@ -9,7 +9,7 @@ import { useEffect, useRef } from "react";
 export type ButtonProps = ButtonHTMLAttributes<HTMLButtonElement> & {
   ref?: Ref<HTMLButtonElement>;
   variant?: "primary" | "secondary" | "ghost" | "danger";
-  size?: "sm" | "md";
+  size?: "xs" | "sm" | "md";
 };
 
 export function Button({

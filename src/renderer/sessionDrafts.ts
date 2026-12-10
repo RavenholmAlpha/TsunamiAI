@@ -215,22 +215,43 @@ export function useSessionDrafts(
   errorRef.current = onPersistenceError;
   const key = sessionId ?? "unassigned";
   const draft = drafts[key] ?? EMPTY_DRAFT;
-  const update = useCallback(
-    (patch: (current: SessionDraft) => Partial<SessionDraft>) => {
+  const updateForSession = useCallback(
+    (
+      targetKey: string,
+      patch: (current: SessionDraft) => Partial<SessionDraft>,
+    ) => {
       // Another session window may have saved a different draft since our render.
       const current = restoreDraftPreviews(
         readSessionDrafts(window.localStorage),
         draftsRef.current,
       );
-      const previous = current[key] ?? EMPTY_DRAFT;
+      const previous = current[targetKey] ?? EMPTY_DRAFT;
       const changed = patch(previous);
-      const next = updateSessionDraft(current, key, changed);
+      const next = updateSessionDraft(current, targetKey, changed);
       draftsRef.current = next;
-      if (!writeSessionDraftPatch(window.localStorage, key, changed, previous))
-        errorRef.current();
+      const persisted = writeSessionDraftPatch(
+        window.localStorage,
+        targetKey,
+        changed,
+        previous,
+      );
+      if (!persisted) errorRef.current();
       setDrafts(next);
+      return persisted;
     },
-    [key],
+    [],
+  );
+  const update = useCallback(
+    (patch: (current: SessionDraft) => Partial<SessionDraft>) =>
+      updateForSession(key, patch),
+    [key, updateForSession],
+  );
+  const setSessionInput = useCallback(
+    (targetSessionId: string, text: string) => {
+      if (!updateForSession(targetSessionId, () => ({ text })))
+        throw new Error("Could not persist the target session draft");
+    },
+    [updateForSession],
   );
   const setInput = useCallback(
     (value: string | ((current: string) => string)) => {
@@ -355,6 +376,7 @@ export function useSessionDrafts(
   return {
     input: draft.text,
     setInput,
+    setSessionInput,
     attachedFiles: draft.attachments,
     setAttachedFiles,
     acceptSubmission,

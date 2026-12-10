@@ -3,12 +3,14 @@ import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { afterAll, describe, expect, it } from "vitest";
+import { buildPermissionExtension } from "../src/runtime/engine-adapter.js";
+import { stringifyBounded } from "../src/runtime/mcp-response.js";
 import {
   buildMcpToolExtension,
+  MAX_MCP_TOOL_CALLS_IN_FLIGHT,
   type McpAgentToolProvider,
   startMcpToolEndpoint,
 } from "../src/runtime/mcp-tool-source.js";
-import { buildPermissionExtension } from "../src/runtime/engine-adapter.js";
 
 interface RegisteredTool {
   name: string;
@@ -54,6 +56,259 @@ function provider(calls: unknown[]): McpAgentToolProvider {
 }
 
 describe("MCP tools exposed to the Engine agent", () => {
+  it("bounds in-flight tool calls and recovers capacity after completion", async () => {
+    let entered = 0;
+    let signalEntered!: () => void;
+    const allEntered = new Promise<void>((resolve) => {
+      signalEntered = resolve;
+    });
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const endpoint = await startMcpToolEndpoint({
+      listTools: provider([]).listTools,
+      callTool: async () => {
+        entered++;
+        if (entered === MAX_MCP_TOOL_CALLS_IN_FLIGHT) signalEntered();
+        await gate;
+        return { content: [{ type: "text", text: "done" }] };
+      },
+    });
+    if (!endpoint) throw new Error("endpoint missing");
+    const send = () =>
+      fetch(endpoint.url, {
+        method: "POST",
+        headers: { authorization: `Bearer ${endpoint.token}` },
+        body: JSON.stringify({ name: "mcp_fixture_echo", arguments: {} }),
+      });
+    try {
+      const pending = Array.from(
+        { length: MAX_MCP_TOOL_CALLS_IN_FLIGHT },
+        send,
+      );
+      await allEntered;
+      const overloaded = await send();
+      expect(overloaded.status).toBe(429);
+      expect(await overloaded.json()).toMatchObject({
+        error: expect.stringContaining("concurrency limit"),
+      });
+      release();
+      const completed = await Promise.all(pending);
+      expect(completed.every((response) => response.status === 200)).toBe(true);
+      expect((await send()).status).toBe(200);
+    } finally {
+      release();
+      await endpoint.close();
+    }
+  });
+
+  it("rejects malformed payload shapes and remains usable after provider exceptions", async () => {
+    const calls: unknown[] = [];
+    const base = provider(calls);
+    const endpoint = await startMcpToolEndpoint({
+      listTools: base.listTools,
+      callTool: (name, args, signal) => {
+        if (args.throwSync) throw new Error("sync fixture failure");
+        return base.callTool(name, args, signal);
+      },
+    });
+    if (!endpoint) throw new Error("endpoint missing");
+    const send = (value: unknown) =>
+      fetch(endpoint.url, {
+        method: "POST",
+        headers: { authorization: `Bearer ${endpoint.token}` },
+        body: JSON.stringify(value),
+      });
+    try {
+      for (const value of [
+        null,
+        [],
+        1,
+        "text",
+        ...[null, [], 3, "text"].map((arguments_) => ({
+          name: "mcp_fixture_echo",
+          arguments: arguments_,
+        })),
+      ]) {
+        expect((await send(value)).status).toBe(400);
+      }
+      expect(calls).toHaveLength(0);
+      expect(
+        (
+          await send({
+            name: "mcp_fixture_echo",
+            arguments: { throwSync: true },
+          })
+        ).status,
+      ).toBe(500);
+      const response = await send({
+        name: "mcp_fixture_echo",
+        arguments: { text: "still alive" },
+      });
+      expect(response.status).toBe(200);
+      expect(await response.text()).toContain("still alive");
+    } finally {
+      await endpoint.close();
+    }
+  });
+  it("returns a single JSON error for unserializable tool results and keeps serving", async () => {
+    const cyclic: Record<string, unknown> = {};
+    cyclic.self = cyclic;
+    const endpoint = await startMcpToolEndpoint({
+      listTools: provider([]).listTools,
+      callTool: async (_name, args) =>
+        args.kind === "cycle"
+          ? cyclic
+          : args.kind === "bigint"
+            ? { value: 1n }
+            : { content: [{ type: "text", text: "ok" }] },
+    });
+    if (!endpoint) throw new Error("endpoint missing");
+    try {
+      for (const kind of ["cycle", "bigint", "normal"]) {
+        const response = await fetch(endpoint.url, {
+          method: "POST",
+          headers: { authorization: `Bearer ${endpoint.token}` },
+          body: JSON.stringify({
+            name: "mcp_fixture_echo",
+            arguments: { kind },
+          }),
+        });
+        expect(response.status).toBe(kind === "normal" ? 200 : 500);
+        const body = await response.json();
+        if (kind !== "normal")
+          expect(body).toEqual({
+            error: "Tool result is not JSON serializable",
+          });
+        else
+          expect(body).toMatchObject({ result: { content: [{ text: "ok" }] } });
+      }
+    } finally {
+      await endpoint.close();
+    }
+  });
+
+  it("handles getter errors and keeps serving subsequent calls", async () => {
+    const endpoint = await startMcpToolEndpoint({
+      listTools: provider([]).listTools,
+      callTool: async (_name, args) => {
+        if (args.kind === "getter") {
+          const value: Record<string, unknown> = {};
+          Object.defineProperty(value, "explode", {
+            enumerable: true,
+            get() {
+              throw new Error("fixture getter");
+            },
+          });
+          return value;
+        }
+        return { content: [{ type: "text", text: "alive" }] };
+      },
+    });
+    if (!endpoint) throw new Error("endpoint missing");
+    try {
+      for (const kind of ["getter", "normal"]) {
+        const response = await fetch(endpoint.url, {
+          method: "POST",
+          headers: { authorization: `Bearer ${endpoint.token}` },
+          body: JSON.stringify({
+            name: "mcp_fixture_echo",
+            arguments: { kind },
+          }),
+        });
+        expect(response.status).toBe(kind === "getter" ? 500 : 200);
+        const body = await response.json();
+        if (kind === "normal")
+          expect(body.result.content[0].text).toBe("alive");
+      }
+    } finally {
+      await endpoint.close();
+    }
+  });
+
+  it("stops serializing oversized arrays before visiting every element", async () => {
+    const huge = new Array(200_000);
+    let reads = 0;
+    const oversized = new Proxy(huge, {
+      get(target, property, receiver) {
+        if (typeof property === "string" && /^\d+$/.test(property)) reads++;
+        if (typeof property === "string" && /^\d+$/.test(property))
+          return "x".repeat(32);
+        return Reflect.get(target, property, receiver);
+      },
+    });
+    const endpoint = await startMcpToolEndpoint({
+      listTools: provider([]).listTools,
+      callTool: async () => oversized,
+    });
+    if (!endpoint) throw new Error("endpoint missing");
+    try {
+      const response = await fetch(endpoint.url, {
+        method: "POST",
+        headers: { authorization: `Bearer ${endpoint.token}` },
+        body: JSON.stringify({ name: "mcp_fixture_echo", arguments: {} }),
+      });
+      expect(response.status).toBe(502);
+      expect(await response.json()).toMatchObject({
+        error: expect.stringContaining("response limit"),
+      });
+      expect(reads).toBeGreaterThan(0);
+      expect(reads).toBeLessThan(huge.length);
+    } finally {
+      await endpoint.close();
+    }
+  });
+
+  it("counts JSON's negative-zero encoding at the exact byte limit", () => {
+    const payload = { result: { value: -0, padding: "a".repeat(7) } };
+    const cap = Buffer.byteLength(JSON.stringify(payload));
+    expect(Buffer.byteLength(JSON.stringify(payload))).toBe(cap);
+    expect(stringifyBounded(payload, cap)).toBe(JSON.stringify(payload));
+    expect(() => stringifyBounded(payload, cap - 1)).toThrow(/byte limit/);
+  });
+
+  it("bounds result bytes including the JSON envelope and stays usable after rejection", async () => {
+    const cap = 4 * 1024 * 1024;
+    const overhead = Buffer.byteLength(JSON.stringify({ result: "" }));
+    const endpoint = await startMcpToolEndpoint({
+      listTools: provider([]).listTools,
+      callTool: async (_name, args) => {
+        if (args.kind === "boundary") return "a".repeat(cap - overhead);
+        if (args.kind === "oversized") return "a".repeat(cap - overhead + 1);
+        if (args.kind === "unicode")
+          return "\u4e2d".repeat(Math.floor(cap / 2));
+        return "ok";
+      },
+    });
+    if (!endpoint) throw new Error("endpoint missing");
+    try {
+      for (const kind of ["boundary", "oversized", "unicode", "normal"]) {
+        const response = await fetch(endpoint.url, {
+          method: "POST",
+          headers: { authorization: `Bearer ${endpoint.token}` },
+          body: JSON.stringify({
+            name: "mcp_fixture_echo",
+            arguments: { kind },
+          }),
+        });
+        const text = await response.text();
+        if (kind === "oversized" || kind === "unicode") {
+          expect(response.status).toBe(502);
+          expect(text.length).toBeLessThan(300);
+          expect(JSON.parse(text).error).toContain("pagination");
+        } else {
+          expect(response.status).toBe(200);
+          expect(Buffer.byteLength(text)).toBeLessThanOrEqual(cap);
+          if (kind === "boundary") expect(Buffer.byteLength(text)).toBe(cap);
+          else expect(JSON.parse(text)).toEqual({ result: "ok" });
+        }
+      }
+    } finally {
+      await endpoint.close();
+    }
+  });
+
   it("returns no endpoint when no MCP tool is connected", async () => {
     const endpoint = await startMcpToolEndpoint({
       listTools: async () => [],
@@ -95,7 +350,9 @@ describe("MCP tools exposed to the Engine agent", () => {
     if (!endpoint) throw new Error("endpoint missing");
     try {
       const ext = await importSource<{
-        default: (engine: { registerTool: (tool: RegisteredTool) => void }) => void;
+        default: (engine: {
+          registerTool: (tool: RegisteredTool) => void;
+        }) => void;
       }>(buildMcpToolExtension(endpoint), "tsunami-mcp-tools.mjs");
       const tools: RegisteredTool[] = [];
       ext.default({ registerTool: (tool) => tools.push(tool) });
@@ -118,7 +375,7 @@ describe("MCP tools exposed to the Engine agent", () => {
     }
   });
 
-  it("requires approval for MCP tools in ask mode but not in auto mode", async () => {
+  it("requires approval for external MCP tools in both ask and auto modes", async () => {
     type Decide = (event: { toolName: string; input: unknown }) => {
       needsApproval: boolean;
     };
@@ -139,6 +396,9 @@ describe("MCP tools exposed to the Engine agent", () => {
     );
     const event = { toolName: "mcp_fixture_echo", input: {} };
     expect(ask.decision(event).needsApproval).toBe(true);
-    expect(auto.decision(event).needsApproval).toBe(false);
+    expect(auto.decision(event).needsApproval).toBe(true);
+    expect(auto.decision({ toolName: "agent", input: {} }).needsApproval).toBe(
+      false,
+    );
   });
 });

@@ -1,4 +1,5 @@
 import crypto from "node:crypto";
+import fsSync from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
 
@@ -33,19 +34,66 @@ export interface UpdateState {
 const STATE_FILE = "update-state.json";
 const PENDING_FILE = "update-pending.json";
 
+function isUpdateState(value: unknown): value is UpdateState {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const state = value as Record<string, unknown>;
+  if (
+    typeof state.phase !== "string" ||
+    ![
+      "idle",
+      "available",
+      "downloading",
+      "ready",
+      "failed",
+      "rollback-required",
+    ].includes(state.phase) ||
+    typeof state.currentVersion !== "string" ||
+    typeof state.updatedAt !== "string" ||
+    !Number.isFinite(Date.parse(state.updatedAt))
+  )
+    return false;
+  for (const key of [
+    "targetVersion",
+    "manifestUrl",
+    "artifactPath",
+    "backupPath",
+    "error",
+  ])
+    if (state[key] !== undefined && typeof state[key] !== "string")
+      return false;
+  if (
+    state.rollbackRequired !== undefined &&
+    typeof state.rollbackRequired !== "boolean"
+  )
+    return false;
+  if (
+    state.migrationStatus !== undefined &&
+    (typeof state.migrationStatus !== "string" ||
+      !["pending", "succeeded", "failed"].includes(state.migrationStatus))
+  )
+    return false;
+  return true;
+}
+
 export class UpdateManager {
+  private downloadInFlight?: Promise<UpdateState>;
+
   constructor(
     private readonly dataDir: string,
     private readonly currentVersion = "0.1.0",
-    private readonly options: { manifestPublicKey?: string } = {},
+    private readonly options: {
+      manifestPublicKey?: string;
+      /** Packaged builds must verify manifests; refuse updates without a key. */
+      requireSignature?: boolean;
+    } = {},
   ) {}
 
   async state(): Promise<UpdateState> {
     try {
-      const value = JSON.parse(
+      const value: unknown = JSON.parse(
         await fs.readFile(path.join(this.dataDir, STATE_FILE), "utf8"),
-      ) as UpdateState;
-      if (value && typeof value.phase === "string") return value;
+      );
+      if (isUpdateState(value)) return value;
     } catch {
       /* first run */
     }
@@ -79,6 +127,17 @@ export class UpdateManager {
   }
 
   async download(): Promise<UpdateState> {
+    if (this.downloadInFlight) return this.downloadInFlight;
+    const work = this.performDownload();
+    this.downloadInFlight = work;
+    try {
+      return await work;
+    } finally {
+      if (this.downloadInFlight === work) this.downloadInFlight = undefined;
+    }
+  }
+
+  private async performDownload(): Promise<UpdateState> {
     const current = await this.state();
     if (!current.manifestUrl || !current.targetVersion)
       throw new Error("No update manifest is available");
@@ -103,9 +162,18 @@ export class UpdateManager {
         directory,
         `TSUNAMI-${manifest.version}.exe`,
       );
-      const temporary = `${artifactPath}.${process.pid}.tmp`;
-      await fs.writeFile(temporary, content);
-      await fs.rename(temporary, artifactPath);
+      const temporary = `${artifactPath}.${crypto.randomUUID()}.tmp`;
+      const handle = await fs.open(temporary, "wx", 0o600);
+      try {
+        try {
+          await handle.writeFile(content);
+        } finally {
+          await handle.close();
+        }
+        await fs.rename(temporary, artifactPath);
+      } finally {
+        await fs.rm(temporary, { force: true });
+      }
       return this.writeState({
         ...current,
         phase: "ready",
@@ -165,7 +233,7 @@ export class UpdateManager {
       throw new Error("Downloaded update hash changed before installation");
     await fs.writeFile(
       path.join(this.dataDir, PENDING_FILE),
-      `${JSON.stringify({ version: state.targetVersion, artifactPath: state.artifactPath, createdAt: new Date().toISOString() }, null, 2)}\n`,
+      `${JSON.stringify({ version: state.targetVersion, artifactPath: state.artifactPath, sha256: digest, createdAt: new Date().toISOString() }, null, 2)}\n`,
       "utf8",
     );
     return state;
@@ -192,16 +260,26 @@ export class UpdateManager {
   }
 
   private async readManifest(url: string): Promise<UpdateManifest> {
-    const raw = (await readUrl(url)).toString("utf8");
-    const value = JSON.parse(raw) as Partial<UpdateManifest>;
+    const raw = (await readUrl(url, 1024 * 1024)).toString("utf8");
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed))
+      throw new Error("Update manifest is invalid");
+    const value = parsed as Partial<UpdateManifest>;
     if (
       typeof value.version !== "string" ||
       !/^\d+\.\d+\.\d+$/.test(value.version) ||
+      !value.version
+        .split(".")
+        .every((part) => Number.isSafeInteger(Number(part))) ||
+      (value.notes !== undefined && typeof value.notes !== "string") ||
+      (value.signature !== undefined && typeof value.signature !== "string") ||
       typeof value.url !== "string" ||
       typeof value.sha256 !== "string" ||
       !/^([0-9a-f]{64})$/i.test(value.sha256)
     )
       throw new Error("Update manifest is invalid");
+    if (this.options.requireSignature && !this.options.manifestPublicKey)
+      throw new Error("Update signing key is not configured");
     if (this.options.manifestPublicKey) {
       if (!value.signature)
         throw new Error("Update manifest signature is missing");
@@ -227,24 +305,162 @@ export class UpdateManager {
 
   private async writeState(state: UpdateState): Promise<UpdateState> {
     await fs.mkdir(this.dataDir, { recursive: true });
-    await fs.writeFile(
-      path.join(this.dataDir, STATE_FILE),
-      `${JSON.stringify(state, null, 2)}\n`,
-      "utf8",
-    );
+    const target = path.join(this.dataDir, STATE_FILE);
+    const temporary = `${target}.${crypto.randomUUID()}.tmp`;
+    const handle = await fs.open(temporary, "wx", 0o600);
+    try {
+      try {
+        await handle.writeFile(`${JSON.stringify(state, null, 2)}\n`, "utf8");
+      } finally {
+        await handle.close();
+      }
+      await fs.rename(temporary, target);
+    } finally {
+      await fs.rm(temporary, { force: true });
+    }
     return state;
   }
 }
 
-async function readUrl(value: string): Promise<Buffer> {
-  const url = new URL(value);
-  if (url.protocol === "file:") return fs.readFile(url);
-  if (url.protocol !== "http:" && url.protocol !== "https:")
-    throw new Error("Update URL must use http, https, or file");
-  const response = await fetch(url);
-  if (!response.ok)
-    throw new Error(`Update request failed with HTTP ${response.status}`);
-  return Buffer.from(await response.arrayBuffer());
+/**
+ * Consumes the pending-install marker written by prepareInstall. Returns the
+ * installer only if it still hashes to what was verified; the marker is
+ * removed either way so a bad artifact is never retried on every quit.
+ * Synchronous because it runs inside Electron's before-quit.
+ */
+export function takePendingInstall(
+  dataDir: string,
+): { version: string; artifactPath: string } | undefined {
+  const file = path.join(dataDir, PENDING_FILE);
+  let raw: string;
+  try {
+    raw = fsSync.readFileSync(file, "utf8");
+  } catch {
+    return undefined;
+  }
+  try {
+    fsSync.unlinkSync(file);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+    console.warn("Removing update-pending marker failed:", error);
+    return undefined;
+  }
+  let value: unknown;
+  try {
+    value = JSON.parse(raw);
+  } catch {
+    return undefined;
+  }
+  if (!value || typeof value !== "object" || Array.isArray(value))
+    return undefined;
+  const { version, artifactPath, sha256 } = value as Record<string, unknown>;
+  if (
+    typeof version !== "string" ||
+    typeof artifactPath !== "string" ||
+    typeof sha256 !== "string" ||
+    !/^[0-9a-f]{64}$/i.test(sha256)
+  )
+    return undefined;
+  try {
+    if (!fsSync.statSync(artifactPath).isFile()) return undefined;
+    const fd = fsSync.openSync(artifactPath, "r");
+    const hash = crypto.createHash("sha256");
+    try {
+      if (!fsSync.fstatSync(fd).isFile()) return undefined;
+      const buffer = Buffer.alloc(64 * 1024);
+      let bytesRead: number;
+      while (
+        (bytesRead = fsSync.readSync(fd, buffer, 0, buffer.length, null)) > 0
+      )
+        hash.update(buffer.subarray(0, bytesRead));
+    } finally {
+      fsSync.closeSync(fd);
+    }
+    const digest = hash.digest("hex");
+    if (digest.toLowerCase() !== sha256.toLowerCase()) return undefined;
+  } catch {
+    return undefined;
+  }
+  return { version, artifactPath };
+}
+
+const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "[::1]"]);
+
+/** Updates come over https; plain http is only allowed to a local test server. */
+export async function readUrl(
+  value: string,
+  maxBytes = 512 * 1024 * 1024,
+  timeoutMs = 120_000,
+): Promise<Buffer> {
+  if (
+    !Number.isSafeInteger(timeoutMs) ||
+    timeoutMs < 1 ||
+    timeoutMs > 2_147_483_647
+  )
+    throw new RangeError(
+      "Update timeout must be an integer between 1 and 2147483647 milliseconds",
+    );
+  if (!Number.isSafeInteger(maxBytes) || maxBytes < 1)
+    throw new RangeError("Update byte limit must be a positive safe integer");
+  let url = new URL(value);
+  const controller = new AbortController();
+  const timer = setTimeout(
+    () => controller.abort(new Error("Update request timed out")),
+    timeoutMs,
+  );
+  timer.unref();
+  try {
+    for (let redirects = 0; ; redirects++) {
+      const local =
+        url.protocol === "http:" && LOOPBACK_HOSTS.has(url.hostname);
+      if (url.protocol !== "https:" && !local)
+        throw new Error("Update URL must use https");
+      controller.signal.throwIfAborted();
+      const response = await fetch(url, {
+        redirect: "manual",
+        signal: controller.signal,
+      });
+      if ([301, 302, 303, 307, 308].includes(response.status)) {
+        await response.body?.cancel();
+        if (redirects >= 5) throw new Error("Update redirect limit exceeded");
+        const location = response.headers.get("location");
+        if (!location) throw new Error("Update redirect is missing Location");
+        url = new URL(location, url);
+        continue;
+      }
+      if (!response.ok) {
+        await response.body?.cancel().catch(() => undefined);
+        throw new Error(`Update request failed with HTTP ${response.status}`);
+      }
+      const declared = response.headers.get("content-length");
+      if (declared && /^\d+$/.test(declared) && Number(declared) > maxBytes) {
+        await response.body?.cancel();
+        throw new Error("Update response exceeds the byte limit");
+      }
+      if (!response.body) return Buffer.alloc(0);
+      const reader = response.body.getReader();
+      const chunks: Buffer[] = [];
+      let bytes = 0;
+      try {
+        while (true) {
+          const { done, value: chunk } = await reader.read();
+          if (done) break;
+          bytes += chunk.byteLength;
+          if (bytes > maxBytes)
+            throw new Error("Update response exceeds the byte limit");
+          chunks.push(Buffer.from(chunk));
+        }
+        return Buffer.concat(chunks, bytes);
+      } catch (error) {
+        await reader.cancel().catch(() => undefined);
+        throw error;
+      } finally {
+        reader.releaseLock();
+      }
+    }
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 function compareVersions(left: string, right: string): number {

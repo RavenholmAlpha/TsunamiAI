@@ -1,5 +1,6 @@
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
+import { ArtifactPanel } from "../src/renderer/ArtifactPanel.js";
 import { GoalPanel } from "../src/renderer/GoalPanel.js";
 import { McpSettings } from "../src/renderer/McpSettings.js";
 import { SchedulePanel } from "../src/renderer/SchedulePanel.js";
@@ -47,5 +48,25 @@ describe("panel localization copy", () => {
     expect(goals).toContain("Aucun objectif");
     expect(schedule).toContain("Automatisations");
     expect(schedule).toContain("Aucune exécution");
+  });
+
+  it("localizes the artifact panel and never ships a dead remove control", () => {
+    const zh = renderToStaticMarkup(
+      <ArtifactPanel
+        projectId="p"
+        language="zh-CN"
+        onRequest={async () => []}
+      />,
+    );
+    expect(zh).toContain("工件与附件");
+    expect(zh).toContain("暂无附件或工件。");
+    expect(zh).toContain("刷新");
+    expect(zh).not.toContain("No attachments.");
+    const en = renderToStaticMarkup(
+      <ArtifactPanel projectId="p" onRequest={async () => []} />,
+    );
+    expect(en).toContain("Attachments");
+    expect(en).toContain("No attachments.");
+    expect(en).not.toContain("Remove (unavailable)");
   });
 });

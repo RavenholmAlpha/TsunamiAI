@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import type { Language } from "../shared/contracts";
+import { AppIcon } from "./AppIcons";
 import { filterSlashCommands, type SlashCommand } from "./slashCommands";
 import { useModalDialog } from "./ui/primitives";
 
@@ -70,6 +71,27 @@ function OpenCommandPalette({
   );
   useEffect(() => setIndex(0), [query]);
   const active = items[Math.min(index, items.length - 1)];
+  const groups = useMemo(() => {
+    const zh = language === "zh-CN";
+    const sections = [
+      {
+        id: "quick",
+        label: zh ? "快捷操作" : "Quick actions",
+        items: items.filter((item) => item.kind === "new-session"),
+      },
+      {
+        id: "commands",
+        label: zh ? "命令" : "Commands",
+        items: items.filter((item) => item.kind === "command"),
+      },
+      {
+        id: "sessions",
+        label: zh ? "会话" : "Sessions",
+        items: items.filter((item) => item.kind === "session"),
+      },
+    ];
+    return sections.filter((section) => section.items.length > 0);
+  }, [items, language]);
   const pick = (item: PaletteItem | undefined) => {
     if (!item) return;
     onClose();
@@ -86,62 +108,71 @@ function OpenCommandPalette({
         aria-label={language === "zh-CN" ? "命令面板" : "Command palette"}
         onMouseDown={(event) => event.stopPropagation()}
       >
-        <input
-          value={query}
-          role="combobox"
-          aria-expanded="true"
-          aria-controls="palette-list"
-          aria-activedescendant={active ? `palette-${active.id}` : undefined}
-          placeholder={
-            language === "zh-CN"
-              ? "搜索命令或会话…"
-              : "Search commands and sessions…"
-          }
-          onChange={(event) => setQuery(event.target.value)}
-          onKeyDown={(event) => {
-            if (event.key === "ArrowDown" || event.key === "ArrowUp") {
-              event.preventDefault();
-              if (items.length === 0) return;
-              const delta = event.key === "ArrowDown" ? 1 : -1;
-              setIndex(
-                (current) => (current + delta + items.length) % items.length,
-              );
-            } else if (
-              event.key === "Enter" &&
-              !event.nativeEvent.isComposing
-            ) {
-              event.preventDefault();
-              pick(active);
+        <div className="palette-search">
+          <AppIcon name="search" size={14} />
+          <input
+            value={query}
+            role="combobox"
+            aria-expanded="true"
+            aria-controls="palette-list"
+            aria-activedescendant={active ? `palette-${active.id}` : undefined}
+            placeholder={
+              language === "zh-CN"
+                ? "搜索命令或会话…"
+                : "Search commands and sessions…"
             }
-          }}
-        />
-        <div id="palette-list" role="listbox" className="palette-list">
-          {items.map((item) => (
-            <div
-              key={item.id}
-              id={`palette-${item.id}`}
-              role="option"
-              tabIndex={-1}
-              aria-selected={item === active}
-              className={`palette-item ${item === active ? "active" : ""}`}
-              onMouseDown={(event) => {
+            onChange={(event) => setQuery(event.target.value)}
+            onKeyDown={(event) => {
+              if (event.key === "ArrowDown" || event.key === "ArrowUp") {
                 event.preventDefault();
-                pick(item);
-              }}
-              onKeyDown={() => {}}
-            >
-              <span className="palette-kind">
-                {item.kind === "session"
-                  ? language === "zh-CN"
-                    ? "会话"
-                    : "Session"
-                  : item.kind === "new-session"
-                    ? "+"
-                    : language === "zh-CN"
-                      ? "命令"
-                      : "Command"}
-              </span>
-              <span className="truncate">{item.label}</span>
+                if (items.length === 0) return;
+                const delta = event.key === "ArrowDown" ? 1 : -1;
+                setIndex(
+                  (current) => (current + delta + items.length) % items.length,
+                );
+              } else if (
+                event.key === "Enter" &&
+                !event.nativeEvent.isComposing
+              ) {
+                event.preventDefault();
+                pick(active);
+              }
+            }}
+          />
+          <kbd>Esc</kbd>
+        </div>
+        <div id="palette-list" role="listbox" className="palette-list">
+          {groups.map((group) => (
+            <div className="palette-group" key={group.id}>
+              <div className="palette-group-label">{group.label}</div>
+              {group.items.map((item) => (
+                <div
+                  key={item.id}
+                  id={`palette-${item.id}`}
+                  role="option"
+                  tabIndex={-1}
+                  aria-selected={item === active}
+                  className={`palette-item${item === active ? " active" : ""}`}
+                  onMouseDown={(event) => {
+                    event.preventDefault();
+                    pick(item);
+                  }}
+                >
+                  <span className="palette-kind" aria-hidden="true">
+                    <AppIcon
+                      name={
+                        item.kind === "session"
+                          ? "chat"
+                          : item.kind === "new-session"
+                            ? "plus"
+                            : "sparkles"
+                      }
+                      size={13}
+                    />
+                  </span>
+                  <span className="truncate">{item.label}</span>
+                </div>
+              ))}
             </div>
           ))}
           {items.length === 0 && (
@@ -150,6 +181,18 @@ function OpenCommandPalette({
             </div>
           )}
         </div>
+        <footer className="palette-footer">
+          <span>
+            <kbd>↑</kbd>
+            <kbd>↓</kbd> {language === "zh-CN" ? "选择" : "navigate"}
+          </span>
+          <span>
+            <kbd>Enter</kbd> {language === "zh-CN" ? "打开" : "open"}
+          </span>
+          <span>
+            <kbd>Esc</kbd> {language === "zh-CN" ? "关闭" : "close"}
+          </span>
+        </footer>
       </div>
     </div>
   );

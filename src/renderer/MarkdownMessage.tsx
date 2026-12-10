@@ -1,7 +1,27 @@
 import hljs from "highlight.js/lib/common";
 import { marked } from "marked";
-import { memo, useCallback, useMemo, useRef } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef } from "react";
+import type { Language } from "../shared/contracts.js";
 import { escapeHtml, isSafeExternalUrl } from "../shared/safe-url.js";
+
+const COPY = {
+  "zh-CN": {
+    copy: "复制",
+    label: "复制代码",
+    copying: "复制中…",
+    copied: "已复制",
+    copiedLabel: "已复制代码",
+    failed: "复制失败，重试",
+  },
+  "en-US": {
+    copy: "Copy",
+    label: "Copy code",
+    copying: "Copying…",
+    copied: "Copied",
+    copiedLabel: "Code copied",
+    failed: "Copy failed, retry",
+  },
+};
 
 // Configure marked defaults
 marked.setOptions({
@@ -31,7 +51,11 @@ export function highlightCode(text: string, language: string): string {
 // Custom renderer to format code blocks with header and copy button
 const renderer = new marked.Renderer();
 
-renderer.code = function ({ text, lang }: { text: string; lang?: string }) {
+function renderCode(
+  { text, lang }: { text: string; lang?: string },
+  uiLanguage: Language,
+) {
+  const labels = COPY[uiLanguage];
   const language = (lang || "").trim() || "text";
   const safeLang = language.replace(/[^a-zA-Z0-9_-]/g, "");
   const escaped = highlightCode(text, safeLang);
@@ -42,18 +66,18 @@ renderer.code = function ({ text, lang }: { text: string; lang?: string }) {
 <div class="md-code-block" data-language="${safeLang}">
   <div class="md-code-header">
     <span class="md-code-lang">${safeLang}</span>
-    <button type="button" class="md-code-copy-btn" data-raw="${encodedRaw}" aria-label="复制代码">
+    <button type="button" class="md-code-copy-btn" data-raw="${encodedRaw}" aria-label="${labels.label}">
       <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
         <rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect>
         <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path>
       </svg>
-      <span>复制</span>
+      <span>${labels.copy}</span>
     </button>
   </div>
   <pre><code class="hljs language-${safeLang}">${escaped}</code></pre>
 </div>
 `;
-};
+}
 
 renderer.link = function ({
   href,
@@ -92,9 +116,17 @@ renderer.image = function ({
 };
 
 /** Render untrusted Markdown to HTML with raw HTML and unsafe URLs neutralized. */
-export function renderMarkdown(content: string): string {
+export function renderMarkdown(
+  content: string,
+  language: Language = "zh-CN",
+): string {
   try {
-    return marked.parse(content, { renderer }) as string;
+    const localized = new marked.Renderer();
+    localized.code = (token) => renderCode(token, language);
+    localized.link = renderer.link;
+    localized.image = renderer.image;
+    localized.html = renderer.html;
+    return marked.parse(content, { renderer: localized }) as string;
   } catch {
     return escapeHtml(content);
   }
@@ -103,39 +135,75 @@ export function renderMarkdown(content: string): string {
 function MarkdownMessageImpl({
   content,
   className = "",
+  language = "zh-CN",
 }: {
   content: string;
   className?: string;
+  language?: Language;
 }) {
   const containerRef = useRef<HTMLDivElement>(null);
+  const labels = COPY[language];
 
-  const html = useMemo(() => renderMarkdown(content), [content]);
+  const html = useMemo(
+    () => renderMarkdown(content, language),
+    [content, language],
+  );
 
-  // Click delegation for code block copy buttons
-  const handleClick = useCallback((e: React.MouseEvent) => {
-    const target = e.target as HTMLElement;
-    const btn = target.closest<HTMLButtonElement>(".md-code-copy-btn");
-    if (!btn) return;
+  const resetTimers = useRef(
+    new Map<HTMLButtonElement, ReturnType<typeof setTimeout>>(),
+  );
+  useEffect(
+    () => () => {
+      for (const timer of resetTimers.current.values()) clearTimeout(timer);
+      resetTimers.current.clear();
+    },
+    [],
+  );
 
-    e.preventDefault();
-    e.stopPropagation();
-
-    const raw = btn.getAttribute("data-raw");
-    if (!raw) return;
-
-    const decoded = decodeURIComponent(raw);
-    void navigator.clipboard.writeText(decoded);
-
-    const span = btn.querySelector("span");
-    const originalText = span ? span.textContent : "复制";
-    if (span) span.textContent = "已复制";
-    btn.classList.add("copied");
-
-    setTimeout(() => {
-      if (span) span.textContent = originalText;
+  // Click delegation for code block copy buttons.
+  const handleClick = useCallback(
+    async (e: React.MouseEvent) => {
+      const target = e.target as HTMLElement;
+      const btn = target.closest<HTMLButtonElement>(".md-code-copy-btn");
+      if (!btn || btn.disabled || !containerRef.current?.contains(btn)) return;
+      e.preventDefault();
+      e.stopPropagation();
+      const raw = btn.getAttribute("data-raw");
+      if (raw === null) return;
+      const previous = resetTimers.current.get(btn);
+      if (previous) clearTimeout(previous);
+      resetTimers.current.delete(btn);
+      btn.disabled = true;
       btn.classList.remove("copied");
-    }, 2000);
-  }, []);
+      btn.setAttribute("aria-busy", "true");
+      const span = btn.querySelector("span");
+      if (span) span.textContent = labels.copying;
+      try {
+        if (!navigator.clipboard?.writeText)
+          throw new Error("Clipboard unavailable");
+        await navigator.clipboard.writeText(decodeURIComponent(raw));
+        if (!containerRef.current?.contains(btn)) return;
+        if (span) span.textContent = labels.copied;
+        btn.setAttribute("aria-label", labels.copiedLabel);
+        btn.classList.add("copied");
+      } catch {
+        if (!containerRef.current?.contains(btn)) return;
+        if (span) span.textContent = labels.failed;
+        btn.setAttribute("aria-label", labels.failed);
+      } finally {
+        btn.disabled = false;
+        btn.removeAttribute("aria-busy");
+      }
+      const timer = setTimeout(() => {
+        if (span) span.textContent = labels.copy;
+        btn.setAttribute("aria-label", labels.label);
+        btn.classList.remove("copied");
+        resetTimers.current.delete(btn);
+      }, 2000);
+      resetTimers.current.set(btn, timer);
+    },
+    [labels],
+  );
 
   return (
     <div
