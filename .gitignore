@@ -2,6 +2,9 @@ node_modules/
 dist-electron/
 dist-renderer/
 dist-browser/
+dist-python/
+dist-search-tools/
+dist-update/
 dist/
 release/
 .tsbuildinfo
@@ -14,4 +17,7 @@ vault/
 cockpit-tools/
 artifacts/
 output/
-vault/
+python/mathskill/.venv/
+python/**/__pycache__/
+python/**/.pytest_cache/
+python/**/*.egg-info/

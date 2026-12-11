@@ -4,6 +4,7 @@ import type {
   BrowserSurfaceApi,
   BrowserSurfaceState,
   Language,
+  RunEvent,
 } from "../shared/contracts.js";
 import { AppIcon } from "./AppIcons";
 import {
@@ -29,6 +30,9 @@ export interface BrowserPanelProps {
   surface?: BrowserSurfaceApi;
   projectId?: string;
   language?: Language;
+  subscribe?: (listener: (event: RunEvent) => void) => () => void;
+  focusUrl?: string;
+  focusSeq?: number;
   onRequest: (
     method: "browserOpen" | "browserAction" | "browserClose",
     params?: Record<string, unknown>,
@@ -201,23 +205,54 @@ export function browserUrlIssue(
 
 function AgentBrowserPanel({
   onRequest,
+  subscribe,
+  focusUrl,
+  focusSeq,
   labels,
   copy,
   language = "en-US",
 }: BrowserPanelProps) {
   const zh = language === "zh-CN";
   const textCopy = { ...browserPanelCopyFor(language), ...labels, ...copy };
-  const [url, setUrl] = useState("");
+  const [url, setUrl] = useState(focusUrl ?? "");
   const [selector, setSelector] = useState("");
   const [text, setText] = useState("");
   const [result, setResult] = useState<unknown>();
   const [error, setError] = useState<string>();
   const [busy, setBusy] = useState(false);
-  const [live, setLive] = useState(false);
+  const [live, setLive] = useState(Boolean(focusUrl));
+  const [agentNotice, setAgentNotice] = useState<string>();
   const [frame, setFrame] = useState<string>();
   const [frameError, setFrameError] = useState<string>();
   const addressRef = useRef<HTMLInputElement>(null);
   const inFlight = useRef(false);
+
+  useEffect(() => {
+    if (!focusUrl) return;
+    setUrl(focusUrl);
+    setLive(true);
+    setAgentNotice(
+      zh ? `代理正在访问 ${focusUrl}` : `Agent opened ${focusUrl}`,
+    );
+  }, [focusUrl, focusSeq, zh]);
+
+  useEffect(() => {
+    if (!subscribe) return;
+    return subscribe((event) => {
+      if (event.type === "browser.activity") {
+        const nextUrl =
+          typeof event.payload.url === "string" ? event.payload.url : undefined;
+        const act = String(event.payload.action ?? "action");
+        if (nextUrl) setUrl(nextUrl);
+        setLive(true);
+        setAgentNotice(
+          zh
+            ? `代理浏览器动作：${act}${nextUrl ? ` · ${nextUrl}` : ""}`
+            : `Agent browser ${act}${nextUrl ? ` · ${nextUrl}` : ""}`,
+        );
+      }
+    });
+  }, [subscribe, zh]);
 
   const refreshFrame = async () => {
     // Skip a tick instead of queueing when a frame is still being captured.
@@ -310,6 +345,12 @@ function AgentBrowserPanel({
         }
       />
       <div className="browser-panel-body">
+        {agentNotice && (
+          <div className="sci-live-banner" role="status">
+            <AppIcon name="browser" size={14} />
+            <span className="truncate">{agentNotice}</span>
+          </div>
+        )}
         <div className="browser-panel-status">
           <span className="browser-panel-status-icon" aria-hidden="true">
             <AppIcon name="browser" size={18} />
@@ -767,7 +808,17 @@ export function BrowserPanel(props: BrowserPanelProps) {
     copyLanguage(props.labels) ??
     "en-US";
   const zh = language === "zh-CN";
-  const [mode, setMode] = useState<"web" | "agent">(surface ? "web" : "agent");
+  const [mode, setMode] = useState<"web" | "agent">(
+    surface && !props.focusUrl ? "web" : "agent",
+  );
+  useEffect(() => {
+    if (!props.subscribe) return;
+    return props.subscribe((event) => {
+      if (event.type === "browser.activity") {
+        setMode("agent");
+      }
+    });
+  }, [props.subscribe]);
   if (!surface) return <AgentBrowserPanel {...props} language={language} />;
   return (
     <section className="browser-workspace browser-panel">

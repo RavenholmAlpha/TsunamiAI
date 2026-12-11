@@ -37,4 +37,60 @@ for (const defaults of [
   });
 }
 
+// Register scientific LaTeX & BibTeX Monarch syntax highlighting
+if (!monaco.languages.getLanguages().some((l) => l.id === "latex")) {
+  monaco.languages.register({
+    id: "latex",
+    extensions: [".tex", ".ltx", ".sty", ".cls"],
+    aliases: ["LaTeX", "TeX", "latex", "tex"],
+  });
+  monaco.languages.setMonarchTokensProvider("latex", {
+    tokenizer: {
+      root: [
+        [/%.*$/, "comment"],
+        [/\$\$/, { token: "string.math", next: "@displayMath" }],
+        [/\$/, { token: "string.math", next: "@inlineMath" }],
+        [/\\(?:begin|end)\{[^}]+\}/, "keyword"],
+        [
+          /\\(?:section|subsection|subsubsection|chapter|label|ref|eqref|cite|usepackage|documentclass)\b/,
+          "type.identifier",
+        ],
+        [/\\[a-zA-Z@]+\*?/, "keyword"],
+        [/[{}[\]()]/, "delimiter.bracket"],
+        [/\d+(?:\.\d+)?/, "number"],
+      ],
+      inlineMath: [
+        [/\$/, { token: "string.math", next: "@pop" }],
+        [/\\[a-zA-Z]+/, "keyword"],
+        [/[^$\\]+/, "string.math"],
+      ],
+      displayMath: [
+        [/\$\$/, { token: "string.math", next: "@pop" }],
+        [/\\[a-zA-Z]+/, "keyword"],
+        [/[^$\\]+/, "string.math"],
+      ],
+    },
+  });
+}
+
+if (!monaco.languages.getLanguages().some((l) => l.id === "bibtex")) {
+  monaco.languages.register({
+    id: "bibtex",
+    extensions: [".bib"],
+    aliases: ["BibTeX", "bibtex"],
+  });
+  monaco.languages.setMonarchTokensProvider("bibtex", {
+    tokenizer: {
+      root: [
+        [/%.*$/, "comment"],
+        [/@[a-zA-Z]+/, "keyword"],
+        [/[a-zA-Z_-]+(?=\s*=)/, "attribute.name"],
+        [/"([^"\\]|\\.)*"/, "string"],
+        [/[{}(),=]/, "delimiter"],
+        [/\d+/, "number"],
+      ],
+    },
+  });
+}
+
 export { monaco };

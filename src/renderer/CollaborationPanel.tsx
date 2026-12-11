@@ -64,9 +64,12 @@ export function CollaborationPanel({
   const reload = useCallback(async () => {
     const version = generation.current;
     try {
-      const values = (await request(
-        "listInteractions",
-      )) as InteractionRequest[];
+      const rawValues = await request("listInteractions");
+      const values: InteractionRequest[] = Array.isArray(rawValues)
+        ? (rawValues as InteractionRequest[])
+        : Array.isArray((rawValues as { questions?: unknown })?.questions)
+          ? (rawValues as { questions: InteractionRequest[] }).questions
+          : [];
       const proposal = (await request("getPlan", {
         planId: "plan_" + sessionId,
       })) as PlanVersion | null;
@@ -74,7 +77,9 @@ export function CollaborationPanel({
       setQuestions(
         values.filter(
           (item) =>
-            item.projectId === projectId && item.sessionId === sessionId,
+            item &&
+            item.projectId === projectId &&
+            item.sessionId === sessionId,
         ),
       );
       setPlan(

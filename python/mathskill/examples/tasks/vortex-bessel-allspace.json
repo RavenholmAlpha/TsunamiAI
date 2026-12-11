@@ -1,0 +1,21 @@
+{
+  "task_id": "vortex-2d-polar-bessel-integral",
+  "operation": "integrate",
+  "domain": "complex",
+  "symbols": {
+    "r": {"positive": true},
+    "phi": {"real": true},
+    "a": {"positive": true},
+    "k": {"positive": true}
+  },
+  "expression": "r * (r**2 * exp(-a * r**2)) * exp(I * (2 * phi - k * r * sin(phi)))",
+  "integrations": [
+    {"variable": "phi", "limits": ["0", "2*pi"]},
+    {"variable": "r", "limits": ["0", "oo"]}
+  ],
+  "context": {
+    "goal": "All-space 2D polar Fourier-Bessel projection of l=2 vortex mode",
+    "conventions": "Azimuthal Jacobi-Anger reduction to J_2(k*r) followed by radial Hankel-Gaussian integral"
+  },
+  "source_blocks": []
+}

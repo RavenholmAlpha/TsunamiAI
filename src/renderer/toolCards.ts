@@ -44,6 +44,23 @@ export function parseToolCall(
 }
 
 function toolSummary(args: Record<string, unknown>): string {
+  const taskObj =
+    args.task && typeof args.task === "object" && !Array.isArray(args.task)
+      ? (args.task as Record<string, unknown>)
+      : undefined;
+  if (taskObj && typeof taskObj.operation === "string") {
+    const detail =
+      taskObj.expression ??
+      taskObj.equation ??
+      taskObj.left ??
+      taskObj.target ??
+      taskObj.title;
+    const suffix =
+      typeof detail === "string" && detail.trim()
+        ? `: ${detail.split("\n")[0]}`
+        : "";
+    return `${taskObj.operation}${suffix}`.slice(0, 200);
+  }
   for (const key of [
     "path",
     "filePath",
@@ -52,6 +69,13 @@ function toolSummary(args: Record<string, unknown>): string {
     "cmd",
     "pattern",
     "query",
+    "abstract_query",
+    "expression",
+    "title",
+    "block_id",
+    "run_id",
+    "document_id",
+    "source",
     "url",
   ]) {
     const value = args[key];

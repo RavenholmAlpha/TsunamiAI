@@ -1,0 +1,14 @@
+{
+  "profile_id": "local-model-v1",
+  "provider": "local_sentence_transformers",
+  "model": "REPLACE_WITH_MODEL_ID",
+  "model_path": "models/REPLACE_WITH_LOCAL_DIRECTORY",
+  "revision": "REPLACE_WITH_CHECKPOINT_REVISION",
+  "dimension": 384,
+  "dtype": "float32",
+  "metric": "cosine",
+  "normalization": "l2",
+  "document_prefix": "",
+  "query_prefix": "",
+  "preprocessing_version": "1"
+}

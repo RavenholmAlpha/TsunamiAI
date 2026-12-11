@@ -1,0 +1,27 @@
+{
+  "task_id": "radial-change-derivative",
+  "operation": "differentiate",
+  "symbols": {
+    "a": {
+      "positive": true
+    },
+    "b": {
+      "positive": true
+    },
+    "chi": {
+      "real": true
+    }
+  },
+  "expression": "a**2+b**2-2*a*b*cos(chi)",
+  "variable": "chi",
+  "source_blocks": [
+    "a40e6f4984eaa86df542344ec58121ba",
+    "ca67d69c2dd47ac62ef789eeb7059ad1"
+  ],
+  "context": {
+    "scope": "AI-transcribed selected local algebra; not a full NCS derivation proof",
+    "source_equations": "Equations (28),(29); derivative of p_perp^2, divide result by 2 to obtain p_perp dp_perp/dchi",
+    "origin": "ai_draft",
+    "limitations": "Original formula conventions and global normalization are not independently established"
+  }
+}

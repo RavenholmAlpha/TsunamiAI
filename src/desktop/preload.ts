@@ -1,4 +1,4 @@
-import { contextBridge, ipcRenderer } from "electron";
+import { contextBridge, ipcRenderer, webUtils } from "electron";
 import { installRendererHostRequests } from "../renderer/host-request.js";
 import type {
   BrowserSurfaceBounds,
@@ -22,6 +22,7 @@ async function invokeHost(
 }
 
 const api: IpcApi = {
+  platform: process.platform,
   cancelRequest: (requestId) =>
     ipcRenderer.send("tsunami:cancel-request", requestId),
   browserSurface: {
@@ -91,6 +92,21 @@ const api: IpcApi = {
     ipcRenderer.invoke("tsunami:pick-project") as Promise<string | undefined>,
   pickFile: () =>
     ipcRenderer.invoke("tsunami:pick-file") as Promise<string | undefined>,
+  pickLiteratureFiles: () =>
+    ipcRenderer.invoke("tsunami:pick-literature-files") as Promise<
+      string[] | undefined
+    >,
+  pickLiteratureFolder: () =>
+    ipcRenderer.invoke("tsunami:pick-literature-folder") as Promise<
+      string | undefined
+    >,
+  getPathForFile: (file: File) => {
+    try {
+      return webUtils.getPathForFile(file);
+    } catch {
+      return "";
+    }
+  },
   revealProjectFile: (projectId: string, relativePath: string) =>
     ipcRenderer.invoke(
       "tsunami:reveal-project-file",
@@ -117,6 +133,27 @@ const api: IpcApi = {
     ipcRenderer.invoke("tsunami:window-minimize") as Promise<void>,
   maximizeWindow: () =>
     ipcRenderer.invoke("tsunami:window-maximize") as Promise<void>,
+  exportReportHtmlDialog: (
+    projectId: string,
+    reportId: string,
+    theme?: "light" | "dark",
+  ) =>
+    ipcRenderer.invoke(
+      "tsunami:export-report-html",
+      projectId,
+      reportId,
+      theme,
+    ) as Promise<{ ok: boolean; path?: string; canceled?: boolean }>,
+  exportReportPdf: (projectId: string, reportId: string) =>
+    ipcRenderer.invoke(
+      "tsunami:export-report-pdf",
+      projectId,
+      reportId,
+    ) as Promise<{
+      ok: boolean;
+      path?: string;
+      canceled?: boolean;
+    }>,
   isWindowMaximized: () =>
     ipcRenderer.invoke("tsunami:window-is-maximized") as Promise<boolean>,
   growWindowRight: (delta: number) =>

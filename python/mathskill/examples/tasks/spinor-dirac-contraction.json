@@ -1,0 +1,35 @@
+{
+  "task_id": "vortex-dirac-spinor-lightfront-current",
+  "operation": "matrix_algebra",
+  "domain": "complex",
+  "dirac_basis": {
+    "representation": "dirac_standard",
+    "metric": "(+,-,-,-)"
+  },
+  "symbols": {
+    "r": {"positive": true},
+    "phi": {"real": true},
+    "kappa": {"positive": true},
+    "alpha": {"positive": true}
+  },
+  "vectors": {
+    "psi_f": [
+      "besselj(1, kappa * r) * exp(I * phi)",
+      "0",
+      "0",
+      "I * alpha * besselj(2, kappa * r) * exp(I * 2 * phi)"
+    ],
+    "psi_i": [
+      "besselj(0, kappa * r)",
+      "0",
+      "0",
+      "I * alpha * besselj(1, kappa * r) * exp(I * phi)"
+    ]
+  },
+  "target": "dirac_bar(psi_f) * (gamma_0 - gamma_3) * psi_i",
+  "context": {
+    "goal": "Contract 4-component Dirac vortex spinors with spin-orbit shifted Bessel orders",
+    "conventions": "Standard Dirac representation, West-Coast metric (+,-,-,-)"
+  },
+  "source_blocks": []
+}

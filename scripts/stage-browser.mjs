@@ -13,12 +13,47 @@ const source = path.join(
   path.dirname(browserDirectory),
   `chromium_headless_shell-${buildNumber}`,
 );
-const sourceExecutable = path.join(source, "chrome-win", "headless_shell.exe");
-try {
-  await fs.access(sourceExecutable);
-} catch {
+
+const relativeCandidates =
+  process.platform === "win32"
+    ? [
+        path.join("chrome-headless-shell-win64", "chrome-headless-shell.exe"),
+        path.join("chrome-win", "headless_shell.exe"),
+      ]
+    : process.platform === "darwin"
+      ? process.arch === "arm64"
+        ? [
+            path.join(
+              "chrome-headless-shell-mac-arm64",
+              "chrome-headless-shell",
+            ),
+            path.join("chrome-mac-arm64", "headless_shell"),
+            path.join("chrome-mac", "headless_shell"),
+          ]
+        : [
+            path.join("chrome-headless-shell-mac-x64", "chrome-headless-shell"),
+            path.join("chrome-mac", "headless_shell"),
+          ]
+      : [
+          path.join("chrome-headless-shell-linux64", "chrome-headless-shell"),
+          path.join("chrome-linux", "headless_shell"),
+        ];
+
+let foundExecutable = null;
+for (const relative of relativeCandidates) {
+  const candidate = path.join(source, relative);
+  try {
+    await fs.access(candidate);
+    foundExecutable = candidate;
+    break;
+  } catch {
+    /* try next layout */
+  }
+}
+
+if (!foundExecutable) {
   throw new Error(
-    `Playwright Chromium is missing. Run: npx playwright install chromium`,
+    `Playwright Chromium headless shell is missing under ${source}. Run: npx playwright install chromium`,
   );
 }
 
@@ -32,5 +67,10 @@ if (!destination.startsWith(path.resolve(workspace, "dist-browser") + path.sep))
   throw new Error("Browser staging target escaped the workspace");
 await fs.rm(destination, { recursive: true, force: true });
 await fs.mkdir(path.dirname(destination), { recursive: true });
-await fs.cp(source, destination, { recursive: true });
-console.log(`Staged Playwright Chromium ${buildNumber} at ${destination}`);
+await fs.cp(source, destination, {
+  recursive: true,
+  verbatimSymlinks: process.platform !== "win32",
+});
+console.log(
+  `Staged Playwright Chromium ${buildNumber} (${process.platform}/${process.arch}) at ${destination}`,
+);

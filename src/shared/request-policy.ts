@@ -27,6 +27,25 @@ const READ_METHODS = new Set([
   "listProjectTree",
   "readProjectFile",
   "listAttachments",
+  "readAttachment",
+  "readAttachmentImage",
+  "sciDoctor",
+  "sciKbStats",
+  "sciDocuments",
+  "sciSections",
+  "sciRadarList",
+  "sciCards",
+  "sciSearch",
+  "sciRoute",
+  "sciShow",
+  "sciRuns",
+  "sciReadRun",
+  "sciJobStatus",
+  "sciReadSourceFile",
+  "sciExternalRoots",
+  "sciReviewList",
+  "sciProfiles",
+  "sciCheck",
   "listPlugins",
   "memorySnapshot",
   "recallMemory",
@@ -38,7 +57,22 @@ const READ_METHODS = new Set([
 export function isReadOnlyRequest(method: string): boolean {
   return READ_METHODS.has(method);
 }
+const LONG_SCI_METHODS = new Set([
+  "sciCompute",
+  "sciPlot",
+  "sciRunScript",
+  "sciJobSubmit",
+  "sciIngest",
+  "sciBatchIngest",
+  "sciPromoteDocToGlobal",
+  "sciRadarScan",
+  "sciEmbed",
+  "sciRebuild",
+  "sciCheck",
+  "sciCardExtract",
+]);
 export function requestTimeoutMs(method: string): number {
+  if (LONG_SCI_METHODS.has(method)) return 180_000;
   return isReadOnlyRequest(method) || method === "abortRun" ? 15_000 : 30_000;
 }
 export interface HostRequestOptions {

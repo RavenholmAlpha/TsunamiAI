@@ -1,0 +1,6 @@
+{
+  "task_id": "trigonometric-identity",
+  "operation": "simplify",
+  "symbols": {"x": {"real": true}},
+  "expression": "sin(x)**2 + cos(x)**2"
+}

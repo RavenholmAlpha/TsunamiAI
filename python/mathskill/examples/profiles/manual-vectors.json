@@ -1,0 +1,13 @@
+{
+  "profile_id": "manual-demo-v1",
+  "provider": "manual",
+  "model": "handcrafted-test-vectors-not-semantic",
+  "revision": "1",
+  "dimension": 2,
+  "dtype": "float32",
+  "metric": "l2",
+  "normalization": "none",
+  "document_prefix": "",
+  "query_prefix": "",
+  "preprocessing_version": "1"
+}

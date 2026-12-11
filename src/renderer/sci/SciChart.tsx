@@ -1,0 +1,558 @@
+import {
+  BarChart,
+  CustomChart,
+  HeatmapChart,
+  LineChart,
+  ScatterChart,
+} from "echarts/charts";
+import {
+  DataZoomComponent,
+  GridComponent,
+  LegendComponent,
+  TitleComponent,
+  ToolboxComponent,
+  TooltipComponent,
+  VisualMapComponent,
+} from "echarts/components";
+import * as echarts from "echarts/core";
+import { CanvasRenderer, SVGRenderer } from "echarts/renderers";
+import { useEffect, useMemo, useRef, useState } from "react";
+import type { Language } from "../../shared/contracts.js";
+import type { SciPlotSpec } from "../../shared/sci-contracts.js";
+import { renderLatexHtml } from "./mathRender";
+
+echarts.use([
+  LineChart,
+  ScatterChart,
+  HeatmapChart,
+  BarChart,
+  CustomChart,
+  GridComponent,
+  TitleComponent,
+  TooltipComponent,
+  LegendComponent,
+  DataZoomComponent,
+  ToolboxComponent,
+  VisualMapComponent,
+  CanvasRenderer,
+  SVGRenderer,
+]);
+
+const PALETTE = [
+  "#0f766e",
+  "#2563eb",
+  "#d97706",
+  "#dc2626",
+  "#7c3aed",
+  "#059669",
+  "#db2777",
+  "#0284c7",
+];
+
+function cssVar(name: string, fallback: string): string {
+  if (typeof document === "undefined") return fallback;
+  const val = getComputedStyle(document.documentElement)
+    .getPropertyValue(name)
+    .trim();
+  return val || fallback;
+}
+
+function formatLogSuperscript(value: number): string {
+  if (!Number.isFinite(value) || value <= 0) return String(value);
+  const exp = Math.round(Math.log10(value));
+  const map: Record<string, string> = {
+    "-": "⁻",
+    "0": "⁰",
+    "1": "¹",
+    "2": "²",
+    "3": "³",
+    "4": "⁴",
+    "5": "⁵",
+    "6": "⁶",
+    "7": "⁷",
+    "8": "⁸",
+    "9": "⁹",
+  };
+  return `10${String(exp)
+    .split("")
+    .map((c) => map[c] ?? c)
+    .join("")}`;
+}
+
+export interface SciChartProps {
+  spec: SciPlotSpec;
+  language?: Language;
+  height?: number;
+  compact?: boolean;
+  /** Enables 4-sided boxed scientific publication frame, inward ticks, and superscript log ticks. */
+  publicationFrame?: boolean;
+}
+
+export function SciChart({
+  spec,
+  language = "zh-CN",
+  height = 320,
+  compact = false,
+  publicationFrame = false,
+}: SciChartProps) {
+  const zh = language === "zh-CN";
+  const hostRef = useRef<HTMLDivElement>(null);
+  const chartRef = useRef<echarts.EChartsType | null>(null);
+  const [yScaleOverride, setYScaleOverride] = useState<"value" | "log" | null>(
+    null,
+  );
+  const [themeTick, setThemeTick] = useState(0);
+
+  const isHeatmap =
+    spec.chartType === "heatmap" ||
+    spec.series.some((s) => s.type === "heatmap");
+  const effectiveYScale =
+    yScaleOverride ?? (spec.yAxis?.scale === "log" ? "log" : "value");
+
+  // Watch document dark/light theme changes
+  useEffect(() => {
+    if (
+      typeof MutationObserver === "undefined" ||
+      typeof document === "undefined"
+    )
+      return;
+    const observer = new MutationObserver(() =>
+      setThemeTick((tick) => tick + 1),
+    );
+    observer.observe(document.documentElement, {
+      attributes: true,
+      attributeFilter: ["data-theme"],
+    });
+    return () => observer.disconnect();
+  }, []);
+
+  const option = useMemo(() => {
+    const textColor = cssVar("--text", "#1e293b");
+    const mutedColor = cssVar("--muted", "#64748b");
+    const lineColor = cssVar("--line", "rgba(148,163,184,0.28)");
+    const surfaceColor = cssVar("--surface", "#ffffff");
+    const xLabel = [
+      spec.xAxis?.label,
+      spec.xAxis?.unit ? `[${spec.xAxis.unit}]` : "",
+    ]
+      .filter(Boolean)
+      .join(" ");
+    const yLabel = [
+      spec.yAxis?.label,
+      spec.yAxis?.unit ? `[${spec.yAxis.unit}]` : "",
+    ]
+      .filter(Boolean)
+      .join(" ");
+
+    if (isHeatmap) {
+      const pts = spec.series[0]?.data ?? [];
+      const xs = [
+        ...new Set(pts.map((p) => p[0]).filter((v) => v !== null)),
+      ].sort((a, b) => Number(a) - Number(b));
+      const ys = [
+        ...new Set(pts.map((p) => p[1]).filter((v) => v !== null)),
+      ].sort((a, b) => Number(a) - Number(b));
+      const xIndex = new Map(xs.map((v, i) => [v, i]));
+      const yIndex = new Map(ys.map((v, i) => [v, i]));
+      let zMin = Number.POSITIVE_INFINITY;
+      let zMax = Number.NEGATIVE_INFINITY;
+      const heatData: Array<[number, number, number]> = [];
+      for (const p of pts) {
+        const px = p[0];
+        const py = p[1];
+        if (px === null || px === undefined || py === null || py === undefined)
+          continue;
+        const xi = xIndex.get(px);
+        const yi = yIndex.get(py);
+        const zv = typeof p[2] === "number" ? p[2] : Number.NaN;
+        if (xi !== undefined && yi !== undefined && Number.isFinite(zv)) {
+          zMin = Math.min(zMin, zv);
+          zMax = Math.max(zMax, zv);
+          heatData.push([xi, yi, zv]);
+        }
+      }
+      if (!Number.isFinite(zMin)) {
+        zMin = 0;
+        zMax = 1;
+      }
+      return {
+        backgroundColor: "transparent",
+        tooltip: {
+          position: "top",
+          backgroundColor: surfaceColor,
+          textStyle: { color: textColor, fontSize: 12 },
+          formatter: (params: { value?: [number, number, number] }) => {
+            const v = params.value;
+            if (!v) return "";
+            return `${xLabel || "x"}: ${xs[v[0]]}<br/>${yLabel || "y"}: ${ys[v[1]]}<br/>z: ${v[2].toPrecision(6)}`;
+          },
+        },
+        grid: { left: 56, right: 64, top: 24, bottom: 44 },
+        xAxis: {
+          type: "category",
+          data: xs.map((v) =>
+            typeof v === "number" ? Number(v.toPrecision(4)) : String(v),
+          ),
+          name: xLabel,
+          nameLocation: "middle",
+          nameGap: 26,
+          axisLabel: { color: mutedColor, fontSize: 11 },
+          nameTextStyle: { color: textColor, fontSize: 11 },
+        },
+        yAxis: {
+          type: "category",
+          data: ys.map((v) =>
+            typeof v === "number" ? Number(v.toPrecision(4)) : String(v),
+          ),
+          name: yLabel,
+          nameLocation: "middle",
+          nameGap: 40,
+          axisLabel: { color: mutedColor, fontSize: 11 },
+          nameTextStyle: { color: textColor, fontSize: 11 },
+        },
+        visualMap: {
+          min: zMin,
+          max: zMax === zMin ? zMin + 1 : zMax,
+          calculable: true,
+          orient: "vertical",
+          right: 6,
+          top: "center",
+          textStyle: { color: mutedColor, fontSize: 10 },
+          inRange: {
+            color: ["#440154", "#3b528b", "#21918c", "#5ec962", "#fde725"],
+          },
+        },
+        series: [
+          {
+            name: spec.series[0]?.name ?? "map",
+            type: "heatmap",
+            data: heatData,
+            emphasis: {
+              itemStyle: { shadowBlur: 6, shadowColor: "rgba(0,0,0,0.35)" },
+            },
+          },
+        ],
+      };
+    }
+
+    const isDark =
+      typeof document !== "undefined" &&
+      document.documentElement.getAttribute("data-theme") === "dark";
+    const pubPalette = isDark
+      ? ["#34d1bf", "#6ea8ff", "#e5b05a", "#f0717a", "#c49bff"]
+      : ["#0b8278", "#1d4ed8", "#9a3412", "#7c3aed", "#06635c"];
+    const boxAxisColor = isDark ? "#4d6a6e" : "#64748b";
+
+    return {
+      backgroundColor: "transparent",
+      color: publicationFrame ? pubPalette : PALETTE,
+      animation: false,
+      tooltip: {
+        trigger: "axis",
+        backgroundColor: surfaceColor,
+        borderColor: publicationFrame ? boxAxisColor : lineColor,
+        textStyle: { color: textColor, fontSize: 11.5 },
+        axisPointer: { type: "cross" },
+      },
+      legend:
+        spec.series.length > 1
+          ? {
+              top: 2,
+              right: 14,
+              itemWidth: publicationFrame ? 16 : 18,
+              itemHeight: publicationFrame ? 2 : 8,
+              icon: publicationFrame ? "rect" : undefined,
+              textStyle: { color: textColor, fontSize: 10.5 },
+              type: "scroll",
+            }
+          : undefined,
+      grid: {
+        left: 14,
+        right: 16,
+        top: spec.series.length > 1 ? 40 : 28,
+        bottom: compact || publicationFrame ? 34 : 52,
+        containLabel: true,
+        ...(publicationFrame
+          ? { show: true, borderColor: boxAxisColor, borderWidth: 1 }
+          : {}),
+      },
+      dataZoom:
+        compact || publicationFrame
+          ? [{ type: "inside", xAxisIndex: 0 }]
+          : [
+              { type: "inside", xAxisIndex: 0 },
+              { type: "slider", xAxisIndex: 0, height: 16, bottom: 6 },
+            ],
+      xAxis: {
+        type: spec.xAxis?.scale ?? "value",
+        name: xLabel,
+        nameLocation: "middle",
+        nameGap: 22,
+        min: spec.xAxis?.min,
+        max: spec.xAxis?.max,
+        axisLine: publicationFrame
+          ? { lineStyle: { color: boxAxisColor } }
+          : undefined,
+        axisTick: publicationFrame
+          ? { inside: true, lineStyle: { color: boxAxisColor } }
+          : undefined,
+        axisLabel: {
+          color: mutedColor,
+          fontSize: 10.5,
+          ...(spec.xAxis?.scale === "log"
+            ? { formatter: formatLogSuperscript }
+            : {}),
+        },
+        nameTextStyle: { color: textColor, fontSize: 10.5 },
+        splitLine: { lineStyle: { color: lineColor, type: "dashed" } },
+      },
+      yAxis: {
+        type: effectiveYScale,
+        name: yLabel,
+        nameLocation: "end",
+        nameGap: 10,
+        min: spec.yAxis?.min,
+        max: spec.yAxis?.max,
+        axisLine: publicationFrame
+          ? { lineStyle: { color: boxAxisColor } }
+          : undefined,
+        axisTick: publicationFrame
+          ? { inside: true, lineStyle: { color: boxAxisColor } }
+          : undefined,
+        axisLabel: {
+          color: mutedColor,
+          fontSize: 10.5,
+          ...(effectiveYScale === "log"
+            ? { formatter: formatLogSuperscript }
+            : {}),
+        },
+        nameTextStyle: { color: textColor, fontSize: 10.5, align: "left" },
+        splitLine: { lineStyle: { color: lineColor, type: "dashed" } },
+      },
+      series: spec.series.flatMap((s, idx) => {
+        const seriesType =
+          s.type === "scatter" ? "scatter" : s.type === "bar" ? "bar" : "line";
+        const activePalette = publicationFrame ? pubPalette : PALETTE;
+        const color = s.color ?? activePalette[idx % activePalette.length]!;
+        const items: Array<Record<string, unknown>> = [];
+        const xIsLog = spec.xAxis?.scale === "log";
+        const safeData = s.data
+          .map((pt) => {
+            const xv = pt[0];
+            const yv = pt[1];
+            if (xIsLog && typeof xv === "number" && xv <= 0) return null;
+            if (
+              effectiveYScale === "log" &&
+              typeof yv === "number" &&
+              yv <= 0
+            ) {
+              return [xv, null];
+            }
+            return pt;
+          })
+          .filter(Boolean);
+
+        // Optional shaded confidence envelope: [x, lower, upper]
+        if (Array.isArray(s.confidenceBand) && s.confidenceBand.length >= 2) {
+          const bandData = s.confidenceBand;
+          items.push({
+            name: `${s.name} (95% CI)`,
+            type: "custom",
+            silent: true,
+            z: 1,
+            itemStyle: { color, opacity: 0.16 },
+            renderItem: (
+              _params: { dataIndex: number },
+              api: {
+                coord: (v: [number, number]) => [number, number];
+              },
+            ) => {
+              if (_params.dataIndex !== 0) return null;
+              const upper = bandData.map((pt) => api.coord([pt[0], pt[2]]));
+              const lower = [...bandData]
+                .reverse()
+                .map((pt) => api.coord([pt[0], pt[1]]));
+              return {
+                type: "polygon",
+                shape: { points: [...upper, ...lower] },
+                style: { fill: color, opacity: 0.16 },
+              };
+            },
+            data: bandData,
+          });
+        }
+
+        // Primary data series
+        items.push({
+          name: s.name,
+          type: seriesType,
+          data: safeData,
+          smooth: Boolean(s.smooth),
+          showSymbol: s.showSymbol ?? seriesType === "scatter",
+          symbolSize: seriesType === "scatter" ? 5 : 4,
+          z: 3,
+          itemStyle: { color },
+          lineStyle: {
+            width: 2,
+            type: s.lineStyle ?? "solid",
+          },
+        });
+
+        // Optional error bars: [x, low, high]
+        if (Array.isArray(s.errorBars) && s.errorBars.length > 0) {
+          items.push({
+            name: `${s.name} (±err)`,
+            type: "custom",
+            silent: true,
+            z: 4,
+            itemStyle: { color },
+            renderItem: (
+              _params: unknown,
+              api: {
+                value: (dim: number) => number;
+                coord: (v: [number, number]) => [number, number];
+              },
+            ) => {
+              const xVal = api.value(0);
+              const lowPt = api.coord([xVal, api.value(1)]);
+              const highPt = api.coord([xVal, api.value(2)]);
+              const cap = 4;
+              return {
+                type: "group",
+                children: [
+                  {
+                    type: "line",
+                    shape: {
+                      x1: lowPt[0],
+                      y1: lowPt[1],
+                      x2: highPt[0],
+                      y2: highPt[1],
+                    },
+                    style: { stroke: color, lineWidth: 1.4, opacity: 0.85 },
+                  },
+                  {
+                    type: "line",
+                    shape: {
+                      x1: lowPt[0] - cap,
+                      y1: lowPt[1],
+                      x2: lowPt[0] + cap,
+                      y2: lowPt[1],
+                    },
+                    style: { stroke: color, lineWidth: 1.4, opacity: 0.85 },
+                  },
+                  {
+                    type: "line",
+                    shape: {
+                      x1: highPt[0] - cap,
+                      y1: highPt[1],
+                      x2: highPt[0] + cap,
+                      y2: highPt[1],
+                    },
+                    style: { stroke: color, lineWidth: 1.4, opacity: 0.85 },
+                  },
+                ],
+              };
+            },
+            data: s.errorBars,
+          });
+        }
+        return items;
+      }),
+    };
+  }, [spec, isHeatmap, effectiveYScale, compact, publicationFrame, themeTick]);
+
+  useEffect(() => {
+    const el = hostRef.current;
+    if (!el) return;
+    const instance = echarts.init(el, undefined, { renderer: "svg" });
+    chartRef.current = instance;
+    instance.setOption(option, true);
+    const resize =
+      typeof ResizeObserver !== "undefined"
+        ? new ResizeObserver(() => instance.resize())
+        : undefined;
+    resize?.observe(el);
+    return () => {
+      resize?.disconnect();
+      instance.dispose();
+      chartRef.current = null;
+    };
+  }, [option]);
+
+  const exportSvg = () => {
+    const instance = chartRef.current;
+    if (!instance) return;
+    const dataUrl = instance.getDataURL({
+      type: "svg",
+      backgroundColor: "#ffffff",
+    });
+    const a = document.createElement("a");
+    a.href = dataUrl;
+    a.download = `${(spec.title || "sci-plot").replace(/[^a-zA-Z0-9_-]+/g, "_")}.svg`;
+    a.click();
+  };
+
+  const formulaHtml = useMemo(
+    () =>
+      spec.metadata?.formulaLatex
+        ? renderLatexHtml(spec.metadata.formulaLatex, false)
+        : "",
+    [spec.metadata?.formulaLatex],
+  );
+
+  return (
+    <div className="sci-chart-card">
+      <div className="sci-chart-header">
+        <div className="sci-chart-titles">
+          <strong>{spec.title}</strong>
+          {spec.subtitle && (
+            <span className="sci-chart-subtitle">{spec.subtitle}</span>
+          )}
+        </div>
+        <div className="sci-chart-actions">
+          {!isHeatmap && (
+            <button
+              type="button"
+              className="sci-mini-btn"
+              onClick={() =>
+                setYScaleOverride(effectiveYScale === "log" ? "value" : "log")
+              }
+              title={zh ? "切换线性/对数纵轴" : "Toggle linear/log Y axis"}
+            >
+              {effectiveYScale === "log" ? "Y: Log" : "Y: Lin"}
+            </button>
+          )}
+          <button
+            type="button"
+            className="sci-mini-btn"
+            onClick={exportSvg}
+            title={zh ? "导出论文级 SVG 矢量图" : "Export SVG vector figure"}
+          >
+            SVG
+          </button>
+        </div>
+      </div>
+      <div
+        ref={hostRef}
+        className="sci-chart-canvas"
+        style={{ width: "100%", height }}
+      />
+      {(spec.caption || formulaHtml || spec.metadata?.runId) && (
+        <div className="sci-chart-footer">
+          {formulaHtml && (
+            <span
+              className="sci-chart-formula"
+              dangerouslySetInnerHTML={{ __html: formulaHtml }}
+            />
+          )}
+          {spec.caption && (
+            <span className="sci-chart-caption">{spec.caption}</span>
+          )}
+          {spec.metadata?.runId && (
+            <code className="sci-badge-mono">run:{spec.metadata.runId}</code>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}

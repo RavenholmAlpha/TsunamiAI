@@ -380,10 +380,28 @@ export function ModelPicker({
           }
         }}
       >
-        <span className="model-picker-name">
-          {active?.name ?? (zh ? "选择模型" : "Select model")}
+        <span
+          className="model-picker-dot"
+          data-active={active ? "true" : "false"}
+          aria-hidden="true"
+        />
+        <span
+          className="model-picker-model"
+          title={active ? `${active.name} · ${active.modelId}` : undefined}
+        >
+          {active
+            ? active.modelId.includes("/")
+              ? active.modelId.split("/").pop()
+              : active.modelId
+            : zh
+              ? "选择模型"
+              : "Select model"}
         </span>
-        {active && <span className="model-picker-model">{active.modelId}</span>}
+        {active && (
+          <span className="model-picker-name" title={active.name}>
+            {active.name}
+          </span>
+        )}
         <span className="model-picker-caret" aria-hidden="true">
           <AppIcon name="chevronDown" size={13} />
         </span>

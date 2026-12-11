@@ -14,6 +14,7 @@ import {
 import { buildMcpToolExtension, type McpAgentTool } from "./mcp-tool-source.js";
 import { PATH_PERMISSION_SOURCE } from "./path-policy-source.js";
 import { terminateOwnedProcess } from "./process-lifecycle.js";
+import { SCI_READONLY_TOOLS } from "./sci/sci-policy.js";
 import { installSearchTools } from "./search-tools.js";
 import {
   buildSmoothProjectionExtension,
@@ -257,7 +258,7 @@ const MAX_STDERR_CHARS = 64 * 1024;
 const VAULT_TOOL_EXTENSION_FILE = "tsunami-vault-tools.mjs";
 const MCP_TOOL_EXTENSION_FILE = "tsunami-mcp-tools.mjs";
 const DEFAULT_PERMISSION_MODE: PermissionMode = "auto";
-/** Tools a plan-mode run may use: inspection only, no writes or shell. */
+/** Tools a plan-mode run may use: inspection & read-only scientific lookup only, no writes or shell. */
 export const READ_ONLY_TOOL_NAMES = [
   "read",
   "grep",
@@ -266,6 +267,7 @@ export const READ_ONLY_TOOL_NAMES = [
   "vault_snapshot",
   "vault_search",
   "vault_list_leases",
+  ...SCI_READONLY_TOOLS,
 ] as const;
 
 /**
@@ -621,9 +623,16 @@ export class EngineAdapter {
       args.push("--session-id", this.options.sessionId);
     if (this.options.approveProject) args.push("--approve");
     if (this.options.enableTools === false) args.push("--no-tools");
-    else if (this.options.readOnlyTools)
-      args.push("--tools", READ_ONLY_TOOL_NAMES.join(","));
-    else {
+    else if (this.options.readOnlyTools) {
+      const readTools = [...READ_ONLY_TOOL_NAMES];
+      if (this.hasMcpTools() && this.options.mcpTools) {
+        const readSet = new Set<string>(READ_ONLY_TOOL_NAMES);
+        for (const tool of this.options.mcpTools.tools) {
+          if (readSet.has(tool.name)) readTools.push(tool.name as never);
+        }
+      }
+      args.push("--tools", [...new Set(readTools)].join(","));
+    } else {
       // Engine treats --tools as a registry allowlist, including extension tools.
       const tools = executionToolNames();
       if (this.options.includeCompatibilityTools)
@@ -965,6 +974,9 @@ export class EngineAdapter {
             ? "anthropic-messages"
             : "openai-codex-responses";
     const provider = this.providerId();
+    const contextWindow = model.contextWindow ?? 128_000;
+    const defaultMaxTokens =
+      model.reasoning || contextWindow >= 200_000 ? 65_536 : 32_768;
     const modelDefinition: EngineJsonRecord = {
       id: model.modelId,
       name: model.modelName ?? model.modelId,
@@ -972,8 +984,8 @@ export class EngineAdapter {
       baseUrl: model.baseUrl,
       reasoning: model.reasoning ?? false,
       input: model.input ?? ["text"],
-      contextWindow: model.contextWindow ?? 128_000,
-      maxTokens: model.maxTokens ?? 16_384,
+      contextWindow,
+      maxTokens: model.maxTokens ?? defaultMaxTokens,
       cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
       ...(model.compat ? { compat: model.compat } : {}),
     };
@@ -1534,7 +1546,7 @@ export function dangerousCommand(value) {
   return DANGEROUS_COMMAND_PATTERNS.some((pattern) => pattern.test(value));
 }
 
-const MUTATING_TOOLS = ["write", "edit", "bash", "powershell", "write_file", "run_command"];
+const MUTATING_TOOLS = ["write", "edit", "bash", "powershell", "write_file", "run_command", "sci_run_script", "sci_ingest", "sci_radar_scan", "sci_card_extract", "sci_card_add"];
 const FILE_TOOLS = ["read", "write", "edit", "grep", "find", "ls", "read_file", "write_file", "list_files", "search_files"];
 const OPTIONAL_PATH_TOOLS = ["grep", "find", "ls", "list_files", "search_files"];
 const SHELL_TOOLS = ["bash", "powershell", "run_command"];

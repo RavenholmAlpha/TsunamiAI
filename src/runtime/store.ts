@@ -545,6 +545,10 @@ export class RuntimeStore {
     const lastProvider = values.get("lastProviderId");
     const vaultTools = values.get("vaultTools");
     const aiCommitMessages = values.get("aiCommitMessages");
+    const sciPythonPath = values.get("sciPythonPath");
+    const sciEmbeddingProfile = values.get("sciEmbeddingProfile");
+    const sciGlobalKbPath = values.get("sciGlobalKbPath");
+    const sciAutoGroundAllModes = values.get("sciAutoGroundAllModes");
     return {
       language: (values.get("language") as Language | undefined) ?? "zh-CN",
       theme: (values.get("theme") as ThemeMode | undefined) ?? "system",
@@ -555,6 +559,10 @@ export class RuntimeStore {
       ...(lastProvider ? { lastProviderId: lastProvider } : {}),
       ...(vaultTools ? { vaultTools } : {}),
       ...(aiCommitMessages ? { aiCommitMessages } : {}),
+      ...(sciPythonPath ? { sciPythonPath } : {}),
+      ...(sciEmbeddingProfile ? { sciEmbeddingProfile } : {}),
+      ...(sciGlobalKbPath ? { sciGlobalKbPath } : {}),
+      ...(sciAutoGroundAllModes !== undefined ? { sciAutoGroundAllModes } : {}),
     };
   }
 

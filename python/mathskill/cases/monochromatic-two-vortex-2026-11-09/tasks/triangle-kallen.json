@@ -1,0 +1,28 @@
+{
+  "task_id": "triangle-kallen",
+  "operation": "equivalence",
+  "symbols": {
+    "a": {
+      "positive": true
+    },
+    "b": {
+      "positive": true
+    },
+    "c": {
+      "real": true
+    }
+  },
+  "left": "-((a**2+b**2-2*a*b*c)**2+a**4+b**4-2*(a**2+b**2-2*a*b*c)*a**2-2*a**2*b**2-2*b**2*(a**2+b**2-2*a*b*c))",
+  "right": "4*a**2*b**2*(1-c**2)",
+  "source_blocks": [
+    "739e0f2dc30149cbd457d6be41648aaf",
+    "a40e6f4984eaa86df542344ec58121ba",
+    "ca67d69c2dd47ac62ef789eeb7059ad1"
+  ],
+  "context": {
+    "scope": "AI-transcribed selected local algebra; not a full NCS derivation proof",
+    "source_equations": "Equations (14),(28),(29); a=kappa_prime>0 b=kappa_gamma>0 c=cos(chi); interpreting area requires -1<c<1",
+    "origin": "ai_draft",
+    "limitations": "Original formula conventions and global normalization are not independently established"
+  }
+}

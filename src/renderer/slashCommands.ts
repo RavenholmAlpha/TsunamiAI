@@ -41,6 +41,16 @@ export const SLASH_COMMANDS: readonly SlashCommand[] = [
     group: "mode",
   },
   {
+    id: "solve",
+    name: "solve",
+    aliases: ["report"],
+    label: {
+      "zh-CN": "切换到解题报告模式",
+      "en-US": "Switch to Solve Report mode",
+    },
+    group: "mode",
+  },
+  {
     id: "attach",
     name: "attach",
     aliases: ["file"],
@@ -119,6 +129,56 @@ export const SLASH_COMMANDS: readonly SlashCommand[] = [
     name: "plugins",
     label: { "zh-CN": "打开插件", "en-US": "Open plugins" },
     group: "navigate",
+  },
+  {
+    id: "literature",
+    name: "literature",
+    aliases: ["route", "lit", "papers"],
+    label: {
+      "zh-CN": "打开文献库与三通道路由",
+      "en-US": "Open literature & 3-channel router",
+    },
+    group: "action",
+  },
+  {
+    id: "compute",
+    name: "compute",
+    aliases: ["plot", "calc", "sweep"],
+    label: {
+      "zh-CN": "打开科学计算与绘图台",
+      "en-US": "Open scientific compute & plotting",
+    },
+    group: "action",
+  },
+  {
+    id: "reviews",
+    name: "reviews",
+    aliases: ["signoff", "verify", "review"],
+    label: {
+      "zh-CN": "打开人工核查签核台",
+      "en-US": "Open human verification sign-off",
+    },
+    group: "action",
+  },
+  {
+    id: "ingest",
+    name: "ingest",
+    aliases: ["import-paper", "snapshot"],
+    label: {
+      "zh-CN": "导入文献不可变快照 (L1)",
+      "en-US": "Ingest immutable literature snapshot (L1)",
+    },
+    group: "action",
+  },
+  {
+    id: "radar",
+    name: "radar",
+    aliases: ["scan"],
+    label: {
+      "zh-CN": "扫描只读文献雷达 (L0)",
+      "en-US": "Scan read-only literature radar (L0)",
+    },
+    group: "action",
   },
   {
     id: "automations",

@@ -38,6 +38,16 @@ import {
   retryAfterMs,
   sleep,
 } from "./retry-policy.js";
+import { isSciTool, type SciToolTier } from "./sci/sci-policy.js";
+import {
+  createGroundedSolveReport,
+  extractSolveQueries,
+  formatAutoGroundPromptContext,
+  formatPhase0RoutePromptContext,
+  reconcileSolveReportAfterRun,
+} from "./sci/sci-report-store.js";
+import type { SciRuntimeManager } from "./sci/sci-runtime.js";
+import { createSciToolProvider } from "./sci/sci-tools.js";
 import type { SecretStore } from "./secrets.js";
 import type { SkillsManager } from "./skills.js";
 import type { SmoothContextController } from "./smooth-context.js";
@@ -51,6 +61,11 @@ import {
   type VaultToolsConfig,
   vaultToolsPrompt,
 } from "./vault-tools.js";
+import {
+  captureWorkspaceSnapshot,
+  computeWorkspaceDigest,
+  diffWorkspaceSnapshots,
+} from "./workspace-digest.js";
 import { parentProjectIdFromRoot } from "./workstations.js";
 
 export type AgentEventSink = (event: RunEvent) => void;
@@ -168,6 +183,8 @@ export class AgentEngine {
   >();
   private readonly oauth: CodexOAuthBridge;
   private mcpTools?: McpAgentToolProvider;
+  private sciRuntime?: SciRuntimeManager;
+  private getGlobalKbRoot?: () => string;
   private subagents?: SubagentService;
   /** Backoff for transient provider failures; tests shorten the delays. */
   retryPolicy: RetryPolicy = DEFAULT_RETRY_POLICY;
@@ -204,6 +221,22 @@ export class AgentEngine {
   /** Offer model-facing sub-agent tools on later runs. */
   setSubagents(service: SubagentService | undefined): void {
     this.subagents = service;
+  }
+
+  /** Offer the Host's built-in Python scientific computing & literature kernel to the agent. */
+  setSciRuntime(
+    runtime: SciRuntimeManager | undefined,
+    getGlobalKbRoot?: () => string,
+  ): void {
+    this.sciRuntime = runtime;
+    this.getGlobalKbRoot = getGlobalKbRoot;
+  }
+
+  private resolveGlobalKbRoot(): string | undefined {
+    if (this.getGlobalKbRoot) return this.getGlobalKbRoot();
+    const configured = this.store.getSettings().sciGlobalKbPath?.trim();
+    if (configured) return configured;
+    return this.dataDir ? path.join(this.dataDir, "sci-global-kb") : undefined;
   }
 
   start(
@@ -361,17 +394,32 @@ export class AgentEngine {
     if (ignored) clearTimeout(ignored);
     this.ignoredRuns.delete(run.id);
     this.controllers.set(run.id, new AbortController());
-    const baseline = captureRunBaseline(project.rootPath, this.git).catch(
+    const gitBaseline = captureRunBaseline(project.rootPath, this.git).catch(
       () => undefined,
+    );
+    const baseline = gitBaseline
+      .then(
+        (gitTree) =>
+          gitTree ?? computeWorkspaceDigest(project.rootPath, this.git),
+      )
+      .catch(() => computeWorkspaceDigest(project.rootPath, this.git));
+    const fsBaseline = gitBaseline.then((gitTree) =>
+      gitTree ? undefined : captureWorkspaceSnapshot(project.rootPath),
     );
     let changesPromise: Promise<void> | undefined;
     const finishChanges = () => {
       changesPromise ??= (async () => {
-        const changes = await collectRunChanges(
-          project.rootPath,
-          await baseline,
-          this.git,
-        ).catch(() => []);
+        const gitTree = await gitBaseline;
+        const changes = gitTree
+          ? await collectRunChanges(project.rootPath, gitTree, this.git).catch(
+              () => [],
+            )
+          : await (async () => {
+              const before = await fsBaseline;
+              if (!before) return [];
+              const after = await captureWorkspaceSnapshot(project.rootPath);
+              return diffWorkspaceSnapshots(before, after);
+            })().catch(() => []);
         this.store.recordRunChanges(run.id, changes);
         this.emit(
           this.store.emit({
@@ -639,11 +687,152 @@ export class AgentEngine {
           },
         });
     }
+    let effectivePrompt = prompt;
+    let activeReportId: string | undefined;
+    const executedSciRunIds: string[] = [];
+
+    const globalKbRoot = this.resolveGlobalKbRoot();
+
+    // Phase 0 Automatic Knowledge Grounding:
+    // - Solve Report Mode: always routes across federated Global + Project KB and seeds a live report.
+    // - General Modes (execute / plan / goal): automatically checks Global + Project KB when enabled,
+    //   injecting compact literature & MethodCard context only when actual hits exist (zero bloat if empty).
+    if (mode === "solve") {
+      const queries = extractSolveQueries(prompt);
+      const t0 = Date.now();
+      let routeResult: unknown;
+      let routeError: string | undefined;
+      if (this.sciRuntime) {
+        try {
+          const settings = this.store.getSettings();
+          routeResult = await this.sciRuntime.call(
+            "route",
+            {
+              project_root: cwd,
+              ...(globalKbRoot ? { global_kb_root: globalKbRoot } : {}),
+              query: queries.rawQuery,
+              abstract_query: queries.abstractQuery,
+              slots: [3, 2, 3],
+              profile_id: settings.sciEmbeddingProfile,
+              include_radar: true,
+            },
+            { timeoutMs: 20_000, signal: controller.signal },
+          );
+        } catch (err) {
+          routeError = err instanceof Error ? err.message : String(err);
+        }
+      }
+      const durationMs = Date.now() - t0;
+      const grounded = createGroundedSolveReport({
+        projectRoot: cwd,
+        projectId,
+        sessionId: session.id,
+        runId: run.id,
+        prompt,
+        routeResult,
+        durationMs,
+        routeError,
+      });
+      activeReportId = grounded.reportId;
+      const kbHits =
+        grounded.knowledgeRoute.channelA.length +
+        grounded.knowledgeRoute.channelM.length +
+        grounded.knowledgeRoute.channelB.length;
+      if (kbHits > 0) {
+        this.fire({
+          type: "sci.kb.grounded",
+          projectId,
+          sessionId: session.id,
+          runId: run.id,
+          payload: {
+            mode,
+            totalHits: kbHits,
+            channelA: grounded.knowledgeRoute.channelA.length,
+            channelM: grounded.knowledgeRoute.channelM.length,
+            channelB: grounded.knowledgeRoute.channelB.length,
+            topDocs: grounded.knowledgeRoute.channelA.map((a) => a.title),
+            topCards: grounded.knowledgeRoute.channelB.map((b) => b.title),
+            durationMs,
+            query: queries.rawQuery,
+          },
+        });
+      }
+      this.fire({
+        type: "sci.report.updated",
+        projectId,
+        sessionId: session.id,
+        runId: run.id,
+        payload: {
+          reportId: grounded.reportId,
+          status: grounded.status,
+          title: grounded.title,
+          kbHits,
+          channelA: grounded.knowledgeRoute.channelA.length,
+          channelM: grounded.knowledgeRoute.channelM.length,
+          channelB: grounded.knowledgeRoute.channelB.length,
+          durationMs,
+          routeStatus: grounded.knowledgeRoute.status,
+        },
+      });
+      effectivePrompt = `${formatPhase0RoutePromptContext(grounded)}\n\nUser problem:\n${prompt}`;
+    } else if (
+      this.sciRuntime &&
+      this.store.getSettings().sciAutoGroundAllModes !== "0" &&
+      prompt.trim().length >= 6
+    ) {
+      const queries = extractSolveQueries(prompt);
+      const t0 = Date.now();
+      try {
+        const settings = this.store.getSettings();
+        const routeResult = await this.sciRuntime.call(
+          "route",
+          {
+            project_root: cwd,
+            ...(globalKbRoot ? { global_kb_root: globalKbRoot } : {}),
+            query: queries.rawQuery,
+            abstract_query: queries.abstractQuery,
+            slots: [3, 2, 3],
+            profile_id: settings.sciEmbeddingProfile,
+            include_radar: true,
+          },
+          { timeoutMs: 12_000, signal: controller.signal },
+        );
+        const durationMs = Date.now() - t0;
+        const autoContext = formatAutoGroundPromptContext(
+          routeResult,
+          durationMs,
+        );
+        if (autoContext && autoContext.totalHits > 0) {
+          this.fire({
+            type: "sci.kb.grounded",
+            projectId,
+            sessionId: session.id,
+            runId: run.id,
+            payload: {
+              mode,
+              totalHits: autoContext.totalHits,
+              channelA: autoContext.channelA,
+              channelM: autoContext.channelM,
+              channelB: autoContext.channelB,
+              topDocs: autoContext.topDocs,
+              topCards: autoContext.topCards,
+              scopes: autoContext.scopes,
+              durationMs,
+              query: queries.rawQuery,
+            },
+          });
+          effectivePrompt = `${autoContext.text}\n\nUser request:\n${prompt}`;
+        }
+      } catch {
+        // Non-fatal: never block normal agent execution if KB routing fails or times out
+      }
+    }
+
     const engineResult = await this.runWithPi(
       provider,
       session,
       cwd,
-      prompt,
+      effectivePrompt,
       systemPrompt,
       projectId,
       permissionMode,
@@ -652,6 +841,15 @@ export class AgentEngine {
       loadedSkills.filter((skill) => skill.enabled).map((skill) => skill.path),
       parseVaultToolsConfig(this.store.getSettings().vaultTools),
       images,
+      {
+        activeReportId,
+        onReportActive: (id) => {
+          activeReportId = id;
+        },
+        onSciRunCompleted: (sciRunId) => {
+          if (sciRunId) executedSciRunIds.push(sciRunId);
+        },
+      },
     );
     if (controller.signal.aborted || engineResult.cancelled) {
       await finishChanges();
@@ -671,6 +869,30 @@ export class AgentEngine {
       throw new Error(
         "Engine settled without producing a final assistant message; the turn produced no output",
       );
+    if (activeReportId) {
+      const reconciled = reconcileSolveReportAfterRun(cwd, activeReportId, {
+        finalText,
+        executedRunIds: executedSciRunIds,
+      });
+      if (reconciled) {
+        this.fire({
+          type: "sci.report.updated",
+          projectId,
+          sessionId: session.id,
+          runId: run.id,
+          payload: {
+            reportId: reconciled.reportId,
+            status: reconciled.status,
+            title: reconciled.title,
+            stepCount: reconciled.steps.length,
+            figureCount: reconciled.steps.reduce(
+              (acc, s) => acc + (s.figures?.length ?? 0),
+              0,
+            ),
+          },
+        });
+      }
+    }
     const tokens = engineResult.tokens;
     const usage = engineResult.usage;
     const cost = runCost(usage, provider.pricing);
@@ -693,6 +915,7 @@ export class AgentEngine {
         durationMs,
         usage,
         ...(cost !== undefined ? { cost } : {}),
+        ...(activeReportId ? { reportId: activeReportId } : {}),
       },
     });
     this.fire({
@@ -725,6 +948,11 @@ export class AgentEngine {
     skillPaths: string[],
     vaultToolsConfig: VaultToolsConfig = this.vaultToolsConfig,
     images: ImageBlock[] = [],
+    solveHooks?: {
+      activeReportId?: string;
+      onReportActive?: (reportId: string) => void;
+      onSciRunCompleted?: (sciRunId: string) => void;
+    },
   ): Promise<{
     text: string;
     tokens: number;
@@ -756,16 +984,71 @@ export class AgentEngine {
     } else {
       apiKey = rawCredential;
     }
-    // Plan mode and read-only sub-agents inspect the code; they never write.
+    // Plan mode and read-only sub-agents inspect project files and call read-only sci_* lookup tools.
     const overrides = this.runOverrides.get(runId);
     const readOnly = mode === "plan" || overrides?.readOnly === true;
-    // MCP tools are unavailable in plan mode; a failed listing never blocks
-    // the run, it only leaves the agent without MCP tools.
-    const toolProvider =
-      !provider.capabilities.tools || mode === "plan"
-        ? undefined
+    const sciTier: SciToolTier = readOnly
+      ? "readonly"
+      : overrides?.allowedTools &&
+          !overrides.allowedTools.includes("write") &&
+          overrides.allowedTools.includes("sci_compute")
+        ? "verifier"
+        : "full";
+    const settings = this.store.getSettings();
+    const projectRecord = this.store
+      .listProjects()
+      .find((p) => p.id === projectId);
+    const savedExternalRoots = this.store.getDocument<string[]>(
+      "sci-external-roots",
+      projectId,
+    );
+    const sciProvider =
+      this.sciRuntime && provider.capabilities.tools
+        ? createSciToolProvider(this.sciRuntime, {
+            projectId,
+            projectRoot: cwd,
+            globalKbRoot: this.resolveGlobalKbRoot(),
+            sessionId: session.id,
+            runId,
+            tier: sciTier,
+            activeReportId: solveHooks?.activeReportId,
+            onReportActive: solveHooks?.onReportActive,
+            externalLiteratureRoots:
+              savedExternalRoots ?? projectRecord?.externalLiteratureRoots,
+            defaultEmbeddingProfile: settings.sciEmbeddingProfile,
+            store: this.store,
+            approve:
+              permissionMode === "yolo" || permissionMode === "full"
+                ? undefined
+                : (request) =>
+                    this.approval({ ...request, runId, sessionId: session.id }),
+            onEvent: (type, payload) => {
+              if (
+                (type === "sci.compute.completed" ||
+                  type === "sci.plot.completed" ||
+                  type === "sci.script.completed") &&
+                typeof payload.runId === "string"
+              ) {
+                solveHooks?.onSciRunCompleted?.(payload.runId);
+              }
+              this.fire({
+                type,
+                projectId,
+                sessionId: session.id,
+                runId,
+                payload,
+              });
+            },
+          })
+        : undefined;
+    // In plan/readOnly mode only read-only sci_* tools are exposed; external MCP and subagents stay disabled.
+    const toolProvider = !provider.capabilities.tools
+      ? undefined
+      : readOnly
+        ? sciProvider
         : composeToolProviders(
             this.mcpTools,
+            sciProvider,
             this.subagents
               ? createSubagentToolProvider(
                   this.subagents,
@@ -1078,7 +1361,7 @@ export class AgentEngine {
             args: JSON.parse(canonicalToolArgs(toolEvent.args)),
             startedAt: new Date().toISOString(),
             executionBaseline: this.executionVersions.get(runId),
-            digest: this.git.worktreeTree(root).then(
+            digest: computeWorkspaceDigest(root, this.git).then(
               (digest) => digest,
               (error) => {
                 this.toolEvidenceErrors.push(error);
@@ -1171,11 +1454,36 @@ export class AgentEngine {
         const root =
           this.store.getRunConfig(runId)?.effectiveConfig?.projectRoot;
         const endDigest = root
-          ? this.git.worktreeTree(root)
+          ? computeWorkspaceDigest(root, this.git)
           : Promise.resolve(undefined);
         const result = toolEvent.result as
-          | { details?: { exitCode?: unknown; killed?: unknown } }
+          | {
+              details?: {
+                exitCode?: unknown;
+                killed?: unknown;
+                failed?: unknown;
+              };
+            }
           | undefined;
+        const effectiveTool = start?.tool ?? tool;
+        const sciCommandLabel = isSciTool(effectiveTool)
+          ? (() => {
+              const taskObj = start?.args.task as
+                | Record<string, unknown>
+                | undefined;
+              const op =
+                typeof taskObj?.operation === "string"
+                  ? taskObj.operation
+                  : typeof start?.args.title === "string"
+                    ? start.args.title
+                    : "exec";
+              return `${effectiveTool}:${op}`;
+            })()
+          : "";
+        const isErr =
+          toolEvent.isError === true ||
+          result?.details?.killed === true ||
+          result?.details?.failed === true;
         const task = (async () => {
           const [before, after] = await Promise.all([start?.digest, endDigest]);
           const versionKnown =
@@ -1184,18 +1492,23 @@ export class AgentEngine {
             runId,
             sessionId,
             toolCallId: toolEvent.toolCallId!,
-            tool: start?.tool ?? tool,
+            tool: effectiveTool,
             args: start?.args ?? {},
             command:
-              typeof start?.args.command === "string" ? start.args.command : "",
+              typeof start?.args.command === "string"
+                ? start.args.command
+                : sciCommandLabel,
             startedAt: start?.startedAt ?? durable.timestamp,
             endedAt: durable.timestamp,
             outputRef: durable.eventId,
             exitCode: Number.isSafeInteger(result?.details?.exitCode)
               ? Number(result!.details!.exitCode)
-              : null,
-            isError:
-              toolEvent.isError === true || result?.details?.killed === true,
+              : isSciTool(effectiveTool)
+                ? isErr
+                  ? 1
+                  : 0
+                : null,
+            isError: isErr,
             versionStatus: versionKnown ? "known" : "unverified",
             ...(versionKnown ? { worktreeDigest: after } : {}),
           });

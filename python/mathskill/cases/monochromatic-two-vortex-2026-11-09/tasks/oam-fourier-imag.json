@@ -1,0 +1,27 @@
+{
+  "task_id": "oam-fourier-imag",
+  "operation": "integrate",
+  "symbols": {
+    "N": {
+      "integer": true
+    },
+    "phi": {
+      "real": true
+    }
+  },
+  "expression": "sin(N*phi)",
+  "variable": "phi",
+  "limits": [
+    "0",
+    "2*pi"
+  ],
+  "source_blocks": [
+    "d91f50746a88f68c1e1211b3616304ae"
+  ],
+  "context": {
+    "scope": "AI-transcribed selected local algebra; not a full NCS derivation proof",
+    "source_equations": "Equation (20); imaginary part of exp(i*N*phi), N integer",
+    "origin": "ai_draft",
+    "limitations": "Original formula conventions and global normalization are not independently established"
+  }
+}

@@ -222,6 +222,8 @@ function shellCommand(command: string): { file: string; args: string[] } {
       ],
     };
   }
-  const file = process.env.SHELL || "/bin/bash";
+  const file =
+    process.env.SHELL ||
+    (process.platform === "darwin" ? "/bin/zsh" : "/bin/bash");
   return command ? { file, args: ["-lc", command] } : { file, args: ["-i"] };
 }

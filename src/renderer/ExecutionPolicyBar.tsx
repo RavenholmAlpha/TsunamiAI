@@ -22,15 +22,15 @@ const permissionLabels: Record<PermissionMode, [string, string]> = {
 function executionLabel(value: string, zh: boolean) {
   return value === "trusted_local"
     ? zh
-      ? "可信本机，无系统隔离"
-      : "Trusted local, no OS isolation"
+      ? "本机执行"
+      : "Local"
     : value === "isolated"
       ? zh
-        ? "系统隔离（能力需验证）"
-        : "OS isolation (capability requires verification)"
+        ? "系统隔离"
+        : "Isolated"
       : zh
-        ? "未知执行模式"
-        : "Unknown execution mode";
+        ? "未知模式"
+        : "Unknown";
 }
 function sourceLabel(value: string, zh: boolean) {
   return (

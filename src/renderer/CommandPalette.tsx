@@ -29,12 +29,29 @@ export function paletteItems(
       label: session.title,
       projectId: session.projectId,
     }));
-  const commands: PaletteItem[] = filterSlashCommands(q).map((command) => ({
-    kind: "command",
-    id: `command:${command.id}`,
-    label: `/${command.name} · ${command.label[language]}`,
-    command,
-  }));
+  const commands: PaletteItem[] = filterSlashCommands(q)
+    .slice()
+    .sort((a, b) => {
+      // Promote core TSUNAMI Sci commands (/solve, /literature, /compute, /reviews) when browsing
+      if (q) return 0;
+      const priority = (id: string) =>
+        id === "solve"
+          ? 0
+          : id === "literature"
+            ? 1
+            : id === "compute"
+              ? 2
+              : id === "reviews"
+                ? 3
+                : 10;
+      return priority(a.id) - priority(b.id);
+    })
+    .map((command) => ({
+      kind: "command",
+      id: `command:${command.id}`,
+      label: `/${command.name} · ${command.label[language]}`,
+      command,
+    }));
   // Reserve up to half the list for sessions so the many slash commands can
   // never push every session out of view.
   const sessionSlots = Math.min(matchedSessions.length, Math.floor(limit / 2));

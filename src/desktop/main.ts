@@ -19,7 +19,11 @@ import {
 import { isHostMethod, RuntimeHost } from "../runtime/host.js";
 import { takePendingInstall } from "../runtime/update-manager.js";
 import { selectUpdatePublicKey } from "../runtime/update-public-key.js";
-import type { AppSnapshot, HostMethod } from "../shared/contracts.js";
+import {
+  type AppSnapshot,
+  type HostMethod,
+  PRODUCT,
+} from "../shared/contracts.js";
 import { isSafeExternalUrl } from "../shared/safe-url.js";
 import {
   BrowserSurfaceManager,
@@ -41,8 +45,13 @@ const appIconPath = path.join(
   app.isPackaged ? "dist-renderer" : "src/renderer/public",
   "branding/icon.png",
 );
+if (process.platform === "win32") {
+  app.setAppUserModelId(PRODUCT.appId);
+}
 if (!app.isPackaged) {
-  app.name = "tsunami-dev";
+  app.name = PRODUCT.devAppName;
+} else {
+  app.name = PRODUCT.name;
 }
 /** Development override only; packaged builds are pinned to their bundled key. */
 async function readUpdatePublicKey(): Promise<string | undefined> {
@@ -138,11 +147,18 @@ if (isHostProcess) {
         );
         await hostClient.connect();
         console.log("[Main] Client connected, creating window...");
+        installPlatformMenu();
         createWindow();
         createTray();
         app.on("activate", () => {
           if (!mainWindow) createWindow();
           else mainWindow.show();
+        });
+        app.on("window-all-closed", () => {
+          if (process.platform !== "darwin" && !app.isPackaged) {
+            isQuitting = true;
+            app.quit();
+          }
         });
         app.on("before-quit", () => {
           isQuitting = true;
@@ -173,7 +189,7 @@ if (isHostProcess) {
       .catch((error) => {
         console.error("[Main] Error during startup:", error);
         dialog.showErrorBox(
-          "TSUNAMI Runtime Host",
+          `${PRODUCT.name} Runtime Host`,
           error instanceof Error ? error.message : String(error),
         );
         app.quit();
@@ -188,16 +204,22 @@ function createWindow(): void {
     screen.getAllDisplays().map((display) => display.workArea),
     { width: 1024, height: 680 },
   );
+  const isMac = process.platform === "darwin";
   mainWindow = new BrowserWindow({
     width: saved?.bounds.width ?? 1440,
     height: saved?.bounds.height ?? 900,
     ...(saved ? { x: saved.bounds.x, y: saved.bounds.y } : {}),
     minWidth: 1024,
     minHeight: 680,
-    title: "TSUNAMI",
+    title: PRODUCT.name,
     icon: appIconPath,
     backgroundColor: "#FAFAF8",
-    frame: false,
+    ...(isMac
+      ? {
+          titleBarStyle: "hiddenInset" as const,
+          trafficLightPosition: { x: 14, y: 14 },
+        }
+      : { frame: false }),
     show: true,
     webPreferences: {
       preload: path.join(currentDir, "preload.cjs"),
@@ -329,14 +351,15 @@ function createTray(): void {
         ? trayIcon(nativeImage)
         : brandIcon.resize({ width: 16, height: 16 }),
     );
-    tray.setToolTip("TSUNAMI");
+    tray.setToolTip(PRODUCT.name);
     const showWindow = () => {
+      if (!mainWindow) createWindow();
       mainWindow?.show();
       mainWindow?.focus();
     };
     tray.setContextMenu(
       Menu.buildFromTemplate([
-        { label: "Show TSUNAMI", click: showWindow },
+        { label: `Show ${PRODUCT.name}`, click: showWindow },
         { type: "separator" },
         {
           label: "Quit",
@@ -347,10 +370,12 @@ function createTray(): void {
         },
       ]),
     );
-    tray.on("click", () => {
-      if (mainWindow?.isVisible()) mainWindow.hide();
-      else showWindow();
-    });
+    if (process.platform !== "darwin") {
+      tray.on("click", () => {
+        if (mainWindow?.isVisible()) mainWindow.hide();
+        else showWindow();
+      });
+    }
   } catch {
     /* tray icons are optional on restricted Windows sessions */
   }
@@ -554,6 +579,31 @@ function registerIpc(): void {
     });
     return result.canceled ? undefined : result.filePaths[0];
   });
+  ipcMain.handle("tsunami:pick-literature-files", async (event) => {
+    assertTrustedRenderer(event.sender);
+    const result = await dialog.showOpenDialog({
+      title: "Select scientific literature files (PDF / TeX / Markdown / TXT)",
+      properties: ["openFile", "multiSelections"],
+      filters: [
+        {
+          name: "Scientific Literature",
+          extensions: ["pdf", "tex", "md", "markdown", "txt"],
+        },
+        { name: "All Files", extensions: ["*"] },
+      ],
+    });
+    return result.canceled || result.filePaths.length === 0
+      ? undefined
+      : result.filePaths;
+  });
+  ipcMain.handle("tsunami:pick-literature-folder", async (event) => {
+    assertTrustedRenderer(event.sender);
+    const result = await dialog.showOpenDialog({
+      title: "Select literature folder for batch ingestion",
+      properties: ["openDirectory"],
+    });
+    return result.canceled ? undefined : result.filePaths[0];
+  });
   ipcMain.handle(
     "tsunami:reveal-project-file",
     async (event, projectId: unknown, relativePath: unknown) => {
@@ -591,7 +641,10 @@ function registerIpc(): void {
       if (target === "vscode") {
         // vscode://file/<abs path> is registered by the VS Code installer.
         const normalized = root.replace(/\\/g, "/");
-        await shell.openExternal(`vscode://file/${encodeURI(normalized)}`);
+        const leading = normalized.startsWith("/") ? "" : "/";
+        await shell.openExternal(
+          `vscode://file${leading}${encodeURI(normalized)}`,
+        );
         return;
       }
       throw new Error("Unknown open target");
@@ -607,15 +660,21 @@ function registerIpc(): void {
       )
         throw new Error("Invalid session ID");
       if (!mainWindow) throw new Error("Main window is not ready");
+      const isMac = process.platform === "darwin";
       const win = new BrowserWindow({
         width: 1100,
         height: 800,
         minWidth: 720,
         minHeight: 520,
-        title: "TSUNAMI",
+        title: PRODUCT.name,
         icon: appIconPath,
         backgroundColor: "#0B1214",
-        frame: false,
+        ...(isMac
+          ? {
+              titleBarStyle: "hiddenInset" as const,
+              trafficLightPosition: { x: 14, y: 14 },
+            }
+          : { frame: false }),
         webPreferences: {
           preload: path.join(currentDir, "preload.cjs"),
           contextIsolation: true,
@@ -687,6 +746,97 @@ function registerIpc(): void {
     if (next.applied !== 0) win.setBounds(next.bounds);
     return next.applied;
   });
+  ipcMain.handle(
+    "tsunami:export-report-html",
+    async (event, projectId: unknown, reportId: unknown, theme?: unknown) => {
+      assertTrustedRenderer(event.sender);
+      if (typeof projectId !== "string" || typeof reportId !== "string") {
+        throw new Error("Invalid projectId or reportId");
+      }
+      if (!hostClient) throw new Error("Runtime Host is not ready");
+      const exported = (await hostClient.request("sciReportExportHtml", {
+        projectId,
+        reportId,
+        defaultTheme: theme === "dark" ? "dark" : "light",
+      })) as { absolutePath: string; html?: string };
+      const parentWin = senderWindow(event.sender);
+      const saveOpts = {
+        title: "Export Standalone HTML Report",
+        defaultPath: exported.absolutePath,
+        filters: [{ name: "HTML Report", extensions: ["html"] }],
+      };
+      const saveResult = parentWin
+        ? await dialog.showSaveDialog(parentWin, saveOpts)
+        : await dialog.showSaveDialog(saveOpts);
+      if (saveResult.canceled || !saveResult.filePath) {
+        return { ok: false, canceled: true };
+      }
+      if (
+        path.resolve(saveResult.filePath) !==
+        path.resolve(exported.absolutePath)
+      ) {
+        if (typeof exported.html === "string") {
+          await fs.writeFile(saveResult.filePath, exported.html, "utf8");
+        } else {
+          await fs.copyFile(exported.absolutePath, saveResult.filePath);
+        }
+      }
+      shell.showItemInFolder(saveResult.filePath);
+      return { ok: true, path: saveResult.filePath };
+    },
+  );
+  ipcMain.handle(
+    "tsunami:export-report-pdf",
+    async (event, projectId: unknown, reportId: unknown) => {
+      assertTrustedRenderer(event.sender);
+      if (typeof projectId !== "string" || typeof reportId !== "string") {
+        throw new Error("Invalid projectId or reportId");
+      }
+      if (!hostClient) throw new Error("Runtime Host is not ready");
+      const exported = (await hostClient.request("sciReportExportHtml", {
+        projectId,
+        reportId,
+        defaultTheme: "light",
+      })) as { absolutePath: string };
+      const defaultPdfPath = exported.absolutePath.replace(/\.html$/i, ".pdf");
+      const parentWin = senderWindow(event.sender);
+      const pdfSaveOpts = {
+        title: "Export Academic PDF Report",
+        defaultPath: defaultPdfPath,
+        filters: [{ name: "PDF Document", extensions: ["pdf"] }],
+      };
+      const saveResult = parentWin
+        ? await dialog.showSaveDialog(parentWin, pdfSaveOpts)
+        : await dialog.showSaveDialog(pdfSaveOpts);
+      if (saveResult.canceled || !saveResult.filePath) {
+        return { ok: false, canceled: true };
+      }
+      const printWin = new BrowserWindow({
+        width: 1120,
+        height: 1400,
+        show: false,
+        webPreferences: {
+          contextIsolation: true,
+          nodeIntegration: false,
+          sandbox: true,
+        },
+      });
+      try {
+        await printWin.loadFile(exported.absolutePath);
+        await new Promise((resolve) => setTimeout(resolve, 450));
+        const pdfBytes = await printWin.webContents.printToPDF({
+          printBackground: true,
+          pageSize: "A4",
+          preferCSSPageSize: true,
+        });
+        await fs.writeFile(saveResult.filePath, pdfBytes);
+        shell.showItemInFolder(saveResult.filePath);
+        return { ok: true, path: saveResult.filePath };
+      } finally {
+        if (!printWin.isDestroyed()) printWin.destroy();
+      }
+    },
+  );
   ipcMain.handle("tsunami:quit-ui", async (event) => {
     assertTrustedRenderer(event.sender);
     isQuitting = true;
@@ -722,6 +872,63 @@ function assertTrustedRenderer(sender: Electron.WebContents): void {
 /** Window that sent an IPC call; falls back to the main window. */
 function senderWindow(sender: Electron.WebContents): BrowserWindow | undefined {
   return BrowserWindow.fromWebContents(sender) ?? mainWindow;
+}
+
+/** Install standard macOS Edit/Window menu so Cmd+C/V/X/A/Z work in Electron. */
+function installPlatformMenu(): void {
+  if (process.platform !== "darwin") return;
+  Menu.setApplicationMenu(
+    Menu.buildFromTemplate([
+      {
+        label: PRODUCT.name,
+        submenu: [
+          { role: "about" },
+          { type: "separator" },
+          { role: "services" },
+          { type: "separator" },
+          { role: "hide" },
+          { role: "hideOthers" },
+          { role: "unhide" },
+          { type: "separator" },
+          { role: "quit" },
+        ],
+      },
+      {
+        label: "Edit",
+        submenu: [
+          { role: "undo" },
+          { role: "redo" },
+          { type: "separator" },
+          { role: "cut" },
+          { role: "copy" },
+          { role: "paste" },
+          { role: "selectAll" },
+        ],
+      },
+      {
+        label: "View",
+        submenu: [
+          { role: "reload" },
+          { role: "toggleDevTools" },
+          { type: "separator" },
+          { role: "resetZoom" },
+          { role: "zoomIn" },
+          { role: "zoomOut" },
+          { type: "separator" },
+          { role: "togglefullscreen" },
+        ],
+      },
+      {
+        label: "Window",
+        submenu: [
+          { role: "minimize" },
+          { role: "zoom" },
+          { type: "separator" },
+          { role: "front" },
+        ],
+      },
+    ]),
+  );
 }
 
 registerIpc();

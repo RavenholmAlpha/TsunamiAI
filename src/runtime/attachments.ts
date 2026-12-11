@@ -15,6 +15,11 @@ const TEXT_EXTENSIONS = new Set([
   ".txt",
   ".md",
   ".markdown",
+  ".tex",
+  ".sty",
+  ".cls",
+  ".bib",
+  ".ipynb",
   ".json",
   ".jsonl",
   ".csv",
@@ -53,6 +58,12 @@ const MIME_BY_EXTENSION: Record<string, string> = {
   ".css": "text/css",
   ".js": "text/javascript",
   ".ts": "text/typescript",
+  ".tex": "text/x-tex",
+  ".bib": "text/x-bibtex",
+  ".py": "text/x-python",
+  ".ipynb": "application/x-ipynb+json",
+  ".jsonl": "application/x-ndjson",
+  ".pdf": "application/pdf",
   ".png": "image/png",
   ".jpg": "image/jpeg",
   ".jpeg": "image/jpeg",
@@ -188,6 +199,7 @@ export class AttachmentService {
           ? "image"
           : "binary";
     const limited = content.subarray(0, Math.max(0, maxBytes));
+    const includeBase64 = kind === "image" || mimeType === "application/pdf";
     return {
       id: row.id,
       name: row.name,
@@ -196,7 +208,7 @@ export class AttachmentService {
       contentHash: row.contentHash,
       kind,
       ...(kind === "text" ? { text: limited.toString("utf8") } : {}),
-      ...(kind === "image" ? { dataBase64: limited.toString("base64") } : {}),
+      ...(includeBase64 ? { dataBase64: limited.toString("base64") } : {}),
       truncated: content.length > limited.length,
     };
   }

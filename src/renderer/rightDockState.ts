@@ -1,22 +1,34 @@
 export const DOCK_PANEL_ORDER = [
   "chat",
-  "terminal",
-  "files",
+  "report",
+  "literature",
+  "compute",
+  "reviews",
   "browser",
+  "files",
+  "terminal",
   "changes",
-  "pull-requests",
-  "runs",
-  "agents",
   "artifacts",
+  "agents",
+  "runs",
+  "pull-requests",
 ] as const;
+
+export const DOCK_RAIL_DIVIDER_BEFORE: ReadonlySet<DockPanelId> = new Set([
+  "browser",
+  "agents",
+]);
 
 export type DockPanelId = (typeof DOCK_PANEL_ORDER)[number];
 
 export const DOCK_MIN_WIDTH = 280;
 
-/** The file editor needs room for a tree and code side by side. */
+/** The file editor and scientific workstations need extra horizontal space. */
 export function dockMaxWidth(panel: DockPanelId | undefined): number {
-  return panel === "files" ? 1400 : 720;
+  if (panel === "files") return 1400;
+  if (panel === "report") return 1280;
+  if (panel === "literature" || panel === "compute") return 1100;
+  return 720;
 }
 
 /**
@@ -57,6 +69,10 @@ export function dockPanelLabel(
   if (language === "zh-CN") {
     return {
       chat: "聊天",
+      report: "解题报告",
+      literature: "文献与路由",
+      compute: "计算与绘图",
+      reviews: "核查签核",
       terminal: "终端",
       files: "文件",
       browser: "浏览器",
@@ -69,6 +85,10 @@ export function dockPanelLabel(
   }
   return {
     chat: "Chat",
+    report: "Solve Report",
+    literature: "Literature & Route",
+    compute: "Compute & Plot",
+    reviews: "Review Sign-off",
     terminal: "Terminal",
     files: "Files",
     browser: "Browser",

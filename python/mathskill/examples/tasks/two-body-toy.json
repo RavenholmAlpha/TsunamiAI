@@ -1,0 +1,10 @@
+{
+  "task_id": "toy-massless-constant-amplitude",
+  "operation": "two_body_cross_section",
+  "s": 100,
+  "masses": [0, 0, 0, 0],
+  "matrix_element_squared": "1",
+  "spin_color_averaged_summed": true,
+  "symmetry_factor": 1,
+  "angle_range": [-1, 1]
+}

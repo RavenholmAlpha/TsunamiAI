@@ -1,0 +1,198 @@
+name: Build Windows & macOS Installers
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Optional version label for artifact summary"
+        required: false
+        default: ""
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-installers-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  RIPGREP_VERSION: "14.1.1"
+  FD_VERSION: "10.2.0"
+  PBS_TAG: "20261210"
+  PBS_PY: "3.12.16"
+  SCI_PY_PACKAGES: "lancedb>=0.41,<0.42 sympy>=1.14,<1.15 scipy>=1.17,<1.19 matplotlib>=3.9,<4 pypdf>=6,<7 filelock>=3,<5 PyYAML>=6,<7"
+
+jobs:
+  build-windows:
+    name: Windows x64 Installer (NSIS)
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+
+      - name: Fetch pinned upstreams
+        run: node scripts/fetch-upstream.mjs --build
+
+      - name: Install & build Engine workspace
+        run: npm --prefix engine ci --ignore-scripts && npm --prefix engine run build:offline
+
+      - name: Install Node dependencies
+        run: npm ci
+
+      - name: Install Playwright Chromium
+        run: npx playwright install chromium
+
+      - name: Prepare Windows search tools (rg + fd)
+        shell: pwsh
+        run: |
+          $root = Join-Path $env:RUNNER_TEMP "search-tools-win32-x64"
+          $tmp = Join-Path $env:RUNNER_TEMP "st-tmp"
+          New-Item -ItemType Directory -Force -Path $root, $tmp | Out-Null
+          curl.exe -fSL --retry 3 -o "$tmp/rg.zip" "https://github.com/BurntSushi/ripgrep/releases/download/$env:RIPGREP_VERSION/ripgrep-$env:RIPGREP_VERSION-x86_64-pc-windows-msvc.zip"
+          curl.exe -fSL --retry 3 -o "$tmp/fd.zip" "https://github.com/sharkdp/fd/releases/download/v$env:FD_VERSION/fd-v$env:FD_VERSION-x86_64-pc-windows-msvc.zip"
+          Expand-Archive "$tmp/rg.zip" "$tmp/rg" -Force
+          Expand-Archive "$tmp/fd.zip" "$tmp/fd" -Force
+          Copy-Item (Get-ChildItem "$tmp/rg" -Recurse -Filter rg.exe | Select-Object -First 1).FullName "$root/rg.exe"
+          Copy-Item (Get-ChildItem "$tmp/fd" -Recurse -Filter fd.exe | Select-Object -First 1).FullName "$root/fd.exe"
+          $rgLic = (Get-ChildItem "$tmp/rg" -Recurse -Include LICENSE*,COPYING*,UNLICENSE* | Select-Object -First 1).FullName
+          $fdLic = (Get-ChildItem "$tmp/fd" -Recurse -Include LICENSE* | Select-Object -First 1).FullName
+          $lic = "=== ripgrep $env:RIPGREP_VERSION ===`n" + (Get-Content -Raw $rgLic) + "`n`n=== fd $env:FD_VERSION ===`n" + (Get-Content -Raw $fdLic)
+          [System.IO.File]::WriteAllText("$root/LICENSES.txt", $lic, [System.Text.UTF8Encoding]::new($false))
+          $manifest = @{
+            platform = "win32"
+            arch = "x64"
+            files = @{
+              "rg.exe" = (Get-FileHash "$root/rg.exe" -Algorithm SHA256).Hash.ToLowerInvariant()
+              "fd.exe" = (Get-FileHash "$root/fd.exe" -Algorithm SHA256).Hash.ToLowerInvariant()
+              "LICENSES.txt" = (Get-FileHash "$root/LICENSES.txt" -Algorithm SHA256).Hash.ToLowerInvariant()
+            }
+          }
+          [System.IO.File]::WriteAllText("$root/manifest.json", ($manifest | ConvertTo-Json -Depth 4), [System.Text.UTF8Encoding]::new($false))
+          echo "TSUNAMI_SEARCH_TOOLS_SOURCE=$root" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+      - name: Prepare standalone Windows Python scientific kernel
+        shell: pwsh
+        run: |
+          $pyRoot = Join-Path $env:RUNNER_TEMP "python-win32-x64"
+          $archive = Join-Path $env:RUNNER_TEMP "pbs-win64.tar.gz"
+          New-Item -ItemType Directory -Force -Path $pyRoot | Out-Null
+          curl.exe -fSL --retry 3 -o $archive "https://github.com/astral-sh/python-build-standalone/releases/download/$env:PBS_TAG/cpython-$env:PBS_PY+$env:PBS_TAG-x86_64-pc-windows-msvc-install_only_stripped.tar.gz"
+          tar.exe -xzf $archive -C $pyRoot
+          $pyExe = Join-Path $pyRoot "python/python.exe"
+          & $pyExe -m pip install --no-warn-script-location --upgrade pip
+          & $pyExe -m pip install --no-warn-script-location ($env:SCI_PY_PACKAGES -split " ")
+          & $pyExe -m pip cache purge
+          echo "TSUNAMI_PYTHON_BUNDLE_SOURCE=$(Join-Path $pyRoot 'python')" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+      - name: Stage update public key
+        shell: pwsh
+        env:
+          SECRET_PUBKEY: ${{ secrets.TSUNAMI_UPDATE_PUBLIC_KEY }}
+        run: |
+          $pubFile = Join-Path $env:RUNNER_TEMP "update-public.pem"
+          if ($env:SECRET_PUBKEY) {
+            [System.IO.File]::WriteAllText($pubFile, $env:SECRET_PUBKEY, [System.Text.UTF8Encoding]::new($false))
+          } else {
+            node -e "const c=require('crypto'),fs=require('fs'); const {publicKey}=c.generateKeyPairSync('ed25519'); fs.writeFileSync(process.argv[1], publicKey.export({type:'spki',format:'pem'}));" $pubFile
+          }
+          echo "TSUNAMI_UPDATE_PUBLIC_KEY_FILE=$pubFile" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+      - name: Build and package Windows NSIS installer
+        env:
+          TSUNAMI_TARGET_PLATFORM: win32
+          TSUNAMI_TARGET_ARCH: x64
+          CSC_IDENTITY_AUTO_DISCOVERY: "false"
+        run: npm run package:win
+
+      - name: Upload Windows Installer Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: TSUNAMI-Sci-Windows-x64
+          path: |
+            dist/TSUNAMI-Sci-*-Windows-x64.exe
+            dist/TSUNAMI-Sci-*-Windows-x64.exe.blockmap
+          if-no-files-found: error
+
+  build-macos:
+    name: macOS ${{ matrix.arch }} Installer (DMG + ZIP)
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            runner: macos-14
+            rust_triple: aarch64-apple-darwin
+          - arch: x64
+            runner: macos-15-intel
+            rust_triple: x86_64-apple-darwin
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+
+      - name: Fetch pinned upstreams
+        run: node scripts/fetch-upstream.mjs --build
+
+      - name: Install & build Engine workspace
+        run: npm --prefix engine ci --ignore-scripts && npm --prefix engine run build:offline
+
+      - name: Install Node dependencies
+        run: npm ci
+
+      - name: Install Playwright Chromium
+        run: npx playwright install chromium
+
+      - name: Stage update public key
+        env:
+          SECRET_PUBKEY: ${{ secrets.TSUNAMI_UPDATE_PUBLIC_KEY }}
+        run: |
+          PUB_FILE="${RUNNER_TEMP}/update-public.pem"
+          if [ -n "${SECRET_PUBKEY}" ]; then
+            printf '%s\n' "${SECRET_PUBKEY}" > "${PUB_FILE}"
+          else
+            node -e "const c=require('crypto'),fs=require('fs'); const {publicKey}=c.generateKeyPairSync('ed25519'); fs.writeFileSync(process.argv[1], publicKey.export({type:'spki',format:'pem'}));" "${PUB_FILE}"
+          fi
+          echo "TSUNAMI_UPDATE_PUBLIC_KEY_FILE=${PUB_FILE}" >> "$GITHUB_ENV"
+
+      - name: Build and package macOS ${{ matrix.arch }} DMG & ZIP
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: "false"
+        run: bash scripts/build-mac-installer.sh "${{ matrix.arch }}"
+
+      - name: Upload macOS ${{ matrix.arch }} Installer Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: TSUNAMI-Sci-macOS-${{ matrix.arch }}
+          path: |
+            dist/TSUNAMI-Sci-*-macOS-${{ matrix.arch }}.dmg
+            dist/TSUNAMI-Sci-*-macOS-${{ matrix.arch }}.zip
+          if-no-files-found: error
+
+  publish-release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build-windows, build-macos]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: release-assets/*
+          generate_release_notes: true

@@ -12,10 +12,12 @@ import {
 } from "./execution-config.js";
 import { GitService } from "./git.js";
 import type { CodexOAuthBridge } from "./oauth-bridge.js";
+import type { SciRuntimeManager } from "./sci/sci-runtime.js";
 import type { SecretStore } from "./secrets.js";
 import { SkillsManager } from "./skills.js";
 import type { RuntimeStore } from "./store.js";
 import type { VaultAdapter } from "./vault-adapter.js";
+import { computeWorkspaceDigest } from "./workspace-digest.js";
 
 export interface AgentTaskSpec {
   executionConfig?: EffectiveExecutionConfig;
@@ -23,6 +25,7 @@ export interface AgentTaskSpec {
   title: string;
   prompt: string;
   role?: string;
+  isolation?: "worktree" | "scratch" | "shared";
   branch?: string;
   dependsOn?: string[];
 }
@@ -477,8 +480,19 @@ export class MultiAgentCoordinator {
     };
   }
 
+  private sciRuntime?: SciRuntimeManager;
+  private getGlobalKbRoot?: () => string;
+
+  setSciRuntime(
+    runtime: SciRuntimeManager | undefined,
+    getGlobalKbRoot?: () => string,
+  ): void {
+    this.sciRuntime = runtime;
+    this.getGlobalKbRoot = getGlobalKbRoot;
+  }
+
   private createEngine(): AgentEngine {
-    return new AgentEngine(
+    const engine = new AgentEngine(
       this.store,
       this.secrets,
       this.vault,
@@ -488,6 +502,8 @@ export class MultiAgentCoordinator {
       this.dataDir,
       this.oauth,
     );
+    engine.setSciRuntime(this.sciRuntime, this.getGlobalKbRoot);
+    return engine;
   }
 
   /**
@@ -672,25 +688,39 @@ export class MultiAgentCoordinator {
       if (task.executionConfig?.providerId)
         validateExecutionConfig(this.store, task.executionConfig);
       permissionMode = task.executionConfig?.permissionMode ?? permissionMode;
-      const workspace = await this.createWorkspace(
-        parent.id,
-        batchId,
-        task.id,
-        task.title,
-        permissionMode,
-        task.branch,
-      );
-      const worktree = { path: workspace.worktreePath };
-      const childProject = { id: workspace.projectId };
+      const isNonGitScratch =
+        task.isolation === "scratch" ||
+        task.isolation === "shared" ||
+        (task.isolation === undefined &&
+          !(await this.git
+            .worktreeTree(parent.rootPath)
+            .catch(() => undefined)));
+      let childProjectId = parent.id;
+      let effectivePath = parent.rootPath;
+      if (!isNonGitScratch) {
+        const workspace = await this.createWorkspace(
+          parent.id,
+          batchId,
+          task.id,
+          task.title,
+          permissionMode,
+          task.branch,
+        );
+        childProjectId = workspace.projectId;
+        effectivePath = workspace.worktreePath;
+      }
       if (this.stopping) throw new Error("Coordinator stopping");
       const session = this.store.createSession(
-        childProject.id,
+        childProjectId,
         task.title,
         "execute",
         undefined,
         parentSessionId,
       );
-      const baselineTree = await this.git.worktreeTree(worktree.path);
+      const baselineTree = await computeWorkspaceDigest(
+        effectivePath,
+        this.git,
+      );
       if (!baselineTree)
         throw new Error("Cannot capture worker review baseline");
       const engine = this.createEngine();
@@ -703,10 +733,10 @@ export class MultiAgentCoordinator {
       );
       const result: AgentTaskResult = {
         taskId: task.id,
-        projectId: childProject.id,
+        projectId: childProjectId,
         sessionId: session.id,
         runId: run.id,
-        worktreePath: worktree.path,
+        worktreePath: effectivePath,
         baselineTree,
       };
       this.emit({
@@ -718,7 +748,7 @@ export class MultiAgentCoordinator {
           batchId,
           taskId: task.id,
           role: task.role,
-          worktreePath: worktree.path,
+          worktreePath: effectivePath,
         },
       });
       return {

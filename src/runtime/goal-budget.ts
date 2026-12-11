@@ -9,6 +9,9 @@ export interface GoalBudgetLedger {
   reportedTokens?: number;
   overshootTokens?: number;
   reservedTokens: number;
+  /** Scientific compute run & CPU duration counters for Goal guardrails. */
+  computeRuns?: number;
+  computeCpuMs?: number;
   calls: {
     callId: string;
     runId: string;
@@ -170,6 +173,70 @@ export function chargeCall(
 export function recoverBudget(store: RuntimeStore, goalId: string): void {
   for (const call of readBudget(store, goalId).calls)
     chargeCall(store, goalId, call.callId);
+}
+
+/**
+ * Enforce optional scientific compute budgets (`budget.computeRuns` and
+ * `budget.computeCpuMs`) before launching a scientific compute/script call.
+ */
+export function assertComputeBudget(store: RuntimeStore, goalId: string): void {
+  const goal = store.listGoals().find((item) => item.id === goalId);
+  if (!goal) return;
+  const ledger = readBudget(store, goalId);
+  const usedRuns = ledger.computeRuns ?? 0;
+  const usedCpuMs = ledger.computeCpuMs ?? 0;
+  const sciCap =
+    store.getDocument<{ computeRuns?: number; computeCpuMs?: number }>(
+      "goal-sci-budget",
+      goalId,
+    ) ?? goal.sciBudget;
+  if (
+    typeof sciCap?.computeRuns === "number" &&
+    sciCap.computeRuns > 0 &&
+    usedRuns >= sciCap.computeRuns
+  ) {
+    throw new Error(
+      `GOAL_COMPUTE_BUDGET_EXCEEDED: computeRuns (${usedRuns}/${sciCap.computeRuns}) reached`,
+    );
+  }
+  if (
+    typeof sciCap?.computeCpuMs === "number" &&
+    sciCap.computeCpuMs > 0 &&
+    usedCpuMs >= sciCap.computeCpuMs
+  ) {
+    throw new Error(
+      `GOAL_COMPUTE_BUDGET_EXCEEDED: computeCpuMs (${usedCpuMs}/${sciCap.computeCpuMs}) reached`,
+    );
+  }
+}
+
+/** Record scientific compute execution count and elapsed wall/CPU ms on the Goal ledger. */
+export function recordComputeUsage(
+  store: RuntimeStore,
+  goalId: string,
+  runId: string,
+  elapsedMs: number,
+): GoalBudgetLedger {
+  return store.db
+    .transaction(() => {
+      const goal = store.listGoals().find((item) => item.id === goalId);
+      const ledger = readBudget(store, goalId);
+      ledger.computeRuns = (ledger.computeRuns ?? 0) + 1;
+      ledger.computeCpuMs =
+        (ledger.computeCpuMs ?? 0) + Math.max(0, Math.round(elapsedMs));
+      ledger.updatedAt = Date.now();
+      store.saveDocument("goal-budget", goalId, ledger);
+      if (goal) {
+        store.emit({
+          type: "goal.budget",
+          projectId: goal.projectId,
+          runId,
+          payload: { goalId, ...ledger },
+        });
+      }
+      return ledger;
+    })
+    .immediate();
 }
 export async function startBudgetProxy(
   store: RuntimeStore,

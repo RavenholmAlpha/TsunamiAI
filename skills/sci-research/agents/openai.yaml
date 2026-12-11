@@ -1,0 +1,4 @@
+interface:
+  display_name: "Math Research"
+  short_description: "Local evidence and reproducible math calculations"
+  default_prompt: "Use $math-research to investigate this problem with my local knowledge base and check the calculation."

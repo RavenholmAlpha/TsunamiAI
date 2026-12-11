@@ -49,6 +49,29 @@ function isSubsequence(needle: string, haystack: string): boolean {
   return i === needle.length;
 }
 
+/**
+ * Rank project paths and scientific anchors (`@block:<id>`, `@doc:<id>`,
+ * `@card:<id>`, `@run:<id>`) together for composer `@` completion.
+ */
+export function rankMentions(
+  files: readonly string[],
+  sciAnchors: readonly string[],
+  query: string,
+  limit = 10,
+): string[] {
+  const q = query.toLowerCase();
+  const isSciNamespace =
+    q.startsWith("block:") ||
+    q.startsWith("doc:") ||
+    q.startsWith("card:") ||
+    q.startsWith("run:");
+  if (isSciNamespace) {
+    return rankFiles(sciAnchors, query, limit);
+  }
+  const combined = [...sciAnchors, ...files];
+  return rankFiles(combined, query, limit);
+}
+
 /** Replace the `@query` token with `@path ` and return the new caret. */
 export function applyMention(
   input: string,

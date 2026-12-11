@@ -1,7 +1,7 @@
 {
-  "name": "tsunami",
+  "name": "tsunami-sci",
   "version": "0.1.0",
-  "description": "TSUNAMI Windows-first coding agent harness",
+  "description": "TSUNAMI Sci cross-platform scientific computing, plotting, and evidence-backed research assistant",
   "private": true,
   "type": "module",
   "main": "dist-electron/desktop/main.js",
@@ -15,18 +15,22 @@
     "check:upstream": "node scripts/fetch-upstream.mjs --check",
     "fetch:upstream": "node scripts/fetch-upstream.mjs --build",
     "test": "vitest run --config vitest.config.ts",
+    "test:python": "node scripts/run-python-tests.mjs",
     "build:renderer": "node --max-old-space-size=6144 node_modules/vite/bin/vite.js build",
     "build:preload": "esbuild src/desktop/preload.ts --bundle --platform=node --format=cjs --external:electron --outfile=dist-electron/desktop/preload.cjs",
     "build:vault": "npm --prefix vault run build",
     "build:vault-bundle": "esbuild src/runtime/vault-bundle-entry.ts --bundle --platform=node --format=cjs --external:better-sqlite3 --outfile=dist-electron/vault-bundle.cjs",
     "build:electron": "tsc -p tsconfig.electron.json && npm run build:preload && npm run build:vault && npm run build:vault-bundle",
     "build:browser": "node scripts/stage-browser.mjs",
+    "build:python": "node scripts/stage-python.mjs",
     "build": "npm run typecheck && npm run build:renderer && npm run build:electron && npm run build:browser",
     "build:search-tools": "node scripts/stage-search-tools.mjs",
     "build:update-key": "node scripts/stage-update-key.mjs",
-    "package": "npm run build:search-tools && npm run build:update-key && npm run rebuild:electron && npm run build && electron-builder --win nsis",
+    "package": "npm run build:search-tools && npm run build:python && npm run build:update-key && npm run rebuild:electron && npm run build && electron-builder",
+    "package:win": "npm run build:search-tools && npm run build:python && npm run build:update-key && npm run rebuild:electron && npm run build && electron-builder --win nsis",
+    "package:mac": "npm run build:search-tools && npm run build:python && npm run build:update-key && npm run rebuild:electron && npm run build && electron-builder --mac dmg zip",
     "start": "electron .",
-    "rebuild:electron": "electron-rebuild -f -w better-sqlite3,node-pty -v 38.3.0",
+    "rebuild:electron": "npx --yes @electron/rebuild -f -w better-sqlite3,node-pty -v 38.3.0",
     "rebuild:node": "npm rebuild better-sqlite3 node-pty",
     "verify:host": "tsx tests/host-smoke.ts",
     "verify:providers": "tsx tests/provider-fixture.ts",
@@ -51,9 +55,11 @@
     "echarts": "6.1.0",
     "electron-log": "5.4.3",
     "highlight.js": "11.11.1",
+    "katex": "^0.19.1",
     "marked": "18.0.14",
     "monaco-editor": "0.57.0",
     "node-pty": "^1.1.0",
+    "pdfjs-dist": "^6.5.438",
     "playwright": "1.52.0",
     "react": "19.1.1",
     "react-dom": "19.1.1",
@@ -63,6 +69,7 @@
   "devDependencies": {
     "@biomejs/biome": "2.3.5",
     "@types/better-sqlite3": "7.6.13",
+    "@types/katex": "^0.16.8",
     "@types/node": "24.10.1",
     "@types/react": "19.1.10",
     "@types/react-dom": "19.1.7",
@@ -78,9 +85,9 @@
     "wait-on": "8.0.4"
   },
   "build": {
-    "appId": "com.tsunami.agent",
-    "productName": "TSUNAMI",
-    "artifactName": "TSUNAMI-${version}-${arch}.${ext}",
+    "appId": "com.tsunami.sci",
+    "productName": "TSUNAMI Sci",
+    "artifactName": "TSUNAMI-Sci-${version}-${os}-${arch}.${ext}",
     "npmRebuild": false,
     "asar": true,
     "files": [
@@ -104,7 +111,18 @@
       {
         "from": "dist-search-tools",
         "to": "upstream/search-tools",
-        "filter": ["rg.exe", "fd.exe", "manifest.json", "LICENSES.txt"]
+        "filter": [
+          "rg",
+          "fd",
+          "rg.exe",
+          "fd.exe",
+          "manifest.json",
+          "LICENSES.txt"
+        ]
+      },
+      {
+        "from": "dist-python",
+        "to": "upstream/python-engine"
       },
       {
         "from": "skills",
@@ -389,8 +407,31 @@
           ]
         }
       ],
-      "artifactName": "TSUNAMI-${version}-Windows-${arch}.${ext}",
+      "artifactName": "TSUNAMI-Sci-${version}-Windows-${arch}.${ext}",
       "signAndEditExecutable": true
+    },
+    "mac": {
+      "icon": "build/icon.icns",
+      "category": "public.app-category.education",
+      "hardenedRuntime": true,
+      "gatekeeperAssess": false,
+      "artifactName": "TSUNAMI-Sci-${version}-macOS-${arch}.${ext}",
+      "target": [
+        {
+          "target": "dmg",
+          "arch": [
+            "arm64",
+            "x64"
+          ]
+        },
+        {
+          "target": "zip",
+          "arch": [
+            "arm64",
+            "x64"
+          ]
+        }
+      ]
     },
     "nsis": {
       "installerIcon": "build/icon.ico",

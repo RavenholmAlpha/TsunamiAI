@@ -3,6 +3,12 @@ import { marked } from "marked";
 import { memo, useCallback, useEffect, useMemo, useRef } from "react";
 import type { Language } from "../shared/contracts.js";
 import { escapeHtml, isSafeExternalUrl } from "../shared/safe-url.js";
+import type { SciPlotSpec } from "../shared/sci-contracts.js";
+import {
+  protectMathInMarkdown,
+  restoreMathPlaceholders,
+} from "./sci/mathRender";
+import { SciChart } from "./sci/SciChart";
 
 const COPY = {
   "zh-CN": {
@@ -115,21 +121,68 @@ renderer.image = function ({
   return `<img src="${escapeHtml(href)}" alt="${escapeHtml(text)}"${titleAttr} loading="lazy" referrerpolicy="no-referrer">`;
 };
 
-/** Render untrusted Markdown to HTML with raw HTML and unsafe URLs neutralized. */
+/** Render untrusted Markdown (with KaTeX math) to HTML with raw HTML and unsafe URLs neutralized. */
 export function renderMarkdown(
   content: string,
   language: Language = "zh-CN",
 ): string {
   try {
+    const copyTexLabel = language === "zh-CN" ? "复制 LaTeX" : "Copy LaTeX";
+    const { markdown, placeholders } = protectMathInMarkdown(
+      content,
+      copyTexLabel,
+    );
     const localized = new marked.Renderer();
     localized.code = (token) => renderCode(token, language);
     localized.link = renderer.link;
     localized.image = renderer.image;
     localized.html = renderer.html;
-    return marked.parse(content, { renderer: localized }) as string;
+    const html = marked.parse(markdown, { renderer: localized }) as string;
+    return restoreMathPlaceholders(html, placeholders);
   } catch {
     return escapeHtml(content);
   }
+}
+
+type MarkdownSegment =
+  | { kind: "markdown"; text: string }
+  | { kind: "sci-plot"; spec: SciPlotSpec };
+
+const SCI_PLOT_FENCE = /```sci-plot[ \t]*\r?\n([\s\S]*?)```/g;
+
+function splitSciPlotSegments(content: string): MarkdownSegment[] {
+  if (!content.includes("```sci-plot")) {
+    return [{ kind: "markdown", text: content }];
+  }
+  const segments: MarkdownSegment[] = [];
+  let cursor = 0;
+  SCI_PLOT_FENCE.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = SCI_PLOT_FENCE.exec(content)) !== null) {
+    const rawJson = (match[1] ?? "").trim();
+    let parsed: SciPlotSpec | undefined;
+    try {
+      const obj = JSON.parse(rawJson) as SciPlotSpec;
+      if (obj && typeof obj === "object" && Array.isArray(obj.series)) {
+        parsed = obj;
+      }
+    } catch {
+      parsed = undefined;
+    }
+    if (!parsed) continue;
+    if (match.index > cursor) {
+      segments.push({
+        kind: "markdown",
+        text: content.slice(cursor, match.index),
+      });
+    }
+    segments.push({ kind: "sci-plot", spec: parsed });
+    cursor = match.index + match[0].length;
+  }
+  if (cursor < content.length) {
+    segments.push({ kind: "markdown", text: content.slice(cursor) });
+  }
+  return segments.length ? segments : [{ kind: "markdown", text: content }];
 }
 
 function MarkdownMessageImpl({
@@ -144,9 +197,13 @@ function MarkdownMessageImpl({
   const containerRef = useRef<HTMLDivElement>(null);
   const labels = COPY[language];
 
-  const html = useMemo(
-    () => renderMarkdown(content, language),
-    [content, language],
+  const segments = useMemo(() => splitSciPlotSegments(content), [content]);
+  const htmlParts = useMemo(
+    () =>
+      segments.map((seg) =>
+        seg.kind === "markdown" ? renderMarkdown(seg.text, language) : "",
+      ),
+    [segments, language],
   );
 
   const resetTimers = useRef(
@@ -160,16 +217,19 @@ function MarkdownMessageImpl({
     [],
   );
 
-  // Click delegation for code block copy buttons.
+  // Click delegation for code block & block LaTeX copy buttons.
   const handleClick = useCallback(
     async (e: React.MouseEvent) => {
       const target = e.target as HTMLElement;
-      const btn = target.closest<HTMLButtonElement>(".md-code-copy-btn");
+      const btn = target.closest<HTMLButtonElement>(
+        ".md-code-copy-btn, .sci-math-copy-btn",
+      );
       if (!btn || btn.disabled || !containerRef.current?.contains(btn)) return;
       e.preventDefault();
       e.stopPropagation();
       const raw = btn.getAttribute("data-raw");
       if (raw === null) return;
+      const isMathBtn = btn.classList.contains("sci-math-copy-btn");
       const previous = resetTimers.current.get(btn);
       if (previous) clearTimeout(previous);
       resetTimers.current.delete(btn);
@@ -178,17 +238,20 @@ function MarkdownMessageImpl({
       btn.setAttribute("aria-busy", "true");
       const span = btn.querySelector("span");
       if (span) span.textContent = labels.copying;
+      else if (isMathBtn) btn.textContent = "…";
       try {
         if (!navigator.clipboard?.writeText)
           throw new Error("Clipboard unavailable");
         await navigator.clipboard.writeText(decodeURIComponent(raw));
         if (!containerRef.current?.contains(btn)) return;
         if (span) span.textContent = labels.copied;
+        else if (isMathBtn) btn.textContent = "✓";
         btn.setAttribute("aria-label", labels.copiedLabel);
         btn.classList.add("copied");
       } catch {
         if (!containerRef.current?.contains(btn)) return;
         if (span) span.textContent = labels.failed;
+        else if (isMathBtn) btn.textContent = "!";
         btn.setAttribute("aria-label", labels.failed);
       } finally {
         btn.disabled = false;
@@ -196,6 +259,7 @@ function MarkdownMessageImpl({
       }
       const timer = setTimeout(() => {
         if (span) span.textContent = labels.copy;
+        else if (isMathBtn) btn.textContent = "TeX";
         btn.setAttribute("aria-label", labels.label);
         btn.classList.remove("copied");
         resetTimers.current.delete(btn);
@@ -205,13 +269,34 @@ function MarkdownMessageImpl({
     [labels],
   );
 
+  if (segments.length === 1 && segments[0]?.kind === "markdown") {
+    return (
+      <div
+        ref={containerRef}
+        className={`markdown-body ${className}`}
+        onClick={handleClick}
+        dangerouslySetInnerHTML={{ __html: htmlParts[0] ?? "" }}
+      />
+    );
+  }
+
   return (
     <div
       ref={containerRef}
       className={`markdown-body ${className}`}
       onClick={handleClick}
-      dangerouslySetInnerHTML={{ __html: html }}
-    />
+    >
+      {segments.map((seg, idx) =>
+        seg.kind === "sci-plot" ? (
+          <SciChart key={idx} spec={seg.spec} language={language} />
+        ) : (
+          <div
+            key={idx}
+            dangerouslySetInnerHTML={{ __html: htmlParts[idx] ?? "" }}
+          />
+        ),
+      )}
+    </div>
   );
 }
 

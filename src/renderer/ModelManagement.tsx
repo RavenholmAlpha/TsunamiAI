@@ -35,8 +35,37 @@ interface ModelManagementProps {
   onLoginOAuth?: (credentialRef?: string) => Promise<boolean>;
 }
 
-function renderApiQuotaPanel(qInfo?: ProviderQuotaInfo, isZh = true) {
+function isLocalEndpoint(baseUrl: string | undefined): boolean {
+  if (!baseUrl) return false;
+  return /^https?:\/\/(127\.0\.0\.1|localhost|\[::1\]|0\.0\.0\.0)(:\d+)?(\/|$)/i.test(
+    baseUrl.trim(),
+  );
+}
+
+function renderApiQuotaPanel(
+  qInfo?: ProviderQuotaInfo,
+  isZh = true,
+  baseUrl?: string,
+) {
   const summary = qInfo?.usageSummary;
+  if (
+    !summary &&
+    !qInfo?.quota?.formattedUsed &&
+    !qInfo?.quota?.formattedTotal &&
+    isLocalEndpoint(baseUrl)
+  ) {
+    return (
+      <div className="card-quota-section card-quota-local">
+        <div className="quota-head-row">
+          <span className="quota-local-dot" aria-hidden="true" />
+          <strong>{isZh ? "本地推理端点" : "Local inference endpoint"}</strong>
+          <span className="quota-local-meta">
+            {isZh ? "无上游云端额度消耗" : "No upstream cloud quota"}
+          </span>
+        </div>
+      </div>
+    );
+  }
 
   if (summary && summary.mode === "deepseek") {
     const totalBal =
@@ -623,7 +652,7 @@ export function ModelManagement({
               </div>
 
               {/* Quota Progress / Grid Section Aligned with cockpit-tools */}
-              {renderApiQuotaPanel(qInfo, isZh)}
+              {renderApiQuotaPanel(qInfo, isZh, primary.baseUrl)}
 
               {/* Configured Models in this Group */}
               <div className="card-models-summary">

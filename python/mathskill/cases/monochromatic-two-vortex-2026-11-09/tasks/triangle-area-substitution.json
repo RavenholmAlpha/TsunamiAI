@@ -1,0 +1,28 @@
+{
+  "task_id": "triangle-area-substitution",
+  "operation": "equivalence",
+  "symbols": {
+    "a": {
+      "positive": true
+    },
+    "b": {
+      "positive": true
+    },
+    "c": {
+      "real": true
+    }
+  },
+  "left": "4*a**2*b**2-(-2*a*b*c)**2",
+  "right": "4*a**2*b**2*(1-c**2)",
+  "source_blocks": [
+    "739e0f2dc30149cbd457d6be41648aaf",
+    "a40e6f4984eaa86df542344ec58121ba",
+    "ca67d69c2dd47ac62ef789eeb7059ad1"
+  ],
+  "context": {
+    "scope": "AI-transcribed local polynomial verification, not full derivation",
+    "source_equations": "(14),(28),(29)",
+    "mapping": "Substitute x-y-z=-2*a*b*c from pT^2=a^2+b^2-2*a*b*cos(chi). Geometric interpretation requires -1<c<1.",
+    "replaces_complex_task": "triangle-kallen"
+  }
+}

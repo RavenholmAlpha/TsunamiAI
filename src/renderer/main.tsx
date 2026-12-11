@@ -9,8 +9,15 @@ import type {
 import App from "./App.js";
 import { ErrorBoundary } from "./ErrorBoundary";
 import { installRendererHostRequests } from "./host-request.js";
+import "katex/dist/katex.min.css";
 import "./styles.css";
 import "./ui-polish.css";
+import "./sci/sci.css";
+import "./sci/sci-ui-polish.css";
+
+if (typeof document !== "undefined" && window.tsunami?.platform) {
+  document.body.classList.add(`platform-${window.tsunami.platform}`);
+}
 
 installRendererHostRequests();
 

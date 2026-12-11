@@ -1,0 +1,8 @@
+{
+  "task_id": "integral-sine",
+  "operation": "numeric_integral",
+  "symbols": {"x": {"real": true}},
+  "expression": "sin(x)",
+  "variable": "x",
+  "bounds": [0, 3.141592653589793]
+}

@@ -1,0 +1,25 @@
+{
+  "task_id": "covariant-compton-trace",
+  "operation": "dirac_trace",
+  "metric": "(+,-,-,-)",
+  "symbols": {
+    "m": {"nonnegative": true}
+  },
+  "four_vectors": ["p_i", "p_f"],
+  "indices": ["mu"],
+  "dot_rules": {
+    "p_i.p_i": "m**2",
+    "p_f.p_f": "m**2"
+  },
+  "factors": [
+    "slash(p_f) + m",
+    "gamma_up(mu)",
+    "slash(p_i) + m",
+    "gamma_down(mu)"
+  ],
+  "context": {
+    "goal": "Representation-independent 4D Dirac trace with Lorentz index contraction",
+    "conventions": "Metric (+,-,-,-), natural units"
+  },
+  "source_blocks": []
+}

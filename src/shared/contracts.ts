@@ -1,13 +1,16 @@
 export const PRODUCT = {
-  name: "TSUNAMI",
+  name: "TSUNAMI Sci",
+  shortName: "TSUNAMI Sci",
   version: "0.1.0",
-  appId: "com.tsunami.agent",
+  appId: "com.tsunami.sci",
+  devAppName: "tsunami-sci-dev",
+  pipePrefix: "tsunami-sci",
 } as const;
 
 export type Language = "zh-CN" | "en-US";
 export type ThemeMode = "light" | "dark" | "system";
 export type PermissionMode = "ask" | "auto" | "full" | "yolo";
-export type AgentMode = "plan" | "execute" | "goal";
+export type AgentMode = "plan" | "execute" | "solve" | "goal";
 /**
  * Context handling strategy. This is a per-session choice and is unrelated to
  * AgentMode: AgentMode decides what the agent may do, ContextMode decides how
@@ -74,6 +77,8 @@ export interface Project {
   createdAt: string;
   updatedAt: string;
   permissionMode: PermissionMode;
+  /** User-authorized read-only external literature roots for L0 radar scanning. */
+  externalLiteratureRoots?: string[];
 }
 
 export interface ProjectTreeEntry {
@@ -328,6 +333,17 @@ export interface VerificationRecord {
   summary: string;
   worktreeDigest: string;
   source: string;
+  /** Optional scientific verification provenance fields (backward compatible). */
+  evidenceKind?:
+    | "shell"
+    | "sci_compute"
+    | "sci_plot"
+    | "sci_script"
+    | "sci_cross_check";
+  mathskillRunId?: string;
+  scientificStatus?: string;
+  sourceBlockIds?: string[];
+  metrics?: Record<string, unknown>;
 }
 export interface ReviewRecord {
   id: string;
@@ -375,6 +391,11 @@ export interface Goal {
     tokens: number;
     timeMs: number;
     concurrency: number;
+  };
+  /** Optional scientific computing budget caps (max sci_compute/sci_plot/sci_run_script calls & CPU time). */
+  sciBudget?: {
+    computeRuns?: number;
+    computeCpuMs?: number;
   };
   progress: string;
   evidence: string[];
@@ -593,6 +614,14 @@ export interface AppSnapshot {
     vaultTools?: string;
     /** "1" when Git commit messages are drafted by the active model. */
     aiCommitMessages?: string;
+    /** Optional user-configured Python executable override for the Sci kernel. */
+    sciPythonPath?: string;
+    /** Active default local/remote embedding profile ID for hybrid literature search. */
+    sciEmbeddingProfile?: string;
+    /** Optional custom directory for the cross-project Global Knowledge Base. */
+    sciGlobalKbPath?: string;
+    /** "0" disables automatic Global KB grounding outside Solve mode; default enabled. */
+    sciAutoGroundAllModes?: string;
   };
 }
 
@@ -744,7 +773,47 @@ export type HostMethod =
   | "oauthLogout"
   | "attachFile"
   | "attachData"
+  | "readAttachment"
   | "readAttachmentImage"
+  | "sciDoctor"
+  | "sciInit"
+  | "sciDocuments"
+  | "sciSections"
+  | "sciIngest"
+  | "sciBatchIngest"
+  | "sciKbStats"
+  | "sciPromoteDocToGlobal"
+  | "sciRadarScan"
+  | "sciRadarList"
+  | "sciCards"
+  | "sciCardExtract"
+  | "sciCardAdd"
+  | "sciSearch"
+  | "sciRoute"
+  | "sciShow"
+  | "sciCompute"
+  | "sciPlot"
+  | "sciRunScript"
+  | "sciRuns"
+  | "sciReadRun"
+  | "sciJobSubmit"
+  | "sciJobStatus"
+  | "sciJobCancel"
+  | "sciReadSourceFile"
+  | "sciExternalRoots"
+  | "sciUpdateExternalRoots"
+  | "sciReviewList"
+  | "sciReviewPropose"
+  | "sciReviewSignoff"
+  | "sciProfiles"
+  | "sciProfileAdd"
+  | "sciEmbed"
+  | "sciCheck"
+  | "sciRebuild"
+  | "sciReportsList"
+  | "sciReportRead"
+  | "sciReportExportHtml"
+  | "sciReportPromoteCard"
   | "renameSession"
   | "updateSessionMeta"
   | "terminalStart"
@@ -842,6 +911,8 @@ export interface BrowserSurfaceApi {
 }
 
 export interface IpcApi {
+  /** OS platform reported by Electron preload (e.g. "win32", "darwin", "linux"). */
+  platform?: NodeJS.Platform;
   /** Serializable transport-only cancellation; AbortSignal stays in the page. */
   cancelRequest?(requestId: string): void;
   request(
@@ -852,6 +923,9 @@ export interface IpcApi {
   onEvent(listener: (event: RunEvent) => void): () => void;
   pickProject(): Promise<string | undefined>;
   pickFile(): Promise<string | undefined>;
+  pickLiteratureFiles?(): Promise<string[] | undefined>;
+  pickLiteratureFolder?(): Promise<string | undefined>;
+  getPathForFile?(file: File): string;
   revealProjectFile(projectId: string, relativePath: string): Promise<void>;
   openExternal(url: string): Promise<void>;
   openProjectIn(
@@ -867,6 +941,15 @@ export interface IpcApi {
   /** Widen (or narrow, when negative) the window on its right side; resolves to the width change actually applied. */
   growWindowRight?(delta: number): Promise<number>;
   onWindowStateChange?(listener: (isMaximized: boolean) => void): () => void;
+  exportReportPdf?(
+    projectId: string,
+    reportId: string,
+  ): Promise<{ ok: boolean; path?: string; canceled?: boolean }>;
+  exportReportHtmlDialog?(
+    projectId: string,
+    reportId: string,
+    theme?: "light" | "dark",
+  ): Promise<{ ok: boolean; path?: string; canceled?: boolean }>;
   browserSurface?: BrowserSurfaceApi;
 }
 

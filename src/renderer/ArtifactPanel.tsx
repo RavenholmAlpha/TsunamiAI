@@ -1,7 +1,14 @@
 import { useEffect, useState } from "react";
 import type { Language } from "../shared/contracts";
+import type {
+  AttachmentContentPayload,
+  SciPlotSpec,
+} from "../shared/sci-contracts.js";
 import { AppIcon } from "./AppIcons";
 import { formatRelativeTime } from "./format";
+import { MarkdownMessage } from "./MarkdownMessage";
+import { PdfPageViewer } from "./sci/PdfPageViewer";
+import { SciChart } from "./sci/SciChart";
 import { Button, EmptyState } from "./ui/primitives";
 
 export interface AttachmentRecord {
@@ -55,7 +62,7 @@ export interface ArtifactPanelProps {
   /** Hide the in-panel heading when the host already renders the title. */
   heading?: boolean;
   onRequest: (
-    method: "listAttachments" | "attachFile",
+    method: "listAttachments" | "attachFile" | "readAttachment",
     params?: Record<string, unknown>,
   ) => Promise<unknown>;
   copy?: Partial<ArtifactPanelCopy>;
@@ -100,6 +107,10 @@ export function ArtifactPanel({
       : { ...defaultArtifactPanelCopy, ...customCopy };
   const [items, setItems] = useState<AttachmentRecord[]>([]);
   const [selected, setSelected] = useState<AttachmentRecord>();
+  const [previewMap, setPreviewMap] = useState<
+    Record<string, AttachmentContentPayload | { error: string }>
+  >({});
+  const [loadingId, setLoadingId] = useState<string>();
   const [error, setError] = useState<string>();
   const load = async () => {
     try {
@@ -119,6 +130,37 @@ export function ArtifactPanel({
     selected && items.some((item) => item.id === selected.id)
       ? selected.id
       : undefined;
+
+  useEffect(() => {
+    if (!selectedId || previewMap[selectedId]) return;
+    let cancelled = false;
+    setLoadingId(selectedId);
+    void onRequest("readAttachment", { attachmentId: selectedId })
+      .then((res) => {
+        if (cancelled) return;
+        if (res && typeof res === "object" && "kind" in res) {
+          setPreviewMap((prev) => ({
+            ...prev,
+            [selectedId]: res as AttachmentContentPayload,
+          }));
+        }
+      })
+      .catch((reason) => {
+        if (cancelled) return;
+        setPreviewMap((prev) => ({
+          ...prev,
+          [selectedId]: {
+            error: reason instanceof Error ? reason.message : String(reason),
+          },
+        }));
+      })
+      .finally(() => {
+        if (!cancelled) setLoadingId(undefined);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedId, onRequest, previewMap]);
   const meta = (item: AttachmentRecord) =>
     [
       formatBytes(item.sizeBytes),
@@ -242,7 +284,13 @@ export function ArtifactPanel({
                         </div>
                       )}
                     </dl>
-                    <p className="dock-artifact-hint">{text.previewHint}</p>
+                    <ArtifactContentPreview
+                      item={item}
+                      payload={previewMap[item.id]}
+                      loading={loadingId === item.id}
+                      language={language}
+                      fallbackHint={text.previewHint}
+                    />
                   </div>
                 )}
               </div>
@@ -252,4 +300,194 @@ export function ArtifactPanel({
       )}
     </section>
   );
+}
+
+function tryExtractPlotSpec(text: string): SciPlotSpec | undefined {
+  try {
+    const parsed = JSON.parse(text) as Record<string, unknown>;
+    if (!parsed || typeof parsed !== "object") return undefined;
+    if (Array.isArray(parsed.series)) return parsed as unknown as SciPlotSpec;
+    const inner = parsed.result as Record<string, unknown> | undefined;
+    if (
+      inner &&
+      typeof inner === "object" &&
+      Array.isArray(
+        (inner.plot_spec as Record<string, unknown> | undefined)?.series,
+      )
+    ) {
+      return inner.plot_spec as unknown as SciPlotSpec;
+    }
+    const nested = (inner?.result as Record<string, unknown> | undefined)
+      ?.plot_spec as Record<string, unknown> | undefined;
+    if (nested && Array.isArray(nested.series)) {
+      return nested as unknown as SciPlotSpec;
+    }
+  } catch {
+    /* not valid JSON */
+  }
+  return undefined;
+}
+
+function ArtifactContentPreview({
+  item,
+  payload,
+  loading,
+  language,
+  fallbackHint,
+}: {
+  item: AttachmentRecord;
+  payload?: AttachmentContentPayload | { error: string };
+  loading: boolean;
+  language: Language;
+  fallbackHint: string;
+}) {
+  const zh = language === "zh-CN";
+  if (loading) {
+    return (
+      <div className="sci-artifact-preview-content">
+        <span className="dock-artifact-hint">
+          {zh ? "正在加载内容预览…" : "Loading preview…"}
+        </span>
+      </div>
+    );
+  }
+  if (!payload || "error" in payload) {
+    return <p className="dock-artifact-hint">{fallbackHint}</p>;
+  }
+
+  const ext = item.name.split(".").pop()?.toLowerCase() ?? "";
+  if (payload.kind === "image" && payload.base64) {
+    const mime = payload.mimeType || "image/png";
+    return (
+      <div className="sci-artifact-preview-content">
+        <img
+          className="sci-artifact-img"
+          src={`data:${mime};base64,${payload.base64}`}
+          alt={item.name}
+        />
+      </div>
+    );
+  }
+
+  if (payload.mimeType === "application/pdf" && payload.base64) {
+    return (
+      <div className="sci-artifact-preview-content">
+        <PdfPageViewer
+          base64={payload.base64}
+          title={item.name}
+          language={language}
+        />
+      </div>
+    );
+  }
+
+  if (payload.kind === "text" && typeof payload.text === "string") {
+    if (ext === "json") {
+      const plotSpec = tryExtractPlotSpec(payload.text);
+      if (plotSpec) {
+        return (
+          <div className="sci-artifact-preview-content">
+            <SciChart
+              spec={plotSpec}
+              language={language}
+              height={260}
+              compact
+            />
+          </div>
+        );
+      }
+    }
+    if (ext === "md" || ext === "markdown" || ext === "tex") {
+      return (
+        <div className="sci-artifact-preview-content">
+          <MarkdownMessage content={payload.text} language={language} />
+        </div>
+      );
+    }
+    if (ext === "csv" || ext === "tsv") {
+      const sep = ext === "tsv" ? "\t" : ",";
+      const allRows = payload.text
+        .split(/\r?\n/)
+        .filter((l) => l.trim().length > 0)
+        .map((l) => l.split(sep).map((c) => c.trim()));
+      const rows = allRows.slice(0, 40);
+      const csvPlot = buildCsvPlotSpec(item.name, allRows);
+      if (rows.length > 0) {
+        return (
+          <div className="sci-artifact-preview-content">
+            {csvPlot && (
+              <SciChart
+                spec={csvPlot}
+                language={language}
+                height={220}
+                compact
+              />
+            )}
+            <table className="sci-csv-table">
+              <thead>
+                <tr>
+                  {rows[0]!.map((cell, i) => (
+                    <th key={i}>{cell}</th>
+                  ))}
+                </tr>
+              </thead>
+              <tbody>
+                {rows.slice(1).map((row, rIdx) => (
+                  <tr key={rIdx}>
+                    {row.map((cell, cIdx) => (
+                      <td key={cIdx}>{cell}</td>
+                    ))}
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        );
+      }
+    }
+    return (
+      <div className="sci-artifact-preview-content">
+        <pre className="sci-verbatim-pre">{payload.text.slice(0, 40_000)}</pre>
+      </div>
+    );
+  }
+
+  return <p className="dock-artifact-hint">{fallbackHint}</p>;
+}
+
+function buildCsvPlotSpec(
+  title: string,
+  rows: string[][],
+): SciPlotSpec | undefined {
+  if (rows.length < 3 || (rows[0]?.length ?? 0) < 2) return undefined;
+  const header = rows[0]!;
+  const hasHeader = header.some((cell) => Number.isNaN(Number(cell)));
+  const dataRows = (hasHeader ? rows.slice(1) : rows).slice(0, 500);
+  const colNames = hasHeader
+    ? header
+    : header.map((_, i) => (i === 0 ? "x" : `y${i}`));
+  const seriesCount = Math.min(colNames.length - 1, 6);
+  const series: SciPlotSpec["series"] = [];
+  for (let c = 1; c <= seriesCount; c += 1) {
+    const pts: Array<[number, number]> = [];
+    for (const row of dataRows) {
+      const x = Number(row[0]);
+      const y = Number(row[c]);
+      if (Number.isFinite(x) && Number.isFinite(y)) pts.push([x, y]);
+    }
+    if (pts.length >= 2) {
+      series.push({ name: colNames[c] || `col_${c}`, type: "line", data: pts });
+    }
+  }
+  if (!series.length) return undefined;
+  return {
+    title,
+    chartType: "line",
+    xAxis: { label: colNames[0] || "x", scale: "value" },
+    yAxis: {
+      label: series.length === 1 ? series[0]!.name : "value",
+      scale: "value",
+    },
+    series,
+  };
 }

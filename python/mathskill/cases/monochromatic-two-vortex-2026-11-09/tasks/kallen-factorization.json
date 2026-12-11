@@ -1,0 +1,28 @@
+{
+  "task_id": "kallen-factorization",
+  "operation": "equivalence",
+  "symbols": {
+    "x": {
+      "real": true
+    },
+    "y": {
+      "real": true
+    },
+    "z": {
+      "real": true
+    }
+  },
+  "left": "-(x**2+y**2+z**2-2*x*y-2*y*z-2*z*x)",
+  "right": "4*y*z-(x-y-z)**2",
+  "source_blocks": [
+    "739e0f2dc30149cbd457d6be41648aaf",
+    "a40e6f4984eaa86df542344ec58121ba",
+    "ca67d69c2dd47ac62ef789eeb7059ad1"
+  ],
+  "context": {
+    "scope": "AI-transcribed local polynomial verification, not full derivation",
+    "source_equations": "(14),(28),(29)",
+    "mapping": "General Kallen polynomial identity; x=pT^2, y=a^2, z=b^2",
+    "replaces_complex_task": "triangle-kallen"
+  }
+}

@@ -1,0 +1,15 @@
+{
+  "task_id": "ca-flip-distinct-example",
+  "operation": "simplify",
+  "expression": "((5+1)*(3/10)/3-(3+1)*(7/10)/5)-((7/10)*(3+1)/5-(3/10)*(5+1)/3)",
+  "source_blocks": [
+    "b47756a3ef43d829b6771d24a88734d5",
+    "c1010de929298b0701c74ccb14ac845f"
+  ],
+  "context": {
+    "scope": "AI-transcribed selected local algebra; not a full NCS derivation proof",
+    "source_equations": "Same channel; A=5 B=3 m=1 u=7/10 v=3/10, purely algebraic example, not a full scattering event",
+    "origin": "ai_draft",
+    "limitations": "Original formula conventions and global normalization are not independently established"
+  }
+}

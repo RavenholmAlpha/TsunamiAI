@@ -1,0 +1,25 @@
+{
+  "card_id": "card-example-graf-001",
+  "document_id": "REPLACE_WITH_DOCUMENT_ID",
+  "section_id": null,
+  "section_title": "Section title where the mathematical transformation appears",
+  "doc_role": "paper",
+  "origin_kind": "ai_draft",
+  "anchor_block_ids": [
+    "REPLACE_WITH_VERIFIED_BLOCK_ID"
+  ],
+  "context_domains": [
+    "structured_optics"
+  ],
+  "math_branches": [
+    "33_special_functions",
+    "42_harmonic_analysis"
+  ],
+  "techniques": [
+    "graf_addition_theorem"
+  ],
+  "mathematical_form": "2D oscillatory integral over transverse coordinates containing a product of two displaced Bessel functions with azimuthal phases",
+  "core_obstacle": "Shifted vortex centers couple radial and azimuthal integration variables, preventing direct single-origin orthogonality",
+  "transformation_effect": "Expands the displaced Bessel kernel around the primary origin as a harmonic sum so the azimuthal integral collapses to a Kronecker delta",
+  "validity_regime": "Euclidean planar displacement vectors; check branch/phase angle conventions against original source block"
+}

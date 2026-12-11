@@ -1,0 +1,33 @@
+[build-system]
+requires = ["setuptools>=75"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "mathskill"
+version = "0.1.0"
+description = "Local evidence-backed mathematical research framework"
+requires-python = ">=3.12"
+dependencies = [
+  "lancedb>=0.41,<0.42",
+  "sympy>=1.14,<1.15",
+  "scipy>=1.17,<1.19",
+  "matplotlib>=3.9,<4",
+  "pypdf>=6,<7",
+  "filelock>=3,<5",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8,<10", "PyYAML>=6,<7"]
+embeddings = ["sentence-transformers>=3,<6"]
+onnx = ["onnxruntime>=1.19,<2", "tokenizers>=0.20,<1"]
+
+[project.scripts]
+mathskill = "mathskill.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+addopts = "-ra"

@@ -1,0 +1,33 @@
+{
+  "task_id": "ca-flip-sign",
+  "operation": "equivalence",
+  "symbols": {
+    "A": {
+      "positive": true
+    },
+    "B": {
+      "positive": true
+    },
+    "m": {
+      "positive": true
+    },
+    "u": {
+      "real": true
+    },
+    "v": {
+      "real": true
+    }
+  },
+  "left": "(A+m)*v/B-(B+m)*u/A",
+  "right": "-(u*(B+m)/A-v*(A+m)/B)",
+  "source_blocks": [
+    "b47756a3ef43d829b6771d24a88734d5",
+    "c1010de929298b0701c74ccb14ac845f"
+  ],
+  "context": {
+    "scope": "AI-transcribed selected local algebra; not a full NCS derivation proof",
+    "source_equations": "Equations (3),(6), sigma=lambda=+1; u,v denote either real or imaginary transverse components, A=p_+>0, B=pprime_+>0",
+    "origin": "ai_draft",
+    "limitations": "Original formula conventions and global normalization are not independently established"
+  }
+}

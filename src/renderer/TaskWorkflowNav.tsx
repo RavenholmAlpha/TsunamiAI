@@ -26,16 +26,24 @@ export function TaskWorkflowNav({
   const [pill, setPill] = useState({ left: 0, width: 0, ready: false });
 
   const items: { id: string; icon: AppIconName; label: string }[] = [
-    { id: "task", icon: "chat", label: zh ? "当前任务" : "Task" },
+    { id: "task", icon: "chat", label: zh ? "研究对话" : "Research" },
     {
       id: "pending",
       icon: "agents",
       label:
-        (zh ? "待处理" : "Pending") + (pending ? " (" + pending + ")" : ""),
+        (zh ? "待审批" : "Pending") + (pending ? " (" + pending + ")" : ""),
     },
     { id: "changes", icon: "changes", label: zh ? "变更" : "Changes" },
-    { id: "verification", icon: "runs", label: zh ? "验证" : "Verification" },
-    { id: "delivery", icon: "artifacts", label: zh ? "交付" : "Delivery" },
+    {
+      id: "verification",
+      icon: "runs",
+      label: zh ? "验证" : "Verification",
+    },
+    {
+      id: "delivery",
+      icon: "artifacts",
+      label: zh ? "工件" : "Artifacts",
+    },
   ];
 
   const measure = useCallback(() => {

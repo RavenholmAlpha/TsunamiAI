@@ -295,13 +295,39 @@ function packagedChromiumPath(): string | undefined {
   const resourcesPath = (process as NodeJS.Process & { resourcesPath?: string })
     .resourcesPath;
   if (!resourcesPath) return undefined;
-  const candidate = path.join(
+  const base = path.join(
     resourcesPath,
     "upstream",
     "playwright",
     "chromium_headless_shell",
-    "chrome-win",
-    process.platform === "win32" ? "headless_shell.exe" : "headless_shell",
   );
-  return fsSync.existsSync(candidate) ? candidate : undefined;
+  const candidates =
+    process.platform === "win32"
+      ? [
+          path.join(base, "chrome-win", "headless_shell.exe"),
+          path.join(
+            base,
+            "chrome-headless-shell-win64",
+            "chrome-headless-shell.exe",
+          ),
+        ]
+      : process.platform === "darwin"
+        ? [
+            path.join(
+              base,
+              `chrome-headless-shell-mac-${process.arch === "arm64" ? "arm64" : "x64"}`,
+              "chrome-headless-shell",
+            ),
+            path.join(base, "chrome-mac", "headless_shell"),
+            path.join(base, "chrome-mac-arm64", "headless_shell"),
+          ]
+        : [
+            path.join(
+              base,
+              "chrome-headless-shell-linux64",
+              "chrome-headless-shell",
+            ),
+            path.join(base, "chrome-linux", "headless_shell"),
+          ];
+  return candidates.find((candidate) => fsSync.existsSync(candidate));
 }

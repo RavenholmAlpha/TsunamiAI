@@ -6,6 +6,7 @@ import type {
   RunEvent,
 } from "../shared/contracts";
 import { parseHostRequestFailure } from "../shared/request-policy";
+import { AppIcon } from "./AppIcons";
 import { ApprovalArguments } from "./ApprovalArguments";
 import {
   TechnicalErrorDetails,
@@ -16,9 +17,24 @@ type Request = (
   method: string,
   params?: Record<string, unknown>,
 ) => Promise<unknown>;
+
+function riskTone(risk: unknown): "high" | "medium" | "low" {
+  const value = String(risk ?? "").toLowerCase();
+  if (
+    value.includes("high") ||
+    value.includes("critical") ||
+    value.includes("danger")
+  )
+    return "high";
+  if (value.includes("low") || value.includes("safe") || value.includes("read"))
+    return "low";
+  return "medium";
+}
+
 export function ApprovalCenter({
   items,
   projects,
+  activeSessionId,
   language,
   request,
   onResolved,
@@ -26,6 +42,7 @@ export function ApprovalCenter({
 }: {
   items: readonly RunEvent[];
   projects: Project[];
+  activeSessionId?: string;
   language: Language;
   request: Request;
   onResolved: (id: string) => void;
@@ -61,6 +78,7 @@ export function ApprovalCenter({
     return result;
   });
   const busy = useRef(new Set<string>());
+
   async function resolve(item: RunEvent, allowed: boolean, remember = false) {
     const id = String(item.payload.approvalId ?? "");
     if (!id || busy.current.has(id) || states[id]?.phase === "unknown") return;
@@ -109,6 +127,7 @@ export function ApprovalCenter({
       busy.current.delete(id);
     }
   }
+
   async function query(item: RunEvent) {
     const id = String(item.payload.approvalId);
     if (busy.current.has(id)) return;
@@ -154,13 +173,25 @@ export function ApprovalCenter({
       busy.current.delete(id);
     }
   }
+
   if (!items.length) return null;
+
   return (
     <section
       className="approval-center"
       aria-label={zh ? "待我处理" : "Pending approvals"}
     >
-      {items.map((item) => {
+      {items.length > 1 && (
+        <div className="approval-tray-bar">
+          <span className="approval-tray-title">
+            <AppIcon name="shieldCheck" size={13} />
+            {zh
+              ? `当前有 ${items.length} 项待审批操作`
+              : `${items.length} actions awaiting your approval`}
+          </span>
+        </div>
+      )}
+      {items.map((item, idx) => {
         const id = String(item.payload.approvalId);
         const state = states[id];
         const pending =
@@ -172,47 +203,106 @@ export function ApprovalCenter({
             item.runId &&
             item.payload.revision,
         );
+        const tone = riskTone(item.payload.risk);
+        const isForeignSession = Boolean(
+          activeSessionId &&
+            item.sessionId &&
+            item.sessionId !== activeSessionId,
+        );
+        const projectName =
+          projects.find((p) => p.id === item.projectId)?.name ??
+          (zh ? "未知项目" : "Unknown project");
+        const toolName = String(item.payload.tool ?? "");
+
         return (
-          <article className="approval-banner" key={id} aria-busy={pending}>
+          <article
+            className={`approval-banner risk-${tone}${isForeignSession ? " is-foreign" : ""}`}
+            key={id}
+            aria-busy={pending}
+          >
             {/* Risk, scope and source stay at the first level: the decision
                 needs them, so nothing here may be collapsed. The only
                 disclosure left is the full argument payload. */}
             <div className="approval-content">
-              <strong>
-                {zh ? "待审批" : "Approval required"} ·{" "}
-                {String(item.payload.tool ?? "")}
-              </strong>
-              <div>
-                <span>
-                  {zh ? "风险等级：" : "Risk: "}
-                  <strong>{String(item.payload.risk ?? "?")}</strong>
-                  {zh
-                    ? " · 授权范围：仅此操作；记住规则仅适用于来源会话。"
-                    : " · Scope: this operation; remembered rules apply only to the source session."}
+              <div className="approval-header-row">
+                <div className="approval-title-group">
+                  <span
+                    className={`approval-icon risk-${tone}`}
+                    aria-hidden="true"
+                  >
+                    <AppIcon
+                      name={tone === "high" ? "alert" : "shieldCheck"}
+                      size={14}
+                    />
+                  </span>
+                  <strong className="approval-heading">
+                    {zh ? "待审批" : "Approval required"}
+                  </strong>
+                  {toolName && (
+                    <code className="approval-tool-pill">{toolName}</code>
+                  )}
+                  <span className={`approval-risk-pill risk-${tone}`}>
+                    {zh ? "风险等级：" : "Risk: "}
+                    <strong>{String(item.payload.risk ?? "?")}</strong>
+                  </span>
+                  {isForeignSession && (
+                    <span className="approval-foreign-pill">
+                      {zh ? "来自其他会话" : "Other session"}
+                    </span>
+                  )}
+                </div>
+                {items.length > 1 && (
+                  <span className="approval-queue-index">
+                    {idx + 1} / {items.length}
+                  </span>
+                )}
+              </div>
+
+              <div className="approval-scope-line">
+                {zh
+                  ? "授权范围：仅此操作；记住规则仅适用于来源会话。"
+                  : "Scope: this operation; remembered rules apply only to the source session."}
+              </div>
+
+              <div className="approval-source-line">
+                <span className="approval-meta-chip">
+                  {zh ? "来源" : "Source"}: {projectName} ·{" "}
+                  {item.projectId ?? "?"}
+                </span>
+                <span className="approval-meta-chip">
+                  {zh ? "会话" : "Session"}: {item.sessionId ?? "?"}
+                </span>
+                <span className="approval-meta-chip">
+                  {zh ? "代理" : "Agent"}:{" "}
+                  {item.agentId ?? String(item.payload.agentId ?? "?")}
+                </span>
+                <span className="approval-meta-chip">
+                  {zh ? "运行" : "Run"}: {item.runId ?? "?"}
+                </span>
+                {item.payload.parentSessionId ? (
+                  <span className="approval-meta-chip">
+                    parent: {String(item.payload.parentSessionId)}
+                  </span>
+                ) : null}
+                <span
+                  className="approval-meta-chip approval-meta-dir"
+                  title={String(item.payload.cwd ?? "?")}
+                >
+                  {zh ? "目录" : "Dir"}: {String(item.payload.cwd ?? "?")}
                 </span>
               </div>
-              <div className="approval-source-line">
-                {zh ? "来源" : "Source"}:{" "}
-                {projects.find((p) => p.id === item.projectId)?.name ??
-                  (zh ? "未知项目" : "Unknown project")}{" "}
-                · {item.projectId ?? "?"} · {zh ? "会话" : "Session"}:{" "}
-                {item.sessionId ?? "?"} · {zh ? "代理" : "Agent"}:{" "}
-                {item.agentId ?? String(item.payload.agentId ?? "?")} ·{" "}
-                {zh ? "运行" : "Run"}: {item.runId ?? "?"}
-                {item.payload.parentSessionId
-                  ? " · parent: " + String(item.payload.parentSessionId)
-                  : ""}{" "}
-                · {zh ? "目录" : "Dir"}: {String(item.payload.cwd ?? "?")}
-              </div>
+
               {!identity && (
-                <div role="alert">
+                <div className="approval-identity-warning" role="alert">
                   {zh
                     ? "来源身份不完整，禁止批准。"
                     : "Incomplete source identity. Approval disabled."}
                 </div>
               )}
+
               <ApprovalArguments args={item.payload.args} language={language} />
             </div>
+
             {state && (
               <div
                 className="approval-feedback"
@@ -241,6 +331,7 @@ export function ApprovalCenter({
                 )}
               </div>
             )}
+
             {state?.stopError && (
               <div className="approval-feedback" role="alert">
                 {userFacingError(
@@ -256,57 +347,75 @@ export function ApprovalCenter({
                 />
               </div>
             )}
+
             <div className="approval-actions">
-              {item.projectId && item.sessionId && (
+              <div className="approval-actions-aux">
+                {item.projectId && item.sessionId && (
+                  <button
+                    type="button"
+                    className="approval-btn-ghost"
+                    onClick={() => onSource(item.projectId!, item.sessionId!)}
+                  >
+                    {zh ? "转到来源" : "Open source"}
+                  </button>
+                )}
                 <button
-                  onClick={() => onSource(item.projectId!, item.sessionId!)}
+                  type="button"
+                  className="approval-btn-ghost"
+                  disabled={pending}
+                  onClick={() => void query(item)}
                 >
-                  {zh ? "转到来源" : "Open source"}
+                  {zh ? "查询状态" : "Query status"}
                 </button>
-              )}
-              <button disabled={pending} onClick={() => void query(item)}>
-                {zh ? "查询状态" : "Query status"}
-              </button>
-              <button
-                disabled={pending || unknown}
-                onClick={() => void resolve(item, false)}
-              >
-                {zh ? "拒绝此操作" : "Deny operation"}
-              </button>
-              <button
-                disabled={!identity || pending || unknown}
-                onClick={() => void resolve(item, true, true)}
-              >
-                {zh ? "本会话允许相同操作" : "Allow identical in session"}
-              </button>
-              <button
-                className="primary-button"
-                disabled={!identity || pending || unknown}
-                onClick={() => void resolve(item, true)}
-              >
-                {zh ? "允许一次" : "Allow once"}
-              </button>
-              <button
-                className="approval-stop"
-                onClick={() => {
-                  void request("abortRun", { runId: item.runId }).catch(
-                    (error) =>
-                      setStates((s) => ({
-                        ...s,
-                        [id]: {
-                          phase: s[id]?.phase ?? "unknown",
-                          ...s[id],
-                          stopError:
-                            error instanceof Error
-                              ? error.message
-                              : String(error),
-                        },
-                      })),
-                  );
-                }}
-              >
-                {zh ? "终止来源任务" : "Stop source task"}
-              </button>
+              </div>
+              <div className="approval-actions-decision">
+                <button
+                  type="button"
+                  className="approval-btn-deny"
+                  disabled={pending || unknown}
+                  onClick={() => void resolve(item, false)}
+                >
+                  {zh ? "拒绝此操作" : "Deny operation"}
+                </button>
+                <button
+                  type="button"
+                  className="approval-btn-session"
+                  disabled={!identity || pending || unknown}
+                  onClick={() => void resolve(item, true, true)}
+                >
+                  {zh ? "本会话允许相同操作" : "Allow identical in session"}
+                </button>
+                <button
+                  type="button"
+                  className="primary-button approval-btn-allow"
+                  disabled={!identity || pending || unknown}
+                  onClick={() => void resolve(item, true)}
+                >
+                  {zh ? "允许一次" : "Allow once"}
+                </button>
+                <button
+                  type="button"
+                  className="approval-stop"
+                  onClick={() => {
+                    void request("abortRun", { runId: item.runId }).catch(
+                      (error) =>
+                        setStates((s) => ({
+                          ...s,
+                          [id]: {
+                            phase: s[id]?.phase ?? "unknown",
+                            ...s[id],
+                            stopError:
+                              error instanceof Error
+                                ? error.message
+                                : String(error),
+                          },
+                        })),
+                    );
+                  }}
+                >
+                  {zh ? "终止来源任务" : "Stop source task"}
+                </button>
+              </div>
             </div>
           </article>
         );

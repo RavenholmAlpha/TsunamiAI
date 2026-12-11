@@ -54,7 +54,12 @@ export type MemoryDashboardRequest = (
     | "vaultProjectGraph"
     | "listWorktrees"
     | "createWorktree"
-    | "removeWorktree",
+    | "removeWorktree"
+    | "sciDocuments"
+    | "sciRadarList"
+    | "sciCards"
+    | "sciRuns"
+    | "sciReviewList",
   params: Record<string, unknown>,
 ) => Promise<unknown>;
 
@@ -267,6 +272,13 @@ export function MemoryDashboard({
   );
   const [memories, setMemories] = useState<MemoryEntry[]>([]);
   const [worktrees, setWorktrees] = useState<WorktreeRow[]>([]);
+  const [sciStats, setSciStats] = useState<{
+    radar: number;
+    docs: number;
+    cards: number;
+    runs: number;
+    pendingReviews: number;
+  }>();
   const [errors, setErrors] = useState<Partial<Record<Source, string>>>({});
   const [query, setQuery] = useState("");
   const [now, setNow] = useState(() => Date.now());
@@ -328,11 +340,43 @@ export function MemoryDashboard({
     [projectId, request, settle],
   );
 
+  const loadSciStats = useCallback(async () => {
+    if (!projectId) {
+      setSciStats(undefined);
+      return;
+    }
+    try {
+      const [docsRes, radRes, cardsRes, runsRes, revRes] = await Promise.all([
+        request("sciDocuments", { projectId }).catch(() => ({ documents: [] })),
+        request("sciRadarList", { projectId }).catch(() => ({ entries: [] })),
+        request("sciCards", { projectId }).catch(() => ({ cards: [] })),
+        request("sciRuns", { projectId, limit: 100 }).catch(() => ({
+          runs: [],
+        })),
+        request("sciReviewList", { projectId }).catch(() => ({
+          proposals: [],
+        })),
+      ]);
+      const proposals =
+        (revRes as { proposals?: Array<{ status?: string }> })?.proposals ?? [];
+      setSciStats({
+        docs: ((docsRes as { documents?: unknown[] })?.documents ?? []).length,
+        radar: ((radRes as { entries?: unknown[] })?.entries ?? []).length,
+        cards: ((cardsRes as { cards?: unknown[] })?.cards ?? []).length,
+        runs: ((runsRes as { runs?: unknown[] })?.runs ?? []).length,
+        pendingReviews: proposals.filter((p) => p.status === "pending").length,
+      });
+    } catch {
+      /* ignore optional scientific stats when uninitialized */
+    }
+  }, [projectId, request]);
+
   const refreshAll = useCallback(() => {
     void loadLive();
     void loadMemory(query);
     void loadWorktrees();
-  }, [loadLive, loadMemory, loadWorktrees, query]);
+    void loadSciStats();
+  }, [loadLive, loadMemory, loadSciStats, loadWorktrees, query]);
 
   // The summary polls only while the grid is on screen; the full panels poll
   // on their own once a card is open.
@@ -349,7 +393,8 @@ export function MemoryDashboard({
     if (expanded) return;
     void loadMemory(query);
     void loadWorktrees();
-  }, [expanded, loadMemory, loadWorktrees]);
+    void loadSciStats();
+  }, [expanded, loadMemory, loadSciStats, loadWorktrees]);
 
   useEffect(() => {
     const tick = setInterval(() => setNow(Date.now()), TICK_MS);
@@ -582,6 +627,62 @@ export function MemoryDashboard({
           </button>
         ))}
       </div>
+
+      {sciStats && (
+        <div
+          className="memdash-kpis sci-dash-kpi-bar"
+          aria-label={
+            language === "zh-CN"
+              ? "科研证据与计算总览"
+              : "Scientific Research KPIs"
+          }
+        >
+          {[
+            {
+              label: language === "zh-CN" ? "L0 文献雷达" : "L0 Radar",
+              value: String(sciStats.radar),
+              note: language === "zh-CN" ? "只读候选" : "read-only pool",
+            },
+            {
+              label: language === "zh-CN" ? "L1 不可变文献" : "L1 Documents",
+              value: String(sciStats.docs),
+              note: language === "zh-CN" ? "可溯源快照" : "immutable snapshots",
+            },
+            {
+              label: language === "zh-CN" ? "方法论卡片" : "MethodCards",
+              value: String(sciStats.cards),
+              note: language === "zh-CN" ? "四元结构索引" : "4-tuple indices",
+            },
+            {
+              label: language === "zh-CN" ? "计算留档" : "Compute Runs",
+              value: String(sciStats.runs),
+              note: language === "zh-CN" ? "runs/ 审计链" : "archived runs",
+            },
+            {
+              label: language === "zh-CN" ? "待人工签核" : "Pending Sign-offs",
+              value: String(sciStats.pendingReviews),
+              note:
+                sciStats.pendingReviews > 0
+                  ? language === "zh-CN"
+                    ? "需人工复核"
+                    : "human review needed"
+                  : language === "zh-CN"
+                    ? "已清空"
+                    : "clear",
+              alert: sciStats.pendingReviews > 0,
+            },
+          ].map((item) => (
+            <div
+              key={item.label}
+              className={"memdash-kpi" + (item.alert ? " alert" : "")}
+            >
+              <span className="memdash-kpi-label">{item.label}</span>
+              <strong className="memdash-kpi-value">{item.value}</strong>
+              <small>{item.note}</small>
+            </div>
+          ))}
+        </div>
+      )}
 
       <div className="memdash-grid">
         <DashCard

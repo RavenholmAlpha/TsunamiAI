@@ -1,5 +1,6 @@
 import crypto from "node:crypto";
-import { realpath } from "node:fs/promises";
+import fs, { realpath } from "node:fs/promises";
+import path from "node:path";
 import type { PermissionMode } from "../shared/contracts.js";
 import type { RunOverrides } from "./agent-engine.js";
 import { GitService } from "./git.js";
@@ -7,6 +8,7 @@ import { acquireGitOperationLock } from "./git-operation-lock.js";
 import type { CoordinatorEvent, MultiAgentCoordinator } from "./multi-agent.js";
 import type { RuntimeStore } from "./store.js";
 import { loadRoles, type SubagentRole } from "./subagent-roles.js";
+import { captureWorkspaceSnapshot } from "./workspace-digest.js";
 
 export type SubagentStatus =
   | "running"
@@ -24,6 +26,7 @@ export interface SubagentRecord {
   runId: string;
   projectId: string;
   worktreePath?: string;
+  scratchPath?: string;
   branch?: string;
   baselineRevision?: string;
   archivedReviewRevision?: string;
@@ -263,16 +266,29 @@ export class SubagentService {
       const id = `agent_${crypto.randomUUID().slice(0, 8)}`;
       let projectId = project.id;
       let worktreePath: string | undefined;
+      let scratchPath: string | undefined;
       let branch: string | undefined;
       if (role.isolation === "worktree") {
-        const workspace = await this.deps.coordinator.createWorkspace(
-          project.id,
-          id,
-          "work",
-          input.description,
-          permissionMode,
-        );
-        ({ projectId, worktreePath, branch } = workspace);
+        const gitTree = await this.git
+          .worktreeTree(project.rootPath)
+          .catch(() => undefined);
+        if (gitTree) {
+          const workspace = await this.deps.coordinator.createWorkspace(
+            project.id,
+            id,
+            "work",
+            input.description,
+            permissionMode,
+          );
+          ({ projectId, worktreePath, branch } = workspace);
+        } else {
+          // Non-Git research folder fallback: isolate into scratch directory
+          scratchPath = path.join(this.deps.dataDir, "scratch", id);
+          await fs.mkdir(scratchPath, { recursive: true });
+        }
+      } else if (role.isolation === "scratch") {
+        scratchPath = path.join(this.deps.dataDir, "scratch", id);
+        await fs.mkdir(scratchPath, { recursive: true });
       }
       const baseline = worktreePath
         ? await this.git.snapshot(worktreePath, `${id}-review-base`)
@@ -288,9 +304,12 @@ export class SubagentService {
         parent.sessionId,
       );
       const allowedTools = role.tools ? [...role.tools] : undefined;
+      const scratchNote = scratchPath
+        ? `\n\n## Scratch Workspace\nIsolated scratch directory (no Git required): ${scratchPath}\nStore intermediate notes, scripts, and exported figures in this scratch directory; do not overwrite the parent project's curated files unless explicitly instructed.`
+        : "";
       const { runId } = this.deps.runs.start(
         session.id,
-        `${role.instructions}\n\n## Task\n${input.prompt}${dependencyContext}`,
+        `${role.instructions}${scratchNote}\n\n## Task\n${input.prompt}${dependencyContext}`,
         permissionMode,
         {
           readOnly: role.readOnly,
@@ -307,6 +326,7 @@ export class SubagentService {
         runId,
         projectId,
         ...(worktreePath ? { worktreePath, branch } : {}),
+        ...(scratchPath ? { scratchPath } : {}),
         ...(baseline ? { baselineRevision: baseline.commit } : {}),
         status: "running",
         permissionMode,
@@ -327,6 +347,7 @@ export class SubagentService {
           role: role.name,
           parentSessionId: parent.sessionId,
           ...(worktreePath ? { worktreePath } : {}),
+          ...(scratchPath ? { scratchPath } : {}),
         },
       });
       const done = this.own(this.finish(record).finally(release));
@@ -916,8 +937,22 @@ export class SubagentService {
     const changes =
       record.worktreePath || record.archivedReviewRevision
         ? await this.summarizeDiff(record)
-        : { changedFiles: [], diffSummary: "" };
+        : record.scratchPath
+          ? await this.summarizeScratch(record.scratchPath)
+          : { changedFiles: [], diffSummary: "" };
     return { ...record, answer, ...changes, ...(error ? { error } : {}) };
+  }
+
+  private async summarizeScratch(
+    scratchPath: string,
+  ): Promise<{ changedFiles: string[]; diffSummary: string }> {
+    const snap = await captureWorkspaceSnapshot(scratchPath);
+    const files = [...snap.keys()].sort();
+    if (!files.length) return { changedFiles: [], diffSummary: "" };
+    return {
+      changedFiles: files,
+      diffSummary: `Scratch workspace (${scratchPath}) artifacts:\n${files.map((f) => `+ ${f}`).join("\n")}`,
+    };
   }
 
   private reviewSource(record: SubagentRecord) {

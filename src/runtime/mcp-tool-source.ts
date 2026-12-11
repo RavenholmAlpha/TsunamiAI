@@ -244,15 +244,30 @@ export async function startMcpToolEndpoint(
 }
 
 const RUNTIME = `
-function text(result) {
-  const content = result && Array.isArray(result.content) ? result.content : [];
-  const parts = content.map((item) => {
-    if (item && item.type === "text") return String(item.text ?? "");
-    if (item && item.type === "resource" && item.resource) return String(item.resource.text ?? item.resource.uri ?? "");
-    return item ? "[" + String(item.type) + " content]" : "";
-  }).filter(Boolean);
-  if (parts.length === 0 && result && result.structuredContent !== undefined) parts.push(JSON.stringify(result.structuredContent, null, 2));
-  return parts.join("\\n") || "(MCP tool returned no content)";
+function toEngineContent(result, failed) {
+  const raw = result && Array.isArray(result.content) ? result.content : [];
+  const blocks = [];
+  const textParts = [];
+  for (const item of raw) {
+    if (!item || typeof item !== "object") continue;
+    if (item.type === "text") {
+      const s = String(item.text ?? "");
+      if (s) textParts.push(s);
+    } else if (item.type === "resource" && item.resource) {
+      const s = String(item.resource.text ?? item.resource.uri ?? "");
+      if (s) textParts.push(s);
+    } else if (item.type === "image" && typeof item.data === "string" && item.data.length > 0) {
+      blocks.push({ type: "image", data: item.data, mimeType: String(item.mimeType || "image/png") });
+    } else {
+      textParts.push("[" + String(item.type) + " content]");
+    }
+  }
+  if (textParts.length === 0 && result && result.structuredContent !== undefined) {
+    textParts.push(JSON.stringify(result.structuredContent, null, 2));
+  }
+  const merged = textParts.join("\\n") || (blocks.length ? "(Tool returned image content)" : "(MCP tool returned no content)");
+  blocks.unshift({ type: "text", text: (failed ? "MCP tool reported an error: " : "") + merged });
+  return blocks;
 }
 
 export default function tsunamiMcpTools(engine) {
@@ -274,7 +289,7 @@ export default function tsunamiMcpTools(engine) {
           if (!response.ok) throw new Error(body && body.error ? body.error : "HTTP " + response.status);
           const result = body.result;
           const failed = Boolean(result && result.isError);
-          return { content: [{ type: "text", text: (failed ? "MCP tool reported an error: " : "") + text(result) }], details: { mcp: true, failed } };
+          return { content: toEngineContent(result, failed), details: { mcp: true, failed } };
         } catch (e) {
           return { content: [{ type: "text", text: "MCP tool failed: " + (e && e.message ? e.message : String(e)) }], details: { mcp: true, failed: true } };
         }

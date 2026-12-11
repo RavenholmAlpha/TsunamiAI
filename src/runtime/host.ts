@@ -20,9 +20,11 @@ import {
   CONTEXT_MODES,
   type ContextMode,
   isRunnableContextMode,
+  PRODUCT,
 } from "../shared/contracts.js";
 import { providerRevision } from "../shared/provider-revision.js";
 import { isReadOnlyRequest } from "../shared/request-policy.js";
+import type { SciReviewProposal } from "../shared/sci-contracts.js";
 import { AgentEngine, type ApprovalRequest } from "./agent-engine.js";
 import { AttachmentService, resolveMessageImages } from "./attachments.js";
 import { type BrowserActionInput, BrowserManager } from "./browser.js";
@@ -68,6 +70,14 @@ import { ProviderRegistry } from "./providers.js";
 import { fetchProviderQuota } from "./quota.js";
 import { RequestBudget } from "./request-budget.js";
 import { RequestFrames } from "./request-frames.js";
+import { isTrustedVerificationTool } from "./sci/sci-policy.js";
+import { exportSolveReportHtml } from "./sci/sci-report-compiler.js";
+import {
+  listSciReports,
+  readSciReport,
+  saveSciReport,
+} from "./sci/sci-report-store.js";
+import { SciRuntimeManager } from "./sci/sci-runtime.js";
 import { SecretStore } from "./secrets.js";
 import { forkEngineSessionFile } from "./session-fork.js";
 import { SkillsManager } from "./skills.js";
@@ -82,6 +92,7 @@ import { TerminalService } from "./terminal.js";
 import { executeTool } from "./tools.js";
 import { UpdateManager } from "./update-manager.js";
 import { VaultAdapter } from "./vault-adapter.js";
+import { computeWorkspaceDigest } from "./workspace-digest.js";
 import { buildWorkstationBoard } from "./workstations.js";
 
 interface HostRequest {
@@ -212,7 +223,47 @@ const HOST_METHODS = [
   "oauthLogout",
   "attachFile",
   "attachData",
+  "readAttachment",
   "readAttachmentImage",
+  "sciDoctor",
+  "sciInit",
+  "sciDocuments",
+  "sciSections",
+  "sciIngest",
+  "sciBatchIngest",
+  "sciKbStats",
+  "sciPromoteDocToGlobal",
+  "sciRadarScan",
+  "sciRadarList",
+  "sciCards",
+  "sciCardExtract",
+  "sciCardAdd",
+  "sciSearch",
+  "sciRoute",
+  "sciShow",
+  "sciCompute",
+  "sciPlot",
+  "sciRunScript",
+  "sciRuns",
+  "sciReadRun",
+  "sciJobSubmit",
+  "sciJobStatus",
+  "sciJobCancel",
+  "sciReadSourceFile",
+  "sciExternalRoots",
+  "sciUpdateExternalRoots",
+  "sciReviewList",
+  "sciReviewPropose",
+  "sciReviewSignoff",
+  "sciProfiles",
+  "sciProfileAdd",
+  "sciEmbed",
+  "sciCheck",
+  "sciRebuild",
+  "sciReportsList",
+  "sciReportRead",
+  "sciReportExportHtml",
+  "sciReportPromoteCard",
   "renameSession",
   "updateSessionMeta",
   "terminalStart",
@@ -302,8 +353,8 @@ export const HOST_AUTH_TIMEOUT_MS = 10_000;
 export function hostSecurityWarnings(platform = process.platform): string[] {
   return platform === "win32"
     ? [
-      "Windows named-pipe access uses the process default DACL; keep the Host data directory private to this user.",
-    ]
+        "Windows named-pipe access uses the process default DACL; keep the Host data directory private to this user.",
+      ]
     : [];
 }
 const CODEX_SUMMARY_PROMPT_TIMEOUT_MS = 60_000;
@@ -353,6 +404,7 @@ export class RuntimeHost {
   private subagentRunner?: AgentEngine;
   private readonly updates: UpdateManager;
   private readonly diagnostics: DiagnosticsService;
+  private readonly sci = new SciRuntimeManager();
   private readonly sockets = new Set<Socket>();
   private readonly authenticatedSockets = new WeakSet<Socket>();
   private readonly hostEpoch = crypto.randomUUID();
@@ -442,6 +494,7 @@ export class RuntimeHost {
       { approval: (input) => this.requestApproval(input) },
       this.oauth,
     );
+    this.coordinator.setSciRuntime(this.sci, () => this.sciGlobalKbRoot());
     this.subagents = new SubagentService({
       store: this.store,
       dataDir,
@@ -467,6 +520,8 @@ export class RuntimeHost {
     });
     this.updates = new UpdateManager(dataDir, "0.1.0", updateOptions);
     this.diagnostics = new DiagnosticsService(path.join(dataDir, "logs"));
+    const savedSciPython = this.store.getSettings().sciPythonPath;
+    if (savedSciPython) this.sci.setCustomPythonPath(savedSciPython);
   }
 
   /** The dock addresses sub-agents by child session; the goal panel by agentId. */
@@ -507,6 +562,7 @@ export class RuntimeHost {
         this.oauth,
       );
       this.subagentRunner.setSubagents(this.subagents);
+      this.subagentRunner.setSciRuntime(this.sci, () => this.sciGlobalKbRoot());
     }
     // MCP connections change over time; refresh before each launch.
     this.subagentRunner.setMcpTools(this.mcpAgentTools());
@@ -698,6 +754,7 @@ export class RuntimeHost {
     this.smoothStarts.clear();
     await this.browser.close();
     this.terminal.disposeAll();
+    await this.sci.stop();
     await this.mcp.disconnectAll();
     for (const socket of this.sockets) socket.destroy();
     this.sockets.clear();
@@ -791,7 +848,7 @@ export class RuntimeHost {
       !this.info ||
       request.token.length !== this.info.token.length ||
       Buffer.byteLength(request.token, "utf8") !==
-      Buffer.byteLength(this.info.token, "utf8") ||
+        Buffer.byteLength(this.info.token, "utf8") ||
       !crypto.timingSafeEqual(
         Buffer.from(request.token, "utf8"),
         Buffer.from(this.info.token, "utf8"),
@@ -1154,7 +1211,7 @@ export class RuntimeHost {
         optionalString(params, "title") ?? "New session",
         (optionalString(params, "mode") as AgentMode | undefined) ?? "execute",
         (optionalString(params, "contextMode") as ContextMode | undefined) ??
-        "native",
+          "native",
       );
     if (method === "forkSession") return this.forkSession(params);
     if (method === "setSessionContextMode")
@@ -1218,7 +1275,7 @@ export class RuntimeHost {
             !approval.agentId ||
             !this.pendingApprovals.has(approvalId) ||
             this.store.getSession(approval.sessionId)?.projectId !==
-            approval.projectId)) ||
+              approval.projectId)) ||
         !this.approvalRunIsActive(approval.runId, approval.sessionId)
       ) {
         this.resolveApproval(approvalId, false);
@@ -1279,8 +1336,8 @@ export class RuntimeHost {
         stringParam(params, "objective"),
         Array.isArray(params.acceptanceCriteria)
           ? params.acceptanceCriteria.filter(
-            (x): x is string => typeof x === "string",
-          )
+              (x): x is string => typeof x === "string",
+            )
           : [],
         {
           budget: params.budget,
@@ -1449,21 +1506,21 @@ export class RuntimeHost {
       if (!schedule) throw new Error("Schedule not found");
       return this.store.updateSchedule(schedule.id, {
         ...(params.providerId !== undefined ||
-          params.permissionMode !== undefined ||
-          params.executionMode !== undefined ||
-          params.limits !== undefined
+        params.permissionMode !== undefined ||
+        params.executionMode !== undefined ||
+        params.limits !== undefined
           ? {
-            executionConfig: resolveExecutionConfig(
-              this.store,
-              schedule.projectId,
-              {
-                permissionMode: params.permissionMode,
-                providerId: optionalString(params, "providerId"),
-                executionMode: params.executionMode,
-                limits: params.limits,
-              },
-            ),
-          }
+              executionConfig: resolveExecutionConfig(
+                this.store,
+                schedule.projectId,
+                {
+                  permissionMode: params.permissionMode,
+                  providerId: optionalString(params, "providerId"),
+                  executionMode: params.executionMode,
+                  limits: params.limits,
+                },
+              ),
+            }
           : {}),
         ...(typeof params.name === "string" ? { name: params.name } : {}),
         ...(typeof params.expression === "string"
@@ -1480,11 +1537,11 @@ export class RuntimeHost {
           : {}),
         ...(typeof params.missedPolicy === "string"
           ? {
-            missedPolicy: params.missedPolicy as
-              | "skip"
-              | "catch-up-once"
-              | "once",
-          }
+              missedPolicy: params.missedPolicy as
+                | "skip"
+                | "catch-up-once"
+                | "once",
+            }
           : {}),
       });
     }
@@ -1511,10 +1568,15 @@ export class RuntimeHost {
           "lastProviderId",
           "vaultTools",
           "aiCommitMessages",
+          "sciPythonPath",
+          "sciEmbeddingProfile",
+          "sciGlobalKbPath",
+          "sciAutoGroundAllModes",
         ].includes(key)
       )
         throw new Error(`Unsupported setting: ${key}`);
       this.store.setSetting(key, value);
+      if (key === "sciPythonPath") this.sci.setCustomPythonPath(value);
       return this.store.getSettings();
     }
     if (method === "providerQuota") return this.providerQuota(params);
@@ -1570,6 +1632,20 @@ export class RuntimeHost {
         projectId: optionalString(params, "projectId"),
         sessionId: optionalString(params, "sessionId"),
       });
+    if (method === "readAttachment") {
+      const attachmentId = stringParam(params, "attachmentId");
+      const maxBytes =
+        typeof params.maxBytes === "number" &&
+        Number.isFinite(params.maxBytes) &&
+        params.maxBytes > 0
+          ? Math.min(Math.floor(params.maxBytes), 4 * 1024 * 1024)
+          : 2 * 1024 * 1024;
+      const result = await this.attachments.read(attachmentId, maxBytes);
+      return {
+        ...result,
+        base64: result.dataBase64,
+      };
+    }
     if (method === "readAttachmentImage") {
       const sessionId = stringParam(params, "sessionId");
       const session = this.store.getSession(sessionId);
@@ -1582,6 +1658,9 @@ export class RuntimeHost {
         sessionId,
         session.projectId,
       );
+    }
+    if (method.startsWith("sci")) {
+      return this.handleSciMethod(method, params);
     }
     if (method === "terminalStart") {
       const project = this.projectFor(params);
@@ -1649,13 +1728,32 @@ export class RuntimeHost {
         optionalString(params, "projectId"),
         optionalString(params, "sessionId"),
       );
-    if (method === "browserOpen")
-      return this.browser.open(
-        stringParam(params, "url"),
-        params.headless !== false,
-      );
-    if (method === "browserAction")
-      return this.browser.action(params as unknown as BrowserActionInput);
+    if (method === "browserOpen") {
+      const url = stringParam(params, "url");
+      const res = await this.browser.open(url, params.headless !== false);
+      this.emit({
+        type: "browser.activity",
+        projectId: optionalString(params, "projectId"),
+        payload: { action: "open", url, ok: res.ok },
+      });
+      return res;
+    }
+    if (method === "browserAction") {
+      const input = params as unknown as BrowserActionInput;
+      const res = await this.browser.action(input);
+      if (input.action !== "frame") {
+        this.emit({
+          type: "browser.activity",
+          projectId: optionalString(params, "projectId"),
+          payload: {
+            action: input.action,
+            url: "url" in input ? input.url : undefined,
+            ok: res.ok,
+          },
+        });
+      }
+      return res;
+    }
     if (method === "browserClose") {
       await this.browser.close();
       return { ok: true };
@@ -1680,8 +1778,8 @@ export class RuntimeHost {
             typeof params.timeoutMs === "number" ? params.timeoutMs : undefined,
           capabilities: Array.isArray(params.capabilities)
             ? params.capabilities.filter(
-              (value): value is string => typeof value === "string",
-            )
+                (value): value is string => typeof value === "string",
+              )
             : undefined,
         },
       );
@@ -1747,7 +1845,7 @@ export class RuntimeHost {
       const project = this.store
         .listProjects()
         .find((p) => p.id === goal.projectId)!;
-      const digest = await new GitService().worktreeTree(project.rootPath);
+      const digest = await computeWorkspaceDigest(project.rootPath);
       if (
         !digest ||
         !isRecord(params.record) ||
@@ -1771,7 +1869,7 @@ export class RuntimeHost {
           evidence.runId !== params.record.runId ||
           evidence.outputRef !== params.record.outputRef ||
           evidence.toolCallId !== params.record.toolCallId ||
-          !["shell", "bash", "run_command"].includes(evidence.tool) ||
+          !isTrustedVerificationTool(evidence.tool) ||
           evidence.isError ||
           evidence.exitCode === null ||
           evidence.exitCode !== params.record.exitCode ||
@@ -1779,7 +1877,7 @@ export class RuntimeHost {
           evidence.startedAt !== params.record.startedAt ||
           evidence.endedAt !== params.record.endedAt ||
           canonicalToolArgs(evidence.args) !==
-          canonicalToolArgs(params.record.args) ||
+            canonicalToolArgs(params.record.args) ||
           event.payload.toolCallId !== evidence.toolCallId
         )
           throw new Error(
@@ -1788,15 +1886,15 @@ export class RuntimeHost {
       }
       return method === "recordGoalVerification"
         ? recordVerification(
-          this.store,
-          goal,
-          params.record as unknown as import("../shared/contracts.js").VerificationRecord,
-        )
+            this.store,
+            goal,
+            params.record as unknown as import("../shared/contracts.js").VerificationRecord,
+          )
         : recordReview(
-          this.store,
-          goal,
-          params.record as unknown as import("../shared/contracts.js").ReviewRecord,
-        );
+            this.store,
+            goal,
+            params.record as unknown as import("../shared/contracts.js").ReviewRecord,
+          );
     }
     if (method === "resolveGoalBlockers")
       return this.goals.resolveBlockers(
@@ -1831,15 +1929,13 @@ export class RuntimeHost {
       const root = this.store
         .listProjects()
         .find((p) => p.id === goal.projectId)?.rootPath;
-      const digest = root
-        ? await new GitService().worktreeTree(root)
-        : undefined;
+      const digest = root ? await computeWorkspaceDigest(root) : undefined;
       return this.goals.complete(
         stringParam(params, "goalId"),
         Array.isArray(params.evidence)
           ? params.evidence.filter(
-            (value): value is string => typeof value === "string",
-          )
+              (value): value is string => typeof value === "string",
+            )
           : [],
         digest,
       );
@@ -1857,8 +1953,8 @@ export class RuntimeHost {
           progress: stringParam(params, "progress"),
           evidence: Array.isArray(params.evidence)
             ? params.evidence.filter(
-              (value): value is string => typeof value === "string",
-            )
+                (value): value is string => typeof value === "string",
+              )
             : undefined,
           tokens: typeof params.tokens === "number" ? params.tokens : undefined,
           durationMs:
@@ -2118,8 +2214,8 @@ export class RuntimeHost {
       const selectedProvider = effectiveConfig.providerId;
       const provider = selectedProvider
         ? this.store
-          .listProviders()
-          .find((item) => item.id === selectedProvider && item.enabled)
+            .listProviders()
+            .find((item) => item.id === selectedProvider && item.enabled)
         : this.store.listProviders().find((item) => item.enabled);
       const attachmentIds =
         params.attachmentIds === undefined
@@ -2167,10 +2263,10 @@ export class RuntimeHost {
       const smooth =
         session.contextMode === "smooth"
           ? await this.getSmoothController(
-            sessionId,
-            provider,
-            session.projectId,
-          )
+              sessionId,
+              provider,
+              session.projectId,
+            )
           : undefined;
       let finalText: string | undefined;
       const engine = new AgentEngine(
@@ -2252,6 +2348,7 @@ export class RuntimeHost {
       );
       engine.setMcpTools(this.mcpAgentTools());
       engine.setSubagents(this.subagents);
+      engine.setSciRuntime(this.sci, () => this.sciGlobalKbRoot());
       if (this.stopping) throw new Error("Runtime Host is stopping");
       const expectedVersion = optionalString(params, "providerVersion");
       const currentProvider = this.store
@@ -2474,6 +2571,7 @@ export class RuntimeHost {
     );
     engine.setMcpTools(this.mcpAgentTools());
     engine.setSubagents(this.subagents);
+    engine.setSciRuntime(this.sci, () => this.sciGlobalKbRoot());
     engine.resume(runId, { allowUnknown, ...(note ? { note } : {}) });
     this.activeAgents.set(runId, engine);
     return { runId };
@@ -2508,7 +2606,7 @@ export class RuntimeHost {
       if (!availability.available)
         throw new Error(
           availability.reason ??
-          "Engine RPC is unavailable for ChatGPT OAuth summarization",
+            "Engine RPC is unavailable for ChatGPT OAuth summarization",
         );
     }
     const project = this.store
@@ -2549,8 +2647,8 @@ export class RuntimeHost {
           // the published summary has to fit the summarizer's own window.
           if (
             snapshot.estimate.tokens +
-            Math.ceil(snapshot.previousSummary.length / 4) +
-            4096 >
+              Math.ceil(snapshot.previousSummary.length / 4) +
+              4096 >
             (summaryProvider.contextWindow ?? 0) - 8192
           )
             throw new Error(
@@ -2570,7 +2668,7 @@ export class RuntimeHost {
             ],
             [],
             signal,
-            () => { },
+            () => {},
           );
           if (result.toolCalls.length)
             throw new Error("Summarizer returned tool calls");
@@ -2647,7 +2745,7 @@ export class RuntimeHost {
       await adapter.dispose();
       throw new Error(
         adapter.status.reason ??
-        "Engine RPC is unavailable for ChatGPT OAuth summarization",
+          "Engine RPC is unavailable for ChatGPT OAuth summarization",
       );
     }
     let aborting: Promise<void> | undefined;
@@ -2774,7 +2872,7 @@ export class RuntimeHost {
         ? (optionalString(params, "credentialRef") ??
           existing?.credentialRef ??
           ((await this.secrets.get(`oauth:openai-codex:${id}`)) ||
-            defaultCodexRefTaken
+          defaultCodexRefTaken
             ? `oauth:openai-codex:${id}`
             : CODEX_CREDENTIAL_REF))
         : credential
@@ -2820,12 +2918,29 @@ export class RuntimeHost {
         : existing?.pricing,
       credentialRef,
       enabled: params.enabled !== false,
-      capabilities: {
-        tools: params.tools !== false,
-        images: Boolean(params.images),
-        reasoning: Boolean(params.reasoning),
-        parallelTools: params.parallelTools !== false,
-      },
+      capabilities: (() => {
+        const cap = isRecord(params.capabilities)
+          ? params.capabilities
+          : undefined;
+        return {
+          tools:
+            cap?.tools !== undefined
+              ? Boolean(cap.tools)
+              : params.tools !== false,
+          images:
+            cap?.images !== undefined
+              ? Boolean(cap.images)
+              : Boolean(params.images),
+          reasoning:
+            cap?.reasoning !== undefined
+              ? Boolean(cap.reasoning)
+              : Boolean(params.reasoning),
+          parallelTools:
+            cap?.parallelTools !== undefined
+              ? Boolean(cap.parallelTools)
+              : params.parallelTools !== false,
+        };
+      })(),
     });
 
     // Also update any siblings sharing this connection
@@ -3036,10 +3151,10 @@ export class RuntimeHost {
     if (!project) return "No project configured.";
     const args = diff
       ? [
-        "diff",
-        ...(staged ? ["--cached"] : []),
-        ...(filePath ? ["--", filePath] : []),
-      ]
+          "diff",
+          ...(staged ? ["--cached"] : []),
+          ...(filePath ? ["--", filePath] : []),
+        ]
       : ["status", "--short", "--branch"];
     return new Promise((resolve) =>
       execFile(
@@ -3117,7 +3232,7 @@ export class RuntimeHost {
         ],
         [],
         controller.signal,
-        () => { },
+        () => {},
       );
       const message = result.text
         .replace(/^```[a-z]*\n?/i, "")
@@ -4259,11 +4374,11 @@ export class RuntimeHost {
   ): Promise<unknown> {
     const environment = isRecord(params.env)
       ? Object.fromEntries(
-        Object.entries(params.env).map(([key, value]) => [
-          key,
-          String(value),
-        ]),
-      )
+          Object.entries(params.env).map(([key, value]) => [
+            key,
+            String(value),
+          ]),
+        )
       : undefined;
     return this.skills.runScript(
       stringParam(params, "name"),
@@ -4300,8 +4415,8 @@ export class RuntimeHost {
           ...raw,
           id,
           ...(transport !== "stdio" &&
-            !raw.url &&
-            typeof raw.command === "string"
+          !raw.url &&
+          typeof raw.command === "string"
             ? { url: raw.command }
             : {}),
         } as McpServerConfig;
@@ -4455,8 +4570,8 @@ export class RuntimeHost {
     const run = this.store.getRun(runId);
     return Boolean(
       run &&
-      run.sessionId === sessionId &&
-      ["queued", "running", "waiting"].includes(run.status),
+        run.sessionId === sessionId &&
+        ["queued", "running", "waiting"].includes(run.status),
     );
   }
 
@@ -4505,12 +4620,12 @@ export class RuntimeHost {
         risk: approval.risk,
         ...(subagent
           ? {
-            subagent: {
-              agentId: subagent.id,
-              role: subagent.role,
-              parentSessionId: subagent.parentSessionId,
-            },
-          }
+              subagent: {
+                agentId: subagent.id,
+                role: subagent.role,
+                parentSessionId: subagent.parentSessionId,
+              },
+            }
           : {}),
       },
     });
@@ -4669,6 +4784,749 @@ export class RuntimeHost {
       await this.launchSchedule(schedule);
     }
   }
+
+  private sciGlobalKbRoot(): string {
+    const configured = this.store.getSettings().sciGlobalKbPath?.trim();
+    return configured
+      ? path.resolve(configured)
+      : path.join(this.dataDir, "sci-global-kb");
+  }
+
+  private async handleSciMethod(
+    method: HostMethod,
+    params: Record<string, unknown>,
+  ): Promise<unknown> {
+    const settings = this.store.getSettings();
+    const globalKbRoot = this.sciGlobalKbRoot();
+    const project = this.projectFor(params);
+
+    if (method === "sciDoctor") {
+      return this.sci.doctor(project?.rootPath, globalKbRoot);
+    }
+
+    const kbParams: Record<string, unknown> = {
+      global_kb_root: globalKbRoot,
+      ...(project ? { project_root: project.rootPath } : {}),
+      ...(optionalString(params, "scope")
+        ? { scope: optionalString(params, "scope") }
+        : {}),
+      auto_init: true,
+    };
+    const externalRootsKey = project?.id ?? "__global__";
+
+    // Global-capable Knowledge Base operations (work with OR without an open project)
+    switch (method) {
+      case "sciKbStats":
+        return this.sci.call("kb_stats", kbParams);
+      case "sciDocuments":
+        return this.sci.call("documents", kbParams);
+      case "sciSections":
+        return this.sci.call("sections", {
+          ...kbParams,
+          document_id: optionalString(params, "documentId"),
+        });
+      case "sciIngest": {
+        const targetScope =
+          optionalString(params, "scope") ?? (project ? "global" : "global");
+        const profileId =
+          optionalString(params, "profileId") ?? settings.sciEmbeddingProfile;
+        const embedRoot =
+          targetScope === "project" && project
+            ? project.rootPath
+            : globalKbRoot;
+        const apiKey = await this.resolveEmbeddingApiKey(embedRoot, profileId);
+        const res = await this.sci.call<Record<string, unknown>>(
+          "ingest",
+          {
+            ...kbParams,
+            scope: targetScope,
+            source: stringParam(params, "source"),
+            ...(optionalString(params, "documentId")
+              ? { document_id: optionalString(params, "documentId") }
+              : {}),
+            title: optionalString(params, "title"),
+            work_id: optionalString(params, "workId"),
+            version_label: optionalString(params, "versionLabel"),
+            origin_kind: optionalString(params, "originKind") ?? "literature",
+            doc_role: optionalString(params, "docRole") ?? "auto",
+            defer_index: params.deferIndex === true,
+            allow_external_source:
+              params.allowExternalSource === true || targetScope === "global",
+            auto_extract_cards: params.autoExtractCards !== false,
+            auto_embed: params.autoEmbed !== false,
+            ...(profileId ? { profile_id: profileId } : {}),
+            ...(apiKey ? { api_key: apiKey } : {}),
+            allow_remote: params.allowRemote === true,
+          },
+          { timeoutMs: 180_000 },
+        );
+        this.emit({
+          type: "sci.ingest.completed",
+          ...(project ? { projectId: project.id } : {}),
+          payload: {
+            documentId:
+              (typeof res.document_id === "string"
+                ? res.document_id
+                : optionalString(params, "documentId")) ?? "",
+            kbScope: targetScope,
+            cardsCreated: res.cards_created,
+          },
+        });
+        return res;
+      }
+      case "sciBatchIngest": {
+        const rawSources = Array.isArray(params.sources)
+          ? params.sources.filter(
+              (s): s is string => typeof s === "string" && s.trim().length > 0,
+            )
+          : typeof params.source === "string" && params.source.trim()
+            ? [params.source.trim()]
+            : [];
+        if (rawSources.length === 0) {
+          throw new Error("At least one file or folder path is required");
+        }
+        const targetScope = optionalString(params, "scope") ?? "global";
+        const profileId =
+          optionalString(params, "profileId") ?? settings.sciEmbeddingProfile;
+        const embedRoot =
+          targetScope === "project" && project
+            ? project.rootPath
+            : globalKbRoot;
+        const apiKey = await this.resolveEmbeddingApiKey(embedRoot, profileId);
+        const res = await this.sci.call<Record<string, unknown>>(
+          "batch_ingest",
+          {
+            ...kbParams,
+            scope: targetScope,
+            sources: rawSources,
+            doc_role: optionalString(params, "docRole") ?? "auto",
+            origin_kind: optionalString(params, "originKind") ?? "literature",
+            allow_external_source: true,
+            auto_extract_cards: params.autoExtractCards !== false,
+            auto_embed: params.autoEmbed !== false,
+            ...(profileId ? { profile_id: profileId } : {}),
+            ...(apiKey ? { api_key: apiKey } : {}),
+            allow_remote: params.allowRemote === true,
+          },
+          { timeoutMs: 300_000 },
+        );
+        this.emit({
+          type: "sci.ingest.completed",
+          ...(project ? { projectId: project.id } : {}),
+          payload: {
+            batch: true,
+            kbScope: targetScope,
+            ingestedCount: res.ingested_count,
+            skippedCount: res.skipped_count,
+            blocksAdded: res.blocks_added,
+            cardsCreated: res.cards_created,
+          },
+        });
+        return res;
+      }
+      case "sciPromoteDocToGlobal": {
+        if (!project)
+          throw new Error("Project is required to promote a local document");
+        const docId = stringParam(params, "documentId");
+        const profileId =
+          optionalString(params, "profileId") ?? settings.sciEmbeddingProfile;
+        const apiKey = await this.resolveEmbeddingApiKey(
+          globalKbRoot,
+          profileId,
+        );
+        const res = await this.sci.call<Record<string, unknown>>(
+          "promote_doc_to_global",
+          {
+            project_root: project.rootPath,
+            global_kb_root: globalKbRoot,
+            document_id: docId,
+            ...(profileId ? { profile_id: profileId } : {}),
+            ...(apiKey ? { api_key: apiKey } : {}),
+            allow_remote: params.allowRemote === true,
+          },
+          { timeoutMs: 180_000 },
+        );
+        this.emit({
+          type: "sci.ingest.completed",
+          projectId: project.id,
+          payload: {
+            documentId: docId,
+            kbScope: "global",
+            promoted: true,
+            cardsCreated: res.cards_created,
+          },
+        });
+        return res;
+      }
+      case "sciRadarScan": {
+        const globalRoots =
+          this.store.getDocument<string[]>(
+            "sci-external-roots",
+            "__global__",
+          ) ?? [];
+        const projRoots = project
+          ? (this.store.getDocument<string[]>(
+              "sci-external-roots",
+              project.id,
+            ) ??
+            project.externalLiteratureRoots ??
+            [])
+          : [];
+        const savedRoots = [...new Set([...globalRoots, ...projRoots])];
+        const targetScope = optionalString(params, "scope") ?? "global";
+        const res = await this.sci.call(
+          "radar_scan",
+          {
+            ...kbParams,
+            scope: targetScope,
+            source: stringParam(params, "source"),
+            batch_id: optionalString(params, "batchId") ?? "default",
+            allowed_external_roots: savedRoots,
+          },
+          { timeoutMs: 180_000 },
+        );
+        this.emit({
+          type: "sci.radar.completed",
+          ...(project ? { projectId: project.id } : {}),
+          payload: {
+            batchId: optionalString(params, "batchId") ?? "default",
+            kbScope: targetScope,
+          },
+        });
+        return res;
+      }
+      case "sciRadarList":
+        return this.sci.call("radar_list", {
+          ...kbParams,
+          batch_id: optionalString(params, "batchId"),
+        });
+      case "sciCards":
+        return this.sci.call("cards", {
+          ...kbParams,
+          document_id: optionalString(params, "documentId"),
+        });
+      case "sciCardExtract":
+        return this.sci.call(
+          "card_extract",
+          {
+            ...kbParams,
+            document_id: optionalString(params, "documentId"),
+          },
+          { timeoutMs: 120_000 },
+        );
+      case "sciCardAdd":
+        return this.sci.call("card_add", {
+          ...kbParams,
+          scope: optionalString(params, "scope") ?? "global",
+          allow_distilled: params.allowDistilled !== false,
+          card: params.card,
+        });
+      case "sciSearch": {
+        const profileId =
+          optionalString(params, "profileId") ?? settings.sciEmbeddingProfile;
+        const apiKey =
+          (await this.resolveEmbeddingApiKey(globalKbRoot, profileId)) ??
+          (project
+            ? await this.resolveEmbeddingApiKey(project.rootPath, profileId)
+            : undefined);
+        return this.sci.call(
+          "search",
+          {
+            ...kbParams,
+            query: stringParam(params, "query"),
+            mode: optionalString(params, "mode") ?? "fts",
+            limit: typeof params.limit === "number" ? params.limit : 10,
+            document_id: optionalString(params, "documentId"),
+            profile_id: profileId,
+            lex_weight:
+              typeof params.lexWeight === "number" ? params.lexWeight : 0.5,
+            ...(apiKey ? { api_key: apiKey } : {}),
+            allow_remote: params.allowRemote === true,
+          },
+          { timeoutMs: 45_000 },
+        );
+      }
+      case "sciRoute": {
+        const profileId =
+          optionalString(params, "profileId") ?? settings.sciEmbeddingProfile;
+        const apiKey =
+          (await this.resolveEmbeddingApiKey(globalKbRoot, profileId)) ??
+          (project
+            ? await this.resolveEmbeddingApiKey(project.rootPath, profileId)
+            : undefined);
+        return this.sci.call(
+          "route",
+          {
+            ...kbParams,
+            query: stringParam(params, "query"),
+            abstract_query: optionalString(params, "abstractQuery"),
+            context_domain: optionalString(params, "contextDomain"),
+            lambda_inspire:
+              typeof params.lambdaInspire === "number"
+                ? params.lambdaInspire
+                : 0.35,
+            mmr_diversity:
+              typeof params.mmrDiversity === "number"
+                ? params.mmrDiversity
+                : 0.45,
+            slots: Array.isArray(params.slots) ? params.slots : [3, 2, 3],
+            profile_id: profileId,
+            include_radar: params.includeRadar === true,
+            exclude_same_context: params.excludeSameContext === true,
+            ...(apiKey ? { api_key: apiKey } : {}),
+            allow_remote: params.allowRemote === true,
+          },
+          { timeoutMs: 45_000 },
+        );
+      }
+      case "sciShow":
+        return this.sci.call("show", {
+          ...kbParams,
+          block_id: stringParam(params, "blockId"),
+          ...(optionalString(params, "kbScope")
+            ? { kb_scope: optionalString(params, "kbScope") }
+            : {}),
+        });
+      case "sciReadSourceFile":
+        return this.sci.call("read_source_file", {
+          ...kbParams,
+          relative_path: stringParam(params, "relativePath"),
+          ...(optionalString(params, "kbScope")
+            ? { kb_scope: optionalString(params, "kbScope") }
+            : {}),
+        });
+      case "sciExternalRoots": {
+        const globalRoots =
+          this.store.getDocument<string[]>(
+            "sci-external-roots",
+            "__global__",
+          ) ?? [];
+        const projRoots = project
+          ? (this.store.getDocument<string[]>(
+              "sci-external-roots",
+              project.id,
+            ) ??
+            project.externalLiteratureRoots ??
+            [])
+          : [];
+        return { roots: [...new Set([...globalRoots, ...projRoots])] };
+      }
+      case "sciUpdateExternalRoots": {
+        const rawRoots = Array.isArray(params.roots) ? params.roots : [];
+        const cleaned = [
+          ...new Set(
+            rawRoots
+              .filter((r): r is string => typeof r === "string")
+              .map((r) => r.trim())
+              .filter(Boolean)
+              .map((r) => path.resolve(r)),
+          ),
+        ];
+        this.store.saveDocument("sci-external-roots", "__global__", cleaned);
+        if (project) {
+          this.store.saveDocument(
+            "sci-external-roots",
+            externalRootsKey,
+            cleaned,
+          );
+        }
+        return { roots: cleaned };
+      }
+      case "sciProfiles":
+        return this.sci.call("profiles", kbParams);
+      case "sciProfileAdd":
+        return this.sci.call("profile_add", {
+          ...kbParams,
+          scope: optionalString(params, "scope") ?? "global",
+          profile: params.profile,
+        });
+      case "sciEmbed": {
+        const profileId = stringParam(params, "profileId");
+        const targetScope = optionalString(params, "scope") ?? "global";
+        const embedRoot =
+          targetScope === "project" && project
+            ? project.rootPath
+            : globalKbRoot;
+        const apiKey = await this.resolveEmbeddingApiKey(embedRoot, profileId);
+        return this.sci.call(
+          "embed",
+          {
+            ...kbParams,
+            scope: targetScope,
+            profile_id: profileId,
+            document_id: optionalString(params, "documentId"),
+            target: optionalString(params, "target") ?? "all",
+            ...(apiKey ? { api_key: apiKey } : {}),
+            allow_remote: params.allowRemote === true,
+          },
+          { timeoutMs: 180_000 },
+        );
+      }
+      case "sciCheck":
+        return this.sci.call(
+          "check",
+          {
+            ...kbParams,
+            scope: optionalString(params, "scope") ?? "global",
+          },
+          { timeoutMs: 120_000 },
+        );
+      case "sciRebuild":
+        return this.sci.call(
+          "rebuild",
+          {
+            ...kbParams,
+            scope: optionalString(params, "scope") ?? "global",
+          },
+          { timeoutMs: 180_000 },
+        );
+      default:
+        break;
+    }
+
+    if (!project) throw new Error("Project not found for scientific operation");
+    const rootParams = { project_root: project.rootPath, auto_init: true };
+
+    switch (method) {
+      case "sciInit":
+        return this.sci.call("init", { project_root: project.rootPath });
+      case "sciCompute": {
+        const timeout =
+          typeof params.timeout === "number" && params.timeout > 0
+            ? Math.min(params.timeout, 300)
+            : 45;
+        const res = await this.sci.call(
+          "compute",
+          {
+            ...rootParams,
+            task: params.task,
+            timeout,
+          },
+          { timeoutMs: (timeout + 15) * 1000 },
+        );
+        this.emit({
+          type: "sci.compute.completed",
+          projectId: project.id,
+          payload: {
+            runId: (res as Record<string, unknown>)?.run_id,
+            status: (res as Record<string, unknown>)?.status,
+          },
+        });
+        return res;
+      }
+      case "sciPlot": {
+        const res = await this.sci.call(
+          "plot",
+          {
+            ...rootParams,
+            task: params.task,
+            timeout: 60,
+          },
+          { timeoutMs: 75_000 },
+        );
+        this.emit({
+          type: "sci.plot.completed",
+          projectId: project.id,
+          payload: { runId: (res as Record<string, unknown>)?.run_id },
+        });
+        return res;
+      }
+      case "sciRunScript": {
+        const timeout =
+          typeof params.timeout === "number" && params.timeout > 0
+            ? Math.min(params.timeout, 600)
+            : 60;
+        const res = await this.sci.call(
+          "run_script",
+          {
+            ...rootParams,
+            title: optionalString(params, "title") ?? "Scientific Script",
+            code: stringParam(params, "code"),
+            source_blocks: Array.isArray(params.sourceBlocks)
+              ? params.sourceBlocks
+              : [],
+            timeout,
+          },
+          { timeoutMs: (timeout + 20) * 1000 },
+        );
+        this.emit({
+          type: "sci.script.completed",
+          projectId: project.id,
+          payload: { runId: (res as Record<string, unknown>)?.run_id },
+        });
+        return res;
+      }
+      case "sciRuns":
+        return this.sci.call("runs_list", {
+          ...rootParams,
+          limit: typeof params.limit === "number" ? params.limit : 50,
+        });
+      case "sciReadRun":
+        return this.sci.call("run_read", {
+          ...rootParams,
+          run_id: stringParam(params, "runId"),
+        });
+      case "sciJobSubmit":
+        return this.sci.call("job_submit", {
+          ...rootParams,
+          kind: optionalString(params, "kind") ?? "compute",
+          ...(params.task ? { task: params.task } : {}),
+          ...(typeof params.code === "string" ? { code: params.code } : {}),
+          ...(typeof params.title === "string" ? { title: params.title } : {}),
+          ...(Array.isArray(params.sourceBlocks)
+            ? { source_blocks: params.sourceBlocks }
+            : {}),
+          ...(typeof params.timeout === "number"
+            ? { timeout: params.timeout }
+            : {}),
+        });
+      case "sciJobStatus":
+        return this.sci.call("job_status", {
+          ...rootParams,
+          ...(optionalString(params, "jobId")
+            ? { job_id: optionalString(params, "jobId") }
+            : {}),
+        });
+      case "sciJobCancel":
+        return this.sci.call("job_cancel", {
+          ...rootParams,
+          job_id: stringParam(params, "jobId"),
+        });
+      case "sciReviewList": {
+        const blockId = optionalString(params, "blockId");
+        const committed = await this.sci
+          .call<{ reviews: unknown[] }>("reviews_list", {
+            ...rootParams,
+            block_id: blockId,
+          })
+          .catch(() => ({ reviews: [] }));
+        const proposals = this.store
+          .listDocuments<SciReviewProposal>("sci-review-proposals")
+          .filter(
+            (p) =>
+              p.projectId === project.id && (!blockId || p.blockId === blockId),
+          )
+          .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+        return {
+          reviews: committed.reviews,
+          proposals,
+        };
+      }
+      case "sciReviewPropose": {
+        const proposal: SciReviewProposal = {
+          id: "revp_" + crypto.randomUUID().replace(/-/g, "").slice(0, 16),
+          projectId: project.id,
+          blockId: stringParam(params, "blockId"),
+          kind:
+            stringParam(params, "kind") === "transcription"
+              ? "transcription"
+              : "derivation",
+          proposedStatus: stringParam(params, "proposedStatus"),
+          proposer: optionalString(params, "proposer") ?? "assistant",
+          scope: stringParam(params, "scope"),
+          evidence: stringParam(params, "evidence"),
+          ...(Array.isArray(params.assumptions)
+            ? { assumptions: params.assumptions.map(String) }
+            : {}),
+          ...(typeof params.limitations === "string"
+            ? { limitations: params.limitations }
+            : {}),
+          status: "pending",
+          createdAt: new Date().toISOString(),
+        };
+        this.store.saveDocument("sci-review-proposals", proposal.id, proposal);
+        this.emit({
+          type: "sci.review.proposed",
+          projectId: project.id,
+          payload: {
+            proposalId: proposal.id,
+            blockId: proposal.blockId,
+            kind: proposal.kind,
+            proposedStatus: proposal.proposedStatus,
+          },
+        });
+        return proposal;
+      }
+      case "sciReviewSignoff": {
+        const decision = optionalString(params, "decision") ?? "approve";
+        const proposalId = optionalString(params, "proposalId");
+        const reviewer = optionalString(params, "reviewer") ?? "human-user";
+        if (decision === "reject") {
+          if (!proposalId) throw new Error("proposalId is required to reject");
+          const existing = this.store.getDocument<SciReviewProposal>(
+            "sci-review-proposals",
+            proposalId,
+          );
+          if (!existing || existing.projectId !== project.id)
+            throw new Error("Review proposal not found");
+          const updated: SciReviewProposal = {
+            ...existing,
+            status: "rejected",
+            decidedAt: new Date().toISOString(),
+            decidedBy: reviewer,
+          };
+          this.store.saveDocument("sci-review-proposals", proposalId, updated);
+          return { proposal: updated };
+        }
+        // Approve & commit immutable human-verified review event into catalog/reviews/
+        const reviewPayload = {
+          block_id: stringParam(params, "blockId"),
+          kind: stringParam(params, "kind"),
+          status: stringParam(params, "status"),
+          reviewer,
+          reviewer_type: "human",
+          scope: stringParam(params, "scope"),
+          evidence: stringParam(params, "evidence"),
+          ...(Array.isArray(params.assumptions)
+            ? { assumptions: params.assumptions.map(String) }
+            : {}),
+          ...(typeof params.limitations === "string"
+            ? { limitations: params.limitations }
+            : {}),
+        };
+        const event = await this.sci.call<Record<string, unknown>>(
+          "review_add",
+          { ...rootParams, review: reviewPayload },
+        );
+        if (proposalId) {
+          const existing = this.store.getDocument<SciReviewProposal>(
+            "sci-review-proposals",
+            proposalId,
+          );
+          if (existing && existing.projectId === project.id) {
+            this.store.saveDocument("sci-review-proposals", proposalId, {
+              ...existing,
+              status: "approved",
+              decidedAt: new Date().toISOString(),
+              decidedBy: reviewer,
+              reviewEventId: String(event.review_id ?? ""),
+            });
+          }
+        }
+        this.emit({
+          type: "sci.review.signed",
+          projectId: project.id,
+          payload: {
+            reviewId: event.review_id,
+            blockId: reviewPayload.block_id,
+            kind: reviewPayload.kind,
+            status: reviewPayload.status,
+          },
+        });
+        return { event };
+      }
+      case "sciReportsList":
+        return {
+          reports: listSciReports(
+            project.rootPath,
+            optionalString(params, "sessionId"),
+          ),
+        };
+      case "sciReportRead": {
+        const reportId = stringParam(params, "reportId");
+        const report = readSciReport(project.rootPath, reportId, {
+          hydrate: true,
+        });
+        if (!report) throw new Error(`Solve report not found: ${reportId}`);
+        return { report };
+      }
+      case "sciReportExportHtml": {
+        const reportId = stringParam(params, "reportId");
+        const report = readSciReport(project.rootPath, reportId, {
+          hydrate: true,
+        });
+        if (!report) throw new Error(`Solve report not found: ${reportId}`);
+        const theme = params.defaultTheme === "dark" ? "dark" : "light";
+        const targetPath = optionalString(params, "targetPath");
+        return exportSolveReportHtml(project.rootPath, report, {
+          defaultTheme: theme,
+          ...(targetPath ? { targetPath } : {}),
+        });
+      }
+      case "sciReportPromoteCard": {
+        const reportId = stringParam(params, "reportId");
+        const report = readSciReport(project.rootPath, reportId, {
+          hydrate: false,
+        });
+        if (!report) throw new Error(`Solve report not found: ${reportId}`);
+        const candidate = report.summary.candidateMethodCard;
+        if (!candidate) {
+          throw new Error(
+            "This report does not contain a candidate 4-tuple MethodCard.",
+          );
+        }
+        const anchorIds =
+          candidate.anchorBlockIds && candidate.anchorBlockIds.length > 0
+            ? candidate.anchorBlockIds
+            : report.knowledgeRoute.channelA
+                .map((a) => a.blockId)
+                .filter(Boolean);
+        const cardPayload = {
+          title: report.title,
+          mathematical_form: candidate.mathematicalForm,
+          core_obstacle: candidate.coreObstacle,
+          transformation_effect: candidate.transformationEffect,
+          validity_regime: candidate.validityRegime,
+          context_domains: candidate.contextDomains ?? [],
+          math_branches: candidate.mathBranches ?? [],
+          techniques: candidate.techniques ?? [],
+          anchor_block_ids: anchorIds,
+          origin_kind: "ai_draft",
+        };
+        const res = await this.sci.call<Record<string, unknown>>("card_add", {
+          ...kbParams,
+          scope: "global",
+          allow_distilled: true,
+          card: cardPayload,
+        });
+        const cardId =
+          typeof res.card_id === "string"
+            ? res.card_id
+            : typeof (res.card as Record<string, unknown> | undefined)
+                  ?.card_id === "string"
+              ? String((res.card as Record<string, unknown>).card_id)
+              : `mc_${reportId.slice(-8)}`;
+        const updated = saveSciReport(project.rootPath, {
+          ...report,
+          summary: { ...report.summary, promotedCardId: cardId },
+        });
+        this.emit({
+          type: "sci.report.updated",
+          projectId: project.id,
+          sessionId: report.sessionId,
+          payload: {
+            reportId: updated.reportId,
+            status: updated.status,
+            promotedCardId: cardId,
+          },
+        });
+        return { ok: true, cardId, result: res };
+      }
+      default:
+        throw new Error(`Unsupported sci host method: ${method}`);
+    }
+  }
+
+  private async resolveEmbeddingApiKey(
+    projectRoot: string,
+    profileId?: string,
+  ): Promise<string | undefined> {
+    if (!profileId) return undefined;
+    try {
+      const profilesRes = await this.sci.call<{
+        profiles: Array<{ profile_id: string; credential_ref?: string }>;
+      }>("profiles", { project_root: projectRoot, auto_init: false });
+      const matched = profilesRes.profiles.find(
+        (p) => p.profile_id === profileId,
+      );
+      if (matched?.credential_ref) {
+        return await this.secrets.get(matched.credential_ref);
+      }
+    } catch {
+      /* ignore missing profile lookup */
+    }
+    return undefined;
+  }
 }
 
 export async function readHostInfo(
@@ -4769,8 +5627,8 @@ export async function probeHost(info: HostInfo): Promise<boolean> {
         };
         finish(
           response.id === requestId &&
-          response.ok === true &&
-          response.result?.status === "ready",
+            response.ok === true &&
+            response.result?.status === "ready",
         );
       } catch {
         finish(false);
@@ -4828,15 +5686,23 @@ export function approvalRuleKey(
   }
 }
 
-export function endpointFor(dataDir: string): string {
+export function endpointFor(
+  dataDir: string,
+  platform: NodeJS.Platform = process.platform,
+): string {
   const hash = crypto
     .createHash("sha1")
     .update(path.resolve(dataDir))
     .digest("hex")
     .slice(0, 16);
-  return process.platform === "win32"
-    ? `\\\\.\\pipe\\tsunami-${hash}`
-    : path.join(dataDir, "host.sock");
+  if (platform === "win32") {
+    return `\\\\.\\pipe\\${PRODUCT.pipePrefix}-${hash}`;
+  }
+  const direct = path.join(dataDir, "host.sock");
+  // macOS AF_UNIX sun_path limit is 104 bytes; keep a comfortable margin.
+  if (Buffer.byteLength(direct, "utf8") <= 96) return direct;
+  const fallbackBase = platform === "darwin" ? "/tmp" : os.tmpdir();
+  return path.join(fallbackBase, `${PRODUCT.pipePrefix}-${hash}.sock`);
 }
 function stringParam(params: Record<string, unknown>, key: string): string {
   const value = params[key];
@@ -5422,6 +6288,9 @@ function validateParams(
       requireString("dataBase64");
       requireString("name");
       requireString("mimeType");
+      return;
+    case "readAttachment":
+      requireString("attachmentId");
       return;
     case "readAttachmentImage":
       requireString("sessionId");

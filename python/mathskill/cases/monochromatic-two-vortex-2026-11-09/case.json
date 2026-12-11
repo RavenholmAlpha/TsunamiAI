@@ -1,0 +1,153 @@
+{
+  "case_id": "monochromatic-two-vortex-2026-11-09",
+  "source_document_id": "mono-two-vortex-20260323-9b1ecf0b",
+  "source_sha256": "9b1ecf0b3c561b0d969e541abc669ea43f5fdf7e4a8a7664c82b408017d70e62",
+  "goal": "Map derivation chain to reusable validation steps and audit selected algebra; not compute a final scattering rate",
+  "status": "ai_partial_analysis",
+  "source_statuses": {
+    "origin_kind": "user_derivation",
+    "transcription_status": "unreviewed",
+    "derivation_status": "not_assessed"
+  },
+  "page_blocks": {
+    "1": "b47756a3ef43d829b6771d24a88734d5",
+    "2": "c1010de929298b0701c74ccb14ac845f",
+    "3": "739e0f2dc30149cbd457d6be41648aaf",
+    "4": "d91f50746a88f68c1e1211b3616304ae",
+    "5": "a40e6f4984eaa86df542344ec58121ba",
+    "6": "ca67d69c2dd47ac62ef789eeb7059ad1",
+    "7": "d7c3c359e28aff1df54321721870a3d9"
+  },
+  "tasks": [
+    {
+      "task_id": "ca-flip-sign",
+      "path": "cases/monochromatic-two-vortex-2026-11-09/tasks/ca-flip-sign.json",
+      "pages": [
+        1,
+        2
+      ],
+      "expected": {
+        "verdict": "proven_equal"
+      }
+    },
+    {
+      "task_id": "ca-flip-distinct-example",
+      "path": "cases/monochromatic-two-vortex-2026-11-09/tasks/ca-flip-distinct-example.json",
+      "pages": [
+        1,
+        2
+      ],
+      "expected": {
+        "expression": "2/25"
+      }
+    },
+    {
+      "task_id": "delta-argument-shift",
+      "path": "cases/monochromatic-two-vortex-2026-11-09/tasks/delta-argument-shift.json",
+      "pages": [
+        5,
+        7
+      ],
+      "expected": {
+        "verdict": "proven_equal"
+      }
+    },
+    {
+      "task_id": "mass-shell-root-shift",
+      "path": "cases/monochromatic-two-vortex-2026-11-09/tasks/mass-shell-root-shift.json",
+      "pages": [
+        5,
+        7
+      ],
+      "expected": {
+        "verdict": "proven_equal"
+      }
+    },
+    {
+      "task_id": "triangle-kallen",
+      "path": "cases/monochromatic-two-vortex-2026-11-09/tasks/triangle-kallen.json",
+      "pages": [
+        3,
+        5,
+        6
+      ],
+      "expected": {
+        "verdict": "proven_equal"
+      },
+      "execution_note": "Original expanded transcription rejected by expression complexity guard; split into two explicit polynomial identities without changing engine limits."
+    },
+    {
+      "task_id": "radial-change-derivative",
+      "path": "cases/monochromatic-two-vortex-2026-11-09/tasks/radial-change-derivative.json",
+      "pages": [
+        5,
+        6
+      ],
+      "expected": {
+        "expression": "2*a*b*sin(chi)"
+      }
+    },
+    {
+      "task_id": "photon-coordinate-jacobian",
+      "path": "cases/monochromatic-two-vortex-2026-11-09/tasks/photon-coordinate-jacobian.json",
+      "pages": [
+        5,
+        7
+      ],
+      "expected": {
+        "verdict": "proven_equal"
+      }
+    },
+    {
+      "task_id": "oam-fourier-real",
+      "path": "cases/monochromatic-two-vortex-2026-11-09/tasks/oam-fourier-real.json",
+      "pages": [
+        4
+      ],
+      "expected": {
+        "kind": "integer_fourier_piecewise"
+      }
+    },
+    {
+      "task_id": "oam-fourier-imag",
+      "path": "cases/monochromatic-two-vortex-2026-11-09/tasks/oam-fourier-imag.json",
+      "pages": [
+        4
+      ],
+      "expected": {
+        "expression": "0"
+      }
+    },
+    {
+      "task_id": "kallen-factorization",
+      "path": "cases/monochromatic-two-vortex-2026-11-09/tasks/kallen-factorization.json",
+      "pages": [
+        3,
+        5,
+        6
+      ],
+      "expected": {
+        "verdict": "proven_equal"
+      }
+    },
+    {
+      "task_id": "triangle-area-substitution",
+      "path": "cases/monochromatic-two-vortex-2026-11-09/tasks/triangle-area-substitution.json",
+      "pages": [
+        3,
+        5,
+        6
+      ],
+      "expected": {
+        "verdict": "proven_equal"
+      }
+    }
+  ],
+  "not_attempted": [
+    "external-field amplitude derivation",
+    "Dirac spinor convention verification",
+    "complete normalization",
+    "numerical evaluation of final rate",
+    "parameter scan of wavepacket approximation"
+  ]
+}

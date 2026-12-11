@@ -1,0 +1,30 @@
+{
+  "task_id": "delta-argument-shift",
+  "operation": "equivalence",
+  "symbols": {
+    "A": {
+      "positive": true
+    },
+    "B": {
+      "positive": true
+    },
+    "m": {
+      "positive": true
+    },
+    "t": {
+      "nonnegative": true
+    }
+  },
+  "left": "(m**2+t)/(A+B)-m**2/(A+B)",
+  "right": "t/(A+B)",
+  "source_blocks": [
+    "a40e6f4984eaa86df542344ec58121ba",
+    "d7c3c359e28aff1df54321721870a3d9"
+  ],
+  "context": {
+    "scope": "AI-transcribed selected local algebra; not a full NCS derivation proof",
+    "source_equations": "Equation (22) approximation, at fixed p_+=A+B with A=pprime_+>0 B=q_+>0; t=p_perp^2",
+    "origin": "ai_draft",
+    "limitations": "Original formula conventions and global normalization are not independently established"
+  }
+}
