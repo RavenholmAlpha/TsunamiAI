@@ -15,7 +15,10 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 import lancedb
-from lancedb.index import FTS
+try:
+    from lancedb.index import FTS
+except ImportError:
+    FTS = None
 import pyarrow as pa
 import pyarrow.parquet as pq
 
@@ -68,13 +71,17 @@ def safe_document_id_for_path(
         counter += 1
     return validate_id(candidate)
 
-FTS_CONFIG = FTS(
-    with_position=True,
-    base_tokenizer="whitespace",
-    lower_case=True,
-    stem=False,
-    remove_stop_words=False,
-    ascii_folding=False,
+FTS_CONFIG = (
+    FTS(
+        with_position=True,
+        base_tokenizer="whitespace",
+        lower_case=True,
+        stem=False,
+        remove_stop_words=False,
+        ascii_folding=False,
+    )
+    if FTS is not None
+    else None
 )
 
 
@@ -84,11 +91,32 @@ def _compute_block_id(chunk_without_id: dict) -> str:
 
 
 def _table_names(db) -> list[str]:
-    """Return table names across LanceDB 0.25.x (ListTablesResponse) and 0.41.x (TableListing)."""
-    res = db.list_tables()
+    """Return table names across LanceDB 0.25.x (table_names) and 0.41.x (list_tables)."""
+    res = db.list_tables() if hasattr(db, "list_tables") else db.table_names()
     if hasattr(res, "tables"):
         return list(res.tables)
     return list(res)
+
+
+def _create_fts_index(tbl, column: str = "search_tokens") -> None:
+    """Create a native BM25 FTS index across LanceDB 0.25.x and 0.41.x."""
+    if FTS_CONFIG is not None:
+        try:
+            tbl.create_index(column, config=FTS_CONFIG, replace=True)
+            return
+        except (TypeError, ValueError, AttributeError):
+            pass
+    tbl.create_fts_index(
+        column,
+        use_tantivy=False,
+        with_position=True,
+        base_tokenizer="whitespace",
+        lower_case=True,
+        stem=False,
+        remove_stop_words=False,
+        ascii_folding=False,
+        replace=True,
+    )
 
 
 class KnowledgeBase:
@@ -1190,19 +1218,19 @@ class KnowledgeBase:
 
         if rows:
             tbl = db.create_table("blocks", data=rows, mode="overwrite")
-            tbl.create_index("search_tokens", config=FTS_CONFIG, replace=True)
+            _create_fts_index(tbl, "search_tokens")
         elif "blocks" in existing_tables:
             db.drop_table("blocks")
 
         if card_rows:
             ctbl = db.create_table("method_cards", data=card_rows, mode="overwrite")
-            ctbl.create_index("search_tokens", config=FTS_CONFIG, replace=True)
+            _create_fts_index(ctbl, "search_tokens")
         elif "method_cards" in existing_tables:
             db.drop_table("method_cards")
 
         if radar_rows:
             rtbl = db.create_table("radar", data=radar_rows, mode="overwrite")
-            rtbl.create_index("search_tokens", config=FTS_CONFIG, replace=True)
+            _create_fts_index(rtbl, "search_tokens")
         elif "radar" in existing_tables:
             db.drop_table("radar")
 

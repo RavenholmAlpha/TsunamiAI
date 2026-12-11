@@ -145,7 +145,7 @@ echo "==> [5/6] Building renderer, Electron main, Vault, and Playwright headless
 npm run build
 
 echo "==> [6/6] Packaging macOS DMG & ZIP via electron-builder (--${TARGET_ARCH})"
-npx electron-builder --mac dmg zip "--${TARGET_ARCH}"
+npx electron-builder --mac dmg zip "--${TARGET_ARCH}" --publish never
 
 echo "==> Done! macOS installers created in ${ROOT_DIR}/dist:"
 ls -lh "${ROOT_DIR}/dist/"TSUNAMI-Sci-*-macOS-"${TARGET_ARCH}".*

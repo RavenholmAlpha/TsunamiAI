@@ -3,9 +3,18 @@ import path from "node:path";
 import { chromium } from "playwright";
 
 const executable = chromium.executablePath();
-const browserDirectory = path.dirname(path.dirname(executable));
-const browserName = path.basename(browserDirectory);
-const buildNumber = /^chromium-(\d+)$/.exec(browserName)?.[1];
+let browserDirectory = path.dirname(executable);
+let buildNumber;
+while (true) {
+  const match = /^chromium-(\d+)$/.exec(path.basename(browserDirectory));
+  if (match) {
+    buildNumber = match[1];
+    break;
+  }
+  const parent = path.dirname(browserDirectory);
+  if (parent === browserDirectory) break;
+  browserDirectory = parent;
+}
 if (!buildNumber)
   throw new Error(`Unexpected Playwright browser layout: ${executable}`);
 
@@ -32,6 +41,7 @@ const relativeCandidates =
           ]
         : [
             path.join("chrome-headless-shell-mac-x64", "chrome-headless-shell"),
+            path.join("chrome-mac-x64", "headless_shell"),
             path.join("chrome-mac", "headless_shell"),
           ]
       : [

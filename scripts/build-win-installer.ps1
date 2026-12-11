@@ -105,7 +105,7 @@ if (-not $SkipRebuildNative) {
 npm.cmd run build; if ($LASTEXITCODE -ne 0) { throw "npm run build failed" }
 
 Write-Host "==> [6/6] Packaging Windows x64 NSIS installer via electron-builder"
-npx.cmd electron-builder --win nsis --x64
+npx.cmd electron-builder --win nsis --x64 --publish never
 if ($LASTEXITCODE -ne 0) { throw "electron-builder failed" }
 
 Write-Host "==> Done! Windows installer artifacts:"
