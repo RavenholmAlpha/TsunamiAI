@@ -83,6 +83,14 @@ def _compute_block_id(chunk_without_id: dict) -> str:
     return hashlib.sha256(json.dumps(body, sort_keys=True, ensure_ascii=False).encode()).hexdigest()[:32]
 
 
+def _table_names(db) -> list[str]:
+    """Return table names across LanceDB 0.25.x (ListTablesResponse) and 0.41.x (TableListing)."""
+    res = db.list_tables()
+    if hasattr(res, "tables"):
+        return list(res.tables)
+    return list(res)
+
+
 class KnowledgeBase:
     def __init__(self, project):
         self.project = project
@@ -1084,7 +1092,7 @@ class KnowledgeBase:
                     files[rel] = [int(st.st_size), int(st.st_mtime_ns)]
         db = self._db()
         tables: dict[str, int] = {}
-        for tname in sorted(db.list_tables()):
+        for tname in sorted(_table_names(db)):
             tables[tname] = int(db.open_table(tname).count_rows())
         return {"schema_version": 1, "files": files, "tables": tables}
 
@@ -1110,7 +1118,7 @@ class KnowledgeBase:
 
     @staticmethod
     def _table_rows(db, name):
-        return db.open_table(name).to_arrow().to_pylist() if name in db.list_tables() else []
+        return db.open_table(name).to_arrow().to_pylist() if name in _table_names(db) else []
 
     def _rebuild_locked(self, *, deep: bool = True):
         documents = self.list_documents()
@@ -1178,7 +1186,7 @@ class KnowledgeBase:
                 atomic_json(self._convention_file(did), conv)
 
         db = self._db()
-        existing_tables = set(db.list_tables())
+        existing_tables = set(_table_names(db))
 
         if rows:
             tbl = db.create_table("blocks", data=rows, mode="overwrite")
@@ -1356,7 +1364,7 @@ class KnowledgeBase:
             raise MathSkillError("nonempty query and positive limit required")
         self._assert_ready()
         db = self._db()
-        if "blocks" not in db.list_tables():
+        if "blocks" not in _table_names(db):
             return []
         q_tokens = tokenize_for_fts(query, is_query=True)
         if not q_tokens:
@@ -1519,7 +1527,7 @@ class KnowledgeBase:
             path.parent.mkdir(parents=True, exist_ok=True)
             db = self._db()
             table = self._vector_table(profile_id)
-            if table in db.list_tables():
+            if table in _table_names(db):
                 tbl = db.open_table(table)
                 tbl.merge_insert("block_id").when_matched_update_all().when_not_matched_insert_all().execute(rows)
                 all_rows = tbl.to_arrow().to_pylist()
@@ -1568,7 +1576,7 @@ class KnowledgeBase:
                 atomic_json(path, profile)
             db = self._db()
             table = self._card_vector_table(profile_id)
-            if table in db.list_tables():
+            if table in _table_names(db):
                 tbl = db.open_table(table)
                 tbl.merge_insert("card_id").when_matched_update_all().when_not_matched_insert_all().execute(rows)
                 all_rows = tbl.to_arrow().to_pylist()
@@ -1613,7 +1621,7 @@ class KnowledgeBase:
                 atomic_json(path, profile)
             db = self._db()
             table = self._radar_vector_table(profile_id)
-            if table in db.list_tables():
+            if table in _table_names(db):
                 tbl = db.open_table(table)
                 tbl.merge_insert("radar_id").when_matched_update_all().when_not_matched_insert_all().execute(rows)
                 all_rows = tbl.to_arrow().to_pylist()
@@ -1640,7 +1648,7 @@ class KnowledgeBase:
         self._assert_ready()
         db = self._db()
         table_name = self._vector_table(profile_id)
-        if table_name not in db.list_tables():
+        if table_name not in _table_names(db):
             raise MathSkillError("vector index missing; add vectors again")
         tbl = db.open_table(table_name)
         q_builder = tbl.search(query).metric(profile["metric"])
@@ -1788,7 +1796,7 @@ class KnowledgeBase:
         db = self._db()
         fts_card_ranks: dict[str, int] = {}
         eff_abs = (abstract_query or "").strip() or raw_query
-        if "method_cards" in db.list_tables():
+        if "method_cards" in _table_names(db):
             q_tok = tokenize_for_fts(eff_abs, is_query=True)
             if q_tok:
                 c_fts = db.open_table("method_cards").search(q_tok, query_type="fts").limit(50).to_list()
@@ -1802,14 +1810,14 @@ class KnowledgeBase:
                 self._validated_vector(abstract_vector, profile["dimension"]), profile
             )
             ctname = self._card_vector_table(profile_id)
-            if ctname in db.list_tables():
+            if ctname in _table_names(db):
                 c_vec_rows = db.open_table(ctname).search(q_vec).metric(profile["metric"]).limit(50).to_list()
                 for row in c_vec_rows:
                     dist = float(row.get("_distance", 1.0))
                     vec_card_sims[row["card_id"]] = self._distance_to_similarity(dist, profile)
             if include_radar:
                 rtname = self._radar_vector_table(profile_id)
-                if rtname in db.list_tables():
+                if rtname in _table_names(db):
                     r_vec_rows = db.open_table(rtname).search(q_vec).metric(profile["metric"]).limit(50).to_list()
                     for row in r_vec_rows:
                         dist = float(row.get("_distance", 1.0))

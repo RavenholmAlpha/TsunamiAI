@@ -88,6 +88,12 @@ EOF
 fi
 
 echo "==> [2/6] Preparing relocatable macOS (${TARGET_ARCH}) Python ${PBS_PY} scientific kernel"
+if [[ "${TARGET_ARCH}" == "x64" ]]; then
+  # LanceDB dropped prebuilt macosx_x86_64 wheels after 0.25.3; pin latest official x86_64 wheel
+  LANCEDB_SPEC="lancedb==0.25.3"
+else
+  LANCEDB_SPEC="lancedb>=0.41,<0.42"
+fi
 if [[ ! -x "${PY_DIR}/python/bin/python3" ]]; then
   PBS_ARCHIVE="${CACHE_DIR}/cpython-${PBS_PY}-${RUST_TRIPLE}.tar.gz"
   if [[ ! -f "${PBS_ARCHIVE}" ]]; then
@@ -97,8 +103,8 @@ if [[ ! -x "${PY_DIR}/python/bin/python3" ]]; then
   rm -rf "${PY_DIR:?}/python"
   tar -xzf "${PBS_ARCHIVE}" -C "${PY_DIR}"
   "${PY_DIR}/python/bin/python3" -m pip install --upgrade pip
-  "${PY_DIR}/python/bin/python3" -m pip install \
-    "lancedb>=0.41,<0.42" \
+  "${PY_DIR}/python/bin/python3" -m pip install --only-binary=lancedb \
+    "${LANCEDB_SPEC}" \
     "sympy>=1.14,<1.15" \
     "scipy>=1.17,<1.19" \
     "matplotlib>=3.9,<4" \
@@ -131,7 +137,9 @@ fi
 npm run build:search-tools
 npm run build:python
 npm run build:update-key
-npx --yes @electron/rebuild -f -w better-sqlite3,node-pty -v 38.3.0 --arch "${TARGET_ARCH}"
+PYTHONPATH="${ROOT_DIR}/dist-python/mathskill-src" PYTHONNOUSERSITE=1 MPLBACKEND=Agg \
+  "${ROOT_DIR}/dist-python/bin/python3" -c "import tempfile, pathlib; from mathskill.sidecar import handle_rpc; d=tempfile.mkdtemp(); p=pathlib.Path(d)/'a.md'; p.write_text('# Graf Bessel\\nGraf addition separates Bessel products.', encoding='utf-8'); r=handle_rpc('batch_ingest', {'global_kb_root': d+'/kb', 'sources': [str(p)]}); assert r['ingested_count']==1; rt=handle_rpc('route', {'global_kb_root': d+'/kb', 'query': 'Graf Bessel'}); assert len(rt['channels']['channel_a_relevance'])>=1; print('MAC_PYTHON_SIDECAR_SMOKE_OK')"
+npx --yes @electron/rebuild -f -w better-sqlite3 -v 38.3.0 --arch "${TARGET_ARCH}"
 
 echo "==> [5/6] Building renderer, Electron main, Vault, and Playwright headless shell"
 npm run build

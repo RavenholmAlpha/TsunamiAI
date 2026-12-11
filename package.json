@@ -30,7 +30,7 @@
     "package:win": "npm run build:search-tools && npm run build:python && npm run build:update-key && npm run rebuild:electron && npm run build && electron-builder --win nsis",
     "package:mac": "npm run build:search-tools && npm run build:python && npm run build:update-key && npm run rebuild:electron && npm run build && electron-builder --mac dmg zip",
     "start": "electron .",
-    "rebuild:electron": "npx --yes @electron/rebuild -f -w better-sqlite3,node-pty -v 38.3.0",
+    "rebuild:electron": "npx --yes @electron/rebuild -f -w better-sqlite3 -v 38.3.0",
     "rebuild:node": "npm rebuild better-sqlite3 node-pty",
     "verify:host": "tsx tests/host-smoke.ts",
     "verify:providers": "tsx tests/provider-fixture.ts",
