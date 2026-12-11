@@ -30,12 +30,14 @@ import type {
   Session,
   SessionMetaPatch,
   ThemeMode,
+  ThinkingLevel,
   ToolState,
 } from "../shared/contracts.js";
 import {
   type ContextMode,
   isContextMode,
   isRunnableContextMode,
+  normalizeThinkingLevel,
 } from "../shared/contracts.js";
 import { providerRevision } from "../shared/provider-revision.js";
 import type { SciSolveReportListItem } from "../shared/sci-report-contracts.js";
@@ -188,6 +190,17 @@ const copy = {
     setupReadyHint: "准备好后，从下方输入框开始。",
     composerAdvanced: "高级选项",
     composerAdvancedHint: "附件、权限和模型",
+    thinkingLevel: "思考强度",
+    thinkingLevelHint:
+      "调节模型推理思考深度（透传给引擎 --thinking，下一轮回复立即生效）",
+    thinkingAuto: "思考: 默认",
+    thinkingOff: "思考: 关",
+    thinkingMinimal: "思考: 极低",
+    thinkingLow: "思考: 低",
+    thinkingMedium: "思考: 中",
+    thinkingHigh: "思考: 高",
+    thinkingXHigh: "思考: 极高",
+    thinkingMax: "思考: 最大",
     addProject: "添加项目",
     openProject: "打开项目",
     noProject: "还没有项目",
@@ -422,6 +435,17 @@ const copy = {
     setupReadyHint: "When you are ready, start from the input below.",
     composerAdvanced: "Advanced options",
     composerAdvancedHint: "Attachments, permissions, and model",
+    thinkingLevel: "Thinking effort",
+    thinkingLevelHint:
+      "Adjust model reasoning depth (forwarded to Engine via --thinking on the next turn)",
+    thinkingAuto: "Think: Auto",
+    thinkingOff: "Think: Off",
+    thinkingMinimal: "Think: Minimal",
+    thinkingLow: "Think: Low",
+    thinkingMedium: "Think: Medium",
+    thinkingHigh: "Think: High",
+    thinkingXHigh: "Think: XHigh",
+    thinkingMax: "Think: Max",
     addProject: "Add project",
     openProject: "Open project",
     noProject: "No projects yet",
@@ -1556,6 +1580,7 @@ export default function App() {
     }
   });
   const [activeProviderId, setActiveProviderId] = useState<string>();
+  const [thinkingLevel, setThinkingLevel] = useState<ThinkingLevel>("auto");
   /** Every known ChatGPT account, keyed by credentialRef. */
   const [oauthStatuses, setOauthStatuses] = useState<
     Record<string, OAuthStatus>
@@ -1732,6 +1757,7 @@ export default function App() {
           value.providers[0]?.id
         );
       });
+      setThinkingLevel(normalizeThinkingLevel(value.settings.thinkingLevel));
       setError(undefined);
     } catch (reason) {
       if (version === refreshVersion.current) {
@@ -2915,6 +2941,16 @@ export default function App() {
       .catch((reason: unknown) =>
         setError(reason instanceof Error ? reason.message : String(reason)),
       );
+  }
+  function selectThinkingLevel(level: ThinkingLevel): void {
+    const previous = thinkingLevel;
+    setThinkingLevel(level);
+    void window.tsunami
+      .request("setSetting", { key: "thinkingLevel", value: level })
+      .catch((reason: unknown) => {
+        setThinkingLevel(previous);
+        setError(reason instanceof Error ? reason.message : String(reason));
+      });
   }
   async function deleteProvider(id: string): Promise<void> {
     try {
@@ -5490,6 +5526,8 @@ export default function App() {
                           providers={snapshot?.providers ?? []}
                           activeProviderId={activeProviderId}
                           onProviderChange={selectProvider}
+                          thinkingLevel={thinkingLevel}
+                          onThinkingLevelChange={selectThinkingLevel}
                           onOpenModelManagement={() => {
                             setSettingsTab("models");
                             setView("settings");
@@ -6619,6 +6657,8 @@ function Composer({
   providers,
   activeProviderId,
   onProviderChange,
+  thinkingLevel,
+  onThinkingLevelChange,
   onOpenModelManagement,
   onNavigate,
   onOpenDockPanel,
@@ -6650,6 +6690,8 @@ function Composer({
   providers: ProviderConfig[];
   activeProviderId?: string;
   onProviderChange: (id: string) => void;
+  thinkingLevel: ThinkingLevel;
+  onThinkingLevelChange: (level: ThinkingLevel) => void;
   onOpenModelManagement: () => void;
   onNavigate: (view: View) => void;
   onOpenDockPanel?: (panel: DockPanelId) => void;
@@ -7179,6 +7221,39 @@ function Composer({
                   {language === "zh-CN" ? "命令" : "Cmd"}
                 </span>
               </button>
+              <div
+                className="composer-thinking-control"
+                data-active={
+                  thinkingLevel !== "auto" && thinkingLevel !== "off"
+                    ? "true"
+                    : "false"
+                }
+                title={t.thinkingLevelHint}
+              >
+                <AppIcon
+                  name="brain"
+                  size={14}
+                  className="composer-thinking-icon"
+                />
+                <Select
+                  size="sm"
+                  className="composer-thinking-select"
+                  value={thinkingLevel}
+                  onChange={(next) =>
+                    onThinkingLevelChange(next as ThinkingLevel)
+                  }
+                  aria-label={t.thinkingLevel}
+                >
+                  <option value="auto">{t.thinkingAuto}</option>
+                  <option value="off">{t.thinkingOff}</option>
+                  <option value="minimal">{t.thinkingMinimal}</option>
+                  <option value="low">{t.thinkingLow}</option>
+                  <option value="medium">{t.thinkingMedium}</option>
+                  <option value="high">{t.thinkingHigh}</option>
+                  <option value="xhigh">{t.thinkingXHigh}</option>
+                  <option value="max">{t.thinkingMax}</option>
+                </Select>
+              </div>
               {attachedFiles.length > 0 && (
                 <span className="attachment-hint">
                   {t.attached}: {attachedFiles.length}

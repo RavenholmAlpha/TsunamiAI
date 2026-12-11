@@ -32,6 +32,7 @@ import {
   CONTEXT_MODES,
   DEFAULT_CONTEXT_MODE,
   isContextMode,
+  isThinkingLevel,
 } from "../shared/contracts.js";
 import {
   publicEffectiveConfig,
@@ -549,6 +550,10 @@ export class RuntimeStore {
     const sciEmbeddingProfile = values.get("sciEmbeddingProfile");
     const sciGlobalKbPath = values.get("sciGlobalKbPath");
     const sciAutoGroundAllModes = values.get("sciAutoGroundAllModes");
+    const rawThinkingLevel = values.get("thinkingLevel");
+    const thinkingLevel = isThinkingLevel(rawThinkingLevel)
+      ? rawThinkingLevel
+      : undefined;
     return {
       language: (values.get("language") as Language | undefined) ?? "zh-CN",
       theme: (values.get("theme") as ThemeMode | undefined) ?? "system",
@@ -563,6 +568,7 @@ export class RuntimeStore {
       ...(sciEmbeddingProfile ? { sciEmbeddingProfile } : {}),
       ...(sciGlobalKbPath ? { sciGlobalKbPath } : {}),
       ...(sciAutoGroundAllModes !== undefined ? { sciAutoGroundAllModes } : {}),
+      ...(thinkingLevel ? { thinkingLevel } : {}),
     };
   }
 

@@ -20,6 +20,7 @@ import {
   CONTEXT_MODES,
   type ContextMode,
   isRunnableContextMode,
+  isThinkingLevel,
   PRODUCT,
 } from "../shared/contracts.js";
 import { providerRevision } from "../shared/provider-revision.js";
@@ -1572,9 +1573,13 @@ export class RuntimeHost {
           "sciEmbeddingProfile",
           "sciGlobalKbPath",
           "sciAutoGroundAllModes",
+          "thinkingLevel",
         ].includes(key)
       )
         throw new Error(`Unsupported setting: ${key}`);
+      if (key === "thinkingLevel" && !isThinkingLevel(value)) {
+        throw new Error(`Unsupported thinking level: ${value}`);
+      }
       this.store.setSetting(key, value);
       if (key === "sciPythonPath") this.sci.setCustomPythonPath(value);
       return this.store.getSettings();

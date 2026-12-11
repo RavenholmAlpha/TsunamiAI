@@ -1585,3 +1585,62 @@
   transition: none !important;
   transform: none !important;
 }
+
+/* ── Composer Thinking Level Control ── */
+.composer-thinking-control {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  height: 28px;
+  padding-left: 7px;
+  border-radius: 7px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--muted);
+  transition:
+    background 140ms ease,
+    border-color 140ms ease,
+    color 140ms ease;
+}
+
+.composer-thinking-control:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+
+.composer-thinking-control[data-active="true"] {
+  background: color-mix(in srgb, var(--accent) 11%, transparent);
+  border-color: color-mix(in srgb, var(--accent) 28%, transparent);
+  color: var(--accent-strong);
+}
+
+.composer-thinking-control[data-active="true"]:hover {
+  background: color-mix(in srgb, var(--accent) 16%, transparent);
+  border-color: color-mix(in srgb, var(--accent) 42%, transparent);
+}
+
+.composer-thinking-icon {
+  flex: none;
+  opacity: 0.85;
+  pointer-events: none;
+}
+
+.composer-thinking-control[data-active="true"] .composer-thinking-icon {
+  color: var(--accent);
+  opacity: 1;
+}
+
+.composer-toolbar .composer-thinking-control .ui-select {
+  min-height: 26px;
+  padding: 0 5px 0 3px;
+  background: transparent;
+  color: inherit;
+  font-size: var(--text-sm);
+  font-weight: 500;
+}
+
+.composer-toolbar .composer-thinking-control .ui-select:hover:not(:disabled),
+.composer-toolbar .composer-thinking-control .ui-select[data-open="true"] {
+  background: transparent;
+  color: inherit;
+}

@@ -5,7 +5,11 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { pathToFileURL } from "node:url";
-import type { PermissionMode, ProviderProtocol } from "../shared/contracts.js";
+import type {
+  EngineThinkingLevel,
+  PermissionMode,
+  ProviderProtocol,
+} from "../shared/contracts.js";
 import { scrubbedEnv } from "./child-environment.js";
 import {
   type ExecutionMode,
@@ -70,6 +74,8 @@ export interface EngineAdapterOptions {
   /** Project cwd used by Engine's tools and context-file discovery. */
   projectRoot: string;
   model: EngineModelConfig;
+  /** Explicit reasoning/thinking level forwarded to Engine via --thinking. */
+  thinkingLevel?: EngineThinkingLevel;
   /** Repository root containing `packages/coding-agent`. */
   engineRoot?: string;
   /** Explicit Node executable. Defaults to the current Node runtime. */
@@ -617,6 +623,9 @@ export class EngineAdapter {
       "--model",
       this.options.model.modelId,
     ];
+    if (this.options.thinkingLevel) {
+      args.push("--thinking", this.options.thinkingLevel);
+    }
     if (this.options.persistSession === false) args.push("--no-session");
     else args.push("--session-dir", sessionDir);
     if (this.options.sessionId)
@@ -975,14 +984,22 @@ export class EngineAdapter {
             : "openai-codex-responses";
     const provider = this.providerId();
     const contextWindow = model.contextWindow ?? 128_000;
+    const explicitThinking = this.options.thinkingLevel;
+    const effectiveReasoning =
+      explicitThinking && explicitThinking !== "off"
+        ? true
+        : (model.reasoning ?? false);
     const defaultMaxTokens =
-      model.reasoning || contextWindow >= 200_000 ? 65_536 : 32_768;
+      effectiveReasoning || contextWindow >= 200_000 ? 65_536 : 32_768;
     const modelDefinition: EngineJsonRecord = {
       id: model.modelId,
       name: model.modelName ?? model.modelId,
       api,
       baseUrl: model.baseUrl,
-      reasoning: model.reasoning ?? false,
+      reasoning: effectiveReasoning,
+      ...(explicitThinking === "xhigh" || explicitThinking === "max"
+        ? { thinkingLevelMap: { xhigh: "xhigh", max: "max" } }
+        : {}),
       input: model.input ?? ["text"],
       contextWindow,
       maxTokens: model.maxTokens ?? defaultMaxTokens,

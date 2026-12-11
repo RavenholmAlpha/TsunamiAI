@@ -11,6 +11,35 @@ export type Language = "zh-CN" | "en-US";
 export type ThemeMode = "light" | "dark" | "system";
 export type PermissionMode = "ask" | "auto" | "full" | "yolo";
 export type AgentMode = "plan" | "execute" | "solve" | "goal";
+export type EngineThinkingLevel =
+  | "off"
+  | "minimal"
+  | "low"
+  | "medium"
+  | "high"
+  | "xhigh"
+  | "max";
+export type ThinkingLevel = "auto" | EngineThinkingLevel;
+export const THINKING_LEVELS: readonly ThinkingLevel[] = [
+  "auto",
+  "off",
+  "minimal",
+  "low",
+  "medium",
+  "high",
+  "xhigh",
+  "max",
+];
+export const DEFAULT_THINKING_LEVEL: ThinkingLevel = "auto";
+export function isThinkingLevel(value: unknown): value is ThinkingLevel {
+  return (
+    typeof value === "string" &&
+    (THINKING_LEVELS as readonly string[]).includes(value)
+  );
+}
+export function normalizeThinkingLevel(value: unknown): ThinkingLevel {
+  return isThinkingLevel(value) ? value : DEFAULT_THINKING_LEVEL;
+}
 /**
  * Context handling strategy. This is a per-session choice and is unrelated to
  * AgentMode: AgentMode decides what the agent may do, ContextMode decides how
@@ -622,6 +651,8 @@ export interface AppSnapshot {
     sciGlobalKbPath?: string;
     /** "0" disables automatic Global KB grounding outside Solve mode; default enabled. */
     sciAutoGroundAllModes?: string;
+    /** Model reasoning/thinking depth forwarded to Engine (--thinking); "auto" defers to model default. */
+    thinkingLevel?: ThinkingLevel;
   };
 }
 

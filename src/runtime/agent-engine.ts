@@ -1,12 +1,14 @@
 import path from "node:path";
 import type {
   AgentMode,
+  EngineThinkingLevel,
   PermissionMode,
   ProviderConfig,
   RunEvent,
   RunSummary,
   Session,
 } from "../shared/contracts.js";
+import { normalizeThinkingLevel } from "../shared/contracts.js";
 import type { ImageBlock } from "./attachments.js";
 import {
   EngineAdapter,
@@ -1090,8 +1092,12 @@ export class AgentEngine {
           this.controllers.get(runId)!.signal,
         )
       : undefined;
+    const configuredThinking = normalizeThinkingLevel(settings.thinkingLevel);
+    const thinkingLevel: EngineThinkingLevel | undefined =
+      configuredThinking === "auto" ? undefined : configuredThinking;
     const adapter = new EngineAdapter({
       projectRoot: cwd,
+      ...(thinkingLevel ? { thinkingLevel } : {}),
       ...(mcpEndpoint
         ? {
             mcpTools: {

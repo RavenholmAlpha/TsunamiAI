@@ -80,9 +80,25 @@ if (typeof window !== "undefined" && !window.tsunami) {
   // Browser-preview only: sidebar metadata kept in memory so pin / archive /
   // unread / group round-trip through the mock snapshot.
   const mockMeta: Record<string, Record<string, unknown>> = {};
+  const mockSettings: AppSnapshot["settings"] = {
+    language: "zh-CN",
+    theme: "system",
+    lastProjectId: "proj-1",
+    lastProviderId: "provider-ravenhash",
+    permissionMode: "ask",
+    thinkingLevel: "auto",
+  };
 
   const browserApi: IpcApi = {
     request: async (method: HostMethod, params?: Record<string, unknown>) => {
+      if (method === "setSetting") {
+        const key = String(params?.key ?? "");
+        const value = String(params?.value ?? "");
+        if (key) {
+          (mockSettings as Record<string, unknown>)[key] = value;
+        }
+        return { ...mockSettings };
+      }
       if (method === "updateSessionMeta") {
         const id = String(params?.sessionId ?? "");
         const meta = { ...(mockMeta[id] ?? {}) };
@@ -179,13 +195,7 @@ if (typeof window !== "undefined" && !window.tsunami) {
           plugins: [],
           events: [],
           providers: mockProviders,
-          settings: {
-            language: "zh-CN",
-            theme: "system",
-            lastProjectId: "proj-1",
-            lastProviderId: "provider-ravenhash",
-            permissionMode: "ask",
-          },
+          settings: { ...mockSettings },
         };
         return snapshot;
       }
