@@ -1,7 +1,15 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import type { SciPlotSeries, SciPlotSpec } from "../../shared/sci-contracts.js";
+import type { SciPlotSpec } from "../../shared/sci-contracts.js";
+import {
+  cleanPlotLabel,
+  LATEX_SYMBOL_MAP,
+  normalizeSciPlotSpec,
+} from "../../shared/sci-plot-normalize.js";
+
+export { cleanPlotLabel, normalizeSciPlotSpec };
+
 import type {
   SciReportChannelAItem,
   SciReportChannelBItem,
@@ -155,67 +163,6 @@ export function filterDisplayConventions(
   return result;
 }
 
-const LATEX_SYMBOL_MAP: Array<[RegExp, string]> = [
-  [/\\mathcal\{([A-Za-z])\}/g, "$1"],
-  [/\\text\{([^}]*)\}/g, "$1"],
-  [/\\mathrm\{([^}]*)\}/g, "$1"],
-  [/\\rm\s+/g, ""],
-  [/\\left|\\right|\\Bigg|\\Big|\\big/g, ""],
-  [/\\,|\\;|\\:|\\!/g, " "],
-  [/\\perp/g, "⊥"],
-  [/\\Delta/g, "Δ"],
-  [/\\delta/g, "δ"],
-  [/\\kappa/g, "κ"],
-  [/\\gamma/g, "γ"],
-  [/\\chi/g, "χ"],
-  [/\\sigma/g, "σ"],
-  [/\\omega/g, "ω"],
-  [/\\theta/g, "θ"],
-  [/\\pi/g, "π"],
-  [/\\alpha/g, "α"],
-  [/\\beta/g, "β"],
-  [/\\xi/g, "ξ"],
-  [/\\eta/g, "η"],
-  [/\\zeta/g, "ζ"],
-  [/\\lambda/g, "λ"],
-  [/\\ell/g, "ℓ"],
-  [/\\varsigma/g, "ς"],
-  [/\\infty/g, "∞"],
-  [/\\pm/g, "±"],
-  [/\\cdot/g, "·"],
-  [/\\times/g, "×"],
-  [/\\propto/g, "∝"],
-  [/\\int/g, "∫"],
-  [/\\sum/g, "∑"],
-  [/\\sqrt/g, "√"],
-  [/\\(sin|cos|tan|exp|log|ln|arccos|arcsin|arctan)/g, "$1"],
-];
-
-/**
- * Converts matplotlib-style LaTeX wrappers (`$p_\perp dp_\perp/\Delta = 2\,d\chi$`)
- * into crisp publication Unicode for ECharts canvas/SVG titles and axis labels.
- */
-export function cleanPlotLabel(raw: string | undefined): string | undefined {
-  if (!raw) return undefined;
-  let text = raw.trim();
-  if (!text) return undefined;
-  if (text.includes("$") || text.includes("\\")) {
-    text = text.replace(/\$/g, "");
-    for (const [re, rep] of LATEX_SYMBOL_MAP) {
-      text = text.replace(re, rep);
-    }
-    text = text
-      .replace(/\\ /g, " ")
-      .replace(/_\{([^}]{1,12})\}/g, "_$1")
-      .replace(/\^\{([^}]{1,12})\}/g, "^$1")
-      .replace(/([a-zA-Zκσδγθω])_⊥/g, "$1⊥")
-      .replace(/([a-zA-Zκσδγθω])_γ/g, "$1γ")
-      .replace(/\s+/g, " ")
-      .trim();
-  }
-  return text || undefined;
-}
-
 /**
  * Cleans raw source block text (which may start with `$$ \begin{aligned} ...`)
  * into a concise single-line readable preview without cutting mid-LaTeX command.
@@ -246,197 +193,6 @@ export function formatKbExcerpt(raw: string | undefined, maxLen = 190): string {
   if (text.length <= maxLen) return text;
   const cut = text.slice(0, maxLen).replace(/[\s\\,;_^({]+$/, "");
   return `${cut}…`;
-}
-
-function parseAxisScale(
-  raw: unknown,
-): "value" | "log" | "category" | undefined {
-  if (raw === "log") return "log";
-  if (raw === "category") return "category";
-  if (raw === "value" || raw === "linear") return "value";
-  return undefined;
-}
-
-/**
- * Normalizes canonical SciPlotSpec AND lightweight Python `emit_plot_spec`
- * payloads:
- * - `{ series: [{ name, data: [[x, y], ...] }] }`
- * - `{ x_label, y_label, series: [{ name, x: [...], y: [...] }] }`
- * - `{ xLabel, yLabel, xScale, yScale, x: [...], series: [{ name, y: [...] }] }`
- * into a strict SciPlotSpec usable by both SciChart and the HTML compiler.
- */
-export function normalizeSciPlotSpec(
-  raw: unknown,
-  fallbackTitle = "Numerical Result",
-): SciPlotSpec | undefined {
-  const rec = asRecord(raw);
-  if (!rec || !Array.isArray(rec.series) || rec.series.length === 0)
-    return undefined;
-
-  const sharedX = Array.isArray(rec.x) ? rec.x : undefined;
-  const normalizedSeries: SciPlotSeries[] = [];
-  for (let i = 0; i < rec.series.length; i += 1) {
-    const item = asRecord(rec.series[i]);
-    if (!item) continue;
-    const name = cleanPlotLabel(str(item.name)) ?? `Series ${i + 1}`;
-    let data: Array<Array<number | string | null>> = [];
-
-    if (Array.isArray(item.data) && item.data.length > 0) {
-      data = item.data
-        .filter((pt): pt is Array<number | string | null> => Array.isArray(pt))
-        .map((pt) =>
-          pt.map((v) =>
-            typeof v === "number" && !Number.isFinite(v) ? null : v,
-          ),
-        );
-    } else if ((Array.isArray(item.x) || sharedX) && Array.isArray(item.y)) {
-      const xs = Array.isArray(item.x) ? item.x : sharedX!;
-      const len = Math.min(xs.length, item.y.length);
-      for (let k = 0; k < len; k += 1) {
-        const xv = xs[k];
-        const yv = item.y[k];
-        const xOk =
-          typeof xv === "number"
-            ? Number.isFinite(xv)
-              ? xv
-              : null
-            : typeof xv === "string"
-              ? xv
-              : null;
-        const yOk =
-          typeof yv === "number" ? (Number.isFinite(yv) ? yv : null) : null;
-        if (xOk !== null) data.push([xOk, yOk]);
-      }
-    }
-
-    if (data.length === 0) continue;
-    const rawChartType = item.type ?? rec.chartType ?? rec.type;
-    normalizedSeries.push({
-      name,
-      type:
-        rawChartType === "scatter" ||
-        rawChartType === "heatmap" ||
-        rawChartType === "bar" ||
-        rawChartType === "error_band"
-          ? rawChartType
-          : "line",
-      data,
-      color: str(item.color),
-      unit: str(item.unit),
-      smooth: typeof item.smooth === "boolean" ? item.smooth : false,
-      showSymbol:
-        typeof item.showSymbol === "boolean" ? item.showSymbol : false,
-      lineStyle:
-        item.lineStyle === "dashed" || item.lineStyle === "dotted"
-          ? item.lineStyle
-          : "solid",
-      ...(Array.isArray(item.errorBars)
-        ? { errorBars: item.errorBars as Array<[number, number, number]> }
-        : {}),
-      ...(Array.isArray(item.confidenceBand)
-        ? {
-            confidenceBand: item.confidenceBand as Array<
-              [number, number, number]
-            >,
-          }
-        : {}),
-    });
-  }
-
-  if (normalizedSeries.length === 0) return undefined;
-
-  const rawXAxis = asRecord(rec.xAxis);
-  const rawYAxis = asRecord(rec.yAxis);
-
-  const explicitXScale =
-    parseAxisScale(rawXAxis?.scale) ??
-    parseAxisScale(rec.xScale) ??
-    parseAxisScale(rec.x_scale);
-  const explicitYScale =
-    parseAxisScale(rawYAxis?.scale) ??
-    parseAxisScale(rec.yScale) ??
-    parseAxisScale(rec.y_scale);
-
-  // Infer log Y scale only when not explicitly specified and positive data spans > 4 decades.
-  let inferredYScale: "value" | "log" | undefined =
-    explicitYScale === "log"
-      ? "log"
-      : explicitYScale === "value"
-        ? "value"
-        : undefined;
-  if (!inferredYScale) {
-    let minPos = Number.POSITIVE_INFINITY;
-    let maxPos = 0;
-    let hasNonPos = false;
-    for (const s of normalizedSeries) {
-      for (const pt of s.data) {
-        const y = pt[1];
-        if (typeof y === "number" && Number.isFinite(y)) {
-          if (y > 0) {
-            if (y < minPos) minPos = y;
-            if (y > maxPos) maxPos = y;
-          } else if (y < 0) {
-            hasNonPos = true;
-          }
-        }
-      }
-    }
-    if (
-      !hasNonPos &&
-      minPos < Number.POSITIVE_INFINITY &&
-      maxPos / minPos > 1e4
-    ) {
-      inferredYScale = "log";
-    }
-  }
-
-  const topChartType = rec.chartType ?? rec.type;
-  const rawMeta = asRecord(rec.metadata);
-  return {
-    title: cleanPlotLabel(str(rec.title)) ?? fallbackTitle,
-    subtitle: cleanPlotLabel(str(rec.subtitle)),
-    chartType:
-      topChartType === "scatter" ||
-      topChartType === "heatmap" ||
-      topChartType === "bar" ||
-      topChartType === "error_band"
-        ? topChartType
-        : "line",
-    xAxis: {
-      label: cleanPlotLabel(
-        str(rawXAxis?.label) ??
-          str(rec.xLabel) ??
-          str(rec.x_label) ??
-          str(rec.xlabel),
-      ),
-      unit: str(rawXAxis?.unit),
-      scale: explicitXScale ?? "value",
-      ...(typeof rawXAxis?.min === "number" ? { min: rawXAxis.min } : {}),
-      ...(typeof rawXAxis?.max === "number" ? { max: rawXAxis.max } : {}),
-    },
-    yAxis: {
-      label: cleanPlotLabel(
-        str(rawYAxis?.label) ??
-          str(rec.yLabel) ??
-          str(rec.y_label) ??
-          str(rec.ylabel),
-      ),
-      unit: str(rawYAxis?.unit),
-      scale: inferredYScale ?? "value",
-      ...(typeof rawYAxis?.min === "number" ? { min: rawYAxis.min } : {}),
-      ...(typeof rawYAxis?.max === "number" ? { max: rawYAxis.max } : {}),
-    },
-    series: normalizedSeries,
-    caption: str(rec.caption),
-    metadata: rawMeta
-      ? {
-          runId: str(rawMeta.runId),
-          operation: str(rawMeta.operation),
-          formulaLatex: str(rawMeta.formulaLatex),
-          sourceBlocks: strArray(rawMeta.sourceBlocks),
-        }
-      : undefined,
-  };
 }
 
 function resolveExecOpenScript(projectRoot: string, code: string): string {

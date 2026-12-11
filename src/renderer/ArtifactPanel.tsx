@@ -4,6 +4,7 @@ import type {
   AttachmentContentPayload,
   SciPlotSpec,
 } from "../shared/sci-contracts.js";
+import { normalizeSciPlotSpec } from "../shared/sci-plot-normalize.js";
 import { AppIcon } from "./AppIcons";
 import { formatRelativeTime } from "./format";
 import { MarkdownMessage } from "./MarkdownMessage";
@@ -306,21 +307,16 @@ function tryExtractPlotSpec(text: string): SciPlotSpec | undefined {
   try {
     const parsed = JSON.parse(text) as Record<string, unknown>;
     if (!parsed || typeof parsed !== "object") return undefined;
-    if (Array.isArray(parsed.series)) return parsed as unknown as SciPlotSpec;
+    const direct = normalizeSciPlotSpec(parsed);
+    if (direct) return direct;
     const inner = parsed.result as Record<string, unknown> | undefined;
-    if (
-      inner &&
-      typeof inner === "object" &&
-      Array.isArray(
-        (inner.plot_spec as Record<string, unknown> | undefined)?.series,
-      )
-    ) {
-      return inner.plot_spec as unknown as SciPlotSpec;
-    }
-    const nested = (inner?.result as Record<string, unknown> | undefined)
-      ?.plot_spec as Record<string, unknown> | undefined;
-    if (nested && Array.isArray(nested.series)) {
-      return nested as unknown as SciPlotSpec;
+    if (inner && typeof inner === "object") {
+      const fromInner = normalizeSciPlotSpec(inner.plot_spec);
+      if (fromInner) return fromInner;
+      const fromNested = normalizeSciPlotSpec(
+        (inner.result as Record<string, unknown> | undefined)?.plot_spec,
+      );
+      if (fromNested) return fromNested;
     }
   } catch {
     /* not valid JSON */

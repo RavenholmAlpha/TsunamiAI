@@ -1,5 +1,6 @@
 import type { Language } from "../../shared/contracts.js";
 import type { SciPlotSpec } from "../../shared/sci-contracts.js";
+import { normalizeSciPlotSpec } from "../../shared/sci-plot-normalize.js";
 import { AppIcon } from "../AppIcons";
 import type { DockPanelId } from "../rightDockState";
 import { renderLatexHtml } from "./mathRender";
@@ -39,14 +40,8 @@ function asRecord(value: unknown): Record<string, unknown> | undefined {
     : undefined;
 }
 
-function isPlotSpec(value: unknown): value is SciPlotSpec {
-  const rec = asRecord(value);
-  return Boolean(
-    rec &&
-      typeof rec.title === "string" &&
-      Array.isArray(rec.series) &&
-      rec.series.length > 0,
-  );
+function parsePlotSpec(value: unknown): SciPlotSpec | undefined {
+  return normalizeSciPlotSpec(value);
 }
 
 /**
@@ -75,13 +70,12 @@ export function parseInlineSciResult(
     toolName === "sci_compute" ||
     toolName === "sci_run_script"
   ) {
-    const plotSpec = isPlotSpec(inner.plot_spec)
-      ? inner.plot_spec
-      : Array.isArray(inner.plot_specs) && isPlotSpec(inner.plot_specs[0])
-        ? inner.plot_specs[0]
-        : isPlotSpec(root.plot_spec)
-          ? root.plot_spec
-          : undefined;
+    const plotSpec =
+      parsePlotSpec(inner.plot_spec) ??
+      (Array.isArray(inner.plot_specs)
+        ? parsePlotSpec(inner.plot_specs[0])
+        : undefined) ??
+      parsePlotSpec(root.plot_spec);
     const resultLatex =
       typeof inner.result_latex === "string"
         ? inner.result_latex

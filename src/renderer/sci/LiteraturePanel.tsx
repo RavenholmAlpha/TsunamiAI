@@ -867,179 +867,185 @@ export function LiteraturePanel({
                 <div className="sci-channel-title">
                   <span>
                     {zh
-                      ? `通道 A · 精确出处 (${routeResult.channels.channel_a_relevance.length})`
-                      : `Channel A · Direct Sources (${routeResult.channels.channel_a_relevance.length})`}
+                      ? `通道 A · 精确出处 (${(routeResult.channels?.channel_a_relevance ?? []).length})`
+                      : `Channel A · Direct Sources (${(routeResult.channels?.channel_a_relevance ?? []).length})`}
                   </span>
                 </div>
-                {routeResult.channels.channel_a_relevance.map((hit) => (
-                  <div
-                    key={`${hit.kb_scope ?? "kb"}-${hit.block_id}`}
-                    className="sci-card"
-                  >
-                    <div className="sci-card-head">
-                      <strong>{hit.title ?? hit.document_id}</strong>
-                      <div className="sci-row">
-                        {renderScopePill(hit.kb_scope)}
+                {(routeResult.channels?.channel_a_relevance ?? []).map(
+                  (hit) => (
+                    <div
+                      key={`${hit.kb_scope ?? "kb"}-${hit.block_id}`}
+                      className="sci-card"
+                    >
+                      <div className="sci-card-head">
+                        <strong>{hit.title ?? hit.document_id}</strong>
+                        <div className="sci-row">
+                          {renderScopePill(hit.kb_scope)}
+                          <button
+                            type="button"
+                            className="sci-mini-btn"
+                            onClick={() =>
+                              void inspectBlock(hit.block_id, hit.kb_scope)
+                            }
+                          >
+                            {zh ? "回查原文" : "Inspect"}
+                          </button>
+                        </div>
+                      </div>
+                      <div className="sci-card-meta">
+                        <code className="sci-badge-mono">
+                          {hit.block_id.slice(0, 12)}
+                        </code>
+                        {hit.page_index_1based && (
+                          <span>p.{hit.page_index_1based}</span>
+                        )}
+                        {hit.line_start && <span>L{hit.line_start}</span>}
+                        {hit.rrf_score !== undefined && (
+                          <span>RRF {hit.rrf_score.toFixed(4)}</span>
+                        )}
+                      </div>
+                      <p style={{ margin: 0, fontSize: 11.5 }}>
+                        {hit.text.slice(0, 220)}
+                        {hit.text.length > 220 ? "…" : ""}
+                      </p>
+                    </div>
+                  ),
+                )}
+              </div>
+
+              <div className="sci-channel-group">
+                <div className="sci-channel-title">
+                  <span>
+                    {zh
+                      ? `通道 M · 综述判据与度规约定 (${(routeResult.channels?.channel_m_framework ?? []).length})`
+                      : `Channel M · Framework & Conventions (${(routeResult.channels?.channel_m_framework ?? []).length})`}
+                  </span>
+                </div>
+                {(routeResult.channels?.channel_m_framework ?? []).map(
+                  (card) => (
+                    <div
+                      key={`${card.kb_scope ?? "kb"}-${card.card_id}`}
+                      className="sci-card"
+                    >
+                      <div className="sci-card-head">
+                        <strong>
+                          {card.section_title ?? card.title ?? card.card_id}
+                        </strong>
+                        <div className="sci-row">
+                          {renderScopePill(card.kb_scope)}
+                          <span className="sci-pill">
+                            {card.doc_role ?? "review"}
+                          </span>
+                        </div>
+                      </div>
+                      {card.validity_regime && (
+                        <div style={{ fontSize: 11.5 }}>
+                          {card.validity_regime}
+                        </div>
+                      )}
+                      {card.conventions && (
+                        <code className="sci-badge-mono">
+                          {JSON.stringify(card.conventions).slice(0, 140)}
+                        </code>
+                      )}
+                      {card.anchor_block_ids?.[0] && (
                         <button
                           type="button"
                           className="sci-mini-btn"
                           onClick={() =>
-                            void inspectBlock(hit.block_id, hit.kb_scope)
+                            void inspectBlock(
+                              card.anchor_block_ids![0]!,
+                              card.kb_scope,
+                            )
                           }
                         >
-                          {zh ? "回查原文" : "Inspect"}
+                          {zh ? "回查原文锚点" : "Inspect anchor"}
                         </button>
-                      </div>
-                    </div>
-                    <div className="sci-card-meta">
-                      <code className="sci-badge-mono">
-                        {hit.block_id.slice(0, 12)}
-                      </code>
-                      {hit.page_index_1based && (
-                        <span>p.{hit.page_index_1based}</span>
-                      )}
-                      {hit.line_start && <span>L{hit.line_start}</span>}
-                      {hit.rrf_score !== undefined && (
-                        <span>RRF {hit.rrf_score.toFixed(4)}</span>
                       )}
                     </div>
-                    <p style={{ margin: 0, fontSize: 11.5 }}>
-                      {hit.text.slice(0, 220)}
-                      {hit.text.length > 220 ? "…" : ""}
-                    </p>
-                  </div>
-                ))}
+                  ),
+                )}
               </div>
 
               <div className="sci-channel-group">
                 <div className="sci-channel-title">
                   <span>
                     {zh
-                      ? `通道 M · 综述判据与度规约定 (${routeResult.channels.channel_m_framework.length})`
-                      : `Channel M · Framework & Conventions (${routeResult.channels.channel_m_framework.length})`}
+                      ? `通道 B · 跨界方法启发 (${(routeResult.channels?.channel_b_inspiration ?? []).length})`
+                      : `Channel B · Cross-Domain Inspiration (${(routeResult.channels?.channel_b_inspiration ?? []).length})`}
                   </span>
                 </div>
-                {routeResult.channels.channel_m_framework.map((card) => (
-                  <div
-                    key={`${card.kb_scope ?? "kb"}-${card.card_id}`}
-                    className="sci-card"
-                  >
-                    <div className="sci-card-head">
-                      <strong>
-                        {card.section_title ?? card.title ?? card.card_id}
-                      </strong>
-                      <div className="sci-row">
-                        {renderScopePill(card.kb_scope)}
-                        <span className="sci-pill">
-                          {card.doc_role ?? "review"}
-                        </span>
+                {(routeResult.channels?.channel_b_inspiration ?? []).map(
+                  (card) => (
+                    <div
+                      key={`${card.kb_scope ?? "kb"}-${card.card_id}`}
+                      className="sci-card"
+                    >
+                      <div className="sci-card-head">
+                        <strong>
+                          {card.section_title ?? card.title ?? card.card_id}
+                        </strong>
+                        <div className="sci-row">
+                          {renderScopePill(card.kb_scope)}
+                          {card.contrastive_score !== undefined && (
+                            <span className="sci-pill ok">
+                              Δ={card.contrastive_score.toFixed(3)}
+                            </span>
+                          )}
+                        </div>
                       </div>
-                    </div>
-                    {card.validity_regime && (
-                      <div style={{ fontSize: 11.5 }}>
-                        {card.validity_regime}
-                      </div>
-                    )}
-                    {card.conventions && (
-                      <code className="sci-badge-mono">
-                        {JSON.stringify(card.conventions).slice(0, 140)}
-                      </code>
-                    )}
-                    {card.anchor_block_ids?.[0] && (
-                      <button
-                        type="button"
-                        className="sci-mini-btn"
-                        onClick={() =>
-                          void inspectBlock(
-                            card.anchor_block_ids![0]!,
-                            card.kb_scope,
-                          )
-                        }
-                      >
-                        {zh ? "回查原文锚点" : "Inspect anchor"}
-                      </button>
-                    )}
-                  </div>
-                ))}
-              </div>
-
-              <div className="sci-channel-group">
-                <div className="sci-channel-title">
-                  <span>
-                    {zh
-                      ? `通道 B · 跨界方法启发 (${routeResult.channels.channel_b_inspiration.length})`
-                      : `Channel B · Cross-Domain Inspiration (${routeResult.channels.channel_b_inspiration.length})`}
-                  </span>
-                </div>
-                {routeResult.channels.channel_b_inspiration.map((card) => (
-                  <div
-                    key={`${card.kb_scope ?? "kb"}-${card.card_id}`}
-                    className="sci-card"
-                  >
-                    <div className="sci-card-head">
-                      <strong>
-                        {card.section_title ?? card.title ?? card.card_id}
-                      </strong>
-                      <div className="sci-row">
-                        {renderScopePill(card.kb_scope)}
-                        {card.contrastive_score !== undefined && (
-                          <span className="sci-pill ok">
-                            Δ={card.contrastive_score.toFixed(3)}
+                      <div className="sci-card-meta">
+                        {(card.techniques ?? []).map((t) => (
+                          <span key={t} className="sci-pill">
+                            {t}
+                          </span>
+                        ))}
+                        {card._source_tier === "radar_l0" && (
+                          <span className="sci-pill warn">
+                            L0 radar (不可直接引用)
                           </span>
                         )}
                       </div>
+                      <div style={{ fontSize: 11.5 }}>
+                        <strong>{zh ? "卡点：" : "Obstacle: "}</strong>
+                        {card.core_obstacle}
+                      </div>
+                      <div style={{ fontSize: 11.5 }}>
+                        <strong>{zh ? "化简效果：" : "Effect: "}</strong>
+                        {card.transformation_effect}
+                      </div>
+                      {card.anchor_block_ids?.[0] ? (
+                        <button
+                          type="button"
+                          className="sci-mini-btn"
+                          onClick={() =>
+                            void inspectBlock(
+                              card.anchor_block_ids![0]!,
+                              card.kb_scope,
+                            )
+                          }
+                        >
+                          {zh ? "回查原文锚点" : "Inspect source block"}
+                        </button>
+                      ) : card.relative_source_path &&
+                        !card.relative_source_path.startsWith("ext:") ? (
+                        <button
+                          type="button"
+                          className="sci-mini-btn primary"
+                          onClick={() =>
+                            void handleIngest(
+                              card.relative_source_path,
+                              undefined,
+                              "global",
+                            )
+                          }
+                        >
+                          {zh ? "晋升入全局库" : "Promote to Global KB"}
+                        </button>
+                      ) : null}
                     </div>
-                    <div className="sci-card-meta">
-                      {(card.techniques ?? []).map((t) => (
-                        <span key={t} className="sci-pill">
-                          {t}
-                        </span>
-                      ))}
-                      {card._source_tier === "radar_l0" && (
-                        <span className="sci-pill warn">
-                          L0 radar (不可直接引用)
-                        </span>
-                      )}
-                    </div>
-                    <div style={{ fontSize: 11.5 }}>
-                      <strong>{zh ? "卡点：" : "Obstacle: "}</strong>
-                      {card.core_obstacle}
-                    </div>
-                    <div style={{ fontSize: 11.5 }}>
-                      <strong>{zh ? "化简效果：" : "Effect: "}</strong>
-                      {card.transformation_effect}
-                    </div>
-                    {card.anchor_block_ids?.[0] ? (
-                      <button
-                        type="button"
-                        className="sci-mini-btn"
-                        onClick={() =>
-                          void inspectBlock(
-                            card.anchor_block_ids![0]!,
-                            card.kb_scope,
-                          )
-                        }
-                      >
-                        {zh ? "回查原文锚点" : "Inspect source block"}
-                      </button>
-                    ) : card.relative_source_path &&
-                      !card.relative_source_path.startsWith("ext:") ? (
-                      <button
-                        type="button"
-                        className="sci-mini-btn primary"
-                        onClick={() =>
-                          void handleIngest(
-                            card.relative_source_path,
-                            undefined,
-                            "global",
-                          )
-                        }
-                      >
-                        {zh ? "晋升入全局库" : "Promote to Global KB"}
-                      </button>
-                    ) : null}
-                  </div>
-                ))}
+                  ),
+                )}
               </div>
             </>
           )}

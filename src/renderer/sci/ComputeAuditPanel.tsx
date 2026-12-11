@@ -6,6 +6,7 @@ import type {
   SciRunDetail,
   SciRunSummary,
 } from "../../shared/sci-contracts.js";
+import { normalizeSciPlotSpec } from "../../shared/sci-plot-normalize.js";
 import type { DockRequest } from "../RightDock";
 import { renderLatexHtml } from "./mathRender";
 import { SciChart } from "./SciChart";
@@ -250,7 +251,8 @@ export function ComputeAuditPanel({
         },
       })) as { result?: { plot_spec?: SciPlotSpec } };
       if (res.result?.plot_spec) {
-        setLivePlot(res.result.plot_spec);
+        const normalized = normalizeSciPlotSpec(res.result.plot_spec);
+        if (normalized) setLivePlot(normalized);
       }
       await loadRuns();
     } catch (err) {
@@ -281,9 +283,9 @@ export function ComputeAuditPanel({
         >)
       : (selected?.result as Record<string, unknown> | undefined);
   const selectedPlotSpec =
-    (selectedInner?.plot_spec as SciPlotSpec | undefined) ??
+    normalizeSciPlotSpec(selectedInner?.plot_spec) ??
     (Array.isArray(selectedInner?.plot_specs)
-      ? (selectedInner.plot_specs[0] as SciPlotSpec | undefined)
+      ? normalizeSciPlotSpec(selectedInner.plot_specs[0])
       : undefined);
 
   return (

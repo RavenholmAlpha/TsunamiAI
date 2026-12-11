@@ -487,9 +487,9 @@ export function ReportPanel({
   const kbHits = useMemo(() => {
     if (!report) return 0;
     return (
-      report.knowledgeRoute.channelA.length +
-      report.knowledgeRoute.channelM.length +
-      report.knowledgeRoute.channelB.length
+      (report.knowledgeRoute?.channelA?.length ?? 0) +
+      (report.knowledgeRoute?.channelM?.length ?? 0) +
+      (report.knowledgeRoute?.channelB?.length ?? 0)
     );
   }, [report]);
 
@@ -498,7 +498,7 @@ export function ReportPanel({
     if (!report) return [];
     let eqSeq = 0;
     let figSeq = 0;
-    return report.steps.map((step) => ({
+    return (report.steps ?? []).map((step) => ({
       step,
       equations: (step.equations ?? []).map((eq) => {
         eqSeq += 1;
@@ -730,7 +730,7 @@ export function ReportPanel({
                 </tr>
               </thead>
               <tbody>
-                {report.knowledgeRoute.channelA.map((a) => (
+                {(report.knowledgeRoute?.channelA ?? []).map((a) => (
                   <tr key={`a-${a.blockId}`}>
                     <td className="sci-kb-ch">Channel A</td>
                     <td className="mono sci-kb-src" title={a.documentId}>
@@ -752,7 +752,7 @@ export function ReportPanel({
                     </td>
                   </tr>
                 ))}
-                {report.knowledgeRoute.channelM.map((m, idx) => (
+                {(report.knowledgeRoute?.channelM ?? []).map((m, idx) => (
                   <tr key={`m-${m.cardId ?? m.blockId ?? idx}`}>
                     <td className="sci-kb-ch">Channel M</td>
                     <td
@@ -780,7 +780,7 @@ export function ReportPanel({
                     </td>
                   </tr>
                 ))}
-                {report.knowledgeRoute.channelB.map((b) => (
+                {(report.knowledgeRoute?.channelB ?? []).map((b) => (
                   <tr key={`b-${b.cardId}`}>
                     <td className="sci-kb-ch">Channel B</td>
                     <td className="mono sci-kb-src" title={b.cardId}>

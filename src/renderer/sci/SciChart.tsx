@@ -16,9 +16,18 @@ import {
 } from "echarts/components";
 import * as echarts from "echarts/core";
 import { CanvasRenderer, SVGRenderer } from "echarts/renderers";
-import { useEffect, useMemo, useRef, useState } from "react";
+import {
+  Component,
+  type ErrorInfo,
+  type ReactNode,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import type { Language } from "../../shared/contracts.js";
 import type { SciPlotSpec } from "../../shared/sci-contracts.js";
+import { normalizeSciPlotSpec } from "../../shared/sci-plot-normalize.js";
 import { renderLatexHtml } from "./mathRender";
 
 echarts.use([
@@ -88,7 +97,92 @@ export interface SciChartProps {
   publicationFrame?: boolean;
 }
 
-export function SciChart({
+class ChartLocalBoundary extends Component<
+  { children: ReactNode; language: Language; title?: string },
+  { failed: boolean }
+> {
+  override state = { failed: false };
+  static getDerivedStateFromError() {
+    return { failed: true };
+  }
+  override componentDidCatch(error: Error, info: ErrorInfo) {
+    console.warn(
+      "[SciChart] Render fallback:",
+      error.message,
+      info.componentStack,
+    );
+  }
+  override render() {
+    if (!this.state.failed) return this.props.children;
+    const zh = this.props.language === "zh-CN";
+    return (
+      <div className="sci-chart-card">
+        <div className="sci-chart-header">
+          <div className="sci-chart-titles">
+            <strong>
+              {this.props.title || (zh ? "科学图表" : "Scientific Plot")}
+            </strong>
+          </div>
+        </div>
+        <div
+          style={{
+            padding: "16px 14px",
+            fontSize: 12,
+            color: "var(--muted)",
+          }}
+        >
+          {zh
+            ? "该图表数据格式异常，已安全跳过渲染以免影响对话。"
+            : "Skipped rendering malformed plot data."}
+        </div>
+      </div>
+    );
+  }
+}
+
+export function SciChart(props: SciChartProps) {
+  const language = props.language ?? "zh-CN";
+  const normalized = useMemo(
+    () => normalizeSciPlotSpec(props.spec),
+    [props.spec],
+  );
+  if (!normalized) {
+    const zh = language === "zh-CN";
+    const title =
+      props.spec && typeof props.spec.title === "string" && props.spec.title
+        ? props.spec.title
+        : zh
+          ? "科学图表"
+          : "Scientific Plot";
+    return (
+      <div className="sci-chart-card">
+        <div className="sci-chart-header">
+          <div className="sci-chart-titles">
+            <strong>{title}</strong>
+          </div>
+        </div>
+        <div
+          style={{
+            padding: "16px 14px",
+            fontSize: 12,
+            color: "var(--muted)",
+          }}
+        >
+          {zh
+            ? "当前图表缺少可绘制的数值序列。"
+            : "No plottable numeric series in this chart spec."}
+        </div>
+      </div>
+    );
+  }
+  return (
+    <ChartLocalBoundary language={language} title={normalized.title}>
+      <SciChartInner {...props} spec={normalized} language={language} />
+    </ChartLocalBoundary>
+  );
+}
+
+function SciChartInner({
   spec,
   language = "zh-CN",
   height = 320,
@@ -145,7 +239,9 @@ export function SciChart({
       .join(" ");
 
     if (isHeatmap) {
-      const pts = spec.series[0]?.data ?? [];
+      const pts = (
+        Array.isArray(spec.series[0]?.data) ? spec.series[0].data : []
+      ).filter((p) => Array.isArray(p) && p.length >= 2);
       const xs = [
         ...new Set(pts.map((p) => p[0]).filter((v) => v !== null)),
       ].sort((a, b) => Number(a) - Number(b));
@@ -329,135 +425,143 @@ export function SciChart({
         nameTextStyle: { color: textColor, fontSize: 10.5, align: "left" },
         splitLine: { lineStyle: { color: lineColor, type: "dashed" } },
       },
-      series: spec.series.flatMap((s, idx) => {
-        const seriesType =
-          s.type === "scatter" ? "scatter" : s.type === "bar" ? "bar" : "line";
-        const activePalette = publicationFrame ? pubPalette : PALETTE;
-        const color = s.color ?? activePalette[idx % activePalette.length]!;
-        const items: Array<Record<string, unknown>> = [];
-        const xIsLog = spec.xAxis?.scale === "log";
-        const safeData = s.data
-          .map((pt) => {
-            const xv = pt[0];
-            const yv = pt[1];
-            if (xIsLog && typeof xv === "number" && xv <= 0) return null;
-            if (
-              effectiveYScale === "log" &&
-              typeof yv === "number" &&
-              yv <= 0
-            ) {
-              return [xv, null];
-            }
-            return pt;
-          })
-          .filter(Boolean);
+      series: (Array.isArray(spec.series) ? spec.series : []).flatMap(
+        (s, idx) => {
+          if (!s || !Array.isArray(s.data)) return [];
+          const seriesType =
+            s.type === "scatter"
+              ? "scatter"
+              : s.type === "bar"
+                ? "bar"
+                : "line";
+          const activePalette = publicationFrame ? pubPalette : PALETTE;
+          const color = s.color ?? activePalette[idx % activePalette.length]!;
+          const items: Array<Record<string, unknown>> = [];
+          const xIsLog = spec.xAxis?.scale === "log";
+          const safeData = s.data
+            .map((pt) => {
+              if (!Array.isArray(pt) || pt.length < 2) return null;
+              const xv = pt[0];
+              const yv = pt[1];
+              if (xIsLog && typeof xv === "number" && xv <= 0) return null;
+              if (
+                effectiveYScale === "log" &&
+                typeof yv === "number" &&
+                yv <= 0
+              ) {
+                return [xv, null];
+              }
+              return pt;
+            })
+            .filter(Boolean);
 
-        // Optional shaded confidence envelope: [x, lower, upper]
-        if (Array.isArray(s.confidenceBand) && s.confidenceBand.length >= 2) {
-          const bandData = s.confidenceBand;
-          items.push({
-            name: `${s.name} (95% CI)`,
-            type: "custom",
-            silent: true,
-            z: 1,
-            itemStyle: { color, opacity: 0.16 },
-            renderItem: (
-              _params: { dataIndex: number },
-              api: {
-                coord: (v: [number, number]) => [number, number];
+          // Optional shaded confidence envelope: [x, lower, upper]
+          if (Array.isArray(s.confidenceBand) && s.confidenceBand.length >= 2) {
+            const bandData = s.confidenceBand;
+            items.push({
+              name: `${s.name} (95% CI)`,
+              type: "custom",
+              silent: true,
+              z: 1,
+              itemStyle: { color, opacity: 0.16 },
+              renderItem: (
+                _params: { dataIndex: number },
+                api: {
+                  coord: (v: [number, number]) => [number, number];
+                },
+              ) => {
+                if (_params.dataIndex !== 0) return null;
+                const upper = bandData.map((pt) => api.coord([pt[0], pt[2]]));
+                const lower = [...bandData]
+                  .reverse()
+                  .map((pt) => api.coord([pt[0], pt[1]]));
+                return {
+                  type: "polygon",
+                  shape: { points: [...upper, ...lower] },
+                  style: { fill: color, opacity: 0.16 },
+                };
               },
-            ) => {
-              if (_params.dataIndex !== 0) return null;
-              const upper = bandData.map((pt) => api.coord([pt[0], pt[2]]));
-              const lower = [...bandData]
-                .reverse()
-                .map((pt) => api.coord([pt[0], pt[1]]));
-              return {
-                type: "polygon",
-                shape: { points: [...upper, ...lower] },
-                style: { fill: color, opacity: 0.16 },
-              };
-            },
-            data: bandData,
-          });
-        }
+              data: bandData,
+            });
+          }
 
-        // Primary data series
-        items.push({
-          name: s.name,
-          type: seriesType,
-          data: safeData,
-          smooth: Boolean(s.smooth),
-          showSymbol: s.showSymbol ?? seriesType === "scatter",
-          symbolSize: seriesType === "scatter" ? 5 : 4,
-          z: 3,
-          itemStyle: { color },
-          lineStyle: {
-            width: 2,
-            type: s.lineStyle ?? "solid",
-          },
-        });
-
-        // Optional error bars: [x, low, high]
-        if (Array.isArray(s.errorBars) && s.errorBars.length > 0) {
+          // Primary data series
           items.push({
-            name: `${s.name} (±err)`,
-            type: "custom",
-            silent: true,
-            z: 4,
+            name: s.name,
+            type: seriesType,
+            data: safeData,
+            smooth: Boolean(s.smooth),
+            showSymbol: s.showSymbol ?? seriesType === "scatter",
+            symbolSize: seriesType === "scatter" ? 5 : 4,
+            z: 3,
             itemStyle: { color },
-            renderItem: (
-              _params: unknown,
-              api: {
-                value: (dim: number) => number;
-                coord: (v: [number, number]) => [number, number];
-              },
-            ) => {
-              const xVal = api.value(0);
-              const lowPt = api.coord([xVal, api.value(1)]);
-              const highPt = api.coord([xVal, api.value(2)]);
-              const cap = 4;
-              return {
-                type: "group",
-                children: [
-                  {
-                    type: "line",
-                    shape: {
-                      x1: lowPt[0],
-                      y1: lowPt[1],
-                      x2: highPt[0],
-                      y2: highPt[1],
-                    },
-                    style: { stroke: color, lineWidth: 1.4, opacity: 0.85 },
-                  },
-                  {
-                    type: "line",
-                    shape: {
-                      x1: lowPt[0] - cap,
-                      y1: lowPt[1],
-                      x2: lowPt[0] + cap,
-                      y2: lowPt[1],
-                    },
-                    style: { stroke: color, lineWidth: 1.4, opacity: 0.85 },
-                  },
-                  {
-                    type: "line",
-                    shape: {
-                      x1: highPt[0] - cap,
-                      y1: highPt[1],
-                      x2: highPt[0] + cap,
-                      y2: highPt[1],
-                    },
-                    style: { stroke: color, lineWidth: 1.4, opacity: 0.85 },
-                  },
-                ],
-              };
+            lineStyle: {
+              width: 2,
+              type: s.lineStyle ?? "solid",
             },
-            data: s.errorBars,
           });
-        }
-        return items;
-      }),
+
+          // Optional error bars: [x, low, high]
+          if (Array.isArray(s.errorBars) && s.errorBars.length > 0) {
+            items.push({
+              name: `${s.name} (±err)`,
+              type: "custom",
+              silent: true,
+              z: 4,
+              itemStyle: { color },
+              renderItem: (
+                _params: unknown,
+                api: {
+                  value: (dim: number) => number;
+                  coord: (v: [number, number]) => [number, number];
+                },
+              ) => {
+                const xVal = api.value(0);
+                const lowPt = api.coord([xVal, api.value(1)]);
+                const highPt = api.coord([xVal, api.value(2)]);
+                const cap = 4;
+                return {
+                  type: "group",
+                  children: [
+                    {
+                      type: "line",
+                      shape: {
+                        x1: lowPt[0],
+                        y1: lowPt[1],
+                        x2: highPt[0],
+                        y2: highPt[1],
+                      },
+                      style: { stroke: color, lineWidth: 1.4, opacity: 0.85 },
+                    },
+                    {
+                      type: "line",
+                      shape: {
+                        x1: lowPt[0] - cap,
+                        y1: lowPt[1],
+                        x2: lowPt[0] + cap,
+                        y2: lowPt[1],
+                      },
+                      style: { stroke: color, lineWidth: 1.4, opacity: 0.85 },
+                    },
+                    {
+                      type: "line",
+                      shape: {
+                        x1: highPt[0] - cap,
+                        y1: highPt[1],
+                        x2: highPt[0] + cap,
+                        y2: highPt[1],
+                      },
+                      style: { stroke: color, lineWidth: 1.4, opacity: 0.85 },
+                    },
+                  ],
+                };
+              },
+              data: s.errorBars,
+            });
+          }
+          return items;
+        },
+      ),
     };
   }, [spec, isHeatmap, effectiveYScale, compact, publicationFrame, themeTick]);
 
@@ -466,7 +570,11 @@ export function SciChart({
     if (!el) return;
     const instance = echarts.init(el, undefined, { renderer: "svg" });
     chartRef.current = instance;
-    instance.setOption(option, true);
+    try {
+      instance.setOption(option, true);
+    } catch (err) {
+      console.warn("[SciChart] ECharts setOption failed:", err);
+    }
     const resize =
       typeof ResizeObserver !== "undefined"
         ? new ResizeObserver(() => instance.resize())

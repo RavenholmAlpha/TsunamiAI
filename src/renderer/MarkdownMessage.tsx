@@ -4,6 +4,7 @@ import { memo, useCallback, useEffect, useMemo, useRef } from "react";
 import type { Language } from "../shared/contracts.js";
 import { escapeHtml, isSafeExternalUrl } from "../shared/safe-url.js";
 import type { SciPlotSpec } from "../shared/sci-contracts.js";
+import { normalizeSciPlotSpec } from "../shared/sci-plot-normalize.js";
 import {
   protectMathInMarkdown,
   restoreMathPlaceholders,
@@ -162,10 +163,7 @@ function splitSciPlotSegments(content: string): MarkdownSegment[] {
     const rawJson = (match[1] ?? "").trim();
     let parsed: SciPlotSpec | undefined;
     try {
-      const obj = JSON.parse(rawJson) as SciPlotSpec;
-      if (obj && typeof obj === "object" && Array.isArray(obj.series)) {
-        parsed = obj;
-      }
+      parsed = normalizeSciPlotSpec(JSON.parse(rawJson));
     } catch {
       parsed = undefined;
     }
