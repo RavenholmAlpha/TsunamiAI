@@ -92,18 +92,19 @@ jobs:
           & $pyExe -m pip cache purge
           echo "TSUNAMI_PYTHON_BUNDLE_SOURCE=$(Join-Path $pyRoot 'python')" | Out-File -FilePath $env:GITHUB_ENV -Append
 
-      - name: Stage update public key
+      - name: Store the update public key
         shell: pwsh
         env:
           SECRET_PUBKEY: ${{ secrets.TSUNAMI_UPDATE_PUBLIC_KEY }}
         run: |
-          $pubFile = Join-Path $env:RUNNER_TEMP "update-public.pem"
           if ($env:SECRET_PUBKEY) {
+            $pubFile = Join-Path $env:RUNNER_TEMP "update-public.pem"
             [System.IO.File]::WriteAllText($pubFile, $env:SECRET_PUBKEY, [System.Text.UTF8Encoding]::new($false))
+            echo "TSUNAMI_UPDATE_PUBLIC_KEY_FILE=$pubFile" | Out-File -FilePath $env:GITHUB_ENV -Append
           } else {
-            node -e "const c=require('crypto'),fs=require('fs'); const {publicKey}=c.generateKeyPairSync('ed25519'); fs.writeFileSync(process.argv[1], publicKey.export({type:'spki',format:'pem'}));" $pubFile
+            echo "::warning::The secret TSUNAMI_UPDATE_PUBLIC_KEY is not set. The app will refuse every update."
+            echo "TSUNAMI_ALLOW_MISSING_UPDATE_KEY=1" | Out-File -FilePath $env:GITHUB_ENV -Append
           }
-          echo "TSUNAMI_UPDATE_PUBLIC_KEY_FILE=$pubFile" | Out-File -FilePath $env:GITHUB_ENV -Append
 
       - name: Build and package Windows NSIS installer
         env:

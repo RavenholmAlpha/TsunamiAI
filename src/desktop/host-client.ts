@@ -368,7 +368,7 @@ export class HostClient {
       );
     const release =
       this.requestBudget.acquire(method) ??
-      (method === "hostStatus"
+      (method === "hostStatus" || method === "shutdownHost"
         ? this.requestBudget.acquire("abortRun")
         : undefined);
     if (!release)
@@ -693,6 +693,8 @@ export interface LaunchedHost {
   pid?: number;
   /** How the process ended, once it has. */
   ended?: string;
+  /** Ask a launched Host to stop cleanly over IPC (needed on Windows where SIGTERM hard-kills). */
+  requestStop?: () => void;
 }
 
 /** Never terminate a PID from discovery metadata merely to open another window. */

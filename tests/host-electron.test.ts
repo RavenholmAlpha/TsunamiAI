@@ -47,7 +47,7 @@ beforeEach(async () => {
       `--data-dir=${root}`,
       `--user-data-dir=${path.join(root, "electron")}`,
     ],
-    { env, stdio: "ignore" },
+    { env, stdio: ["ignore", "ignore", "ignore", "ipc"] },
   );
   await logged("started");
 }, 60_000);
@@ -101,7 +101,12 @@ it("goes on after an error that nobody caught, without a dialog", async () => {
   await fs.writeFile(path.join(root, "throw-now"), "");
   await logged("still running: Error: nobody catches this");
   const ended = once(host, "exit");
-  host.kill("SIGTERM");
+  if (process.platform === "win32") host.send({ stop: true });
+  else host.kill("SIGTERM");
   expect(await ended).toEqual([0, null]);
-  expect(await log()).toMatch(/stopping: SIGTERM\n.*stopped\n$/);
+  expect(await log()).toMatch(
+    process.platform === "win32"
+      ? /stopping: the app asked it to stop\n.*stopped\n$/
+      : /stopping: SIGTERM\n.*stopped\n$/,
+  );
 }, 60_000);

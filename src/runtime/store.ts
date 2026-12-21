@@ -186,8 +186,22 @@ export class RuntimeStore {
     this.dataDir = path.resolve(dataDir);
     fs.mkdirSync(this.dataDir, { recursive: true });
     this.db = new Database(path.join(this.dataDir, "tsunami.db"));
-    this.db.pragma("journal_mode = WAL");
+    // Set busy_timeout before enabling WAL so concurrent openers wait instead of failing.
     this.db.pragma("busy_timeout = 5000");
+    for (let attempt = 0; ; attempt++) {
+      try {
+        this.db.pragma("journal_mode = WAL");
+        break;
+      } catch (error) {
+        const code = (error as { code?: string }).code ?? "";
+        if (
+          attempt >= 10 ||
+          (!code.startsWith("SQLITE_IOERR") && code !== "SQLITE_BUSY")
+        )
+          throw error;
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50);
+      }
+    }
     this.db.pragma("foreign_keys = ON");
     this.migrate();
     this.migrateLegacyEngineNames();

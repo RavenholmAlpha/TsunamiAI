@@ -116,6 +116,9 @@ def run_scientific_script(
     helper_path.write_text(helpers, encoding="utf-8")
     wrapped_code = (
         f"{OWN_PROCESS_GROUP}; import sys as _ts_sys\n"
+        "for _ts_stream in (_ts_sys.stdout, _ts_sys.stderr):\n"
+        "    if hasattr(_ts_stream, 'reconfigure'):\n"
+        "        _ts_stream.reconfigure(newline='\\n')\n"
         f"_ts_sys.path.insert(0, {str(artifact_dir)!r})\n"
         "from _tsunami_sci_helpers import SCI_ARTIFACT_DIR, SCI_PROJECT_ROOT, emit_plot_spec, save_figure\n"
         "import matplotlib as _ts_mpl\n"

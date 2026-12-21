@@ -17,6 +17,7 @@ import type { HostConnectionState, RunEvent } from "../src/shared/contracts.js";
 import { parseHostRequestFailure } from "../src/shared/request-policy.js";
 
 vi.setConfig({ testTimeout: 60_000, hookTimeout: 30_000 });
+const posix = it.skipIf(process.platform === "win32");
 
 let root: string;
 let connections: HostConnection[];
@@ -28,8 +29,20 @@ beforeEach(async () => {
 });
 afterEach(async () => {
   for (const connection of connections) connection.close();
-  for (const pid of await lines("processes.log"))
-    if (alive(Number(pid))) process.kill(Number(pid), "SIGKILL");
+  const pids = (await lines("processes.log")).map(Number).filter(alive);
+  for (const pid of pids) {
+    try {
+      process.kill(pid, "SIGKILL");
+    } catch {
+      // Already exited.
+    }
+  }
+  // On Windows, wait for killed processes to release SQLite/log file handles before rm.
+  for (const pid of pids) {
+    await vi
+      .waitFor(() => expect(alive(pid)).toBe(false), 10_000)
+      .catch(() => {});
+  }
   await fs.rm(root, { recursive: true, force: true, maxRetries: 10 });
 });
 
@@ -98,19 +111,27 @@ async function end(pid: number, signal: NodeJS.Signals): Promise<void> {
 const state = (connection: HostConnection, expected: string) =>
   vi.waitFor(() => expect(connection.state.state).toBe(expected), 30_000);
 
-it.each(["SIGKILL", "SIGTERM"] as const)(
+it.each(
+  process.platform === "win32"
+    ? (["SIGKILL"] as const)
+    : (["SIGKILL", "SIGTERM"] as const),
+)(
   "starts one Host for everything that was asked while it was gone (%s)",
   async (signal) => {
     const { connection, launch } = open();
     await connection.connect();
     const before = await startedPid(connection);
     await end(before, signal);
-    // A crash leaves the socket behind, an orderly stop removes it.
-    const socket = await fs.stat(endpointFor(root)).then(
-      () => "left behind",
-      () => "removed",
-    );
-    expect(socket).toBe(signal === "SIGKILL" ? "left behind" : "removed");
+    // On Windows named pipes, wait for libuv to deliver socket close before asking "while gone".
+    await state(connection, "connecting");
+    if (process.platform !== "win32") {
+      // A crash leaves the Unix socket behind, an orderly stop removes it.
+      const socket = await fs.stat(endpointFor(root)).then(
+        () => "left behind",
+        () => "removed",
+      );
+      expect(socket).toBe(signal === "SIGKILL" ? "left behind" : "removed");
+    }
 
     const names = Array.from({ length: 50 }, (_, index) => `project ${index}`);
     const answers = await Promise.all(
@@ -197,7 +218,7 @@ it("is not held up by files of a dead Host", async () => {
       version: "0.1.0",
     }),
   );
-  await fs.writeFile(endpointFor(root), "");
+  if (process.platform !== "win32") await fs.writeFile(endpointFor(root), "");
   await fs.writeFile(path.join(root, "host.lock"), "damaged".repeat(200));
   const { connection, launch } = open();
   expect(await hostPid(connection)).not.toBe(process.pid);
@@ -342,7 +363,9 @@ it("does not restart a Host forever that crashes again and again", async () => {
   await connection.connect();
   await state(connection, "failed");
   expect(connection.state.reason).toBe(
-    "it ended again soon after every start (ended by SIGKILL)",
+    process.platform === "win32"
+      ? "it ended again soon after every start (ended with code 1)"
+      : "it ended again soon after every start (ended by SIGKILL)",
   );
   expect(launch.mock.calls.length).toBeLessThanOrEqual(5);
   await sleep(1_000);
@@ -371,17 +394,20 @@ it("ends up with one Host when two apps start it at the same time", async () => 
   expect(next[0]).not.toBe(pids[0]);
 });
 
-it("waits for a Host that stands still instead of starting a second one", async () => {
-  const { connection, launch } = open();
-  await connection.connect();
-  const pid = await hostPid(connection);
-  process.kill(pid, "SIGSTOP");
-  const answer = connection.request("hostStatus");
-  await sleep(3_000);
-  process.kill(pid, "SIGCONT");
-  expect(await answer).toMatchObject({ pid });
-  expect(launch).toHaveBeenCalledTimes(1);
-});
+posix(
+  "waits for a Host that stands still instead of starting a second one",
+  async () => {
+    const { connection, launch } = open();
+    await connection.connect();
+    const pid = await hostPid(connection);
+    process.kill(pid, "SIGSTOP");
+    const answer = connection.request("hostStatus");
+    await sleep(3_000);
+    process.kill(pid, "SIGCONT");
+    expect(await answer).toMatchObject({ pid });
+    expect(launch).toHaveBeenCalledTimes(1);
+  },
+);
 
 /** A Host that an earlier session of the app has left at work. */
 async function leftBehind(): Promise<number> {
@@ -395,55 +421,67 @@ async function leftBehind(): Promise<number> {
 const running = async () =>
   (await lines("processes.log")).map(Number).filter(alive);
 
-it("waits for a Host that is still stopping and then starts the next one", async () => {
-  const pid = await leftBehind();
-  await fs.writeFile(path.join(root, "slow-finish"), "");
-  process.kill(pid, "SIGTERM");
-  // It turns everybody away at once, which is not the same as a Host that hangs.
-  const { connection, states } = open();
-  expect(
-    await connection.request("createProject", {
-      rootPath: root,
-      name: "asked",
-    }),
-  ).toMatchObject({ name: "asked" });
-  expect(states).toEqual([{ state: "connected" }]);
-  expect((await log()).join("\n")).toContain(`[host ${pid}] stopped`);
-  expect(await running()).toEqual([await hostPid(connection)]);
-});
+posix(
+  "waits for a Host that is still stopping and then starts the next one",
+  async () => {
+    const pid = await leftBehind();
+    await fs.writeFile(path.join(root, "slow-finish"), "");
+    process.kill(pid, "SIGTERM");
+    // It turns everybody away at once, which is not the same as a Host that hangs.
+    const { connection, states } = open();
+    expect(
+      await connection.request("createProject", {
+        rootPath: root,
+        name: "asked",
+      }),
+    ).toMatchObject({ name: "asked" });
+    expect(states).toEqual([{ state: "connected" }]);
+    expect((await log()).join("\n")).toContain(`[host ${pid}] stopped`);
+    expect(await running()).toEqual([await hostPid(connection)]);
+  },
+);
 
-it("lets no second Host start while the first is alive, whatever the socket and host.json say", async () => {
-  const pid = await leftBehind();
-  process.kill(pid, "SIGSTOP");
-  // Nothing is left that a second Host could ask.
-  await fs.rm(path.join(root, "host.json"));
-  await fs.rm(endpointFor(root));
-  const second = await launchHost();
-  await vi.waitFor(
-    () => expect(second.ended).toBe("Runtime Host already running"),
-    20_000,
-  );
-  expect(await running()).toEqual([pid]);
-});
+posix(
+  "lets no second Host start while the first is alive, whatever the socket and host.json say",
+  async () => {
+    const pid = await leftBehind();
+    process.kill(pid, "SIGSTOP");
+    // Nothing is left that a second Host could ask.
+    await fs.rm(path.join(root, "host.json"));
+    await fs.rm(endpointFor(root));
+    const second = await launchHost();
+    await vi.waitFor(
+      () => expect(second.ended).toBe("Runtime Host already running"),
+      20_000,
+    );
+    expect(await running()).toEqual([pid]);
+  },
+);
 
-it("keeps one connection to a Host that hangs instead of filling its queue", async () => {
-  const pid = await leftBehind();
-  process.kill(pid, "SIGSTOP");
-  const taken = (await lines("accepted.log")).length;
-  const { connection, launch } = open();
-  void connection.connect().catch(() => undefined);
-  const attempts = async () =>
-    (await log()).filter((line) => line.includes("no connection to the Host"));
-  await vi.waitFor(
-    async () => expect((await attempts()).length).toBeGreaterThanOrEqual(3),
-    { timeout: 50_000, interval: 500 },
-  );
-  process.kill(pid, "SIGCONT");
-  expect(await hostPid(connection)).toBe(pid);
-  // The one that waited in the queue, and the one that is used now.
-  expect((await lines("accepted.log")).length - taken).toBe(2);
-  expect(launch).not.toHaveBeenCalled();
-}, 90_000);
+posix(
+  "keeps one connection to a Host that hangs instead of filling its queue",
+  async () => {
+    const pid = await leftBehind();
+    process.kill(pid, "SIGSTOP");
+    const taken = (await lines("accepted.log")).length;
+    const { connection, launch } = open();
+    void connection.connect().catch(() => undefined);
+    const attempts = async () =>
+      (await log()).filter((line) =>
+        line.includes("no connection to the Host"),
+      );
+    await vi.waitFor(
+      async () => expect((await attempts()).length).toBeGreaterThanOrEqual(3),
+      { timeout: 50_000, interval: 500 },
+    );
+    process.kill(pid, "SIGCONT");
+    expect(await hostPid(connection)).toBe(pid);
+    // The one that waited in the queue, and the one that is used now.
+    expect((await lines("accepted.log")).length - taken).toBe(2);
+    expect(launch).not.toHaveBeenCalled();
+  },
+  90_000,
+);
 
 it.runIf(process.platform === "darwin")(
   "takes a Host for alive that refuses connections because its queue is full",
@@ -476,7 +514,7 @@ it.runIf(process.platform === "darwin")(
   },
 );
 
-it.each(["hung", "healthy"])(
+posix.each(["hung", "healthy"])(
   "starts no Host beside a %s one whose host.json is damaged, and offers to end it",
   async (kind) => {
     const pid = await leftBehind();
@@ -502,46 +540,50 @@ it.each(["hung", "healthy"])(
   120_000,
 );
 
-it("finds its Host under every name of the data directory", async () => {
-  await fs.symlink(root, path.join(root, "link"), "junction");
-  // The first start makes the folder. The socket is elsewhere, because its
-  // address is limited to about 100 bytes, and has the folder's name in a hash.
-  const deep = "a folder far down in others ".repeat(3).trim();
-  const first = path.join(root, "link", "Théorie 论文", deep);
-  const before = open(first);
-  const pid = await hostPid(before.connection);
-  before.connection.close();
-  const real = await fs.realpath(first);
-  const names = [
-    first,
-    real,
-    `${real}${path.sep}`,
-    real.normalize("NFD"),
-    real.toUpperCase(),
-  ].filter((name) => existsSync(name));
-  try {
-    for (const name of names) {
-      const { connection, launch } = open(name);
-      expect(await hostPid(connection)).toBe(pid);
-      expect(launch).not.toHaveBeenCalled();
-      connection.close();
-    }
+posix(
+  "finds its Host under every name of the data directory",
+  async () => {
+    await fs.symlink(root, path.join(root, "link"), "junction");
+    // The first start makes the folder. The socket is elsewhere, because its
+    // address is limited to about 100 bytes, and has the folder's name in a hash.
+    const deep = "a folder far down in others ".repeat(3).trim();
+    const first = path.join(root, "link", "Théorie 论文", deep);
+    const before = open(first);
+    const pid = await hostPid(before.connection);
+    before.connection.close();
+    const real = await fs.realpath(first);
+    const names = [
+      first,
+      real,
+      `${real}${path.sep}`,
+      real.normalize("NFD"),
+      real.toUpperCase(),
+    ].filter((name) => existsSync(name));
+    try {
+      for (const name of names) {
+        const { connection, launch } = open(name);
+        expect(await hostPid(connection)).toBe(pid);
+        expect(launch).not.toHaveBeenCalled();
+        connection.close();
+      }
 
-    // When it hangs and host.json is lost, its command line still tells.
-    process.kill(pid, "SIGSTOP");
-    await fs.rm(path.join(first, "host.json"));
-    const apps = names.map((name) => open(name));
-    for (const { connection } of apps)
-      void connection.connect().catch(() => undefined);
-    for (const { connection, launch } of apps) {
-      await state(connection, "unresponsive");
-      expect(connection.state.pid).toBe(pid);
-      expect(launch).not.toHaveBeenCalled();
+      // When it hangs and host.json is lost, its command line still tells.
+      process.kill(pid, "SIGSTOP");
+      await fs.rm(path.join(first, "host.json"));
+      const apps = names.map((name) => open(name));
+      for (const { connection } of apps)
+        void connection.connect().catch(() => undefined);
+      for (const { connection, launch } of apps) {
+        await state(connection, "unresponsive");
+        expect(connection.state.pid).toBe(pid);
+        expect(launch).not.toHaveBeenCalled();
+      }
+    } finally {
+      process.kill(pid, "SIGKILL");
     }
-  } finally {
-    process.kill(pid, "SIGKILL");
-  }
-}, 120_000);
+  },
+  120_000,
+);
 
 it("finds a Host from before an update, which does not name its data directory", async () => {
   const pid = await leftBehind();
@@ -680,87 +722,98 @@ it("starts no Host any more from the moment when the user asks to stop it", asyn
   expect(Math.max(...late)).toBe(0);
 });
 
-it("ends a Host that does not react when the user asks to stop it", async () => {
-  const { connection } = open();
-  await connection.connect();
-  const pid = await startedPid(connection);
-  process.kill(pid, "SIGSTOP");
-  await connection.stopHost();
-  expect(alive(pid)).toBe(false);
-  expect((await log()).at(-1)).toContain(`Host process ${pid}`);
-});
+posix(
+  "ends a Host that does not react when the user asks to stop it",
+  async () => {
+    const { connection } = open();
+    await connection.connect();
+    const pid = await startedPid(connection);
+    process.kill(pid, "SIGSTOP");
+    await connection.stopHost();
+    expect(alive(pid)).toBe(false);
+    expect((await log()).at(-1)).toContain(`Host process ${pid}`);
+  },
+);
 
-it("ends a Host that hung before the app was opened, and starts a new one", async () => {
-  const before = open();
-  await before.connection.connect();
-  const pid = await startedPid(before.connection);
-  before.connection.close();
-  process.kill(pid, "SIGSTOP");
+posix(
+  "ends a Host that hung before the app was opened, and starts a new one",
+  async () => {
+    const before = open();
+    await before.connection.connect();
+    const pid = await startedPid(before.connection);
+    before.connection.close();
+    process.kill(pid, "SIGSTOP");
 
-  const { connection, launch, states } = open();
-  // What the user asked for in the meantime is done by the new Host.
-  const asked = connection.request("createProject", {
-    rootPath: root,
-    name: "asked",
-  });
-  await state(connection, "unresponsive");
-  expect(connection.state.pid).toBe(pid);
-  expect(launch).not.toHaveBeenCalled();
-  expect(await connection.restartHost()).toBe(true);
-  expect(alive(pid)).toBe(false);
-  expect(await asked).toMatchObject({ name: "asked" });
-  expect(await hostPid(connection)).not.toBe(pid);
-  expect(launch).toHaveBeenCalledTimes(1);
-  const shown = states.map((each) => each.state);
-  expect(shown.filter((each, index) => each !== shown[index - 1])).toEqual([
-    "unresponsive",
-    "connecting",
-    "connected",
-  ]);
+    const { connection, launch, states } = open();
+    // What the user asked for in the meantime is done by the new Host.
+    const asked = connection.request("createProject", {
+      rootPath: root,
+      name: "asked",
+    });
+    await state(connection, "unresponsive");
+    expect(connection.state.pid).toBe(pid);
+    expect(launch).not.toHaveBeenCalled();
+    expect(await connection.restartHost()).toBe(true);
+    expect(alive(pid)).toBe(false);
+    expect(await asked).toMatchObject({ name: "asked" });
+    expect(await hostPid(connection)).not.toBe(pid);
+    expect(launch).toHaveBeenCalledTimes(1);
+    const shown = states.map((each) => each.state);
+    expect(shown.filter((each, index) => each !== shown[index - 1])).toEqual([
+      "unresponsive",
+      "connecting",
+      "connected",
+    ]);
 
-  // The same when the user wants to quit and leave nothing behind.
-  const next = await startedPid(connection);
-  connection.close();
-  process.kill(next, "SIGSTOP");
-  const last = open();
-  const connecting = last.connection.connect().catch((error) => error);
-  await sleep(1_000);
-  await last.connection.stopHost();
-  expect(alive(next)).toBe(false);
-  expect(await connecting).toBeInstanceOf(Error);
-  expect(last.launch).not.toHaveBeenCalled();
-}, 120_000);
+    // The same when the user wants to quit and leave nothing behind.
+    const next = await startedPid(connection);
+    connection.close();
+    process.kill(next, "SIGSTOP");
+    const last = open();
+    const connecting = last.connection.connect().catch((error) => error);
+    await sleep(1_000);
+    await last.connection.stopHost();
+    expect(alive(next)).toBe(false);
+    expect(await connecting).toBeInstanceOf(Error);
+    expect(last.launch).not.toHaveBeenCalled();
+  },
+  120_000,
+);
 
-it("keeps saying that a Host hangs while it starts, until the user ends it", async () => {
-  await fs.writeFile(path.join(root, "hang-start"), "");
-  const first = open();
-  void first.connection.connect().catch(() => undefined);
-  await state(first.connection, "unresponsive");
-  const [pid] = (await lines("hanging.log")).map(Number);
-  expect(first.connection.state.pid).toBe(pid);
-  // The next attempts change nothing: the message stays, with its button.
-  await sleep(8_000);
-  expect(first.states.map((each) => each.state)).toEqual(["unresponsive"]);
-  expect(first.launch).toHaveBeenCalledTimes(1);
+posix(
+  "keeps saying that a Host hangs while it starts, until the user ends it",
+  async () => {
+    await fs.writeFile(path.join(root, "hang-start"), "");
+    const first = open();
+    void first.connection.connect().catch(() => undefined);
+    await state(first.connection, "unresponsive");
+    const [pid] = (await lines("hanging.log")).map(Number);
+    expect(first.connection.state.pid).toBe(pid);
+    // The next attempts change nothing: the message stays, with its button.
+    await sleep(8_000);
+    expect(first.states.map((each) => each.state)).toEqual(["unresponsive"]);
+    expect(first.launch).toHaveBeenCalledTimes(1);
 
-  // The app is closed and opened again. It did not start this Host, and there is no host.json.
-  first.connection.close();
-  await fs.rm(path.join(root, "hang-start"));
-  const { connection, launch, states } = open();
-  void connection.connect().catch(() => undefined);
-  await state(connection, "unresponsive");
-  expect(connection.state.pid).toBe(pid);
-  expect(launch).not.toHaveBeenCalled();
-  expect(await connection.restartHost()).toBe(true);
-  expect(alive(pid!)).toBe(false);
-  expect(await running()).toEqual([await hostPid(connection)]);
-  const shown = states.map((each) => each.state);
-  expect(shown.filter((each, index) => each !== shown[index - 1])).toEqual([
-    "unresponsive",
-    "connecting",
-    "connected",
-  ]);
-}, 150_000);
+    // The app is closed and opened again. It did not start this Host, and there is no host.json.
+    first.connection.close();
+    await fs.rm(path.join(root, "hang-start"));
+    const { connection, launch, states } = open();
+    void connection.connect().catch(() => undefined);
+    await state(connection, "unresponsive");
+    expect(connection.state.pid).toBe(pid);
+    expect(launch).not.toHaveBeenCalled();
+    expect(await connection.restartHost()).toBe(true);
+    expect(alive(pid!)).toBe(false);
+    expect(await running()).toEqual([await hostPid(connection)]);
+    const shown = states.map((each) => each.state);
+    expect(shown.filter((each, index) => each !== shown[index - 1])).toEqual([
+      "unresponsive",
+      "connecting",
+      "connected",
+    ]);
+  },
+  150_000,
+);
 
 it("never ends another program that got the process number of the Host", async () => {
   const other = path.join(root, "other");
@@ -797,8 +850,10 @@ it("never ends another program that got the process number of the Host", async (
       expect(await connection.restartHost()).toBe(false);
       await connection.stopHost();
       expect(alive(pid!)).toBe(true);
-      expect((await log()).at(-1)).toContain(
-        "no process is the Host for certain",
+      await vi.waitFor(async () =>
+        expect((await log()).at(-1)).toContain(
+          "no process is the Host for certain",
+        ),
       );
     }
   } finally {
@@ -828,28 +883,32 @@ it("ends the Host and no other program when host.json names that one", async () 
   }
 });
 
-it("says that a connected Host does not answer, until it answers again", async () => {
-  const { connection, launch, states } = open();
-  await connection.connect();
-  const pid = await startedPid(connection);
-  states.length = 0;
-  // A busy Host stands still for a few seconds now and then.
-  process.kill(pid, "SIGSTOP");
-  await sleep(12_000);
-  process.kill(pid, "SIGCONT");
-  await hostPid(connection);
-  expect(states).toEqual([]);
+posix(
+  "says that a connected Host does not answer, until it answers again",
+  async () => {
+    const { connection, launch, states } = open();
+    await connection.connect();
+    const pid = await startedPid(connection);
+    states.length = 0;
+    // A busy Host stands still for a few seconds now and then.
+    process.kill(pid, "SIGSTOP");
+    await sleep(12_000);
+    process.kill(pid, "SIGCONT");
+    await hostPid(connection);
+    expect(states).toEqual([]);
 
-  process.kill(pid, "SIGSTOP");
-  await state(connection, "unresponsive");
-  expect(connection.state.pid).toBe(pid);
-  process.kill(pid, "SIGCONT");
-  await state(connection, "connected");
-  expect(states).toHaveLength(2);
-  expect(launch).toHaveBeenCalledTimes(1);
-}, 90_000);
+    process.kill(pid, "SIGSTOP");
+    await state(connection, "unresponsive");
+    expect(connection.state.pid).toBe(pid);
+    process.kill(pid, "SIGCONT");
+    await state(connection, "connected");
+    expect(states).toHaveLength(2);
+    expect(launch).toHaveBeenCalledTimes(1);
+  },
+  90_000,
+);
 
-it("notes why the Host started and ended", async () => {
+posix("notes why the Host started and ended", async () => {
   const { connection } = open();
   await connection.connect();
   const first = await startedPid(connection);

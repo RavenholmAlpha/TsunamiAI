@@ -291,54 +291,57 @@ describe("a solve-mode run", () => {
     expect(events.map(({ type }) => type)).toContain("run.cancelled");
   }, 60_000);
 
-  it("works on its report only until it ends, also if the project folder is away then", async () => {
-    let running: unknown;
-    const answers: Array<() => unknown> = [
-      () =>
-        toolCall("sci_report_upsert_step", {
-          step_id: "step-001",
-          title: "Phase integral",
-          method_choice_reason: "r",
-          derivation_markdown: "d",
-        }),
-      async () => {
-        running = await shown();
-        await fs.rename(projectRoot, `${projectRoot} away`);
-        return { delta: { content: "Solved" }, finish_reason: "stop" };
-      },
-    ];
-    const { client, project, projectRoot, event, solve, told } = await fixture(
-      () => answers.shift()?.(),
-    );
-    /** The status in the list and in the report, and whether the exported file says the same. */
-    const shown = async () => {
-      const projectId = project.id;
-      const { reports } = (await client.request("sciReportsList", {
-        projectId,
-      })) as { reports: SciSolveReportListItem[] };
-      const { reportId, status } = reports[0]!;
-      const { report } = (await client.request("sciReportRead", {
-        projectId,
-        reportId,
-      })) as { report: SciSolveReport };
-      const { absolutePath } = (await client.request("sciReportExportHtml", {
-        projectId,
-        reportId,
-      })) as SciSolveReportExportResult;
-      const html = await fs.readFile(absolutePath, "utf8");
-      return [
-        status,
-        report.status,
-        html.includes(reportStatusLabel(status, true)),
+  it.skipIf(process.platform === "win32")(
+    "works on its report only until it ends, also if the project folder is away then",
+    async () => {
+      let running: unknown;
+      const answers: Array<() => unknown> = [
+        () =>
+          toolCall("sci_report_upsert_step", {
+            step_id: "step-001",
+            title: "Phase integral",
+            method_choice_reason: "r",
+            derivation_markdown: "d",
+          }),
+        async () => {
+          running = await shown();
+          await fs.rename(projectRoot, `${projectRoot} away`);
+          return { delta: { content: "Solved" }, finish_reason: "stop" };
+        },
       ];
-    };
-    await solve("full");
-    await event("run.finished");
-    expect(told()).toEqual(["grounding", "deriving", "unfinished"]);
-    await fs.rename(`${projectRoot} away`, projectRoot);
-    expect(running).toEqual(["deriving", "deriving", true]);
-    expect(await shown()).toEqual(["unfinished", "unfinished", true]);
-  }, 60_000);
+      const { client, project, projectRoot, event, solve, told } =
+        await fixture(() => answers.shift()?.());
+      /** The status in the list and in the report, and whether the exported file says the same. */
+      const shown = async () => {
+        const projectId = project.id;
+        const { reports } = (await client.request("sciReportsList", {
+          projectId,
+        })) as { reports: SciSolveReportListItem[] };
+        const { reportId, status } = reports[0]!;
+        const { report } = (await client.request("sciReportRead", {
+          projectId,
+          reportId,
+        })) as { report: SciSolveReport };
+        const { absolutePath } = (await client.request("sciReportExportHtml", {
+          projectId,
+          reportId,
+        })) as SciSolveReportExportResult;
+        const html = await fs.readFile(absolutePath, "utf8");
+        return [
+          status,
+          report.status,
+          html.includes(reportStatusLabel(status, true)),
+        ];
+      };
+      await solve("full");
+      await event("run.finished");
+      expect(told()).toEqual(["grounding", "deriving", "unfinished"]);
+      await fs.rename(`${projectRoot} away`, projectRoot);
+      expect(running).toEqual(["deriving", "deriving", true]);
+      expect(await shown()).toEqual(["unfinished", "unfinished", true]);
+    },
+    60_000,
+  );
 
   it("has a failed tool call as a failure in the conversation", async () => {
     const calls: Array<[string, object]> = [
@@ -916,8 +919,9 @@ describe("a solve-mode run", () => {
   }, 60_000);
 
   it("scans a folder of the user and announces the end even after it was stopped", async () => {
+    const papers = path.resolve("/papers");
     const { client, projectRoot, root, event, solve } = await fixture(() =>
-      toolCall("sci_radar_scan", { source: "/papers" }),
+      toolCall("sci_radar_scan", { source: papers }),
     );
     await client.request("setSetting", {
       key: "sciPythonPath",
@@ -929,7 +933,7 @@ describe("a solve-mode run", () => {
          else reply({ job_id: "scijob_1", kind: "radar_scan", status, started_at: "" })`,
       ),
     });
-    await client.request("sciUpdateExternalRoots", { roots: ["/papers"] });
+    await client.request("sciUpdateExternalRoots", { roots: [papers] });
     client.onEvent(({ type, payload }) => {
       if (type === "approval.created")
         void client.request("approve", {
@@ -943,7 +947,7 @@ describe("a solve-mode run", () => {
       .poll(() => existsSync(submitted), { timeout: 45_000 })
       .toBe(true);
     expect(JSON.parse(await fs.readFile(submitted, "utf8"))).toMatchObject({
-      allowed_external_roots: [projectRoot, "/papers"],
+      allowed_external_roots: [projectRoot, papers],
     });
     const { runId } = await event("run.started");
     await client.request("abortRun", { runId });

@@ -78,14 +78,13 @@ if (-not (Test-Path $pyExe)) {
   & $pyExe -m pip cache purge
 }
 
-Write-Host "==> [3/6] Staging Ed25519 update public key"
+Write-Host "==> [3/6] Staging Ed25519 update public key & ensuring Engine build"
 if (-not $env:TSUNAMI_UPDATE_PUBLIC_KEY_FILE) {
-  $pubPem = Join-Path $keyDir "update-public.pem"
-  $privPem = Join-Path $keyDir "update-private.pem"
-  if (-not (Test-Path $pubPem)) {
-    node -e "const c=require('crypto'),fs=require('fs'); const {publicKey,privateKey}=c.generateKeyPairSync('ed25519'); fs.writeFileSync(process.argv[1], publicKey.export({type:'spki',format:'pem'})); fs.writeFileSync(process.argv[2], privateKey.export({type:'pkcs8',format:'pem'}));" $pubPem $privPem
-  }
-  $env:TSUNAMI_UPDATE_PUBLIC_KEY_FILE = $pubPem
+  $env:TSUNAMI_ALLOW_MISSING_UPDATE_KEY = "1"
+}
+if (-not (Test-Path (Join-Path $RootDir "engine\packages\coding-agent\dist\bundle\rpc-entry.js"))) {
+  npm.cmd --prefix engine ci --ignore-scripts; if ($LASTEXITCODE -ne 0) { throw "engine npm ci failed" }
+  npm.cmd --prefix engine run build:offline; if ($LASTEXITCODE -ne 0) { throw "engine build:offline failed" }
 }
 
 $env:TSUNAMI_SEARCH_TOOLS_SOURCE = $stDir

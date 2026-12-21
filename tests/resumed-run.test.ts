@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import fs from "node:fs/promises";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
@@ -126,7 +127,20 @@ async function startHost() {
   const client = new HostClient(dataDir);
   const lose = async () => {
     client.close();
-    if (pid && isAlive(pid)) process.kill(pid, "SIGKILL");
+    if (pid && isAlive(pid)) {
+      if (process.platform === "win32") {
+        try {
+          execFileSync("taskkill", ["/pid", String(pid), "/t", "/f"], {
+            stdio: "ignore",
+            windowsHide: true,
+          });
+        } catch {
+          // Already exited.
+        }
+      } else {
+        process.kill(pid, "SIGKILL");
+      }
+    }
     await vi.waitFor(() => expect(isAlive(pid ?? 0)).toBe(false), 10_000);
     await fs.rm(path.join(dataDir, "host.json"), { force: true });
   };

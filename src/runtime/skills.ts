@@ -251,10 +251,7 @@ export class SkillsManager {
     // Exclusive creation establishes ownership before any failure cleanup.
     await fs.mkdir(destination);
     try {
-      await fs.cp(sourceSkill, destination, {
-        recursive: true,
-        force: false,
-        errorOnExist: true,
+      await copyDirectoryContents(sourceSkill, destination, {
         verbatimSymlinks: false,
       });
       await writeManagedMetadata(destination, {
@@ -390,10 +387,7 @@ export class SkillsManager {
       ]);
       await fs.mkdir(destination);
       try {
-        await fs.cp(skillDir, destination, {
-          recursive: true,
-          force: false,
-          errorOnExist: true,
+        await copyDirectoryContents(skillDir, destination, {
           filter: (source) => path.basename(source) !== ".git",
         });
         await writeManagedMetadata(destination, {
@@ -1039,4 +1033,30 @@ async function captureProcess(
 }
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+
+async function copyDirectoryContents(
+  sourceDir: string,
+  destinationDir: string,
+  options: {
+    verbatimSymlinks?: boolean;
+    filter?: (source: string, destination: string) => boolean;
+  } = {},
+): Promise<void> {
+  // Node 24 throws ERR_FS_CP_EEXIST when fs.cp(..., { force: false, errorOnExist: true })
+  // targets an already-created empty directory; copy each child entry instead.
+  for (const name of await fs.readdir(sourceDir)) {
+    const src = path.join(sourceDir, name);
+    const dst = path.join(destinationDir, name);
+    if (options.filter && !options.filter(src, dst)) continue;
+    await fs.cp(src, dst, {
+      recursive: true,
+      force: false,
+      errorOnExist: true,
+      ...(options.verbatimSymlinks !== undefined
+        ? { verbatimSymlinks: options.verbatimSymlinks }
+        : {}),
+      ...(options.filter ? { filter: options.filter } : {}),
+    });
+  }
 }

@@ -336,6 +336,7 @@ const HOST_METHODS = [
   "discardAgent",
   "resumeRun",
   "hostStatus",
+  "shutdownHost",
   "runtimeStats",
   "exportDiagnostics",
   "appendDiagnosticLog",
@@ -489,8 +490,13 @@ export class RuntimeHost {
   private unlock?: () => void;
   private started = false;
   private stopping = false;
+  private shutdownHandler?: () => void;
   /** Settles when each tool server of before is connected or has failed. */
   private toolServers?: Promise<void>;
+
+  setShutdownHandler(handler: () => void): void {
+    this.shutdownHandler = handler;
+  }
 
   constructor(
     readonly dataDir: string,
@@ -990,7 +996,7 @@ export class RuntimeHost {
     }
     const release =
       budget.acquire(request.method) ??
-      (request.method === "hostStatus"
+      (request.method === "hostStatus" || request.method === "shutdownHost"
         ? budget.acquire("abortRun")
         : undefined);
     if (!release) {
@@ -1268,6 +1274,10 @@ export class RuntimeHost {
           "SNAPSHOT_METADATA_TOO_LARGE: authoritative metadata exceeds the bounded snapshot budget",
         );
       return snapshot;
+    }
+    if (method === "shutdownHost") {
+      if (this.shutdownHandler) setImmediate(this.shutdownHandler);
+      return { ok: true };
     }
     if (method === "hostStatus")
       return {
@@ -5021,13 +5031,14 @@ export class RuntimeHost {
 
   /** The folder that the user typed for the library, made if it is a new one. */
   private async chooseGlobalKbRoot(value: string): Promise<string> {
-    const typed = value.trim().replace(/^~(?=$|[\\/])/, os.homedir());
-    if (!typed || typed === this.store.getSettings().sciGlobalKbPath)
-      return typed;
-    if (!path.isAbsolute(typed))
+    const expanded = value.trim().replace(/^~(?=$|[\\/])/, os.homedir());
+    if (!expanded) return "";
+    if (!path.isAbsolute(expanded))
       throw new Error(
         `The library folder needs its complete path: ${value.trim()}`,
       );
+    const typed = path.resolve(expanded);
+    if (typed === this.store.getSettings().sciGlobalKbPath) return typed;
     await fs.mkdir(typed, { recursive: true }).catch((error) => {
       throw new Error(
         `The library folder cannot be made: ${typed} (${error.code ?? error.message})`,

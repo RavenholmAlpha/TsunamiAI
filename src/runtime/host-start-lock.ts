@@ -12,19 +12,19 @@ export const HOST_ALREADY_RUNNING = "Runtime Host already running";
  * system, which releases it when the process ends in any way, so a crash
  * leaves nothing stale behind.
  */
-export function lockHostStart(dataDir: string): () => void {
+export function lockHostStart(dataDir: string, retried = false): () => void {
   const file = path.join(dataDir, "host.lock");
   try {
     return lockFile(file);
   } catch (error) {
     const { code, message } = error as Error & { code?: string };
     if (code === "SQLITE_BUSY") throw new Error(HOST_ALREADY_RUNNING);
-    if (code !== "SQLITE_NOTADB" && code !== "SQLITE_CORRUPT")
+    if (retried || (code !== "SQLITE_NOTADB" && code !== "SQLITE_CORRUPT"))
       throw new Error(`The data folder cannot be locked: ${file} (${message})`);
   }
-  // Nobody keeps anything in it, so a damaged one starts again empty.
+  // Nobody keeps anything in it, so a damaged one starts again empty (at most once).
   truncateSync(file);
-  return lockHostStart(dataDir);
+  return lockHostStart(dataDir, true);
 }
 
 function lockFile(file: string): () => void {

@@ -52,5 +52,13 @@ setTimeout(() => {
 `,
     { mode: 0o755 },
   );
+  if (process.platform === "win32") {
+    const launcher = path.join(directory, "kernel.cmd");
+    await fs.writeFile(
+      launcher,
+      `@echo off\r\n"${process.execPath}" "${file}" %*\r\n`,
+    );
+    return launcher;
+  }
   return file;
 }

@@ -89,8 +89,12 @@ endstream`;
 
 async function open(base64: string) {
   await page.goto(new URL("/narrow", page.url()).href);
+  const fixturePath = path
+    .resolve("tests/pdf-page-viewer.fixture.tsx")
+    .replaceAll("\\", "/")
+    .replace(/^\/+/, "");
   await page.evaluate(
-    `import("/@fs${path.resolve("tests/pdf-page-viewer.fixture.tsx")}")
+    `import("/@fs/${fixturePath}")
        .then(({ show }) => show("${base64}"))`,
   );
   const canvas = page.locator("canvas");

@@ -915,6 +915,7 @@ export type HostMethod =
   | "discardAgent"
   | "resumeRun"
   | "hostStatus"
+  | "shutdownHost"
   | "runtimeStats"
   | "exportDiagnostics"
   | "appendDiagnosticLog"

@@ -128,7 +128,15 @@ export class HostConnection {
       } catch (error) {
         // Everything that waited is sent at once, more than the Host takes.
         if (waited && error instanceof RequestLimitError) await sleep(50);
-        else if (!(error instanceof HostUnreachableError)) throw error;
+        else if (
+          error instanceof HostRequestError &&
+          error.code === "REQUEST_DISCONNECTED" &&
+          error.outcome === "cancelled" &&
+          isReadOnlyRequest(method)
+        ) {
+          // A read-only call raced a Windows named-pipe close after Host crash; wait for reconnect.
+          await sleep(20);
+        } else if (!(error instanceof HostUnreachableError)) throw error;
       }
     }
   }
@@ -162,7 +170,21 @@ export class HostConnection {
     await Promise.all(
       pids.map(async (pid) => {
         this.log(`stopping Host process ${pid} because the user asked for it`);
-        if (await endProcess(pid, "SIGTERM")) return;
+        if (process.platform === "win32") {
+          let asked = false;
+          if (this.client.connected && this.client.hostPid === pid) {
+            asked = true;
+            void this.client
+              .request("shutdownHost", {}, { timeoutMs: 2_000 })
+              .catch(() => undefined);
+          } else if (this.launched?.pid === pid && this.launched.requestStop) {
+            asked = true;
+            this.launched.requestStop();
+          }
+          if (asked && (await waitForExit(pid, STOP_TIMEOUT_MS))) return;
+        } else if (await endProcess(pid, "SIGTERM")) {
+          return;
+        }
         this.log(`Host process ${pid} did not stop and is ended by force`);
         await endProcess(pid, "SIGKILL");
       }),
@@ -386,19 +408,27 @@ export class HostConnection {
   }
 }
 
+async function waitForExit(pid: number, timeoutMs: number): Promise<boolean> {
+  const started = Date.now();
+  try {
+    while (Date.now() - started < timeoutMs) {
+      await sleep(50);
+      process.kill(pid, 0);
+    }
+    return false;
+  } catch {
+    return true;
+  }
+}
+
 /** Whether the process is gone within the time that a Host needs to stop. */
 async function endProcess(
   pid: number,
   signal: NodeJS.Signals,
 ): Promise<boolean> {
-  const started = Date.now();
   try {
     process.kill(pid, signal);
-    while (Date.now() - started < STOP_TIMEOUT_MS) {
-      await sleep(50);
-      process.kill(pid, 0);
-    }
-    return false;
+    return await waitForExit(pid, STOP_TIMEOUT_MS);
   } catch {
     return true;
   }

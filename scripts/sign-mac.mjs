@@ -39,9 +39,10 @@ export async function sign(options) {
   const manifest = JSON.parse(fs.readFileSync(manifestFile, "utf8"));
   for (const name of ["rg", "fd"]) {
     const file = path.join(tools, name);
+    const entitlements = options.optionsForFile(file)?.entitlements;
     execFileSync("codesign", [
       ...["--sign", identity, "--force", "--options", "runtime"],
-      ...["--entitlements", options.optionsForFile(file).entitlements],
+      ...(entitlements ? ["--entitlements", entitlements] : []),
       timestamp ? `--timestamp=${timestamp}` : "--timestamp",
       ...(options.keychain ? ["--keychain", options.keychain] : []),
       file,

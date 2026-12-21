@@ -105,7 +105,8 @@
       "!node_modules/@napi-rs/**",
       "!node_modules/node-addon-api/**",
       "!node_modules/{@xterm/*,dompurify,echarts,highlight.js,monaco-editor,pdfjs-dist,react,react-dom,scheduler,zrender}/**/!(LICENSE*|NOTICE*|package.json)",
-      "!node_modules/{better-sqlite3,katex,node-pty,zod}/{contrib,deps,scripts,src,third_party,typings}/**",
+      "!node_modules/{better-sqlite3,katex,zod}/{contrib,deps,scripts,src,third_party,typings}/**",
+      "!node_modules/node-pty/{deps,scripts,src,typings}/**",
       "!node_modules/node-pty/lib/*.test.js",
       "!node_modules/node-pty/prebuilds/!(${platform}-${arch})/**"
     ],

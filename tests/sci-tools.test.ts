@@ -361,7 +361,7 @@ describe("a long task", () => {
       "job_submit",
       {
         kind: "radar_scan",
-        source: "/papers",
+        source: path.resolve(PROJECT, "/papers"),
         batch_id: "incoming",
         scope: "global",
         global_kb_root: "/library",

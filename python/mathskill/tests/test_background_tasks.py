@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+import contextlib
 import json
 import os
 import shutil
@@ -78,13 +79,30 @@ class Sidecar:
             time.sleep(0.05)
 
 
+def _kill_process_tree(process: subprocess.Popen) -> None:
+    """Kill a sidecar and its worker tree cleanly on Windows (including venv stubs) and POSIX."""
+    if os.name == "nt":
+        subprocess.run(
+            ["taskkill", "/pid", str(process.pid), "/t", "/f"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            check=False,
+        )
+    with contextlib.suppress(OSError):
+        process.kill()
+    try:
+        process.wait(timeout=15)
+    except subprocess.TimeoutExpired:
+        pass
+
+
 @pytest.fixture
 def sidecar(tmp_path):
     (tmp_path / "kb").mkdir()
     kernel = Sidecar(tmp_path / "kb")
     yield kernel
-    kernel.process.kill()
-    kernel.process.wait()
+    _kill_process_tree(kernel.process)
 
 
 def write_papers(folder: Path, count: int, lines: int = 400) -> Path:
@@ -221,8 +239,7 @@ def test_import_interrupted_from_outside_leaves_a_usable_library(sidecar, tmp_pa
         sidecar.process.stdin.close()
         assert sidecar.process.wait(timeout=20) == 0
     else:
-        sidecar.process.kill()
-        sidecar.process.wait()
+        _kill_process_tree(sidecar.process)
 
     store = KnowledgeBase(Project(sidecar.root))
     assert store.batch_ingest([str(papers)])["failed"] == []

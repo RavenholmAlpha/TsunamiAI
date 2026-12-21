@@ -61,10 +61,27 @@ describe("a tool server that does not answer", () => {
       timeout: 10_000,
       interval: 50,
     });
-    const servers = () =>
-      execFileSync("ps", ["-axo", "pid=,args="], { encoding: "utf8" })
+    const servers = () => {
+      if (process.platform === "win32") {
+        const out = execFileSync(
+          "powershell.exe",
+          [
+            "-NoProfile",
+            "-Command",
+            'Get-CimInstance Win32_Process | ForEach-Object { "$($_.ProcessId) $($_.CommandLine)" }',
+          ],
+          { encoding: "utf8", windowsHide: true },
+        );
+        return out
+          .split(/\r?\n/)
+          .filter(
+            (line) => line.includes(mark) && !line.includes("powershell"),
+          );
+      }
+      return execFileSync("ps", ["-axo", "pid=,args="], { encoding: "utf8" })
         .split("\n")
         .filter((line) => line.includes(mark));
+    };
     return { ...before, host, client, events, starting, servers };
   }
 

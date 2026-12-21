@@ -263,9 +263,11 @@ it.each([
         sha256: crypto.createHash("sha256").update(text).digest("hex"),
       });
       await row.getByRole("button", { name: "复制消息", exact: true }).click();
-      expect(await app.evaluate(({ clipboard }) => clipboard.readText())).toBe(
-        text,
-      );
+      await expect
+        .poll(() => app!.evaluate(({ clipboard }) => clipboard.readText()), {
+          timeout: 3_000,
+        })
+        .toBe(text);
       const cdp = await page.context().newCDPSession(page);
       await cdp.send("Debugger.enable");
       let pausedFrames: unknown;

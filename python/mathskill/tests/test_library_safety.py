@@ -206,7 +206,8 @@ def library_with_vectors(tmp_path: Path) -> KnowledgeBase:
 
 
 def empty_newest_manifest(table: Path) -> None:
-    newest = max((table / "_versions").iterdir(), key=lambda path: path.stat().st_mtime_ns)
+    # LanceDB 0.41+ also stores latest_version_hint.json in _versions/; target actual manifest files.
+    newest = max((table / "_versions").glob("*.manifest"), key=lambda path: path.stat().st_mtime_ns)
     newest.write_bytes(b"")
 
 
@@ -362,7 +363,12 @@ PAPER_DAMAGE = {
     "blocks a folder": ("catalog/blocks/paper001.jsonl", replace_with_a_folder, "repaired"),
     "source gone": ("sources/paper001/paper001.md", Path.unlink, "brought back by an import"),
     "source changed": ("sources/paper001/paper001.md", cut_in_half, "brought back by an import"),
-    "name with a colon": ("sources/paper001/paper001.md", give_a_name_with_a_colon, "replaced by an import"),
+    "name with a colon": pytest.param(
+        "sources/paper001/paper001.md",
+        give_a_name_with_a_colon,
+        "replaced by an import",
+        marks=pytest.mark.skipif(os.name == "nt", reason="Windows filenames cannot contain a colon"),
+    ),
 }
 
 

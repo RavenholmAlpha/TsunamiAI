@@ -315,16 +315,31 @@ export class SciRuntimeManager {
       env.PYTHONDONTWRITEBYTECODE = "1";
 
     // -P: a file in the current folder must not replace a module of the kernel.
-    const child = spawn(
-      resolved.executable,
-      ["-P", "-m", "mathskill.sidecar"],
-      {
-        env,
-        stdio: ["pipe", "pipe", "pipe"],
-        windowsHide: true,
-        ...processTreeSpawnOptions(),
-      },
-    );
+    const isWinBatch =
+      process.platform === "win32" && /\.(cmd|bat)$/i.test(resolved.executable);
+    const child = isWinBatch
+      ? spawn(
+          process.env.ComSpec || "cmd.exe",
+          [
+            "/d",
+            "/s",
+            "/c",
+            `"${resolved.executable}" -P -m mathskill.sidecar`,
+          ],
+          {
+            env,
+            stdio: ["pipe", "pipe", "pipe"],
+            windowsHide: true,
+            windowsVerbatimArguments: true,
+            ...processTreeSpawnOptions(),
+          },
+        )
+      : spawn(resolved.executable, ["-P", "-m", "mathskill.sidecar"], {
+          env,
+          stdio: ["pipe", "pipe", "pipe"],
+          windowsHide: true,
+          ...processTreeSpawnOptions(),
+        });
     let stderrTail = "";
     let partialLine = "";
     let isGone: () => void;
@@ -405,6 +420,14 @@ export class SciRuntimeManager {
 
 function killGroup(pid: number): void {
   if (!Number.isInteger(pid) || pid <= 1) return;
+  if (process.platform === "win32") {
+    const killer = spawn("taskkill", ["/pid", String(pid), "/t", "/f"], {
+      windowsHide: true,
+      stdio: "ignore",
+    });
+    killer.on("error", () => undefined);
+    return;
+  }
   try {
     process.kill(-pid, "SIGKILL");
   } catch {

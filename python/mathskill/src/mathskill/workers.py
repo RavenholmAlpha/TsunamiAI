@@ -49,6 +49,8 @@ ORPHAN_GRACE_SECONDS = 30.0
 # What does nothing for so long, like a server, is ended.
 LEFT_IDLE_SECONDS = 10.0
 MAX_PROCESSES = 16
+# Windows spawns full Python processes without posix_spawn copy-on-write; cap worker fan-out.
+MAX_WINDOWS_PROCESSES = 4
 # A process that starts while another one is getting its pipes would inherit them too, and keep them open.
 _STARTING = threading.Lock()
 
@@ -94,7 +96,8 @@ def run_in_workers(
     Once should_stop returns true this ends early and kills the workers still running.
     """
     stopped = threading.Event()
-    pool = ThreadPoolExecutor(max_workers=max(1, min((os.cpu_count() or 2) - 1, MAX_PROCESSES)))
+    cap = MAX_WINDOWS_PROCESSES if os.name == "nt" else MAX_PROCESSES
+    pool = ThreadPoolExecutor(max_workers=max(1, min((os.cpu_count() or 2) - 1, cap)))
     try:
         finished: queue.SimpleQueue[tuple[str, Future]] = queue.SimpleQueue()
         for key, request in requests.items():
@@ -250,6 +253,10 @@ def _outlive(group: int, readers: list[_Reader], is_over: Callable[[], bool]) ->
 
 
 def _start(command: list[str], **options: Any) -> subprocess.Popen[bytes]:
+    if os.name == "nt":
+        no_window = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        if no_window:
+            options["creationflags"] = options.get("creationflags", 0) | no_window
     with _STARTING:
         return subprocess.Popen(
             command,
@@ -282,7 +289,10 @@ def _kill_tree(process: subprocess.Popen[bytes]) -> None:
 
 def _kill_group(pid: int) -> None:
     """Kill what is left of the process group that a worker made for itself."""
-    # Windows has no groups; elsewhere nothing is left, or it made none.
+    if os.name == "nt":
+        with contextlib.suppress(OSError):
+            _start(["taskkill", "/pid", str(pid), "/t", "/f"]).communicate()
+        return
     with contextlib.suppress(AttributeError, OSError):
         os.killpg(pid, signal.SIGKILL)
 
@@ -316,6 +326,8 @@ def _descendants(pid: int) -> list[int]:
 
 
 def _list_processes(columns: str) -> list[list[bytes]]:
+    if os.name == "nt":
+        return []
     try:
         listing, _ = _start(["/bin/ps", "-A", "-o", columns]).communicate()
     except OSError:

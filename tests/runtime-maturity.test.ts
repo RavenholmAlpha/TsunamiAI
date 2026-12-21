@@ -696,7 +696,9 @@ describe("a goal behind a proxy", () => {
   const behind = (proxy: string) => {
     for (const name of ["http_proxy", "https_proxy", "no_proxy"])
       for (const spelling of [name, name.toUpperCase()])
-        vi.stubEnv(spelling, spelling === "http_proxy" ? proxy : undefined);
+        vi.stubEnv(spelling, undefined);
+    // Set after clearing uppercase spellings so case-insensitive Windows env keeps it.
+    vi.stubEnv("http_proxy", proxy);
   };
   it.each([
     [

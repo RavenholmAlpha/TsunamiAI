@@ -80,7 +80,12 @@ export function launchHostProcess(
   });
   // A detached Host goes on working after the app has quit.
   if (options.detached) child.unref();
-  const launched: LaunchedHost = { pid: child.pid };
+  const launched: LaunchedHost = {
+    pid: child.pid,
+    requestStop: () => {
+      if (child.connected) child.send({ stop: true });
+    },
+  };
   let failure: string | undefined;
   child.on("message", (message: StartFailure) => {
     failure = message.startFailure;
@@ -150,8 +155,15 @@ export function runHostProcess(
       // They stay: without one, a second signal would end the Host while it stops.
       for (const signal of ["SIGTERM", "SIGINT", "SIGHUP"] as const)
         process.on(signal, () => void stop(signal));
+      process.on("message", (msg: unknown) => {
+        if (msg && typeof msg === "object" && (msg as { stop?: boolean }).stop)
+          void stop("the app asked it to stop");
+      });
       const crashed = await crashedHost(dataDir);
       const starting = await createHost();
+      starting.setShutdownHandler?.(
+        () => void stop("the app asked it to stop"),
+      );
       await starting.start();
       host = starting;
       await log(

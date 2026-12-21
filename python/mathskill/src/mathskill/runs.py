@@ -49,9 +49,8 @@ def cited_evidence(libraries, block_ids: list[str]) -> list[dict]:
 
 def compute_record(project, task, timeout=30, libraries=None, should_stop=lambda: False):
     """Run a task and archive it, with the source blocks it cites from the libraries (see cited_evidence)."""
-    from .compute import run_task
     from .knowledge import KnowledgeBase
-    from .plotting import render_matplotlib_figure
+    from .task_runner import run_task
 
     run_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S") + "-" + uuid.uuid4().hex[:12]
     started = datetime.now(timezone.utc).isoformat()
@@ -90,6 +89,8 @@ def compute_record(project, task, timeout=30, libraries=None, should_stop=lambda
                 svg_path.write_text(svg_text, encoding="utf-8")
                 image_artifacts.append(svg_rel)
         elif isinstance(inner.get("plot_spec"), dict) and task.get("save_figure", False):
+            from .plotting import render_matplotlib_figure
+
             png_rel = f"runs/plots/{run_id}.png"
             svg_rel = f"runs/plots/{run_id}.svg"
             preview_png_b64, _ = render_matplotlib_figure(

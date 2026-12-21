@@ -423,6 +423,16 @@ def _digests(paths: list[Path], should_stop: Callable[[], bool]) -> Iterator[tup
 
 
 def _table_names(db) -> list[str]:
+    if hasattr(db, "list_tables"):
+        names: list[str] = []
+        page_token = None
+        while True:
+            listed = db.list_tables(page_token=page_token, limit=1000)
+            names.extend(listed.tables if hasattr(listed, "tables") else listed)
+            page_token = getattr(listed, "page_token", None)
+            if not page_token:
+                break
+        return names
     return list(db.table_names(limit=None))  # by default LanceDB 0.25 lists only ten
 
 
@@ -1190,9 +1200,9 @@ class KnowledgeBase:
 
     @staticmethod
     def _optimize(table) -> None:
-        """Merge added rows into the index of a table, and delete its superseded versions."""
+        """Merge added rows into the index of a table while keeping recent snapshots safe for concurrent readers."""
         try:
-            table.optimize(cleanup_older_than=timedelta(0))
+            table.optimize(cleanup_older_than=timedelta(minutes=5))
         except Exception as exc:  # the rows are stored; only ranking and disk space suffer
             print(f"could not optimize {table.name}: {exc}", file=sys.stderr)
 

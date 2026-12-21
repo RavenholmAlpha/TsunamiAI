@@ -220,10 +220,11 @@ it("measures continuous real Engine cancellation against actual deadline without
     contextWindow: 1024,
     apiKey: "synthetic-only",
   });
+  const timeMs = process.platform === "win32" ? 8000 : 5000;
   const goal = (await client.request("createGoal", {
     projectId: project.id,
     objective: "continuous stream",
-    budget: { tokens: 100000, timeMs: 5000 },
+    budget: { tokens: 100000, timeMs },
   })) as Goal;
   const start = performance.now();
   const run = (await client.request("sendMessage", {
@@ -232,7 +233,7 @@ it("measures continuous real Engine cancellation against actual deadline without
     providerId: "stream",
     goalId: goal.id,
   })) as { runId: string };
-  await expect.poll(model.count, { timeout: 4000 }).toBeGreaterThan(0);
+  await expect.poll(model.count, { timeout: timeMs - 1000 }).toBeGreaterThan(0);
   const agents = (
     host as unknown as {
       activeAgents: Map<
@@ -244,7 +245,9 @@ it("measures continuous real Engine cancellation against actual deadline without
   const pid = agents.get(run.runId)?.adapters.get(run.runId)?.process?.pid;
   expect(pid).toBeGreaterThan(0);
   await expect
-    .poll(() => host.store.getRun(run.runId)?.status, { timeout: 9000 })
+    .poll(() => host.store.getRun(run.runId)?.status, {
+      timeout: timeMs + 4000,
+    })
     .toBe("cancelled");
   await expect
     .poll(
@@ -262,16 +265,16 @@ it("measures continuous real Engine cancellation against actual deadline without
   const elapsed = performance.now() - start;
   await evidence("real-cancellation", {
     elapsedMs: elapsed,
-    excessOverBudgetMs: elapsed - 5000,
+    excessOverBudgetMs: elapsed - timeMs,
     firstResponseMs: model.firstAt() - start,
     run: host.store.getRun(run.runId),
     ledger: readBudget(host.store, goal.id),
   });
-  expect(elapsed - 5000).toBeLessThanOrEqual(2000);
+  expect(elapsed - timeMs).toBeLessThanOrEqual(2000);
   expect(host.store.listGoals().find((g) => g.id === goal.id)?.status).toBe(
     "budget_exceeded",
   );
-}, 18000);
+}, 24000);
 it("attributes real shared proxy main child retry calls exactly once", async () => {
   const { host, project, session } = await fixture();
   const model = await localModel();

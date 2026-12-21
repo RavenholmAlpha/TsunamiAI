@@ -380,36 +380,52 @@ async function copyEntries(
   from: string,
   names: string[],
   to: string,
+  filter?: (source: string) => boolean,
 ): Promise<void> {
   for (const name of names)
     await fs.cp(path.join(from, name), path.join(to, name), {
       recursive: true,
+      ...(filter ? { filter } : {}),
     });
 }
 
 /** Copies the data directory while the Host is using it. */
 async function copyRunningData(dataDir: string, target: string): Promise<void> {
   const entries = await userData(dataDir);
+  // SQLite holds Windows byte-range locks on active -shm files, and -wal/-shm
+  // are replaced below by a consistent online SQLite backup anyway.
+  const skipWalSidecars = (source: string) =>
+    !source.endsWith(".db-wal") && !source.endsWith(".db-shm");
   if (process.platform === "darwin" && entries.length) {
     // Clones the files on APFS, which Node cannot do: a library of several
-    // gigabytes takes a second and no disk space.
+    // gigabytes takes a second and no disk space. Fall back to a normal copy
+    // when the data directory is on a non-APFS volume (exFAT/HFS+/network).
     try {
       await promisify(execFile)("/bin/cp", [
         "-cpR",
         ...entries.map((name) => path.join(dataDir, name)),
         target,
       ]);
-    } catch (error) {
-      const { stderr } = error as { stderr?: string };
-      throw new Error(`Backup failed: ${stderr?.trim() || String(error)}`);
+    } catch {
+      for (const name of await fs.readdir(target))
+        await fs.rm(path.join(target, name), { recursive: true, force: true });
+      await copyEntries(dataDir, entries, target, skipWalSidecars);
     }
-  } else await copyEntries(dataDir, entries, target);
+  } else await copyEntries(dataDir, entries, target, skipWalSidecars);
   // Database and write-ahead log cannot be copied as files at one moment.
-  for (const log of await fs.readdir(target, { recursive: true })) {
-    if (!log.endsWith(".db-wal")) continue;
+  const allowedTop = new Set(entries);
+  const walLogs = (await fs.readdir(dataDir, { recursive: true })).filter(
+    (entry) => {
+      if (!entry.endsWith(".db-wal")) return false;
+      const top = entry.split(path.sep)[0];
+      return top !== undefined && allowedTop.has(top);
+    },
+  );
+  for (const log of walLogs) {
     const name = log.slice(0, -"-wal".length);
     for (const suffix of ["", "-wal", "-shm"])
       await fs.rm(path.join(target, name + suffix), { force: true });
+    await fs.mkdir(path.dirname(path.join(target, name)), { recursive: true });
     const database = new Database(path.join(dataDir, name), { readonly: true });
     try {
       // All pages in one step, so that a busy writer cannot restart the copy.

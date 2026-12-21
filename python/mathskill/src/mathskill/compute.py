@@ -38,14 +38,13 @@ from .sci_ops import (
     execute_solve_equation,
     expr_to_latex,
 )
-from .workers import python_command, run_process
+from .task_runner import MAX_TASK_BYTES, run_task
 from .transforms import (
     execute_integral_transform,
     execute_series_sum,
     reduce_periodic_bessel_integral,
 )
 
-MAX_TASK_BYTES = 262_144
 PB_PER_GEV_MINUS_2 = 3.893793656e8
 
 OPERATIONS = frozenset(
@@ -777,28 +776,3 @@ def execute_task(task: dict) -> dict:
     if "task_id" in task:
         response["task_id"] = task["task_id"]
     return response
-
-
-def run_task(task: dict, timeout: float = 30, should_stop: Callable[[], bool] = lambda: False) -> dict:
-    """Execute arbitrary tasks in a subprocess, with a wall-clock deadline."""
-    if not isinstance(timeout, (int, float)) or isinstance(timeout, bool) or not math.isfinite(timeout) or timeout <= 0:
-        raise ValueError("timeout must be finite and positive")
-    try:
-        payload = json.dumps(task, allow_nan=False)
-    except (TypeError, ValueError) as exc:
-        return {"status": "error", "error": {"type": "ValueError", "message": str(exc)}}
-    if len(payload) > MAX_TASK_BYTES:
-        return {"status": "error", "error": {"type": "ValueError", "message": "task is too large"}}
-    try:
-        child = run_process(
-            python_command("mathskill.compute_worker"),
-            input=payload.encode("ascii"),
-            timeout=timeout,
-            should_stop=should_stop,
-        )
-    except subprocess.TimeoutExpired:
-        return {"status": "error", "error": {"type": "TimeoutError", "message": "task timed out"}}
-    try:
-        return json.loads(child.stdout)
-    except json.JSONDecodeError:
-        return {"status": "error", "error": {"type": "WorkerError", "message": "worker failed without valid JSON"}}

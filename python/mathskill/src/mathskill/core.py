@@ -38,8 +38,11 @@ def validate_id(value: str) -> str:
 
 
 def read_json(path: Path) -> dict:
+    path = Path(path)
     try:
-        return json.loads(Path(path).read_text(encoding="utf-8-sig"))
+        if path.is_dir():
+            raise IsADirectoryError(errno.EISDIR, os.strerror(errno.EISDIR), str(path))
+        return json.loads(path.read_text(encoding="utf-8-sig"))
     except (ValueError, OSError) as exc:
         raise MathSkillError(f"Cannot read JSON {path}: {exc}") from exc
 
@@ -103,8 +106,11 @@ def read_jsonl_lines(path: Path) -> tuple[list, list[tuple[int, str]]]:
     """Return the records of a JSON-lines file, and the number and fault of every line that is none."""
     records: list = []
     faults: list[tuple[int, str]] = []
+    path = Path(path)
     try:
-        with Path(path).open("rb") as handle:
+        if path.is_dir():
+            raise IsADirectoryError(errno.EISDIR, os.strerror(errno.EISDIR), str(path))
+        with path.open("rb") as handle:
             for number, line in enumerate(handle, 1):
                 if line.strip():
                     try:
