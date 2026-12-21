@@ -266,7 +266,10 @@ it.each(
         ),
       ).toEqual(["r1"]);
       await workflow
-        .getByRole("button", { name: label("当前任务", "Task"), exact: true })
+        .getByRole("button", {
+          name: label("研究对话", "Research"),
+          exact: true,
+        })
         .click();
       await workflow
         .getByRole("button", {

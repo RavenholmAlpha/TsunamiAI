@@ -186,7 +186,12 @@ const copyFilter = (src) => {
   if (base === "__pycache__" || base === ".pytest_cache" || base.endsWith(".pyc")) {
     return false;
   }
-  return true;
+  // The launchers of pip, f2py and others only work in the folder pip made them for.
+  if (path.dirname(src) === path.join(runtimeSource, "bin")) {
+    return base.startsWith("python");
+  }
+  // The test suites of the scientific packages; nothing imports them at run time.
+  return base !== "tests" || !src.includes(`${path.sep}site-packages${path.sep}`);
 };
 
 await fs.cp(runtimeSource, destination, {
@@ -209,6 +214,21 @@ const stagedPython = path.join(destination, ...relativePython.split("/"));
 
 let versions = {};
 if (targetPlatform === process.platform && targetArch === process.arch) {
+  // The installed kernel must not write into the app, so all bytecode is shipped.
+  // Python would reject timestamped bytecode because packaging changes file times.
+  const compiled = spawnSync(
+    stagedPython,
+    [
+      ...["-m", "compileall", "-q", "-j", "0", "-s", destination],
+      ...["--invalidation-mode", "unchecked-hash", destination],
+    ],
+    { encoding: "utf8" },
+  );
+  if (compiled.status !== 0) {
+    console.warn(
+      `Some Python modules could not be compiled and will load more slowly:\n${compiled.stdout}${compiled.stderr}`,
+    );
+  }
   const probe = spawnSync(
     stagedPython,
     [
@@ -231,6 +251,7 @@ if (targetPlatform === process.platform && targetArch === process.arch) {
         ...process.env,
         PYTHONPATH: destMathskillSrc,
         PYTHONNOUSERSITE: "1",
+        PYTHONDONTWRITEBYTECODE: "1",
         MPLBACKEND: "Agg",
       },
       encoding: "utf8",

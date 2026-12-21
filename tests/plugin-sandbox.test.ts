@@ -76,6 +76,63 @@ describe("plugin sandbox", () => {
     expect(result.spawn).toBe("ERR_ACCESS_DENIED");
   });
 
+  it.each(["index.mjs", "index.cjs"])(
+    "runs %s from a data folder behind a link and reads the project under both names",
+    async (entry) => {
+      const root = await fs.realpath(
+        await fs.mkdtemp(path.join(os.tmpdir(), "tsunami-plugin-link-")),
+      );
+      roots.push(root);
+      const type = process.platform === "win32" ? "junction" : "dir";
+      for (const name of ["data", "project"]) {
+        await fs.mkdir(path.join(root, name));
+        await fs.symlink(
+          path.join(root, name),
+          path.join(root, `${name}-link`),
+          type,
+        );
+      }
+      await fs.writeFile(path.join(root, "project", "a.txt"), "inside");
+      await fs.writeFile(path.join(root, "secret.txt"), "top-secret");
+      const source = path.join(root, "source");
+      await fs.mkdir(source);
+      await fs.writeFile(
+        path.join(source, "plugin.json"),
+        JSON.stringify({
+          id: "linked",
+          name: "Linked",
+          version: "1.0.0",
+          entry,
+          permissions: ["filesystem:read"],
+        }),
+      );
+      const read = `(c) => c.input.map((file) => {
+        try { return fs.readFileSync(file, "utf8"); } catch (error) { return error.code; }
+      })`;
+      await fs.writeFile(
+        path.join(source, entry),
+        entry.endsWith(".cjs")
+          ? `const fs = require("node:fs"); exports.run = ${read};`
+          : `import fs from "node:fs"; export const run = ${read};`,
+      );
+      const data = path.join(root, "data-link");
+      const store = new RuntimeStore(data);
+      stores.push(store);
+      const manager = new PluginManager(store, data);
+      await manager.installLocal(source);
+      expect(
+        await manager.invoke("linked", {
+          cwd: path.join(root, "project-link"),
+          input: [
+            path.join(root, "project-link", "a.txt"),
+            path.join(root, "project", "a.txt"),
+            path.join(root, "secret.txt"),
+          ],
+        }),
+      ).toEqual(["inside", "inside", "ERR_ACCESS_DENIED"]);
+    },
+  );
+
   it("maps capabilities to permission flags", () => {
     expect(pluginPermissionArgs("/p", [])).toEqual([
       "--permission",

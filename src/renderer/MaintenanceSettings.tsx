@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import type { Language } from "../shared/contracts";
 import { StatusBadge, useConfirm } from "./ui/index.js";
+import { describeFailure } from "./ui/TechnicalErrorDetails";
 
 type MaintenanceMethod =
   | "updateStatus"
@@ -228,7 +229,7 @@ export function MaintenanceSettings({
       ) : null}
       {error ? (
         <p className="maintenance-alert" role="alert">
-          {error}
+          {describeFailure(error, language)}
         </p>
       ) : null}
       {notice ? (

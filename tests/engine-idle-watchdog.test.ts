@@ -102,3 +102,45 @@ it("fails a run closed when Engine accepts the prompt and then goes silent", asy
     await adapter.dispose();
   }
 }, 60_000);
+
+it("does not count the time in which the Host works on a tool call", async () => {
+  const engineRoot = await makeSilentEngineRoot();
+  const projectRoot = await fs.mkdtemp(
+    path.join(os.tmpdir(), "tsunami-idle-proj-"),
+  );
+  roots.push(projectRoot);
+  let working = true;
+  const adapter = new EngineAdapter({
+    projectRoot,
+    engineRoot,
+    model: {
+      protocol: "openai-chat",
+      baseUrl: "http://127.0.0.1:1/v1",
+      modelId: "fixture",
+      apiKey: "sk-fixture",
+    },
+    persistSession: false,
+    enableTools: false,
+    mcpTools: {
+      url: "http://127.0.0.1:1/call",
+      token: "fixture",
+      tools: [],
+      busy: () => working,
+    },
+  });
+  const work = setTimeout(() => {
+    working = false;
+  }, 4_000);
+  try {
+    const result = await adapter.run({
+      message: "hello",
+      timeoutMs: 30_000,
+      idleTimeoutMs: 1_000,
+    });
+    expect(working).toBe(false);
+    expect(result.error ?? "").toMatch(/no activity/i);
+  } finally {
+    clearTimeout(work);
+    await adapter.dispose();
+  }
+}, 60_000);

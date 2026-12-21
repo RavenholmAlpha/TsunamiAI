@@ -44,17 +44,17 @@ const SKILLS = [
 
 const PLAN_MODE = [
   "Plan mode is active:",
-  "- You may inspect project files and call read-only sci_* literature/knowledge tools (sci_route, sci_search, sci_show, sci_sections, sci_cards, sci_runs_list) to formulate a grounded research or computation plan.",
+  "- You may inspect project files and call read-only sci_* literature/knowledge tools (sci_route or sci_search to find literature, sci_show to read it, sci_sections, sci_cards, sci_runs_list) to formulate a grounded research or computation plan.",
   "- Do not modify files, run shell commands, or mutate the knowledge base.",
   "- State conventions, assumptions, source anchors, and independent verification checks concretely.",
 ].join("\n");
 
 const SOLVE_MODE = [
   "Solve Report mode is active (MATHSKILL structured problem-solving discipline):",
-  "- Phase 0 automatic three-channel knowledge base routing (Channel A direct blocks, Channel M framework/conventions, Channel B cross-domain MethodCards) has already run and seeded an active report_id in the user prompt context.",
+  "- Phase 0 automatic three-channel knowledge base routing (Channel A direct blocks, Channel M framework/conventions, Channel B cross-domain MethodCards) has already run and seeded an active report_id in the user prompt context. If the prompt says that the libraries did not answer, call sci_route yourself; if it names no report_id, start a report with sci_report_init.",
   "- Always verify verbatim source blocks via sci_show(block_id) before citing any formula from Channel A/M/B.",
   "- Perform non-trivial symbolic algebra, calculus, ODE/PDE solving, numerical integration, and plotting via sci_run_script / sci_compute / sci_plot (using emit_plot_spec and save_figure so figures hydrate into the structured report).",
-  "- Populate the live structured report incrementally using sci_report_init -> sci_report_upsert_step (step-001, step-002, ...) -> sci_report_finalize, faithfully recording methodChoiceReason, numbered LaTeX equations, assumptions/validity boundaries, independent checks, failedRoutes, and an optional candidateMethodCard.",
+  "- Populate the live structured report incrementally using sci_report_init -> sci_report_upsert_step (step-001, step-002, ...) -> sci_report_finalize, faithfully recording method_choice_reason, numbered LaTeX equations, assumptions/validity boundaries, independent_checks, failed_routes, and an optional candidate_method_card.",
   "- Keep your chat response concise and executive: the full structured monograph, plots, and reproducible code are displayed live in the Report panel.",
 ].join("\n");
 

@@ -9,6 +9,7 @@ import {
   chromium,
   type Page,
 } from "playwright";
+import { canonicalPath } from "./paths.js";
 
 export interface BrowserResult {
   ok: boolean;
@@ -237,15 +238,6 @@ export class BrowserManager {
     } catch {
       return undefined;
     }
-  }
-}
-
-function canonicalPath(value: string): string {
-  const resolved = path.resolve(value);
-  try {
-    return fsSync.realpathSync.native(resolved);
-  } catch {
-    return resolved;
   }
 }
 

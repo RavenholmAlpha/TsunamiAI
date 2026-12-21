@@ -19,6 +19,7 @@ import {
   VERIFICATION_OPERATION_EVENT,
 } from "./ui/goalVerificationOperation";
 import { Button } from "./ui/index";
+import { describeFailure } from "./ui/TechnicalErrorDetails";
 export type QualityRequest = (
   method: HostMethod,
   params: Record<string, unknown>,
@@ -181,6 +182,15 @@ export function GoalQualityDetails({
           <p title={pendingVerification.criterionText}>
             {pendingVerification.criterionText ??
               (zh ? "原验收项未知" : "Original criterion unknown")}
+          </p>
+          <p className="goal-quality-note">
+            {[
+              pendingVerification.goalId,
+              pendingVerification.criterionId,
+              pendingVerification.operationId,
+            ]
+              .filter(Boolean)
+              .join(" · ")}
           </p>
           <Button
             type="button"
@@ -478,7 +488,7 @@ export function GoalQualityDetails({
         <h4>{zh ? "预算" : "Budget"}</h4>
         <div className="goal-budget-blocks">
           <div className="goal-budget-block">
-            <span>{zh ? "步骤" : "Steps"}</span>
+            <span>{zh ? "运行次数" : "Runs"}</span>
             <b>{goal.budget.steps}</b>
             <small>{zh ? "上限" : "cap"}</small>
           </div>
@@ -557,7 +567,7 @@ export function GoalQualityDetails({
                 ? "结果未知，必须查询后处理。"
                 : "Outcome unknown. Reconcile before another action."
               : ""}
-            {error}
+            {describeFailure(error, zh ? "zh-CN" : "en-US")}
           </span>
           <div className="goal-quality-error-actions">
             {unknown && operationId && (
@@ -619,7 +629,7 @@ export function GoalQualityDetails({
                   name,
                   label: (
                     {
-                      steps: zh ? "步骤上限" : "Step cap",
+                      steps: zh ? "运行次数上限" : "Run limit",
                       // The dialog is asserted by label; keep the field named
                       // "Tokens" in both languages.
                       tokens: "Tokens",

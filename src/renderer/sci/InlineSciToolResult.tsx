@@ -1,9 +1,10 @@
 import type { Language } from "../../shared/contracts.js";
 import type { SciPlotSpec } from "../../shared/sci-contracts.js";
+import { renderLatexHtml } from "../../shared/sci-inline-math.js";
 import { normalizeSciPlotSpec } from "../../shared/sci-plot-normalize.js";
+import { runStatusLabel } from "../../shared/sci-report-labels.js";
 import { AppIcon } from "../AppIcons";
 import type { DockPanelId } from "../rightDockState";
-import { renderLatexHtml } from "./mathRender";
 import { SciChart } from "./SciChart";
 
 export interface InlineSciSummary {
@@ -17,7 +18,10 @@ export interface InlineSciSummary {
   blockId?: string;
   resultLatex?: string;
   plotSpec?: SciPlotSpec;
+  /** The result came without the data of its plot, which only the archived run has. */
+  plotLeftOut?: boolean;
   stdoutSnippet?: string;
+  error?: string;
   verbatimSnippet?: string;
   sourcePath?: string;
   page?: number;
@@ -76,6 +80,12 @@ export function parseInlineSciResult(
         ? parsePlotSpec(inner.plot_specs[0])
         : undefined) ??
       parsePlotSpec(root.plot_spec);
+    // An answer too long for the model has a sentence in place of its plot data.
+    const plotLeftOut =
+      !plotSpec &&
+      [inner.plot_spec, inner.plot_specs, root.plot_spec].some(
+        (spec) => typeof spec === "string",
+      );
     const resultLatex =
       typeof inner.result_latex === "string"
         ? inner.result_latex
@@ -105,7 +115,13 @@ export function parseInlineSciResult(
           ? inner.scientific_status
           : undefined;
 
-    if (!plotSpec && !resultLatex && !runId && !stdout) return null;
+    const stderr = typeof root.stderr === "string" ? root.stderr.trim() : "";
+    const error =
+      status === "error"
+        ? String(asRecord(root.error)?.message ?? stderr.slice(-600))
+        : undefined;
+
+    if (!plotSpec && !resultLatex && !runId && !stdout && !error) return null;
 
     const kind =
       plotSpec || toolName === "sci_plot"
@@ -131,7 +147,9 @@ export function parseInlineSciResult(
       runId,
       resultLatex,
       plotSpec,
+      plotLeftOut,
       stdoutSnippet: stdout,
+      error,
     };
   }
 
@@ -259,8 +277,12 @@ function formatSciStatusBadge(status: string, zh: boolean): string {
     supported_under_assumptions: ["假设下成立", "Supported"],
     partially_checked: ["部分核验", "Partial"],
     disputed: ["存在争议", "Disputed"],
+    queued_for_human_signoff: ["待人工签核", "Awaiting sign-off"],
+    cancelled: ["已取消", "Cancelled"],
+    failed: ["失败", "Failed"],
+    error: ["失败", "Failed"],
   };
-  return map[status]?.[zh ? 0 : 1] ?? status;
+  return map[status]?.[zh ? 0 : 1] ?? runStatusLabel(status, zh);
 }
 
 export function InlineSciToolResult({
@@ -272,7 +294,7 @@ export function InlineSciToolResult({
   const statusTone =
     summary.status === "error" || summary.status === "failed"
       ? "err"
-      : summary.kind === "review"
+      : summary.kind === "review" || summary.status === "cancelled"
         ? "warn"
         : "ok";
 
@@ -307,7 +329,7 @@ export function InlineSciToolResult({
           {summary.runId && (
             <code className="sci-badge-mono">{summary.runId}</code>
           )}
-          {summary.scientificStatus && (
+          {summary.scientificStatus && statusTone !== "err" && (
             <span
               className={`sci-pill ${statusTone}`}
               title={summary.scientificStatus}
@@ -315,9 +337,12 @@ export function InlineSciToolResult({
               {formatSciStatusBadge(summary.scientificStatus, zh)}
             </span>
           )}
-          {!summary.scientificStatus && summary.status && (
-            <span className={`sci-pill ${statusTone}`}>{summary.status}</span>
-          )}
+          {(!summary.scientificStatus || statusTone === "err") &&
+            summary.status && (
+              <span className={`sci-pill ${statusTone}`}>
+                {formatSciStatusBadge(summary.status, zh)}
+              </span>
+            )}
         </div>
         {onOpenPanel && (
           <button
@@ -355,6 +380,18 @@ export function InlineSciToolResult({
             publicationFrame
           />
         </div>
+      )}
+
+      {summary.plotLeftOut && (
+        <div className="inline-sci-meta">
+          {zh
+            ? "图表数据太大，没有随对话保存；完整的图在这次计算的留档里，可在绘图台查看。"
+            : "The chart data was too large to keep in the conversation; the archived run has the whole chart, see it in Compute & Plot."}
+        </div>
+      )}
+
+      {summary.error && (
+        <pre className="inline-sci-snippet">{summary.error}</pre>
       )}
 
       {summary.stdoutSnippet && !summary.plotSpec && !summary.resultLatex && (

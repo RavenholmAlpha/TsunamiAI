@@ -56,6 +56,36 @@ describe("renderMarkdown", () => {
     }
   });
 
+  it("renders the label of a link by the same rules as other text", () => {
+    for (const href of ["https://example.com", "javascript:alert(1)"]) {
+      const html = renderMarkdown(
+        `[<img src=x onerror=alert(1)> **bold**](${href})`,
+      );
+      expect(html, href).not.toContain("<img");
+      expect(html, href).toContain("&lt;img");
+      expect(html, href).toContain("<strong>bold</strong>");
+    }
+  });
+
+  it("shows an image as the link to it, which asks the network for nothing", () => {
+    const image = "https://example.invalid/p.png";
+    const link = (href: string, label: string) =>
+      `<p><a href="${href}" target="_blank" rel="noopener noreferrer">${label}</a></p>\n`;
+    for (const [markdown, html] of [
+      [
+        `![远程 **图** <b>](${image})`,
+        link(image, "远程 <strong>图</strong> &lt;b&gt;"),
+      ],
+      [`![](${image})`, link(image, image)],
+      // The image of a link is only its text: one link holds no other.
+      [
+        `[**![徽章](${image})**](https://example.com)`,
+        link("https://example.com", "<strong>徽章</strong>"),
+      ],
+    ] as const)
+      expect(renderMarkdown(markdown)).toBe(html);
+  });
+
   it("keeps safe links and escapes titles", () => {
     const html = renderMarkdown(
       '[docs](https://example.com "a\\" onmouseover=\\"x")',

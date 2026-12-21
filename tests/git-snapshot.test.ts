@@ -46,20 +46,15 @@ describe("git working-tree snapshots", () => {
     await fs.writeFile(path.join(dir, "tracked.txt"), "dirty snapshot\n");
     const indexBefore = await fs.readFile(path.join(dir, ".git", "index"));
     const original = git.run.bind(git);
-    const observations: Array<{ directoryMode: number; indexMode?: number }> =
-      [];
+    const observations: Array<{ directory: string; mode: number }> = [];
     const spy = vi
       .spyOn(git, "run")
       .mockImplementation(async (cwd, args, timeout, env) => {
         if (env?.GIT_INDEX_FILE) {
           const directory = path.dirname(env.GIT_INDEX_FILE);
-          const directoryStat = await fs.stat(directory);
-          const indexStat = await fs
-            .stat(env.GIT_INDEX_FILE)
-            .catch(() => undefined);
           observations.push({
-            directoryMode: directoryStat.mode,
-            ...(indexStat ? { indexMode: indexStat.mode } : {}),
+            directory,
+            mode: (await fs.stat(directory)).mode,
           });
         }
         return original(cwd, args, timeout, env);
@@ -67,13 +62,15 @@ describe("git working-tree snapshots", () => {
     try {
       expect(await git.worktreeTree(dir)).toBeTruthy();
       expect(observations.length).toBeGreaterThan(0);
-      if (process.platform !== "win32") {
-        for (const observation of observations) {
-          expect(observation.directoryMode & 0o077).toBe(0);
-          if (observation.indexMode !== undefined)
-            expect(observation.indexMode & 0o077).toBe(0);
-        }
+      // Git replaces the index file and gives the new one the usual mode, so
+      // its private folder is what keeps other users out, from start to end.
+      for (const { directory, mode } of observations) {
+        expect(directory).toBe(observations[0]!.directory);
+        if (process.platform !== "win32") expect(mode & 0o077).toBe(0);
       }
+      await expect(fs.stat(observations[0]!.directory)).rejects.toThrow(
+        /ENOENT/,
+      );
       expect(await fs.readFile(path.join(dir, ".git", "index"))).toEqual(
         indexBefore,
       );
@@ -112,7 +109,7 @@ describe("git working-tree snapshots", () => {
     await fs.writeFile(path.join(dir, "created.txt"), "new\n");
     await fs.writeFile(path.join(dir, "ignored.log"), "log\n");
 
-    const result = await git.restoreSnapshot(dir, snap!.ref);
+    const result = await git.restoreSnapshot(dir, snap!.ref, "before");
     expect(result.ok).toBe(true);
     expect(result.removed).toEqual(["created.txt"]);
     expect(await read(dir, "tracked.txt")).toBe("dirty\n");
@@ -120,6 +117,98 @@ describe("git working-tree snapshots", () => {
     expect(await exists(dir, "created.txt")).toBe(false);
     // Ignored files were never captured and are left alone.
     expect(await exists(dir, "ignored.log")).toBe(true);
+  });
+
+  it("leaves the rest of the repository alone if the project is a subfolder", async () => {
+    const dir = await repo(true);
+    const project = path.join(dir, "论文");
+    await fs.mkdir(project);
+    await fs.writeFile(path.join(project, "text.md"), "v1\n");
+    // Ignored, so no snapshot has a copy of it.
+    await fs.writeFile(path.join(dir, ".gitignore"), "/论文/results.csv\n");
+    await fs.writeFile(path.join(project, "results.csv"), "measured\n");
+    const snap = await git.snapshot(project, "run-sub");
+
+    await fs.writeFile(path.join(project, "text.md"), "agent edit\n");
+    await fs.writeFile(path.join(project, "created.md"), "new\n");
+    await fs.writeFile(path.join(dir, "results.csv"), "other work\n");
+    await fs.writeFile(path.join(dir, "tracked.txt"), "other work\n");
+
+    expect(await git.restoreSnapshot(project, snap!.ref, "back")).toMatchObject(
+      { ok: true, removed: ["created.md"], restored: ["text.md"] },
+    );
+    expect(await read(project, "text.md")).toBe("v1\n");
+    expect(await exists(project, "created.md")).toBe(false);
+    expect(await read(project, "results.csv")).toBe("measured\n");
+    expect(await read(dir, "results.csv")).toBe("other work\n");
+    expect(await read(dir, "tracked.txt")).toBe("other work\n");
+  });
+
+  it("can give back everything that a restore took away", async () => {
+    const dir = await repo(true);
+    const snap = await git.snapshot(dir, "run-undo");
+    await fs.writeFile(path.join(dir, "tracked.txt"), "an hour of writing\n");
+    await fs.writeFile(path.join(dir, "我的笔记.md"), "my own notes\n");
+
+    const away = await git.restoreSnapshot(dir, snap!.ref, "before-rewind");
+    expect(away).toMatchObject({
+      ok: true,
+      removed: ["我的笔记.md"],
+      restored: ["tracked.txt"],
+      backup: "refs/tsunami/checkpoints/before-rewind",
+    });
+    expect(await exists(dir, "我的笔记.md")).toBe(false);
+
+    await git.restoreSnapshot(dir, away.backup!, "before-undo");
+    expect(await read(dir, "tracked.txt")).toBe("an hour of writing\n");
+    expect(await read(dir, "我的笔记.md")).toBe("my own notes\n");
+  });
+
+  it.skipIf(process.platform === "win32")(
+    "changes nothing if the present files cannot be saved first",
+    async () => {
+      const dir = await repo(true);
+      const snap = await git.snapshot(dir, "run-unsaved");
+      await fs.writeFile(path.join(dir, "tracked.txt"), "agent edit\n");
+      await fs.writeFile(path.join(dir, "secret.md"), "mine\n", { mode: 0 });
+
+      const result = await git.restoreSnapshot(dir, snap!.ref, "before-rewind");
+      expect(result).toMatchObject({ ok: false, removed: [], restored: [] });
+      expect(await read(dir, "tracked.txt")).toBe("agent edit\n");
+      expect(await exists(dir, "secret.md")).toBe(true);
+    },
+  );
+
+  it("keeps a repository that was put into the project", async () => {
+    const dir = await repo(true);
+    const snap = await git.snapshot(dir, "run-nested");
+    await fs.writeFile(path.join(dir, "tracked.txt"), "agent edit\n");
+    await fs.rename(await repo(true), path.join(dir, "cloned"));
+
+    expect(await git.restoreSnapshot(dir, snap!.ref, "back")).toMatchObject({
+      ok: true,
+      removed: [],
+    });
+    expect(await read(dir, "tracked.txt")).toBe("v1\n");
+    expect(await read(dir, "cloned/tracked.txt")).toBe("v1\n");
+  });
+
+  it("leaves the library, the run records and the reports of the project alone", async () => {
+    const dir = await repo(true);
+    await fs.writeFile(path.join(dir, "mathskill.json"), "{}\n");
+    const snap = await git.snapshot(dir, "run-library");
+    const own = ["catalog", "sources", "data/lancedb", "runs/reports"];
+    for (const folder of [...own, "data"]) {
+      await fs.mkdir(path.join(dir, folder), { recursive: true });
+      await fs.writeFile(path.join(dir, folder, "new.json"), "{}\n");
+    }
+
+    expect(await git.restoreSnapshot(dir, snap!.ref, "back")).toMatchObject({
+      ok: true,
+      removed: ["data/new.json"],
+    });
+    for (const folder of own)
+      expect(await exists(dir, `${folder}/new.json`), folder).toBe(true);
   });
 
   it.each([false, true])(
@@ -155,7 +244,9 @@ describe("git working-tree snapshots", () => {
       expect(tree.stdout).not.toContain("ignored.log");
       await fs.writeFile(path.join(dir, "tracked.txt"), "agent overwrite\n");
       await fs.writeFile(path.join(dir, "forced.txt"), "agent overwrite\n");
-      expect((await git.restoreSnapshot(dir, snap!.ref)).ok).toBe(true);
+      expect((await git.restoreSnapshot(dir, snap!.ref, "before")).ok).toBe(
+        true,
+      );
       expect(await read(dir, "tracked.txt")).toBe("tracked dirty\n");
       expect(await read(dir, "forced.txt")).toBe("forced dirty\n");
       expect(await read(dir, "ignored.log")).toBe("never capture\n");
@@ -181,7 +272,7 @@ describe("git working-tree snapshots", () => {
     expect(diff.ok, diff.stderr).toBe(true);
     expect(diff.stdout).not.toContain("tracked.txt");
     await fs.writeFile(path.join(dir, "tracked.txt"), "overwritten\n");
-    expect((await git.restoreSnapshot(dir, snap!.ref)).ok).toBe(true);
+    expect((await git.restoreSnapshot(dir, snap!.ref, "before")).ok).toBe(true);
     expect(await read(dir, "tracked.txt")).toBe("windows\r\nline\r\n");
   });
 
@@ -190,16 +281,16 @@ describe("git working-tree snapshots", () => {
     const snap = await git.snapshot(dir, "unborn");
     expect(snap).toBeDefined();
     await fs.writeFile(path.join(dir, "tracked.txt"), "changed\n");
-    const result = await git.restoreSnapshot(dir, snap!.ref);
+    const result = await git.restoreSnapshot(dir, snap!.ref, "before");
     expect(result.ok).toBe(true);
     expect(await read(dir, "tracked.txt")).toBe("v1\n");
   });
 
   it("refuses refs outside the checkpoint namespace and non-repos", async () => {
     const dir = await repo(true);
-    expect((await git.restoreSnapshot(dir, "refs/heads/master")).ok).toBe(
-      false,
-    );
+    expect(
+      (await git.restoreSnapshot(dir, "refs/heads/master", "before")).ok,
+    ).toBe(false);
     const plain = await fs.mkdtemp(path.join(os.tmpdir(), "tsunami-plain-"));
     dirs.push(plain);
     expect(await git.snapshot(plain, "x")).toBeUndefined();

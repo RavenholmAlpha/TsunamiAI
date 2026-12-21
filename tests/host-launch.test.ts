@@ -2,7 +2,11 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { expect, it, vi } from "vitest";
-import { connectOrLaunchHost, HostClient } from "../src/desktop/host-client.js";
+import {
+  connectOrLaunchHost,
+  HostClient,
+  type LaunchedHost,
+} from "../src/desktop/host-client.js";
 import { RuntimeHost } from "../src/runtime/host.js";
 
 it("reuses a live authenticated Host without launching or losing state", async () => {
@@ -25,6 +29,45 @@ it("reuses a live authenticated Host without launching or losing state", async (
   } finally {
     client.close();
     await host.stop();
+    await fs.rm(root, { recursive: true, force: true, maxRetries: 5 });
+  }
+});
+
+it("lets only one of two Hosts that start at the same time win", async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "tsunami-two-hosts-"));
+  const hosts = [new RuntimeHost(root), new RuntimeHost(root)];
+  const client = new HostClient(root);
+  let proceed!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    proceed = resolve;
+  });
+  const unlink = fs.unlink.bind(fs);
+  const spy = vi.spyOn(fs, "unlink").mockImplementationOnce(async (target) => {
+    await gate;
+    return unlink(target);
+  });
+  try {
+    // The first has seen that no Host is running, then the second overtakes it.
+    const slow = hosts[0]!.start();
+    await vi.waitFor(() => expect(spy).toHaveBeenCalled());
+    const quick = hosts[1]!.start();
+    await Promise.allSettled([quick]);
+    proceed();
+    const starts = await Promise.allSettled([slow, quick]);
+    const running = starts.filter((start) => start.status === "fulfilled");
+    expect(running).toHaveLength(1);
+    expect(starts.find((start) => start.status === "rejected")?.reason).toEqual(
+      new Error("Runtime Host already running"),
+    );
+    // The one that runs is also the one that clients find.
+    expect(await client.request("hostStatus")).toMatchObject({
+      status: "ready",
+    });
+  } finally {
+    proceed();
+    spy.mockRestore();
+    client.close();
+    await Promise.all(hosts.map((host) => host.stop()));
     await fs.rm(root, { recursive: true, force: true, maxRetries: 5 });
   }
 });
@@ -89,6 +132,48 @@ it("launches for an invalid discovery record without trusting its PID", async ()
     expect(host.store.listProjects()).toEqual([]);
   } finally {
     if (launched) await host.stop();
+    await fs.rm(root, { recursive: true, force: true, maxRetries: 5 });
+  }
+});
+
+it("says at once how a started Host ended instead of waiting for it", async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "tsunami-dead-start-"));
+  const started = Date.now();
+  try {
+    await expect(
+      connectOrLaunchHost(root, () => {
+        const launched: LaunchedHost = {};
+        setTimeout(() => {
+          launched.ended = "the disk is full";
+        }, 50);
+        return launched;
+      }),
+    ).rejects.toThrow("the disk is full");
+    expect(Date.now() - started).toBeLessThan(3_000);
+  } finally {
+    await fs.rm(root, { recursive: true, force: true, maxRetries: 5 });
+  }
+});
+
+it("waits for a busy Host after the one it started gave way to it", async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "tsunami-busy-host-"));
+  const host = new RuntimeHost(root);
+  const internals = host as unknown as {
+    dispatch(method: string, params: Record<string, unknown>): Promise<unknown>;
+  };
+  const dispatch = internals.dispatch.bind(host);
+  const busy = new Promise<void>((resolve) => setTimeout(resolve, 2_000));
+  vi.spyOn(internals, "dispatch").mockImplementation(async (method, params) => {
+    await busy;
+    return dispatch(method, params);
+  });
+  try {
+    await host.start();
+    const launch = vi.fn(() => ({ ended: "Runtime Host already running" }));
+    await connectOrLaunchHost(root, launch);
+    expect(launch).toHaveBeenCalledTimes(1);
+  } finally {
+    await host.stop();
     await fs.rm(root, { recursive: true, force: true, maxRetries: 5 });
   }
 });

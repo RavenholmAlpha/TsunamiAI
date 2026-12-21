@@ -9,16 +9,28 @@ afterAll(async () => {
   for (const dir of dirs) await fs.rm(dir, { recursive: true, force: true });
 });
 
-const entry = (id: string, role: string, text: string) =>
+/** When a message of the fixture was written. */
+const at = (minute: number) => `2026-01-01T00:0${minute}:00.000Z`;
+
+const entry = (id: string, role: string, text: string, minute: number) =>
   JSON.stringify({
     type: "message",
     id,
     parentId: null,
-    timestamp: "2026-01-01T00:00:00.000Z",
+    timestamp: at(minute),
     message: { role, content: [{ type: "text", text }] },
   });
 
-async function source(): Promise<{ dir: string; target: string }> {
+const TWO_TURNS = [
+  entry("1", "user", "first", 1),
+  entry("2", "assistant", "answer one", 1),
+  entry("3", "user", "second", 2),
+  entry("4", "assistant", "answer two", 2),
+];
+
+async function source(
+  entries = TWO_TURNS,
+): Promise<{ dir: string; target: string }> {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "tsunami-fork-"));
   dirs.push(root);
   const dir = path.join(root, "src");
@@ -27,10 +39,7 @@ async function source(): Promise<{ dir: string; target: string }> {
     path.join(dir, "2026-01-01_old.jsonl"),
     [
       JSON.stringify({ type: "session", id: "old", version: 3, cwd: root }),
-      entry("1", "user", "first"),
-      entry("2", "assistant", "answer one"),
-      entry("3", "user", "second"),
-      entry("4", "assistant", "answer two"),
+      ...entries,
     ].join("\n"),
   );
   return { dir, target: path.join(root, "dst") };
@@ -44,7 +53,7 @@ describe("Engine session fork", () => {
       sourceSessionId: "old",
       targetDir: target,
       targetSessionId: "new",
-      keepUserTurns: 1,
+      before: at(2),
     });
     expect(file).toBeDefined();
     const lines = (await fs.readFile(file!, "utf8"))
@@ -64,7 +73,7 @@ describe("Engine session fork", () => {
       sourceSessionId: "old",
       targetDir: target,
       targetSessionId: "new",
-      keepUserTurns: 0,
+      before: at(1),
     });
     const lines = (await fs.readFile(file!, "utf8")).trim().split("\n");
     expect(lines).toHaveLength(1);
@@ -78,8 +87,32 @@ describe("Engine session fork", () => {
         sourceSessionId: "missing",
         targetDir: target,
         targetSessionId: "new",
-        keepUserTurns: 1,
       }),
     ).toBeUndefined();
+  });
+
+  it("keeps an answer whole that went on after an interruption", async () => {
+    // The run that went on gave the Engine a message of its own.
+    const { dir, target } = await source([
+      entry("1", "user", "first", 1),
+      entry("2", "assistant", "answer", 1),
+      entry("3", "user", "The previous run was interrupted. Go on.", 2),
+      entry("4", "assistant", "answer goes on", 2),
+      entry("5", "user", "second", 3),
+      entry("6", "assistant", "answer two", 3),
+    ]);
+    const file = await forkEngineSessionFile({
+      sourceDir: dir,
+      sourceSessionId: "old",
+      targetDir: target,
+      targetSessionId: "new",
+      before: at(3),
+    });
+    const ids = (await fs.readFile(file!, "utf8"))
+      .trim()
+      .split("\n")
+      .slice(1)
+      .map((line) => JSON.parse(line).id);
+    expect(ids).toEqual(["1", "2", "3", "4"]);
   });
 });

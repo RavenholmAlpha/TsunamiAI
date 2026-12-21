@@ -1,5 +1,17 @@
 import crypto from "node:crypto";
-import type { SciReviewProposal } from "../../shared/sci-contracts.js";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import type {
+  SciCardPage,
+  SciDocumentPage,
+  SciJobRecord,
+  SciLibraryTaskKind,
+  SciMethodCard,
+  SciRadarPage,
+  SciReviewProposal,
+} from "../../shared/sci-contracts.js";
+import { bareFormula } from "../../shared/sci-inline-math.js";
 import type {
   SciReportCandidateMethodCard,
   SciReportConvention,
@@ -10,28 +22,36 @@ import type {
   SciReportTable,
   SciSolveReport,
 } from "../../shared/sci-report-contracts.js";
-import type { ApprovalRequest } from "../agent-engine.js";
 import {
   assertComputeBudget,
   recordComputeUsage,
   sessionGoalId,
 } from "../goal-budget.js";
 import type { McpAgentTool, McpAgentToolProvider } from "../mcp-tool-source.js";
+import { requireProjectFolder } from "../project-folder.js";
 import type { RuntimeStore } from "../store.js";
+import { startLibraryTask } from "./sci-library-tasks.js";
+import { type SciToolTier, sciToolsForTier } from "./sci-policy.js";
 import {
-  isSciMutateTool,
-  type SciToolTier,
-  sciToolsForTier,
-} from "./sci-policy.js";
-import {
+  branchCopyOf,
+  type ContinuedSolveReport,
+  continueSolveReport,
   createGroundedSolveReport,
+  hasSameAnswer,
   hydrateReportRuns,
+  loadHydratedRun,
   normalizeSciPlotSpec,
   readSciReport,
+  removeSciReportStep,
+  reportBeforeRun,
   saveSciReport,
   upsertSciReportStep,
+  withOnlyRemovals,
 } from "./sci-report-store.js";
-import type { SciRuntimeManager } from "./sci-runtime.js";
+import {
+  SciRequestTimeoutError,
+  type SciRuntimeManager,
+} from "./sci-runtime.js";
 
 export interface SciToolContext {
   projectId: string;
@@ -41,20 +61,97 @@ export interface SciToolContext {
   runId: string;
   tier: SciToolTier;
   activeReportId?: string;
-  onReportActive?: (reportId: string) => void;
+  /** Set if the active report is one that this run continues. */
+  continued?: ContinuedSolveReport;
+  /** The run goes on in this report; with anotherProblem, what it has computed belongs to the last. */
+  onReportActive?: (reportId: string, anotherProblem?: boolean) => void;
+  /** What the user has asked for in this run. */
+  prompt?: string;
+  /** The run goes on in another report of earlier messages than the one it started in, or in none. */
+  onContinued?: (continued: ContinuedSolveReport | undefined) => void;
   externalLiteratureRoots?: string[];
   defaultEmbeddingProfile?: string;
   store?: RuntimeStore;
-  approve?: (request: ApprovalRequest) => Promise<boolean>;
   onEvent?: (type: string, payload: Record<string, unknown>) => void;
 }
 
-const ALL_SCI_TOOL_SPECS: readonly McpAgentTool[] = [
+/** How long one tool call may take; what needs longer runs as a background job. */
+const TOOL_CALL_LIMIT_MS = 290_000;
+/** Leaves a computation time to start and to be stored within one tool call. */
+const MAX_SECONDS_IN_CALL = 240;
+/** How long a tool call waits for a library task before it leaves it to the background. */
+const LIBRARY_TASK_WAIT_MS = 150_000;
+/** How long the libraries may take to look up the source blocks that a report cites. */
+const BLOCK_CHECK_LIMIT_MS = 20_000;
+/** What the kernel accepts as an ID; a model also invents names that are none. */
+const BLOCK_ID_FORM = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,99}$/;
+/**
+ * The errors of a kernel that could not be asked. What it answers itself begins with the type
+ * of its error.
+ */
+const NO_KERNEL_ANSWER =
+  /^(Sci |Failed to launch Sci |Timed out waiting for Sci )/;
+/** Two curves of 2000 points or a heat map of 50 x 50 fit into this. */
+const MAX_COMPUTATION_CHARS = 100_000;
+/** The Engine accepts 4 MiB for an answer, its text included. */
+const MAX_IMAGE_CHARS_PER_REPLY = 3 * 1024 * 1024;
+
+/** The part of JSON schema that the declarations below use. */
+interface ParameterSchema {
+  [keyword: string]: unknown;
+  description?: string;
+  properties?: Record<string, ParameterSchema>;
+  required?: readonly string[];
+  items?: ParameterSchema;
+}
+
+interface SciToolSpec extends McpAgentTool {
+  parameters: ParameterSchema;
+}
+
+interface ToolReply {
+  content: Array<Record<string, unknown>>;
+  structuredContent: unknown;
+  isError?: boolean;
+}
+
+/** The parameters of a tool that lists a part of the library. */
+function pageProperties(
+  limit: number,
+  maximum: number,
+  unit: string,
+): Record<string, ParameterSchema> {
+  return {
+    limit: {
+      type: "integer",
+      minimum: 1,
+      maximum,
+      description: `How many ${unit} to list (default ${limit})`,
+    },
+    offset: {
+      type: "integer",
+      minimum: 0,
+      description: "Pass next_offset of the previous answer for the next page",
+    },
+  };
+}
+
+const ALL_SCI_TOOL_SPECS: readonly SciToolSpec[] = [
   {
     name: "sci_project_status",
     description:
-      "Inspect TSUNAMI Sci kernel health, Python/SciPy/SymPy/LanceDB versions, registered documents, and embedding profiles for this project.",
-    parameters: { type: "object", properties: {} },
+      "Inspect TSUNAMI Sci kernel health, Python/SciPy/SymPy/LanceDB versions, library statistics and embedding profiles, and list the registered documents of the Global and Project libraries page by page. With query or offset it lists documents only. A library may hold thousands of papers: to find literature on a topic use sci_route or sci_search, not this list.",
+    parameters: {
+      type: "object",
+      properties: {
+        query: {
+          type: "string",
+          description:
+            "List only documents with all these words in their title, ID or file name",
+        },
+        ...pageProperties(30, 100, "documents"),
+      },
+    },
   },
   {
     name: "sci_route",
@@ -112,7 +209,7 @@ const ALL_SCI_TOOL_SPECS: readonly McpAgentTool[] = [
   {
     name: "sci_search",
     description:
-      "Search federated Global + Project literature blocks via lexical, BM25 FTS, semantic, or hybrid RRF search.",
+      "Search federated Global + Project literature blocks via lexical, BM25 FTS, semantic, or hybrid RRF search. Returns the full text of the best matching blocks; pass document_id to search within one document.",
     parameters: {
       type: "object",
       properties: {
@@ -121,7 +218,12 @@ const ALL_SCI_TOOL_SPECS: readonly McpAgentTool[] = [
           type: "string",
           enum: ["lexical", "fts", "semantic", "hybrid"],
         },
-        limit: { type: "integer", minimum: 1, maximum: 50 },
+        limit: {
+          type: "integer",
+          minimum: 1,
+          maximum: 20,
+          description: "How many blocks to return (default 8)",
+        },
         document_id: { type: "string" },
         profile_id: { type: "string" },
         lex_weight: { type: "number" },
@@ -149,33 +251,46 @@ const ALL_SCI_TOOL_SPECS: readonly McpAgentTool[] = [
   {
     name: "sci_sections",
     description:
-      "List extracted parent-child sections, PDF parse quality diagnostics, and extracted document conventions (natural units, metric signature, coordinates, parameters).",
+      "Show the outline of a document: its sections with pages, PDF parse quality, number of blocks and first block_ids, and its extracted conventions (natural units, metric signature, coordinates, parameters). Pass the document_id from sci_route, sci_search or sci_project_status; without it the outlines of all documents are listed page by page.",
     parameters: {
       type: "object",
       properties: {
         document_id: { type: "string" },
+        ...pageProperties(3, 10, "documents"),
       },
     },
   },
   {
     name: "sci_cards",
     description:
-      "List registered objective 4-tuple MethodCards (discovery indices only, not citation proof).",
+      "List registered objective 4-tuple MethodCards page by page (discovery indices only, not citation proof). Narrow the list with document_id or query; to find techniques for a problem use sci_route.",
     parameters: {
       type: "object",
       properties: {
         document_id: { type: "string" },
+        query: {
+          type: "string",
+          description:
+            "List only cards with all these words in their section title, document ID or text",
+        },
+        ...pageProperties(25, 50, "cards"),
       },
     },
   },
   {
     name: "sci_radar_list",
     description:
-      "List L0 read-only discovery radar entries (non-citable until ingested).",
+      "List L0 read-only discovery radar entries page by page (non-citable until ingested). To use an entry, pass its source to sci_ingest.",
     parameters: {
       type: "object",
       properties: {
         batch_id: { type: "string" },
+        query: {
+          type: "string",
+          description:
+            "List only entries with all these words in their title or path",
+        },
+        ...pageProperties(25, 100, "entries"),
       },
     },
   },
@@ -205,18 +320,19 @@ const ALL_SCI_TOOL_SPECS: readonly McpAgentTool[] = [
   {
     name: "sci_job_status",
     description:
-      "Poll, list, or cancel asynchronous long-running scientific compute/script jobs submitted with async=true.",
+      "Look up background jobs: computations submitted with async=true and library tasks (imports, radar scans, card extraction, checks). With job_id it returns the progress, and the result once the job has ended.",
     parameters: {
       type: "object",
       properties: {
         job_id: {
           type: "string",
           description:
-            "Specific async job ID to inspect (omit to list all jobs for project)",
+            "Job ID to inspect (omit to list the latest jobs without their results)",
         },
         cancel: {
           type: "boolean",
-          description: "Set true to cancel the specified running/queued job_id",
+          description:
+            "Set true to cancel the specified running/queued job_id: a computation, or a library task started in this run",
         },
       },
     },
@@ -224,7 +340,7 @@ const ALL_SCI_TOOL_SPECS: readonly McpAgentTool[] = [
   {
     name: "sci_compute",
     description:
-      "Execute a validated, AST-safe scientific computation in an isolated worker and save full provenance to runs/. Supports operations: simplify, differentiate, integrate (1..4D, infinite bounds, Jacobi-Anger), numeric_integral (1..3D, complex, Bessel-zero subdivision), qmc_integrate (1..16D Sobol/Halton quasi-Monte Carlo with seed & error bars), integral_transform, series_sum, matrix_algebra (Pauli/Dirac), dirac_trace (4D covariant + matrix cross-checked), two_body_cross_section, solve_equation (symbolic/numeric), series_expand, ode_solve (symbolic/numeric IVP with convergence check & plot_spec), dimensional_check (SI/natural), param_sweep. Always pass verified source_blocks when deriving from literature.",
+      "Execute a validated, AST-safe scientific computation in an isolated worker and save full provenance to runs/. Supports operations: simplify, differentiate, integrate (1..4D, infinite bounds, Jacobi-Anger), numeric_integral (1..3D, complex, Bessel-zero subdivision), qmc_integrate (1..16D Sobol/Halton quasi-Monte Carlo with seed & error bars), integral_transform, series_sum, matrix_algebra (Pauli/Dirac), dirac_trace (4D covariant + matrix cross-checked), two_body_cross_section, solve_equation (symbolic/numeric), series_expand, ode_solve (symbolic/numeric IVP with convergence check & plot_spec), dimensional_check (SI/natural), param_sweep, equivalence. Always pass verified source_blocks within the task when deriving from literature.",
     parameters: {
       type: "object",
       properties: {
@@ -235,7 +351,7 @@ const ALL_SCI_TOOL_SPECS: readonly McpAgentTool[] = [
         },
         timeout: {
           type: "number",
-          description: "Timeout in seconds (default 45)",
+          description: `Timeout in seconds (default 45, max 300); above ${MAX_SECONDS_IN_CALL} the computation runs as a background job`,
         },
         async: {
           type: "boolean",
@@ -281,6 +397,12 @@ const ALL_SCI_TOOL_SPECS: readonly McpAgentTool[] = [
           description:
             "Multiple curves [{name, expression, color?, lineStyle?}]",
         },
+        complex_parts: {
+          type: "array",
+          items: { type: "string", enum: ["abs", "re", "im", "phase"] },
+          description: "Parts to draw of a complex expression (default abs)",
+        },
+        caption: { type: "string" },
         y_variable: {
           type: "string",
           description: "Optional second variable for 2D heatmap",
@@ -309,7 +431,7 @@ const ALL_SCI_TOOL_SPECS: readonly McpAgentTool[] = [
         source_blocks: { type: "array", items: { type: "string" } },
         timeout: {
           type: "number",
-          description: "Wall-clock timeout seconds (max 600, default 60)",
+          description: `Wall-clock timeout seconds (default 60, max 600); above ${MAX_SECONDS_IN_CALL} the script runs as a background job`,
         },
         async: {
           type: "boolean",
@@ -323,14 +445,14 @@ const ALL_SCI_TOOL_SPECS: readonly McpAgentTool[] = [
   {
     name: "sci_ingest",
     description:
-      "Ingest a source file or directory into an immutable L1 snapshot, automatically extract 4-tuple MethodCards, and update the LanceDB dual-track index (defaults to Global KB when available).",
+      "Ingest one document into an immutable L1 snapshot, automatically extract 4-tuple MethodCards, and update the LanceDB dual-track index (defaults to Global KB when available). A directory becomes a single document, such as a TeX project; ask the user to import a folder of papers in the literature panel instead.",
     parameters: {
       type: "object",
       properties: {
         source: {
           type: "string",
           description:
-            "File or directory path (project-relative or absolute when ingesting to global KB)",
+            "File or directory path, absolute or relative to the project directory",
         },
         document_id: { type: "string" },
         title: { type: "string" },
@@ -357,11 +479,15 @@ const ALL_SCI_TOOL_SPECS: readonly McpAgentTool[] = [
   {
     name: "sci_radar_scan",
     description:
-      "Perform zero-copy read-only L0 discovery radar envelope scan over an uncurated directory of papers.",
+      "Perform zero-copy read-only L0 discovery radar envelope scan over an uncurated directory of papers. The directory must lie in the project or in a literature folder the user has added. A long scan goes on in the background; look it up with sci_job_status.",
     parameters: {
       type: "object",
       properties: {
-        source: { type: "string" },
+        source: {
+          type: "string",
+          description:
+            "File or directory path, absolute or relative to the project directory",
+        },
         batch_id: { type: "string" },
       },
       required: ["source"],
@@ -370,7 +496,7 @@ const ALL_SCI_TOOL_SPECS: readonly McpAgentTool[] = [
   {
     name: "sci_card_extract",
     description:
-      "Extract section-level heuristic 4-tuple MethodCards for ingested documents.",
+      "Extract section-level heuristic 4-tuple MethodCards for one ingested document, or for all of them without document_id. A long extraction goes on in the background; look it up with sci_job_status.",
     parameters: {
       type: "object",
       properties: {
@@ -385,7 +511,32 @@ const ALL_SCI_TOOL_SPECS: readonly McpAgentTool[] = [
     parameters: {
       type: "object",
       properties: {
-        card: { type: "object" },
+        card: {
+          type: "object",
+          description:
+            "The card: mathematical_form, core_obstacle and transformation_effect are required",
+          properties: {
+            title: { type: "string" },
+            mathematical_form: { type: "string" },
+            core_obstacle: { type: "string" },
+            transformation_effect: { type: "string" },
+            validity_regime: { type: "string" },
+            context_domains: { type: "array", items: { type: "string" } },
+            math_branches: { type: "array", items: { type: "string" } },
+            techniques: { type: "array", items: { type: "string" } },
+            anchor_block_ids: { type: "array", items: { type: "string" } },
+            document_id: {
+              type: "string",
+              description: "The document of the anchor blocks",
+            },
+            section_title: { type: "string" },
+            card_id: {
+              type: "string",
+              description: "Only to change a card that exists",
+            },
+            origin_kind: { type: "string" },
+          },
+        },
         scope: {
           type: "string",
           enum: ["global", "project"],
@@ -424,7 +575,7 @@ const ALL_SCI_TOOL_SPECS: readonly McpAgentTool[] = [
   {
     name: "sci_report_init",
     description:
-      "Initialize or update the structured problem-solving report header, goal statement, known conditions, explicit unit/metric conventions, and applicability scope (aligned with MATHSKILL research-goal.md).",
+      "Initialize or update the structured problem-solving report header, goal statement, known conditions, explicit unit/metric conventions, and applicability scope (aligned with MATHSKILL research-goal.md). What you leave out stays; a list that you give replaces the stored one, but conventions replace only those of the same name.",
     parameters: {
       type: "object",
       properties: {
@@ -432,6 +583,11 @@ const ALL_SCI_TOOL_SPECS: readonly McpAgentTool[] = [
           type: "string",
           description:
             "Optional existing report_id (defaults to the active Solve Mode Phase 0 report if omitted).",
+        },
+        new_report: {
+          type: "boolean",
+          description:
+            "Set true only for a clearly different problem than that of the open report, asked in a new message or as a further problem of the same one; it then gets a report of its own, and the open one stays. What you have stored for this message in a report of earlier messages moves to the new one unless you have finalized it there, so finalize first what answers a question about that report. Set false to give a finalized report another title or question.",
         },
         title: { type: "string" },
         mode: { type: "string", enum: ["solve", "review"] },
@@ -461,7 +617,7 @@ const ALL_SCI_TOOL_SPECS: readonly McpAgentTool[] = [
   {
     name: "sci_report_upsert_step",
     description:
-      "Add or update a structured derivation/computation step (step-001, step-002, ...) in the live Solve Report panel. Passing run_ids automatically hydrates reproducible Python code, interactive plot_specs, and publication PNG/SVG figures from runs/<run_id>.json.",
+      "Add or update a structured derivation/computation step (step-001, step-002, ...) in the live Solve Report panel. A step that exists keeps the fields you leave out; only a step of an earlier message that gets a new derivation_markdown is written anew and keeps nothing but its title and method_choice_reason. Passing run_ids automatically hydrates reproducible Python code, interactive plot_specs, and publication PNG/SVG figures from runs/<run_id>.json. With delete=true it takes a step out of the report instead.",
     parameters: {
       type: "object",
       properties: {
@@ -470,13 +626,19 @@ const ALL_SCI_TOOL_SPECS: readonly McpAgentTool[] = [
           type: "string",
           description: "Unique step identifier such as step-001, step-002.",
         },
-        title: { type: "string" },
+        delete: {
+          type: "boolean",
+          description:
+            "true takes the step step_id out of the report, with its figures and tables; give nothing else then. The other steps keep their numbers.",
+        },
+        title: { type: "string", description: "Required for a new step." },
         origin_kind: {
           type: "string",
           enum: ["literature", "user_derivation", "ai_draft"],
         },
         derivation_status: {
           type: "string",
+          description: "How far the step is checked (default not_assessed)",
           enum: [
             "not_assessed",
             "partially_checked",
@@ -488,7 +650,7 @@ const ALL_SCI_TOOL_SPECS: readonly McpAgentTool[] = [
         method_choice_reason: {
           type: "string",
           description:
-            "Why this mathematical transformation or numerical method was selected over alternatives.",
+            "Required for a new step. Why this mathematical transformation or numerical method was selected over alternatives.",
         },
         derivation_markdown: {
           type: "string",
@@ -559,7 +721,7 @@ const ALL_SCI_TOOL_SPECS: readonly McpAgentTool[] = [
           required: ["original_latex", "corrected_latex", "note"],
         },
       },
-      required: ["step_id", "title", "method_choice_reason"],
+      required: ["step_id"],
     },
   },
   {
@@ -572,6 +734,11 @@ const ALL_SCI_TOOL_SPECS: readonly McpAgentTool[] = [
         report_id: { type: "string" },
         final_answer_bullets: { type: "array", items: { type: "string" } },
         final_formula_latex: { type: "string" },
+        replace_answer: {
+          type: "boolean",
+          description:
+            "Only for a later message about a report that has an answer: by default that answer stays and final_answer_bullets are stored below it as the answer to the message. Set true if the earlier answer is wrong: final_answer_bullets and final_formula_latex then replace it, and its formula goes even if you give none. The other fields stay unless you give them.",
+        },
         independent_checks: {
           type: "array",
           items: {
@@ -615,6 +782,21 @@ const ALL_SCI_TOOL_SPECS: readonly McpAgentTool[] = [
   },
 ];
 
+/** What the header of a report says, by the parameters of sci_report_init. */
+function reportHeader({
+  title,
+  goal,
+}: SciSolveReport): Record<string, string[]> {
+  return {
+    title: [title],
+    question: [goal.question],
+    target_expression: goal.targetExpression ? [goal.targetExpression] : [],
+    known_conditions: goal.knownConditions,
+    conventions: goal.conventions.map(({ name, value }) => `${name}=${value}`),
+    assumptions_and_scope: goal.assumptionsAndScope,
+  };
+}
+
 export function createSciToolProvider(
   sciRuntime: SciRuntimeManager,
   ctx: SciToolContext,
@@ -622,84 +804,452 @@ export function createSciToolProvider(
   const allowedSet = new Set<string>(sciToolsForTier(ctx.tier));
   const declared = ALL_SCI_TOOL_SPECS.filter((spec) =>
     allowedSet.has(spec.name),
+  ).map((spec) =>
+    isReportTool(spec.name)
+      ? {
+          ...spec,
+          parameters: withoutRequired(spec.parameters),
+          // A step follows the report it belongs to, and the answer follows the steps.
+          executionMode: "sequential" as const,
+        }
+      : spec,
   );
 
-  const ensureInitialized = async (signal?: AbortSignal) => {
-    await sciRuntime.call(
-      "init",
-      { project_root: ctx.projectRoot },
-      { timeoutMs: 20_000, signal },
+  const rootParams = { project_root: ctx.projectRoot, auto_init: true };
+  const kbParams = { ...rootParams, global_kb_root: ctx.globalKbRoot };
+  /** Library tasks of this run. The user may have started others, which are not ours to stop. */
+  const startedTasks = new Set<string>();
+
+  /** The model names files relative to the project, the kernel would look in the library. */
+  const sourcePath = (source: unknown) =>
+    path.resolve(
+      ctx.projectRoot,
+      String(source).replace(/^~(?=$|[\\/])/, os.homedir()),
+    );
+
+  /** Start a library task and wait for it, but not longer than a tool call may take. */
+  const runLibraryTask = async (
+    kind: SciLibraryTaskKind,
+    params: Record<string, unknown>,
+    signal?: AbortSignal,
+  ) => {
+    const { job, ended } = await startLibraryTask(
+      sciRuntime,
+      kind,
+      { ...kbParams, ...params },
+      (type, payload) => ctx.onEvent?.(type, payload),
+    );
+    ended.catch(() => undefined);
+    startedTasks.add(job.job_id);
+    let stopWaiting = () => {};
+    const waited = new Promise<undefined>((resolve) => {
+      stopWaiting = () => resolve(undefined);
+    });
+    const timer = setTimeout(stopWaiting, LIBRARY_TASK_WAIT_MS);
+    signal?.addEventListener("abort", stopWaiting);
+    if (signal?.aborted) stopWaiting();
+    const last = await Promise.race([ended, waited]).finally(() => {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", stopWaiting);
+    });
+    if (signal?.aborted) {
+      await sciRuntime.call("job_cancel", { job_id: job.job_id });
+      signal.throwIfAborted();
+    }
+    if (last?.status === "failed") throw new Error(last.error);
+    return jobReply(
+      last ?? (await sciRuntime.call("job_status", { job_id: job.job_id })),
     );
   };
 
-  return {
-    async listTools() {
-      return declared;
-    },
-    async callTool(name, args, signal) {
-      if (!allowedSet.has(name)) {
-        throw new Error(
-          `Scientific tool '${name}' is not enabled in tier '${ctx.tier}'`,
-        );
-      }
-
-      // High-risk script execution or mutation tools pass through Host approval callback when wired
-      if (isSciMutateTool(name) && ctx.approve) {
-        const risk =
-          name === "sci_run_script"
-            ? "Executes a Python numerical/plotting script in the project directory (isolated subprocess, no OS sandbox)."
-            : name === "sci_ingest"
-              ? "Copies source files into an immutable project snapshot and updates the LanceDB index."
-              : name === "sci_radar_scan"
-                ? "Scans files in read-only mode to update L0 discovery radar."
-                : "Updates derived MethodCards in the project catalog.";
-        const ok = await ctx.approve({ tool: name, args, risk });
-        if (!ok) {
-          return textReply({
-            status: "denied",
-            message: `User denied ${name}`,
-          });
+  /**
+   * Refuses runs without an archive and source blocks that no library has. Blocks that a library
+   * gave no answer about, because the kernel took too long or is gone, are accepted and marked
+   * as unchecked.
+   */
+  const checkCitations = async (
+    runIds: unknown[],
+    blockIds: unknown[],
+    signal?: AbortSignal,
+  ) => {
+    const given = (ids: unknown[]) => [
+      ...new Set(ids.filter((id) => id != null && id !== "").map(String)),
+    ];
+    const noRuns = given(runIds).filter(
+      (runId) => !loadHydratedRun(ctx.projectRoot, runId),
+    );
+    const noBlocks: string[] = [];
+    const unchecked: string[] = [];
+    const checked = given(blockIds);
+    await Promise.all(
+      checked.map(async (blockId) => {
+        let refusal = "";
+        // Of two libraries without the block the kernel reports the error of the other one.
+        for (const kb_scope of BLOCK_ID_FORM.test(blockId)
+          ? ["project", "global"]
+          : []) {
+          try {
+            await sciRuntime.call(
+              "show",
+              { ...kbParams, block_id: blockId, kb_scope },
+              { timeoutMs: BLOCK_CHECK_LIMIT_MS, signal },
+            );
+            return;
+          } catch (error) {
+            signal?.throwIfAborted();
+            const message = error instanceof Error ? error.message : "";
+            if (
+              error instanceof SciRequestTimeoutError ||
+              NO_KERNEL_ANSWER.test(message)
+            ) {
+              unchecked.push(blockId);
+              return;
+            }
+            if (!/block not found/.test(message))
+              refusal = ` (${message.replace(/^\w+: /, "")})`;
+          }
         }
-      }
+        noBlocks.push(blockId + refusal);
+      }),
+    );
+    if (noRuns.length > 0 || noBlocks.length > 0)
+      throw new Error(
+        [
+          "Nothing was stored.",
+          noRuns.length > 0 &&
+            `These runs do not exist: ${noRuns.join(", ")}. Cite the run_id that sci_compute, sci_plot or sci_run_script returned.`,
+          noBlocks.length > 0 &&
+            `No library has these source blocks: ${noBlocks.sort().join(", ")}. Cite the block_id that sci_route or sci_search returned, or leave it out.`,
+        ]
+          .filter(Boolean)
+          .join(" "),
+      );
+    unchecked.sort();
+    return {
+      /** What the report then says about its blocks. */
+      uncheckedOf: (report: SciSolveReport) => [
+        ...(report.uncheckedBlockIds ?? []).filter(
+          (blockId) => !checked.includes(blockId),
+        ),
+        ...unchecked,
+      ],
+      note:
+        unchecked.length > 0
+          ? {
+              unchecked_block_ids: unchecked,
+              unchecked_note:
+                "The libraries did not answer, so the report marks these source blocks as unchecked.",
+            }
+          : {},
+    };
+  };
 
-      const rootParams = { project_root: ctx.projectRoot, auto_init: true };
-      const kbParams = {
-        project_root: ctx.projectRoot,
-        ...(ctx.globalKbRoot ? { global_kb_root: ctx.globalKbRoot } : {}),
-        auto_init: true,
-      };
+  /** The message that this run answers. */
+  const messageOfRun = ctx.continued?.message ?? ctx.prompt;
+  /** The steps that this run has written to the report that it continues. */
+  let stepsOfThisRun = new Set(ctx.continued?.written);
+  /** The steps that it has taken out of it. */
+  let removedByThisRun = new Set(ctx.continued?.removed);
+  /** The answer that this run has finalized there. */
+  let answerOfThisRun: Partial<SciSolveReport["summary"]> | undefined;
 
+  /** The reports that this run has worked in. */
+  const opened = new Set([ctx.activeReportId]);
+
+  const activate = (reportId: string, anotherProblem?: boolean) => {
+    ctx.activeReportId = reportId;
+    opened.add(reportId);
+    ctx.onReportActive?.(reportId, anotherProblem);
+  };
+
+  /**
+   * Puts another problem into a report of its own. The open one stays, or, if it continues one of
+   * earlier messages, is again as it was: what the run has stored there is in the new one then.
+   */
+  const startNewReport = (
+    open: SciSolveReport,
+    question: string,
+    continued?: ContinuedSolveReport,
+  ): SciSolveReport => {
+    const { knowledgeRoute } = ctx.continued ?? open;
+    if (continued) {
+      // What it has taken out of the report belongs there; what it has written moves.
+      saveSciReport(
+        ctx.projectRoot,
+        removedByThisRun.size ? withOnlyRemovals(open) : continued.before,
+      );
+      forget(open.reportId);
+      ctx.continued = undefined;
+    }
+    const report = createGroundedSolveReport({
+      projectRoot: ctx.projectRoot,
+      projectId: ctx.projectId,
+      sessionId: ctx.sessionId,
+      runId: ctx.runId,
+      prompt: question,
+      openedBy: messageOfRun,
+    });
+    activate(report.reportId, !continued);
+    return saveSciReport(ctx.projectRoot, {
+      ...report,
+      knowledgeRoute,
+      ...(continued && {
+        steps: open.steps.filter((step) => stepsOfThisRun.has(step.stepId)),
+        uncheckedBlockIds: open.uncheckedBlockIds,
+        ...(answerOfThisRun && {
+          status: "completed",
+          summary: { ...report.summary, ...answerOfThisRun },
+        }),
+      }),
+    });
+  };
+
+  /** The report that a call names, or the open one. */
+  const findReport = ({
+    report_id,
+  }: Record<string, unknown>): SciSolveReport | undefined => {
+    const named = typeof report_id === "string" ? report_id.trim() : "";
+    const reportId = named || ctx.activeReportId;
+    return reportId
+      ? readSciReport(ctx.projectRoot, reportId, { hydrate: false })
+      : undefined;
+  };
+
+  /** The messages of the user in a conversation, which a branch copies with their time. */
+  const messagesIn = (sessionId: string) =>
+    (ctx.store?.listMessages(sessionId) ?? []).filter(
+      ({ role }) => role === "user",
+    );
+  /** Whether a conversation is a branch of another: a branch has copies of messages of it. */
+  const isBranchOf = (sessionId: string, of: string) => {
+    const key = ({ createdAt, text }: { createdAt: string; text: string }) =>
+      `${createdAt} ${text}`;
+    const copied = new Set(messagesIn(of).map(key));
+    return messagesIn(sessionId).some((message) => copied.has(key(message)));
+  };
+  /** The conversation that this run works for: its own, or the one that has sent a sub-agent. */
+  const home = (() => {
+    let at = ctx.sessionId;
+    for (;;) {
+      const parent = ctx.store?.getSession(at)?.parentSessionId;
+      if (!parent || isBranchOf(at, parent)) return at;
+      at = parent;
+    }
+  })();
+
+  /**
+   * Whether a report is one of the conversation that this one is a branch of. The branch has the
+   * messages of that conversation, and so the ids of its reports, but copies of its own.
+   */
+  const isOfTheOriginal = ({ sessionId }: SciSolveReport): boolean => {
+    let at = ctx.store?.getSession(home)?.parentSessionId;
+    while (at && at !== sessionId)
+      at = ctx.store?.getSession(at)?.parentSessionId;
+    return at !== undefined && isBranchOf(home, at);
+  };
+
+  /** Whether this run is one of a sub-agent that works for the conversation of a report. */
+  const worksFor = ({ sessionId }: SciSolveReport): boolean =>
+    home !== ctx.sessionId && sessionId === home;
+
+  /** What the run has done in the reports of earlier messages that it has left for another. */
+  const leftReports = new Map<
+    string,
+    {
+      continued: ContinuedSolveReport;
+      steps: Set<string>;
+      removed: Set<string>;
+      answer: typeof answerOfThisRun;
+    }
+  >();
+
+  /** What this run has stored in a report is not there any more. */
+  const forget = (reportId: string) => {
+    opened.delete(reportId);
+    leftReports.delete(reportId);
+  };
+
+  /** Whether the run has changed what a report says about its problem, such as a convention. */
+  const hasOtherGoal = ({ reportId, title, mode, goal }: SciSolveReport) => {
+    const now = readSciReport(ctx.projectRoot, reportId, { hydrate: false });
+    return (
+      JSON.stringify([now?.title, now?.mode, now?.goal]) !==
+      JSON.stringify([title, mode, goal])
+    );
+  };
+
+  /** Leaves the report that the run goes on in. Without anything stored there it is as before. */
+  const leaveContinued = () => {
+    const { continued } = ctx;
+    if (!continued) return;
+    const { reportId } = continued.before;
+    if (
+      stepsOfThisRun.size ||
+      removedByThisRun.size ||
+      answerOfThisRun ||
+      hasOtherGoal(continued.before)
+    )
+      leftReports.set(reportId, {
+        continued,
+        steps: stepsOfThisRun,
+        removed: removedByThisRun,
+        answer: answerOfThisRun,
+      });
+    else {
+      saveSciReport(ctx.projectRoot, continued.before);
+      forget(reportId);
+    }
+  };
+
+  const takeUp = (
+    continued: ContinuedSolveReport | undefined,
+    steps = new Set(continued?.written),
+    removed = new Set(continued?.removed),
+    answer?: typeof answerOfThisRun,
+  ) => {
+    ctx.continued = continued;
+    stepsOfThisRun = steps;
+    removedByThisRun = removed;
+    answerOfThisRun = answer;
+    ctx.onContinued?.(continued);
+  };
+
+  /**
+   * Goes on in a report of earlier messages, as a run does that starts in it: this message becomes
+   * a follow-up of it, below its answer. A report that this run has left before is as it left it.
+   */
+  const goOnInEarlierReport = (report: SciSolveReport): SciSolveReport => {
+    if (!messageOfRun) return report;
+    const knowledgeRoute =
+      ctx.continued?.knowledgeRoute ??
+      (ctx.activeReportId
+        ? readSciReport(ctx.projectRoot, ctx.activeReportId, { hydrate: false })
+            ?.knowledgeRoute
+        : undefined) ??
+      report.knowledgeRoute;
+    leaveContinued();
+    activate(report.reportId);
+    const known = leftReports.get(report.reportId);
+    if (known) {
+      takeUp(known.continued, known.steps, known.removed, known.answer);
+      return report;
+    }
+    const earlier = reportBeforeRun(report, ctx.runId);
+    // A report that this run has opened before it was resumed is its own.
+    if (!earlier) {
+      takeUp(undefined);
+      return report;
+    }
+    const next = continueSolveReport(report, {
+      projectRoot: ctx.projectRoot,
+      runId: ctx.runId,
+      prompt: messageOfRun,
+      knowledgeRoute,
+    });
+    takeUp({ ...earlier, message: messageOfRun, knowledgeRoute });
+    return next.report;
+  };
+
+  /** Goes on in the report that a call names or that is open. Without one a question opens it. */
+  const openReport = (
+    args: Record<string, unknown>,
+    question?: string,
+  ): SciSolveReport => {
+    let report = findReport(args);
+    if (report && isOfTheOriginal(report)) {
+      const copy = branchCopyOf(report, {
+        projectRoot: ctx.projectRoot,
+        sessionId: home,
+        askedIn: messagesIn,
+      });
+      if (!copy)
+        throw new Error(
+          `Nothing was stored. ${report.reportId} is about a message that this branch of the conversation has left out; ${ctx.activeReportId ? `the open report of the branch is ${ctx.activeReportId}` : "start one of the branch with sci_report_init without report_id"}.`,
+        );
+      report = copy;
+    }
+    if (
+      report &&
+      !worksFor(report) &&
+      report.reportId !== ctx.continued?.before.reportId &&
+      (leftReports.has(report.reportId) || !opened.has(report.reportId))
+    )
+      report = goOnInEarlierReport(report);
+    if (!report) {
+      const named =
+        typeof args.report_id === "string" ? args.report_id.trim() : "";
+      if (named || !question)
+        throw new Error(
+          `Nothing was stored. ${named ? `There is no report ${named}` : "No report is open"}; ${ctx.activeReportId ? `the open one is ${ctx.activeReportId}` : "start one with sci_report_init without report_id"}.`,
+        );
+      report = createGroundedSolveReport({
+        projectRoot: ctx.projectRoot,
+        projectId: ctx.projectId,
+        sessionId: ctx.sessionId,
+        runId: ctx.runId,
+        prompt: question,
+        openedBy: messageOfRun,
+      });
+    }
+    activate(report.reportId);
+    return { ...report, runId: ctx.runId };
+  };
+
+  const tools = {
+    async callTool(
+      name: string,
+      args: Record<string, unknown>,
+      signal?: AbortSignal,
+    ): Promise<ToolReply> {
       if (name === "sci_project_status") {
-        const [doctor, docs, profiles, kbStats] = await Promise.all([
+        const page = listPage(args, 30, 100);
+        const listDocuments = async () => {
+          const { documents, total } = await sciRuntime.call<SciDocumentPage>(
+            "documents",
+            { ...kbParams, ...page, query: args.query },
+            { signal },
+          );
+          return {
+            total_documents: total,
+            ...nextOffset(page, total),
+            documents: documents.map((document) =>
+              pick(document, [
+                "document_id",
+                "title",
+                "doc_role",
+                "kb_scope",
+                "block_count",
+              ]),
+            ),
+          };
+        };
+        if (page.offset > 0 || args.query) {
+          return textReply(await listDocuments());
+        }
+        const failure = (error: unknown) => ({
+          error: error instanceof Error ? error.message : String(error),
+        });
+        const [doctor, kbStats, profiles, listing] = await Promise.all([
           sciRuntime.doctor(ctx.projectRoot, ctx.globalKbRoot),
-          sciRuntime
-            .call<{ documents: unknown[] }>("documents", kbParams, { signal })
-            .catch(() => ({ documents: [] })),
+          sciRuntime.call("kb_stats", kbParams, { signal }).catch(failure),
           sciRuntime
             .call<{ profiles: unknown[] }>("profiles", kbParams, { signal })
-            .catch(() => ({ profiles: [] })),
-          sciRuntime
-            .call<Record<string, unknown>>("kb_stats", kbParams, { signal })
-            .catch(() => undefined),
+            .then((res) => res.profiles)
+            .catch(failure),
+          listDocuments().catch((error) => ({ documents: failure(error) })),
         ]);
-        return textReply({
-          doctor,
-          kb_stats: kbStats,
-          document_count: docs.documents.length,
-          documents: docs.documents,
-          profiles: profiles.profiles,
-        });
+        return textReply({ doctor, kb_stats: kbStats, profiles, ...listing });
       }
 
       if (name === "sci_route") {
         const res = await sciRuntime.call(
           "route",
           {
-            ...kbParams,
             ...args,
+            ...kbParams,
             profile_id: args.profile_id ?? ctx.defaultEmbeddingProfile,
           },
-          { timeoutMs: 45_000, signal },
+          { signal },
         );
         return textReply(res);
       }
@@ -708,11 +1258,12 @@ export function createSciToolProvider(
         const res = await sciRuntime.call(
           "search",
           {
-            ...kbParams,
             ...args,
+            ...kbParams,
+            limit: listPage(args, 8, 20).limit,
             profile_id: args.profile_id ?? ctx.defaultEmbeddingProfile,
           },
-          { timeoutMs: 45_000, signal },
+          { signal },
         );
         return textReply(res);
       }
@@ -733,30 +1284,69 @@ export function createSciToolProvider(
       }
 
       if (name === "sci_sections") {
-        const res = await sciRuntime.call(
-          "sections",
-          { ...kbParams, document_id: args.document_id },
-          { signal },
-        );
-        return textReply(res);
+        const page = listPage(args, 3, 10);
+        const { sections, conventions, total_documents } =
+          await sciRuntime.call<SectionPage>(
+            "sections",
+            { ...kbParams, ...page, document_id: args.document_id },
+            { signal },
+          );
+        return textReply({
+          total_documents,
+          ...nextOffset(page, total_documents),
+          documents: outlines(sections, conventions),
+        });
       }
 
       if (name === "sci_cards") {
-        const res = await sciRuntime.call(
+        const page = listPage(args, 25, 50);
+        const { cards, total } = await sciRuntime.call<SciCardPage>(
           "cards",
-          { ...kbParams, document_id: args.document_id },
+          {
+            ...kbParams,
+            ...page,
+            document_id: args.document_id,
+            query: args.query,
+          },
           { signal },
         );
-        return textReply(res);
+        return textReply({
+          total,
+          ...nextOffset(page, total),
+          cards: cards.map(compactCard),
+        });
       }
 
       if (name === "sci_radar_list") {
-        const res = await sciRuntime.call(
+        const page = listPage(args, 25, 100);
+        const { entries, total } = await sciRuntime.call<SciRadarPage>(
           "radar_list",
-          { ...kbParams, batch_id: args.batch_id },
+          {
+            ...kbParams,
+            ...page,
+            batch_id: args.batch_id,
+            query: args.query,
+          },
           { signal },
         );
-        return textReply(res);
+        return textReply({
+          total,
+          ...nextOffset(page, total),
+          entries: entries.map((entry) => ({
+            ...pick(entry, [
+              "radar_id",
+              "batch_id",
+              "title",
+              "doc_role",
+              "page_count",
+              "parse_quality",
+              "techniques",
+              "context_domains",
+              "kb_scope",
+            ]),
+            source: radarSource(ctx, entry.relative_source_path),
+          })),
+        });
       }
 
       if (name === "sci_runs_list") {
@@ -769,33 +1359,53 @@ export function createSciToolProvider(
       }
 
       if (name === "sci_run_read") {
-        const res = await sciRuntime.call(
+        const res = await sciRuntime.call<Record<string, unknown>>(
           "run_read",
           { ...rootParams, run_id: args.run_id },
           { signal },
         );
-        return textReply(res);
+        // Reading about a failure is none.
+        return { ...mediaAwareReply(res), isError: undefined };
       }
 
       if (name === "sci_job_status") {
         const jobId =
-          typeof args.job_id === "string" && args.job_id.trim()
-            ? args.job_id.trim()
-            : undefined;
-        if (args.cancel === true && jobId) {
-          const res = await sciRuntime.call(
-            "job_cancel",
-            { ...rootParams, job_id: jobId },
+          typeof args.job_id === "string" ? args.job_id.trim() : undefined;
+        if (!jobId) {
+          const lists = await Promise.all(
+            ["library", undefined].map((group) =>
+              sciRuntime.call<{ jobs: SciJobRecord[] }>(
+                "job_status",
+                { ...kbParams, group },
+                { signal },
+              ),
+            ),
+          );
+          const jobs = lists
+            .flatMap((list) => list.jobs)
+            .sort((a, b) => b.started_at.localeCompare(a.started_at));
+          return textReply({ jobs: jobs.slice(0, 20) });
+        }
+        if (args.cancel === true) {
+          if (ctx.tier === "readonly")
+            throw new Error("Jobs cannot be cancelled in tier 'readonly'");
+          const { kind } = await sciRuntime.call<SciJobRecord>(
+            "job_status",
+            { job_id: jobId },
             { signal },
           );
-          return textReply(res);
+          if (!isComputation(kind) && !startedTasks.has(jobId))
+            throw new Error(
+              "This library task was not started in this run; the user can stop it in the literature panel",
+            );
         }
-        const res = await sciRuntime.call(
-          "job_status",
-          { ...rootParams, ...(jobId ? { job_id: jobId } : {}) },
-          { signal },
+        return jobReply(
+          await sciRuntime.call(
+            args.cancel === true ? "job_cancel" : "job_status",
+            { job_id: jobId },
+            { signal },
+          ),
         );
-        return textReply(res);
       }
 
       const activeGoalId = ctx.store
@@ -803,7 +1413,6 @@ export function createSciToolProvider(
         : undefined;
 
       if (name === "sci_compute") {
-        await ensureInitialized(signal);
         if (ctx.store && activeGoalId) {
           assertComputeBudget(ctx.store, activeGoalId);
         }
@@ -811,31 +1420,32 @@ export function createSciToolProvider(
           typeof args.timeout === "number" && args.timeout > 0
             ? Math.min(args.timeout, 300)
             : 45;
-        if (args.async === true) {
-          const job = await sciRuntime.call<Record<string, unknown>>(
+        if (args.async === true || timeoutSec > MAX_SECONDS_IN_CALL) {
+          const job = await sciRuntime.call<SciJobRecord>(
             "job_submit",
             {
-              ...rootParams,
+              ...kbParams,
               kind: "compute",
               task: args.task,
               timeout: timeoutSec,
+              agent_run_id: ctx.runId,
             },
             { signal },
           );
           if (ctx.store && activeGoalId) {
             recordComputeUsage(ctx.store, activeGoalId, ctx.runId, 0);
           }
-          return textReply(job);
+          return jobReply(job);
         }
         const t0 = Date.now();
         const res = await sciRuntime.call<Record<string, unknown>>(
           "compute",
           {
-            ...rootParams,
+            ...kbParams,
             task: args.task,
             timeout: timeoutSec,
           },
-          { timeoutMs: (timeoutSec + 15) * 1000, signal },
+          { timeoutMs: TOOL_CALL_LIMIT_MS, signal },
         );
         if (ctx.store && activeGoalId) {
           recordComputeUsage(
@@ -856,7 +1466,6 @@ export function createSciToolProvider(
       }
 
       if (name === "sci_plot") {
-        await ensureInitialized(signal);
         if (ctx.store && activeGoalId) {
           assertComputeBudget(ctx.store, activeGoalId);
         }
@@ -868,8 +1477,8 @@ export function createSciToolProvider(
         const t0 = Date.now();
         const res = await sciRuntime.call<Record<string, unknown>>(
           "plot",
-          { ...rootParams, task, timeout: 60 },
-          { timeoutMs: 75_000, signal },
+          { ...kbParams, task, timeout: 60 },
+          { timeoutMs: TOOL_CALL_LIMIT_MS, signal },
         );
         if (ctx.store && activeGoalId) {
           recordComputeUsage(
@@ -888,7 +1497,6 @@ export function createSciToolProvider(
       }
 
       if (name === "sci_run_script") {
-        await ensureInitialized(signal);
         if (ctx.store && activeGoalId) {
           assertComputeBudget(ctx.store, activeGoalId);
         }
@@ -896,35 +1504,36 @@ export function createSciToolProvider(
           typeof args.timeout === "number" && args.timeout > 0
             ? Math.min(args.timeout, 600)
             : 60;
-        if (args.async === true) {
-          const job = await sciRuntime.call<Record<string, unknown>>(
+        if (args.async === true || timeoutSec > MAX_SECONDS_IN_CALL) {
+          const job = await sciRuntime.call<SciJobRecord>(
             "job_submit",
             {
-              ...rootParams,
+              ...kbParams,
               kind: "run_script",
               title: args.title,
               code: args.code,
               source_blocks: args.source_blocks,
               timeout: timeoutSec,
+              agent_run_id: ctx.runId,
             },
             { signal },
           );
           if (ctx.store && activeGoalId) {
             recordComputeUsage(ctx.store, activeGoalId, ctx.runId, 0);
           }
-          return textReply(job);
+          return jobReply(job);
         }
         const t0 = Date.now();
         const res = await sciRuntime.call<Record<string, unknown>>(
           "run_script",
           {
-            ...rootParams,
+            ...kbParams,
             title: args.title,
             code: args.code,
             source_blocks: args.source_blocks,
             timeout: timeoutSec,
           },
-          { timeoutMs: (timeoutSec + 20) * 1000, signal },
+          { timeoutMs: TOOL_CALL_LIMIT_MS, signal },
         );
         if (ctx.store && activeGoalId) {
           recordComputeUsage(
@@ -949,17 +1558,17 @@ export function createSciToolProvider(
             : ctx.globalKbRoot
               ? "global"
               : "project";
-        if (targetScope === "project") await ensureInitialized(signal);
         const res = await sciRuntime.call<Record<string, unknown>>(
           "ingest",
           {
-            ...kbParams,
             ...args,
+            ...kbParams,
+            source: sourcePath(args.source),
             scope: targetScope,
             allow_external_source: targetScope === "global",
             auto_extract_cards: true,
           },
-          { timeoutMs: 180_000, signal },
+          { timeoutMs: TOOL_CALL_LIMIT_MS, signal },
         );
         ctx.onEvent?.("sci.ingest.completed", {
           documentId: res.document_id ?? args.document_id,
@@ -970,30 +1579,24 @@ export function createSciToolProvider(
       }
 
       if (name === "sci_radar_scan") {
-        const res = await sciRuntime.call(
+        return runLibraryTask(
           "radar_scan",
           {
-            ...kbParams,
-            source: args.source,
+            source: sourcePath(args.source),
             batch_id: args.batch_id ?? "default",
-            allowed_external_roots: ctx.externalLiteratureRoots,
+            allowed_external_roots: radarRoots(ctx),
             scope: ctx.globalKbRoot ? "global" : "project",
           },
-          { timeoutMs: 180_000, signal },
+          signal,
         );
-        ctx.onEvent?.("sci.radar.completed", {
-          batchId: args.batch_id ?? "default",
-        });
-        return textReply(res);
       }
 
       if (name === "sci_card_extract") {
-        const res = await sciRuntime.call(
+        return runLibraryTask(
           "card_extract",
-          { ...kbParams, document_id: args.document_id },
-          { timeoutMs: 120_000, signal },
+          { document_id: args.document_id },
+          signal,
         );
-        return textReply(res);
       }
 
       if (name === "sci_card_add") {
@@ -1003,7 +1606,12 @@ export function createSciToolProvider(
             : ctx.globalKbRoot
               ? "global"
               : "project";
-        const res = await sciRuntime.call(
+        await checkCitations(
+          [],
+          records([args.card]).flatMap((card) => list(card.anchor_block_ids)),
+          signal,
+        );
+        const res = await sciRuntime.call<Record<string, unknown>>(
           "card_add",
           {
             ...kbParams,
@@ -1014,7 +1622,8 @@ export function createSciToolProvider(
           { signal },
         );
         ctx.onEvent?.("sci.ingest.completed", {
-          kbScope: targetScope,
+          // The kernel saves a card where its source blocks are.
+          kbScope: res.kb_scope ?? targetScope,
           cardAdded: true,
         });
         return textReply(res);
@@ -1060,28 +1669,48 @@ export function createSciToolProvider(
       }
 
       if (name === "sci_report_init") {
-        let reportId =
-          typeof args.report_id === "string" && args.report_id.trim()
-            ? args.report_id.trim()
-            : ctx.activeReportId;
-        let report: SciSolveReport | undefined = reportId
-          ? readSciReport(ctx.projectRoot, reportId, { hydrate: false })
-          : undefined;
-        if (!report) {
-          report = createGroundedSolveReport({
-            projectRoot: ctx.projectRoot,
-            projectId: ctx.projectId,
-            sessionId: ctx.sessionId,
-            runId: ctx.runId,
-            prompt:
-              typeof args.question === "string" && args.question.trim()
-                ? args.question
-                : String(args.title ?? "Scientific Problem Solution"),
-          });
-          reportId = report.reportId;
-        }
-        ctx.activeReportId = report.reportId;
-        ctx.onReportActive?.(report.reportId);
+        const citations = await checkCitations(
+          [],
+          records(args.conventions).map((c) => c.source_block_id),
+          signal,
+        );
+        const title = String(args.title).trim();
+        const question =
+          typeof args.question === "string" && args.question.trim()
+            ? args.question
+            : undefined;
+        const isNew = args.new_report === true;
+        const open = findReport(isNew ? {} : args);
+        const isSameProblem =
+          open?.title === title &&
+          (!question || open.goal.question === question.trim());
+        const isFinished = open?.status === "completed" && !isSameProblem;
+        if (isFinished && args.new_report == null)
+          throw new Error(
+            `Nothing was stored. ${open.reportId} ("${open.title}") is finalized. If this is another problem, repeat the call with new_report=true: it then gets a report of its own. To give the finalized report another title or question, repeat it with new_report=false.`,
+          );
+        const continued =
+          open && open.reportId === ctx.continued?.before.reportId
+            ? ctx.continued
+            : undefined;
+        // What is stored for a message before its problem gets a report belongs to that problem.
+        const moves = isFinished ? undefined : continued;
+        // A report that this run has opened is new until something is stored in it.
+        const left =
+          isNew && (moves || (open?.status !== "grounding" && !isSameProblem))
+            ? open
+            : undefined;
+        const report = left
+          ? startNewReport(
+              left,
+              question ?? ctx.continued?.message ?? title,
+              moves,
+            )
+          : openReport(isNew ? {} : args, question ?? title);
+        const stored = [
+          ...(continued ? stepsOfThisRun : []),
+          ...(continued && answerOfThisRun ? ["the final answer"] : []),
+        ].join(", ");
 
         const incomingConvs: SciReportConvention[] = Array.isArray(
           args.conventions,
@@ -1110,13 +1739,12 @@ export function createSciToolProvider(
 
         const updated = saveSciReport(ctx.projectRoot, {
           ...report,
-          title:
-            typeof args.title === "string" && args.title.trim()
-              ? args.title.trim()
-              : report.title,
+          title: title || report.title,
           mode: args.mode === "review" ? "review" : report.mode,
+          uncheckedBlockIds: citations.uncheckedOf(report),
           status: report.status === "completed" ? "completed" : "deriving",
           goal: {
+            openedBy: report.goal.openedBy,
             question:
               typeof args.question === "string" && args.question.trim()
                 ? args.question.trim()
@@ -1141,35 +1769,141 @@ export function createSciToolProvider(
           title: updated.title,
           stepCount: updated.steps.length,
         });
+        const header = reportHeader(updated);
+        const replaced =
+          report.reportId === ctx.continued?.before.reportId
+            ? Object.entries(reportHeader(ctx.continued.before)).flatMap(
+                ([name, old]) =>
+                  old.every((item) => header[name]?.includes(item))
+                    ? []
+                    : [name],
+              )
+            : [];
         return textReply({
           ok: true,
           report_id: updated.reportId,
           title: updated.title,
           status: updated.status,
           conventions_count: updated.goal.conventions.length,
+          ...(replaced.length > 0
+            ? {
+                replaced_note: `This is the report of the earlier messages. It no longer has their ${replaced.join(", ")}; give again what still holds. If this message asks for a clearly different problem, repeat the call with new_report=true: it then gets a report of its own, and the earlier one is again as it was.`,
+              }
+            : {}),
+          ...(left && moves && stored
+            ? {
+                moved_note: `What you had stored for this message in ${left.reportId} is now in this report: ${stored}. ${left.reportId} is again as it was before the message.`,
+              }
+            : {}),
+          ...(left && !moves
+            ? {
+                kept_note: [
+                  `${left.reportId} ("${left.title}")`,
+                  isFinished
+                    ? `is finalized and stays as it is${stored && `, with what you have stored there for this message (${stored})`}.`
+                    : `stays as it is, but it is not finalized: once you have its answer, call sci_report_finalize(report_id="${left.reportId}", final_answer_bullets=[...]).`,
+                  "This report is new: store the steps and the answer of this problem here.",
+                ].join(" "),
+              }
+            : {}),
+          ...citations.note,
+        });
+      }
+
+      if (name === "sci_report_upsert_step" && args.delete === true) {
+        const open = openReport(args);
+        const { report: updated, mentionedIn } = removeSciReportStep(
+          ctx.projectRoot,
+          open.reportId,
+          String(args.step_id ?? "").trim(),
+          ctx.runId,
+        );
+        const stepId = String(args.step_id).trim();
+        if (updated.reportId === ctx.continued?.before.reportId) {
+          stepsOfThisRun.delete(stepId);
+          // A step that only this run has written leaves nothing behind.
+          if (ctx.continued.before.steps.some((step) => step.stepId === stepId))
+            removedByThisRun.add(stepId);
+        }
+        ctx.onEvent?.("sci.report.updated", {
+          reportId: updated.reportId,
+          status: updated.status,
+          title: updated.title,
+          stepId,
+          stepCount: updated.steps.length,
+        });
+        const left = updated.steps.map((step) => step.stepId);
+        return textReply({
+          ok: true,
+          report_id: updated.reportId,
+          removed_step: stepId,
+          steps: left,
+          ...(mentionedIn.length > 0
+            ? { still_mentioned_in: mentionedIn }
+            : {}),
+          ...(left.length === 0
+            ? {
+                note: "The report has no steps left: add the derivation with sci_report_upsert_step before you finalize it.",
+              }
+            : {}),
         });
       }
 
       if (name === "sci_report_upsert_step") {
-        let reportId =
-          typeof args.report_id === "string" && args.report_id.trim()
-            ? args.report_id.trim()
-            : ctx.activeReportId;
-        if (
-          !reportId ||
-          !readSciReport(ctx.projectRoot, reportId, { hydrate: false })
-        ) {
-          const created = createGroundedSolveReport({
-            projectRoot: ctx.projectRoot,
-            projectId: ctx.projectId,
-            sessionId: ctx.sessionId,
-            runId: ctx.runId,
-            prompt: String(args.title ?? "Scientific Problem Solution"),
-          });
-          reportId = created.reportId;
-          ctx.activeReportId = reportId;
-          ctx.onReportActive?.(reportId);
-        }
+        const citations = await checkCitations(
+          list(args.run_ids),
+          [
+            ...list(args.source_block_ids),
+            ...records(args.equations).map((e) => e.source_block_id),
+            ...records([args.review_diff]).map((d) => d.source_block_id),
+          ],
+          signal,
+        );
+        const stepId = String(args.step_id).trim();
+        const leftOut = ["title", "method_choice_reason"].filter(
+          (name) => args[name] == null,
+        );
+        const report = openReport(
+          args,
+          leftOut.length === 0 ? String(args.title) : undefined,
+        );
+        const stored = report.steps.find((step) => step.stepId === stepId);
+        if (!stored && leftOut.length > 0)
+          throw new Error(
+            `Nothing was stored. The report has no ${stepId} yet, and a new step needs ${leftOut.join(" and ")}.`,
+          );
+        // With a new text, a step of an earlier message keeps only its title and reason: what was
+        // shown for the old text does not belong to the new one.
+        const rewritten =
+          stored !== undefined &&
+          !stepsOfThisRun.has(stepId) &&
+          report.reportId === ctx.continued?.before.reportId &&
+          stored.derivationMarkdown.trim() !== "" &&
+          typeof args.derivation_markdown === "string" &&
+          args.derivation_markdown.trim() !== stored.derivationMarkdown.trim();
+        const previous: Partial<SciReportStep> | undefined = rewritten
+          ? {
+              title: stored.title,
+              methodChoiceReason: stored.methodChoiceReason,
+            }
+          : stored;
+        const lost = rewritten
+          ? Object.entries({
+              origin_kind: stored.originKind !== "ai_draft",
+              derivation_status: stored.derivationStatus !== "not_assessed",
+              input_premise: stored.inputPremise,
+              equations: stored.equations?.length,
+              new_assumptions: stored.newAssumptions,
+              checks_performed: stored.checksPerformed,
+              source_block_ids: stored.sourceBlockIds?.length,
+              run_ids: stored.runIds?.length,
+              tables: stored.tables?.length,
+              figures: stored.figures?.some((figure) => !figure.runId),
+              review_diff: stored.reviewDiff,
+            }).flatMap(([name, had]) =>
+              had && args[name] == null ? [name] : [],
+            )
+          : [];
 
         const equations: SciReportEquation[] = Array.isArray(args.equations)
           ? (args.equations as Array<Record<string, unknown>>)
@@ -1208,7 +1942,7 @@ export function createSciToolProvider(
                 figureId:
                   typeof f.figure_id === "string" && f.figure_id.trim()
                     ? f.figure_id.trim()
-                    : `${String(args.step_id ?? "step")}-fig-${idx + 1}`,
+                    : `${stepId}-fig-${idx + 1}`,
                 title: String(f.title),
                 ...(typeof f.caption === "string"
                   ? { caption: f.caption }
@@ -1233,39 +1967,57 @@ export function createSciToolProvider(
             : undefined;
 
         const step: SciReportStep = {
-          stepId: String(args.step_id ?? "step-001"),
-          title: String(args.title ?? "Derivation Step"),
-          originKind:
-            args.origin_kind === "literature" ||
-            args.origin_kind === "user_derivation"
-              ? args.origin_kind
-              : "ai_draft",
-          derivationStatus:
-            args.derivation_status === "not_assessed" ||
-            args.derivation_status === "supported_under_assumptions" ||
-            args.derivation_status === "disputed"
-              ? args.derivation_status
-              : "partially_checked",
+          title: "",
+          originKind: "ai_draft",
+          derivationStatus: "not_assessed",
+          methodChoiceReason: "",
+          derivationMarkdown: "",
+          equations: [],
+          ...previous,
+          stepId,
+          ...(typeof args.title === "string" ? { title: args.title } : {}),
+          ...(args.origin_kind === "literature" ||
+          args.origin_kind === "user_derivation" ||
+          args.origin_kind === "ai_draft"
+            ? { originKind: args.origin_kind }
+            : {}),
+          ...(args.derivation_status === "not_assessed" ||
+          args.derivation_status === "partially_checked" ||
+          args.derivation_status === "supported_under_assumptions" ||
+          args.derivation_status === "disputed"
+            ? { derivationStatus: args.derivation_status }
+            : {}),
           ...(typeof args.input_premise === "string"
             ? { inputPremise: args.input_premise }
             : {}),
-          methodChoiceReason: String(args.method_choice_reason ?? ""),
-          derivationMarkdown: String(args.derivation_markdown ?? ""),
-          equations,
+          ...(typeof args.method_choice_reason === "string"
+            ? { methodChoiceReason: args.method_choice_reason }
+            : {}),
+          ...(typeof args.derivation_markdown === "string"
+            ? { derivationMarkdown: args.derivation_markdown }
+            : {}),
+          ...(args.equations ? { equations } : {}),
           ...(typeof args.new_assumptions === "string"
             ? { newAssumptions: args.new_assumptions }
             : {}),
           ...(typeof args.checks_performed === "string"
             ? { checksPerformed: args.checks_performed }
             : {}),
-          sourceBlockIds: Array.isArray(args.source_block_ids)
-            ? args.source_block_ids.map(String).filter(Boolean)
-            : [],
-          runIds: Array.isArray(args.run_ids)
-            ? args.run_ids.map(String).filter(Boolean)
-            : [],
-          tables,
-          figures,
+          ...(Array.isArray(args.source_block_ids)
+            ? {
+                sourceBlockIds: args.source_block_ids
+                  .map(String)
+                  .filter(Boolean),
+              }
+            : {}),
+          ...(Array.isArray(args.run_ids)
+            ? { runIds: args.run_ids.map(String).filter(Boolean) }
+            : {}),
+          ...(args.tables ? { tables } : {}),
+          // Those of the runs are taken from run_ids again.
+          figures: args.figures
+            ? figures
+            : previous?.figures?.filter((figure) => !figure.runId),
           ...(rawDiff &&
           typeof rawDiff.original_latex === "string" &&
           typeof rawDiff.corrected_latex === "string"
@@ -1285,7 +2037,19 @@ export function createSciToolProvider(
             : {}),
         };
 
-        const updated = upsertSciReportStep(ctx.projectRoot, reportId, step);
+        const updated = upsertSciReportStep(
+          ctx.projectRoot,
+          report.reportId,
+          step,
+          {
+            runId: report.runId,
+            uncheckedBlockIds: citations.uncheckedOf(report),
+          },
+        );
+        if (updated.reportId === ctx.continued?.before.reportId) {
+          stepsOfThisRun.add(step.stepId);
+          removedByThisRun.delete(step.stepId);
+        }
         ctx.onEvent?.("sci.report.updated", {
           reportId: updated.reportId,
           status: updated.status,
@@ -1294,6 +2058,9 @@ export function createSciToolProvider(
           stepCount: updated.steps.length,
         });
         const storedStep = updated.steps.find((s) => s.stepId === step.stepId);
+        const failedRuns = (storedStep?.hydratedRuns ?? [])
+          .filter((run) => run.status === "error")
+          .map((run) => run.runId);
         return textReply({
           ok: true,
           report_id: updated.reportId,
@@ -1301,46 +2068,80 @@ export function createSciToolProvider(
           step_count: updated.steps.length,
           hydrated_runs: storedStep?.hydratedRuns?.length ?? 0,
           hydrated_figures: storedStep?.figures?.length ?? 0,
+          ...(failedRuns.length > 0 ? { failed_runs: failedRuns } : {}),
+          ...(rewritten
+            ? {
+                rewritten_note: [
+                  `${stepId} is a step of an earlier message and was written anew with its new derivation_markdown.`,
+                  leftOut.length > 0 &&
+                    `It keeps its old ${leftOut.join(" and ")}.`,
+                  lost.length > 0 &&
+                    `It no longer has the old ${lost.join(", ")}; give again what still holds.`,
+                ]
+                  .filter(Boolean)
+                  .join(" "),
+              }
+            : {}),
+          ...citations.note,
         });
       }
 
       if (name === "sci_report_finalize") {
-        const reportId =
-          typeof args.report_id === "string" && args.report_id.trim()
-            ? args.report_id.trim()
-            : ctx.activeReportId;
-        if (!reportId) {
+        const citations = await checkCitations(
+          records(args.independent_checks).map((c) => c.run_id),
+          records([args.candidate_method_card]).flatMap((card) =>
+            list(card.anchor_block_ids),
+          ),
+          signal,
+        );
+        const open = findReport({});
+        const existing = openReport(args);
+        const finalAnswerBullets = (args.final_answer_bullets as unknown[])
+          .map(String)
+          .filter((bullet) => bullet.trim());
+        if (finalAnswerBullets.length === 0)
           throw new Error(
-            "report_id is required (no active report found; call sci_report_init first)",
+            "Nothing was stored. final_answer_bullets must contain the final answer.",
           );
-        }
-        const existing = readSciReport(ctx.projectRoot, reportId, {
-          hydrate: false,
-        });
-        if (!existing) {
-          throw new Error(`Solve report not found: ${reportId}`);
-        }
+        const finalFormulaLatex =
+          (typeof args.final_formula_latex === "string" &&
+            bareFormula(args.final_formula_latex)) ||
+          undefined;
 
-        const independentChecks: SciReportIndependentCheck[] = Array.isArray(
-          args.independent_checks,
-        )
-          ? (args.independent_checks as Array<Record<string, unknown>>)
-              .filter(
-                (c) =>
-                  typeof c?.kind === "string" && typeof c?.detail === "string",
-              )
-              .map((c) => ({
-                kind: String(c.kind),
-                status:
-                  c.status === "pass" ||
-                  c.status === "warning" ||
-                  c.status === "fail"
-                    ? c.status
-                    : "not_run",
-                detail: String(c.detail),
-                ...(typeof c.run_id === "string" ? { runId: c.run_id } : {}),
-              }))
-          : existing.summary.independentChecks;
+        // The answer to a later message stands below the answer that the report has, unless the
+        // model says that it replaces it, now or in an earlier call of this run.
+        const before =
+          existing.reportId === ctx.continued?.before.reportId
+            ? ctx.continued.before
+            : undefined;
+        const followUp = before && existing.followUps?.at(-1);
+        const keepsAnswer =
+          before !== undefined &&
+          followUp !== undefined &&
+          args.replace_answer !== true &&
+          before.summary.finalAnswerBullets.length > 0 &&
+          hasSameAnswer(existing, before);
+
+        const independentChecks: SciReportIndependentCheck[] | undefined =
+          Array.isArray(args.independent_checks)
+            ? (args.independent_checks as Array<Record<string, unknown>>)
+                .filter(
+                  (c) =>
+                    typeof c?.kind === "string" &&
+                    typeof c?.detail === "string",
+                )
+                .map((c) => ({
+                  kind: String(c.kind),
+                  status:
+                    c.status === "pass" ||
+                    c.status === "warning" ||
+                    c.status === "fail"
+                      ? c.status
+                      : "not_run",
+                  detail: String(c.detail),
+                  ...(typeof c.run_id === "string" ? { runId: c.run_id } : {}),
+                }))
+            : undefined;
 
         const rawMc =
           args.candidate_method_card &&
@@ -1370,100 +2171,504 @@ export function createSciToolProvider(
                   ? rawMc.anchor_block_ids.map(String)
                   : [],
               }
-            : existing.summary.candidateMethodCard;
+            : undefined;
 
+        // What the call leaves out stays as it is.
+        const given: Partial<SciSolveReport["summary"]> = {
+          finalAnswerBullets,
+          ...(finalFormulaLatex || args.replace_answer === true
+            ? { finalFormulaLatex }
+            : {}),
+          ...(independentChecks ? { independentChecks } : {}),
+          ...(Array.isArray(args.failed_routes)
+            ? { failedRoutes: args.failed_routes.map(String).filter(Boolean) }
+            : {}),
+          ...(Array.isArray(args.open_questions)
+            ? { openQuestions: args.open_questions.map(String).filter(Boolean) }
+            : {}),
+          ...(candidateMethodCard ? { candidateMethodCard } : {}),
+        };
+        const own = before ? { ...answerOfThisRun, ...given } : given;
+        const old = existing.summary;
+        const added = <T>(
+          kept: T[],
+          more: T[] = [],
+          key: (item: T) => unknown = (item) => item,
+        ) => [
+          ...kept,
+          ...more.filter(
+            (item) => !kept.some((other) => key(other) === key(item)),
+          ),
+        ];
         const hydrated = hydrateReportRuns(ctx.projectRoot, {
           ...existing,
           status: "completed",
+          uncheckedBlockIds: citations.uncheckedOf(existing),
+          ...(followUp
+            ? {
+                followUps: [
+                  ...(existing.followUps ?? []).slice(0, -1),
+                  {
+                    ...followUp,
+                    answer: keepsAnswer
+                      ? [
+                          finalAnswerBullets.length > 1
+                            ? finalAnswerBullets
+                                .map((bullet) => `- ${bullet}`)
+                                .join("\n")
+                            : finalAnswerBullets[0],
+                          ...(own.finalFormulaLatex
+                            ? [`$$${own.finalFormulaLatex}$$`]
+                            : []),
+                        ].join("\n\n")
+                      : undefined,
+                  },
+                ],
+              }
+            : {}),
           summary: {
-            ...existing.summary,
-            finalAnswerBullets: Array.isArray(args.final_answer_bullets)
-              ? args.final_answer_bullets.map(String).filter(Boolean)
-              : existing.summary.finalAnswerBullets,
-            finalFormulaLatex:
-              typeof args.final_formula_latex === "string" &&
-              args.final_formula_latex.trim()
-                ? args.final_formula_latex.trim()
-                : existing.summary.finalFormulaLatex,
-            independentChecks,
-            failedRoutes: Array.isArray(args.failed_routes)
-              ? args.failed_routes.map(String).filter(Boolean)
-              : existing.summary.failedRoutes,
-            openQuestions: Array.isArray(args.open_questions)
-              ? args.open_questions.map(String).filter(Boolean)
-              : existing.summary.openQuestions,
-            candidateMethodCard,
+            ...old,
+            ...given,
+            ...(keepsAnswer
+              ? {
+                  finalAnswerBullets: old.finalAnswerBullets,
+                  finalFormulaLatex: old.finalFormulaLatex,
+                  independentChecks: added(
+                    old.independentChecks,
+                    given.independentChecks,
+                    (check) => `${check.kind}\n${check.detail}`,
+                  ),
+                  failedRoutes: added(old.failedRoutes, given.failedRoutes),
+                  openQuestions: added(old.openQuestions, given.openQuestions),
+                }
+              : {}),
+            // A later message may bring another card, which nobody has promoted yet.
+            promotedCardId:
+              !candidateMethodCard ||
+              JSON.stringify(candidateMethodCard) ===
+                JSON.stringify(old.candidateMethodCard)
+                ? old.promotedCardId
+                : undefined,
           },
         });
         const saved = saveSciReport(ctx.projectRoot, hydrated);
+        if (before) answerOfThisRun = own;
+        // Another report can be finalized while one is written.
+        if (open && open.status !== "grounding")
+          openReport({ report_id: open.reportId });
         ctx.onEvent?.("sci.report.updated", {
           reportId: saved.reportId,
           status: saved.status,
           title: saved.title,
           stepCount: saved.steps.length,
         });
+        const { summary } = saved;
+        const stays = Object.entries({
+          final_formula_latex: summary.finalFormulaLatex,
+          independent_checks: summary.independentChecks.length,
+          failed_routes: summary.failedRoutes.length,
+          open_questions: summary.openQuestions.length,
+          candidate_method_card: summary.candidateMethodCard,
+        }).flatMap(([name, has]) => (has && args[name] == null ? [name] : []));
         return textReply({
           ok: true,
           report_id: saved.reportId,
           status: saved.status,
           step_count: saved.steps.length,
+          ...(saved.steps.length === 0
+            ? {
+                note: "The report has no steps yet: add the derivation with sci_report_upsert_step.",
+              }
+            : {}),
           figure_count: saved.steps.reduce(
             (n, s) => n + (s.figures?.length ?? 0),
             0,
           ),
-          has_candidate_method_card: Boolean(saved.summary.candidateMethodCard),
+          has_candidate_method_card: Boolean(summary.candidateMethodCard),
+          ...(old.finalAnswerBullets.length > 0
+            ? {
+                answer_note: keepsAnswer
+                  ? `The report keeps its earlier answer; final_answer_bullets${own.finalFormulaLatex ? " and final_formula_latex" : ""} are stored below it as the answer to the later message, and independent_checks, failed_routes and open_questions are added to the earlier ones. If they replace the earlier answer, repeat the whole call with replace_answer=true.`
+                  : [
+                      "final_answer_bullets replaced the earlier answer of the report.",
+                      followUp?.answer !== undefined &&
+                        "What you had stored below it is gone.",
+                      args.replace_answer === true &&
+                        !finalFormulaLatex &&
+                        "It has no final_formula_latex now, because the call gave none.",
+                      stays.length > 0 &&
+                        `It still has the earlier ${stays.join(", ")}, which the call left out: give them anew if they no longer hold ([] empties a list).`,
+                    ]
+                      .filter(Boolean)
+                      .join(" "),
+              }
+            : {}),
+          ...citations.note,
         });
       }
 
       throw new Error(`Unknown scientific tool: ${name}`);
     },
   };
-}
 
-function textReply(payload: unknown) {
   return {
-    content: [{ type: "text", text: JSON.stringify(payload, null, 2) }],
-    structuredContent: payload,
+    async listTools() {
+      return declared;
+    },
+    async callTool(name, given, signal) {
+      const spec = ALL_SCI_TOOL_SPECS.find((tool) => tool.name === name);
+      if (!spec || !allowedSet.has(name)) {
+        throw new Error(
+          `Scientific tool '${name}' is not enabled in tier '${ctx.tier}'`,
+        );
+      }
+      // The kernel and the report would create a folder that has disappeared anew, empty.
+      requireProjectFolder(
+        ctx.projectRoot,
+        ctx.store?.getSettings().language ?? "en-US",
+      );
+      const problems: string[] = [];
+      const ignored: string[] = [];
+      const args = namedArguments(spec.parameters, given, problems, ignored);
+      if (isReportTool(name) && problems.length > 0)
+        throw new Error(
+          `Nothing was stored. Repeat ${name} with the accepted parameters. ${problems.join(". ")}.`,
+        );
+      const reply = await tools.callTool(name, args, signal);
+      if (ignored.length === 0) return reply;
+      const note = {
+        ignored_parameters: `${name} has no parameter ${ignored.join(", ")} (accepted: ${Object.keys(spec.parameters.properties ?? {}).join(", ")})`,
+      };
+      const [first, ...rest] = reply.content;
+      return {
+        ...reply,
+        content: [
+          {
+            ...first,
+            text: JSON.stringify({
+              ...note,
+              ...JSON.parse(String(first?.text)),
+            }),
+          },
+          ...rest,
+        ],
+        structuredContent: { ...note, ...(reply.structuredContent as object) },
+      };
+    },
   };
 }
 
-function mediaAwareReply(payload: Record<string, unknown>) {
-  const sanitized: Record<string, unknown> = { ...payload };
-  const content: Array<Record<string, unknown>> = [];
-  const previewB64 =
-    typeof sanitized.preview_png_base64 === "string"
-      ? sanitized.preview_png_base64
-      : undefined;
-  delete sanitized.preview_png_base64;
+function list(value: unknown): unknown[] {
+  return Array.isArray(value) ? value : [];
+}
 
-  const previews = Array.isArray(sanitized.image_previews)
-    ? (sanitized.image_previews as Array<{
-        mime_type?: string;
-        base64?: string;
-      }>)
-    : [];
-  delete sanitized.image_previews;
+function records(value: unknown): Array<Record<string, unknown>> {
+  return list(value).filter(
+    (item): item is Record<string, unknown> =>
+      Boolean(item) && typeof item === "object",
+  );
+}
 
-  content.push({ type: "text", text: JSON.stringify(sanitized, null, 2) });
+function isReportTool(name: string): boolean {
+  return name.startsWith("sci_report_");
+}
 
-  if (previewB64) {
-    content.push({
-      type: "image",
-      data: previewB64,
-      mimeType: "image/png",
-    });
+/**
+ * The parameters as the model gets them. The Engine checks "required" before the Host sees a
+ * call, so a call with the wrong names would only learn which names are missing. The Host checks
+ * it instead and names the wrong ones, too.
+ */
+function withoutRequired({ required = [], ...schema }: ParameterSchema) {
+  const relaxed: ParameterSchema = { ...schema };
+  if (schema.items) relaxed.items = withoutRequired(schema.items);
+  if (schema.properties)
+    relaxed.properties = Object.fromEntries(
+      Object.entries(schema.properties).map(([name, property]) => [
+        name,
+        {
+          ...withoutRequired(property),
+          ...(required.includes(name)
+            ? {
+                description: ["Required.", property.description]
+                  .filter(Boolean)
+                  .join(" "),
+              }
+            : {}),
+        },
+      ]),
+    );
+  return relaxed;
+}
+
+/** Why a value is not what its schema asks for. The Engine checks this only under the names of the schema. */
+function typeProblem(schema: ParameterSchema, value: unknown) {
+  const { type, enum: choices } = schema;
+  const fits =
+    type === "array"
+      ? Array.isArray(value)
+      : type === "object"
+        ? typeof value === "object" && !Array.isArray(value)
+        : type === "integer"
+          ? Number.isInteger(value)
+          : typeof type !== "string" || typeof value === type;
+  if (!fits)
+    return `must be ${/^[aio]/.test(String(type)) ? "an" : "a"} ${type}`;
+  if (Array.isArray(choices) && !choices.includes(value))
+    return `must be one of ${choices.join(", ")}`;
+  return undefined;
+}
+
+/**
+ * The arguments under the names of the schema. A model also writes them in camelCase, as the
+ * stored report has them. Unknown ones stay as they are and are listed in ignored; problems says
+ * which values have the wrong type and, for each object, what is unknown, missing and accepted.
+ */
+function namedArguments<T>(
+  schema: ParameterSchema,
+  value: T,
+  problems: string[],
+  ignored: string[],
+  place = "",
+): T {
+  // As the Engine does under the names of the schema.
+  if (
+    schema.type === "string" &&
+    (typeof value === "number" || typeof value === "boolean")
+  )
+    return String(value) as T;
+  const wrong = value == null ? undefined : typeProblem(schema, value);
+  if (wrong) {
+    problems.push(`${place}: ${wrong}`);
+    return value;
   }
-  for (const img of previews.slice(0, 3)) {
-    if (typeof img.base64 === "string" && img.base64.length > 0) {
-      content.push({
-        type: "image",
-        data: img.base64,
-        mimeType: img.mime_type || "image/png",
-      });
+  if (Array.isArray(value) && schema.items) {
+    const { items } = schema;
+    return value.map((item, index) =>
+      namedArguments(items, item, problems, ignored, `${place}[${index}]`),
+    ) as T;
+  }
+  const { properties, required = [] } = schema;
+  if (!properties || !value || typeof value !== "object") return value;
+  const named: Record<string, unknown> = {};
+  const unknown: string[] = [];
+  const position = problems.length;
+  for (const [given, item] of Object.entries(value)) {
+    const snakeCase = given.replace(/[A-Z]/g, (c) => `_${c.toLowerCase()}`);
+    const name = Object.hasOwn(properties, given) ? given : snakeCase;
+    const property = Object.hasOwn(properties, name)
+      ? properties[name]
+      : undefined;
+    const path = place ? `${place}.${name}` : name;
+    if (property && !Object.hasOwn(named, name)) {
+      named[name] = namedArguments(property, item, problems, ignored, path);
+    } else {
+      named[given] = item;
+      unknown.push(given);
+      ignored.push(place ? `${place}.${given}` : given);
     }
   }
+  const missing = required.filter((name) => named[name] == null);
+  if (unknown.length > 0 || missing.length > 0)
+    problems.splice(
+      position,
+      0,
+      [
+        place && `In ${place}`,
+        unknown.length > 0 && `unknown: ${unknown.join(", ")}`,
+        missing.length > 0 && `missing: ${missing.join(", ")}`,
+        `accepted: ${Object.keys(properties).join(", ")}`,
+      ]
+        .filter(Boolean)
+        .join("; "),
+    );
+  return named as T;
+}
+
+/** The folders whose files a radar scan may read. */
+function radarRoots(ctx: SciToolContext): string[] {
+  return [ctx.projectRoot, ...(ctx.externalLiteratureRoots ?? [])];
+}
+
+/** The file of a radar entry, which only says where it lies in its library or literature folder. */
+function radarSource(ctx: SciToolContext, entryPath: string): string {
+  const relative = entryPath.replace(/^ext:/, "");
+  return (
+    [...radarRoots(ctx), ctx.globalKbRoot ?? ctx.projectRoot]
+      .map((root) => path.join(root, relative))
+      .find((file) => fs.existsSync(file)) ?? relative
+  );
+}
+
+/** The part of a list the model asked for, small enough for its context. */
+function listPage(
+  args: Record<string, unknown>,
+  defaultLimit: number,
+  maxLimit: number,
+) {
   return {
-    content,
-    structuredContent: sanitized,
+    limit: Math.min(Math.max(Number(args.limit) || defaultLimit, 1), maxLimit),
+    offset: Math.max(Number(args.offset) || 0, 0),
   };
+}
+
+function nextOffset(page: { limit: number; offset: number }, total: number) {
+  const next = page.offset + page.limit;
+  return next < total ? { next_offset: next } : {};
+}
+
+/** The given fields of an item, as far as they say something. */
+function pick<T extends object>(item: T, keys: readonly (keyof T)[]) {
+  return Object.fromEntries(
+    keys.flatMap((key) => (item[key] == null ? [] : [[key, item[key]]])),
+  );
+}
+
+function compactCard(card: SciMethodCard) {
+  const anchors = card.anchor_block_ids ?? [];
+  return {
+    ...pick(card, [
+      "card_id",
+      "title",
+      "document_id",
+      "section_title",
+      "doc_role",
+      "origin_kind",
+      "kb_scope",
+      "mathematical_form",
+      "core_obstacle",
+      "transformation_effect",
+      "validity_regime",
+      "context_domains",
+      "math_branches",
+      "techniques",
+    ]),
+    anchor_block_ids: anchors.slice(0, 5),
+    anchor_count: anchors.length,
+  };
+}
+
+interface SectionRecord {
+  document_id: string;
+  kb_scope: string;
+  section_title: string;
+  page_start?: number | null;
+  page_end?: number | null;
+  line_start?: number | null;
+  line_end?: number | null;
+  parse_quality?: string;
+  child_block_ids: string[];
+}
+
+interface SectionPage {
+  sections: SectionRecord[];
+  conventions: Record<string, unknown>;
+  total_documents: number;
+}
+
+/** The sections by document, each with its first blocks instead of all of them. */
+function outlines(
+  sections: SectionRecord[],
+  conventions: Record<string, unknown>,
+) {
+  interface Outline {
+    document_id: string;
+    kb_scope: string;
+    conventions: unknown;
+    sections: unknown[];
+  }
+  const documents = new Map<string, Outline>();
+  for (const section of sections) {
+    const { document_id, kb_scope } = section;
+    const key = `${kb_scope}:${document_id}`;
+    const outline: Outline = documents.get(key) ?? {
+      document_id,
+      kb_scope,
+      conventions: conventions[document_id],
+      sections: [],
+    };
+    outline.sections.push({
+      ...pick(section, [
+        "section_title",
+        "page_start",
+        "page_end",
+        "line_start",
+        "line_end",
+        "parse_quality",
+      ]),
+      block_ids: section.child_block_ids.slice(0, 3),
+      block_count: section.child_block_ids.length,
+    });
+    documents.set(key, outline);
+  }
+  return [...documents.values()];
+}
+
+function isComputation(kind: SciJobRecord["kind"]): boolean {
+  return kind === "compute" || kind === "plot" || kind === "run_script";
+}
+
+/** A job, with the figures of its computation or with the gist of what a library task did. */
+function jobReply(job: SciJobRecord) {
+  if (job.status === "queued" || job.status === "running")
+    return textReply({
+      ...job,
+      note: job.cancel_requested
+        ? "Ends at its next safe point and keeps what it has finished."
+        : "Goes on in the background. Continue with other work and look it up later with sci_job_status(job_id).",
+    });
+  if (!job.result)
+    return {
+      ...textReply(job),
+      ...(job.status === "failed" ? { isError: true } : {}),
+    };
+  if (isComputation(job.kind)) return mediaAwareReply(job.result, job);
+  const result: Record<string, unknown> = { ...job.result };
+  for (const [key, value] of Object.entries(result)) {
+    if (!Array.isArray(value)) continue;
+    // The lists of the kernel are incomplete if they are long, its counts are not.
+    result[`${key}_count`] ??= value.length;
+    result[key] = value.slice(0, 10);
+  }
+  // sci_cards lists the cards that were extracted.
+  delete result.cards;
+  return textReply({ ...job, result });
+}
+
+function textReply(
+  payload: unknown,
+  text = JSON.stringify(payload, null, 2),
+): ToolReply {
+  return { content: [{ type: "text", text }], structuredContent: payload };
+}
+
+/** The result of a computation, or the job that has it, with its figures as images. */
+function mediaAwareReply(
+  { preview_png_base64, image_previews, ...result }: Record<string, unknown>,
+  job?: SciJobRecord,
+) {
+  const payload = job ? { ...job, result } : result;
+  let text = JSON.stringify(payload);
+  if (text.length > MAX_COMPUTATION_CHARS)
+    text = JSON.stringify(payload, (key, value) =>
+      key === "plot_spec" || key === "plot_specs"
+        ? "Left out because of its size, the run archive has it (runs/<run_id>.json)"
+        : value,
+    );
+  const reply = textReply(payload, text);
+  if (result.status === "error") reply.isError = true;
+  const figures = [
+    { base64: preview_png_base64, mime_type: "image/png" },
+    ...(Array.isArray(image_previews) ? image_previews.slice(0, 3) : []),
+  ] as Array<{ mime_type?: string; base64?: unknown }>;
+  let left = MAX_IMAGE_CHARS_PER_REPLY;
+  for (const { base64, mime_type } of figures) {
+    if (typeof base64 !== "string" || !base64 || base64.length > left) continue;
+    left -= base64.length;
+    reply.content.push({
+      type: "image",
+      data: base64,
+      mimeType: mime_type || "image/png",
+    });
+  }
+  return reply;
 }

@@ -1,4 +1,5 @@
 import { useRef, useState } from "react";
+import { approvalRisk } from "../shared/approval-risk";
 import type {
   ApprovalSummary,
   Language,
@@ -9,8 +10,9 @@ import { parseHostRequestFailure } from "../shared/request-policy";
 import { AppIcon } from "./AppIcons";
 import { ApprovalArguments } from "./ApprovalArguments";
 import {
+  describeFailure,
   TechnicalErrorDetails,
-  userFacingError,
+  unknownOutcome,
 } from "./ui/TechnicalErrorDetails";
 
 type Request = (
@@ -26,7 +28,11 @@ function riskTone(risk: unknown): "high" | "medium" | "low" {
     value.includes("danger")
   )
     return "high";
-  if (value.includes("low") || value.includes("safe") || value.includes("read"))
+  if (
+    value.includes("low") ||
+    value.includes("safe") ||
+    value.includes("read-only")
+  )
     return "low";
   return "medium";
 }
@@ -242,8 +248,10 @@ export function ApprovalCenter({
                     <code className="approval-tool-pill">{toolName}</code>
                   )}
                   <span className={`approval-risk-pill risk-${tone}`}>
-                    {zh ? "风险等级：" : "Risk: "}
-                    <strong>{String(item.payload.risk ?? "?")}</strong>
+                    {zh ? "风险：" : "Risk: "}
+                    <strong>
+                      {approvalRisk(String(item.payload.risk ?? "?"), language)}
+                    </strong>
                   </span>
                   {isForeignSession && (
                     <span className="approval-foreign-pill">
@@ -257,6 +265,8 @@ export function ApprovalCenter({
                   </span>
                 )}
               </div>
+
+              <ApprovalArguments args={item.payload.args} language={language} />
 
               <div className="approval-scope-line">
                 {zh
@@ -299,8 +309,6 @@ export function ApprovalCenter({
                     : "Incomplete source identity. Approval disabled."}
                 </div>
               )}
-
-              <ApprovalArguments args={item.payload.args} language={language} />
             </div>
 
             {state && (
@@ -312,17 +320,8 @@ export function ApprovalCenter({
                   ? zh
                     ? "处理中…"
                     : "Processing…"
-                  : unknown
-                    ? userFacingError(state.message, language)
-                    : state.message
-                      ? userFacingError(
-                          state.message,
-                          language,
-                          zh
-                            ? "审批未完成。请查询状态后继续。"
-                            : "The approval did not complete. Query its status before continuing.",
-                        )
-                      : ""}
+                  : state.message && describeFailure(state.message, language)}
+                {unknown && <div>{unknownOutcome(language)}</div>}
                 {state.message && (
                   <TechnicalErrorDetails
                     value={state.message}
@@ -334,13 +333,10 @@ export function ApprovalCenter({
 
             {state?.stopError && (
               <div className="approval-feedback" role="alert">
-                {userFacingError(
-                  state.stopError,
-                  language,
-                  zh
-                    ? "停止请求结果未确认。请查询当前运行。"
-                    : "The stop request is not confirmed. Query the active run.",
-                )}
+                {zh
+                  ? "无法确认来源任务已停止："
+                  : "Could not confirm that the source task stopped: "}
+                {describeFailure(state.stopError, language)}
                 <TechnicalErrorDetails
                   value={state.stopError}
                   language={language}
@@ -349,25 +345,6 @@ export function ApprovalCenter({
             )}
 
             <div className="approval-actions">
-              <div className="approval-actions-aux">
-                {item.projectId && item.sessionId && (
-                  <button
-                    type="button"
-                    className="approval-btn-ghost"
-                    onClick={() => onSource(item.projectId!, item.sessionId!)}
-                  >
-                    {zh ? "转到来源" : "Open source"}
-                  </button>
-                )}
-                <button
-                  type="button"
-                  className="approval-btn-ghost"
-                  disabled={pending}
-                  onClick={() => void query(item)}
-                >
-                  {zh ? "查询状态" : "Query status"}
-                </button>
-              </div>
               <div className="approval-actions-decision">
                 <button
                   type="button"
@@ -393,6 +370,8 @@ export function ApprovalCenter({
                 >
                   {zh ? "允许一次" : "Allow once"}
                 </button>
+              </div>
+              <div className="approval-actions-aux">
                 <button
                   type="button"
                   className="approval-stop"
@@ -414,6 +393,23 @@ export function ApprovalCenter({
                   }}
                 >
                   {zh ? "终止来源任务" : "Stop source task"}
+                </button>
+                {item.projectId && item.sessionId && (
+                  <button
+                    type="button"
+                    className="approval-btn-ghost"
+                    onClick={() => onSource(item.projectId!, item.sessionId!)}
+                  >
+                    {zh ? "转到来源" : "Open source"}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="approval-btn-ghost"
+                  disabled={pending}
+                  onClick={() => void query(item)}
+                >
+                  {zh ? "查询状态" : "Query status"}
                 </button>
               </div>
             </div>

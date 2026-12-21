@@ -1,4 +1,4 @@
-import type { QueuedMessageInput } from "../shared/contracts.js";
+import { AGENT_MODES, type QueuedMessageInput } from "../shared/contracts.js";
 
 export interface MessageSubmission extends QueuedMessageInput {
   projectId: string;
@@ -31,7 +31,7 @@ function validSubmission(value: unknown): MessageSubmission | undefined {
     typeof item.projectId !== "string" ||
     typeof item.prompt !== "string" ||
     !item.prompt.trim() ||
-    !["plan", "execute", "goal"].includes(item.mode) ||
+    !AGENT_MODES.includes(item.mode) ||
     !["ask", "auto", "full", "yolo"].includes(item.permissionMode) ||
     typeof item.clearInput !== "boolean" ||
     (item.providerId !== undefined && typeof item.providerId !== "string") ||
@@ -74,6 +74,9 @@ export function readMessageSubmissions(
   return submissions;
 }
 
+/** The fate of an earlier message of the session has to be settled first. */
+export class UnconfirmedSubmissionError extends Error {}
+
 export function createMessageSubmission(
   storage: SubmissionReadStorage & Pick<Storage, "setItem">,
   input: Omit<MessageSubmission, "id">,
@@ -85,7 +88,7 @@ export function createMessageSubmission(
   if (pending) {
     const { id: _id, ...previous } = pending;
     if (JSON.stringify(previous) !== JSON.stringify(input))
-      throw new Error(
+      throw new UnconfirmedSubmissionError(
         "A previous submission is unconfirmed. Check, retry, or cancel it before sending another task.",
       );
     return pending;

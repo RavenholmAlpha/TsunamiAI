@@ -3,6 +3,14 @@ set -euo pipefail
 
 # One-command macOS installer packager for TSUNAMI Sci (DMG + ZIP)
 # Usage: bash scripts/build-mac-installer.sh [arm64|x64]
+#
+# The native modules, the Python kernel and the browser in the app come from this
+# computer, so an Intel Mac builds for x64 and an Apple Silicon Mac for arm64.
+#
+# Optional environment variables:
+#   TSUNAMI_UPDATE_PUBLIC_KEY_FILE  public key that updates have to be signed with
+#   CSC_LINK, CSC_KEY_PASSWORD      Developer ID certificate outside of the keychain
+#   TSUNAMI_PKG_CACHE               downloads (default ~/.cache/tsunami-sci-packaging)
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
@@ -14,19 +22,31 @@ if [[ "$(uname -s)" != "Darwin" ]]; then
   exit 1
 fi
 
-HOST_ARCH="$(uname -m)"
-DEFAULT_ARCH="arm64"
-if [[ "${HOST_ARCH}" == "x86_64" ]]; then
-  DEFAULT_ARCH="x64"
+# npm replaces every UUID in its output by ***, also in the paths that
+# electron-builder reads from it.
+if [[ "${ROOT_DIR}" =~ [0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12} ]]; then
+  echo "ERROR: The path of this folder contains a UUID, which npm hides from the packaging tool: ${ROOT_DIR}" >&2
+  echo "Move or copy the project to another folder and run this script there." >&2
+  exit 1
 fi
-TARGET_ARCH="${1:-${DEFAULT_ARCH}}"
 
-if [[ "${TARGET_ARCH}" == "arm64" ]]; then
+# Under Rosetta, uname and Node.js claim to run on an Intel Mac.
+if [[ "$(sysctl -in hw.optional.arm64)" == "1" ]]; then
+  HOST_ARCH="arm64"
   RUST_TRIPLE="aarch64-apple-darwin"
-elif [[ "${TARGET_ARCH}" == "x64" ]]; then
-  RUST_TRIPLE="x86_64-apple-darwin"
 else
-  echo "ERROR: Unsupported macOS arch '${TARGET_ARCH}' (expected arm64 or x64)" >&2
+  HOST_ARCH="x64"
+  RUST_TRIPLE="x86_64-apple-darwin"
+fi
+TARGET_ARCH="${1:-${HOST_ARCH}}"
+if [[ "${TARGET_ARCH}" != "${HOST_ARCH}" ]]; then
+  echo "ERROR: This Mac can only build for ${HOST_ARCH}, not for ${TARGET_ARCH}." >&2
+  echo "Use another Mac, or trigger .github/workflows/release-installers.yml on GitHub Actions." >&2
+  exit 1
+fi
+NODE_ARCH="$(node -p process.arch)"
+if [[ "${NODE_ARCH}" != "${HOST_ARCH}" ]]; then
+  echo "ERROR: Node.js is the ${NODE_ARCH} version, but this is an ${HOST_ARCH} Mac. Install Node.js $(cat .nvmrc) for ${HOST_ARCH}." >&2
   exit 1
 fi
 
@@ -36,12 +56,12 @@ PBS_TAG="${PBS_TAG:-20261210}"
 PBS_PY="${PBS_PY:-3.12.16}"
 CACHE_DIR="${TSUNAMI_PKG_CACHE:-${HOME}/.cache/tsunami-sci-packaging}"
 
-ST_DIR="${CACHE_DIR}/search-tools-darwin-${TARGET_ARCH}"
-PY_DIR="${CACHE_DIR}/python-darwin-${TARGET_ARCH}"
-KEY_DIR="${CACHE_DIR}/update-keys"
-mkdir -p "${ST_DIR}" "${PY_DIR}" "${KEY_DIR}"
+# The versions are part of the names, so that a new version is downloaded.
+ST_DIR="${CACHE_DIR}/search-tools-${RIPGREP_VERSION}-${FD_VERSION}-darwin-${TARGET_ARCH}"
+PY_DIR="${CACHE_DIR}/python-${PBS_PY}-${PBS_TAG}-darwin-${TARGET_ARCH}"
+mkdir -p "${ST_DIR}" "${PY_DIR}"
 
-echo "==> [1/6] Staging macOS (${TARGET_ARCH}) ripgrep ${RIPGREP_VERSION} & fd ${FD_VERSION}"
+echo "==> [1/5] Staging macOS (${TARGET_ARCH}) ripgrep ${RIPGREP_VERSION} & fd ${FD_VERSION}"
 if [[ ! -f "${ST_DIR}/manifest.json" ]]; then
   TMP_ST="$(mktemp -d)"
   trap 'rm -rf "${TMP_ST}"' EXIT
@@ -87,65 +107,51 @@ EOF
   rm -rf "${TMP_ST}"
 fi
 
-echo "==> [2/6] Preparing relocatable macOS (${TARGET_ARCH}) Python ${PBS_PY} scientific kernel"
-if [[ "${TARGET_ARCH}" == "x64" ]]; then
-  # LanceDB dropped prebuilt macosx_x86_64 wheels after 0.25.3; pin latest official x86_64 wheel
-  LANCEDB_SPEC="lancedb==0.25.3"
-else
-  LANCEDB_SPEC="lancedb>=0.41,<0.42"
-fi
-if [[ ! -x "${PY_DIR}/python/bin/python3" ]]; then
-  PBS_ARCHIVE="${CACHE_DIR}/cpython-${PBS_PY}-${RUST_TRIPLE}.tar.gz"
-  if [[ ! -f "${PBS_ARCHIVE}" ]]; then
-    curl -fSL --retry 3 -o "${PBS_ARCHIVE}" \
-      "https://github.com/astral-sh/python-build-standalone/releases/download/${PBS_TAG}/cpython-${PBS_PY}+${PBS_TAG}-${RUST_TRIPLE}-install_only_stripped.tar.gz"
-  fi
-  rm -rf "${PY_DIR:?}/python"
-  tar -xzf "${PBS_ARCHIVE}" -C "${PY_DIR}"
-  "${PY_DIR}/python/bin/python3" -m pip install --upgrade pip
-  "${PY_DIR}/python/bin/python3" -m pip install --only-binary=lancedb \
-    "${LANCEDB_SPEC}" \
-    "sympy>=1.14,<1.15" \
-    "scipy>=1.17,<1.19" \
-    "matplotlib>=3.9,<4" \
-    "pypdf>=6,<7" \
-    "filelock>=3,<5" \
-    "PyYAML>=6,<7"
-  "${PY_DIR}/python/bin/python3" -m pip cache purge || true
+echo "==> [2/5] Preparing relocatable macOS (${TARGET_ARCH}) Python ${PBS_PY} scientific kernel"
+# The copy of the dependency list is written last: without it, or with another
+# list, the installation is incomplete or out of date.
+KERNEL_PROJECT="${ROOT_DIR}/python/mathskill/pyproject.toml"
+if ! cmp -s "${KERNEL_PROJECT}" "${PY_DIR}/pyproject.toml"; then
+  rm -rf "${PY_DIR:?}"
+  mkdir -p "${PY_DIR}"
+  curl -fSL --retry 3 -o "${PY_DIR}/python.tar.gz" \
+    "https://github.com/astral-sh/python-build-standalone/releases/download/${PBS_TAG}/cpython-${PBS_PY}+${PBS_TAG}-${RUST_TRIPLE}-install_only_stripped.tar.gz"
+  tar -xzf "${PY_DIR}/python.tar.gz" -C "${PY_DIR}"
+  rm "${PY_DIR}/python.tar.gz"
+  "${PY_DIR}/python/bin/python3" -I -c 'import sys, tomllib; print(*tomllib.load(open(sys.argv[1], "rb"))["project"]["dependencies"], sep="\n")' \
+    "${KERNEL_PROJECT}" > "${PY_DIR}/requirements.txt"
+  # -I: packages in the home folder of this user are not part of the app.
+  "${PY_DIR}/python/bin/python3" -I -m pip install --no-cache-dir --only-binary=:all: -r "${PY_DIR}/requirements.txt"
+  cp "${KERNEL_PROJECT}" "${PY_DIR}/pyproject.toml"
 fi
 
-echo "==> [3/6] Staging Ed25519 update public key"
+echo "==> [3/5] Installing Node dependencies, Vault and the Playwright headless shell"
+# npm writes node_modules/.package-lock.json at the end of an installation.
+install_if_outdated() {
+  if [[ ! "$1/node_modules/.package-lock.json" -nt "$1/package-lock.json" ]]; then
+    npm --prefix "$1" ci "${@:2}"
+  fi
+}
+install_if_outdated .
+install_if_outdated engine --ignore-scripts
+node scripts/fetch-upstream.mjs --build
+npx playwright install --only-shell chromium
+
+echo "==> [4/5] Building the Engine"
+npm --prefix engine run build:offline
+
+echo "==> [5/5] Building, signing, checking and packaging the app"
 if [[ -z "${TSUNAMI_UPDATE_PUBLIC_KEY_FILE:-}" ]]; then
-  PUB_PEM="${KEY_DIR}/update-public.pem"
-  PRIV_PEM="${KEY_DIR}/update-private.pem"
-  if [[ ! -f "${PUB_PEM}" ]]; then
-    node -e "const c=require('crypto'),fs=require('fs'); const {publicKey,privateKey}=c.generateKeyPairSync('ed25519'); fs.writeFileSync(process.argv[1], publicKey.export({type:'spki',format:'pem'})); fs.writeFileSync(process.argv[2], privateKey.export({type:'pkcs8',format:'pem'}));" "${PUB_PEM}" "${PRIV_PEM}"
-  fi
-  export TSUNAMI_UPDATE_PUBLIC_KEY_FILE="${PUB_PEM}"
+  export TSUNAMI_ALLOW_MISSING_UPDATE_KEY=1
 fi
-
 export TSUNAMI_SEARCH_TOOLS_SOURCE="${ST_DIR}"
 export TSUNAMI_PYTHON_BUNDLE_SOURCE="${PY_DIR}/python"
 export TSUNAMI_TARGET_PLATFORM="darwin"
 export TSUNAMI_TARGET_ARCH="${TARGET_ARCH}"
-
-echo "==> [4/6] Ensuring Engine workspace, staging resources & rebuilding native Electron addons"
-if [[ ! -f "${ROOT_DIR}/engine/packages/coding-agent/dist/rpc-entry.js" ]]; then
-  npm --prefix engine ci --ignore-scripts
-  npm --prefix engine run build:offline
-fi
-npm run build:search-tools
-npm run build:python
-npm run build:update-key
-PYTHONPATH="${ROOT_DIR}/dist-python/mathskill-src" PYTHONNOUSERSITE=1 MPLBACKEND=Agg \
-  "${ROOT_DIR}/dist-python/bin/python3" -c "import tempfile, pathlib; from mathskill.sidecar import handle_rpc; d=tempfile.mkdtemp(); p=pathlib.Path(d)/'a.md'; p.write_text('# Graf Bessel\\nGraf addition separates Bessel products.', encoding='utf-8'); r=handle_rpc('batch_ingest', {'global_kb_root': d+'/kb', 'sources': [str(p)]}); assert r['ingested_count']==1; rt=handle_rpc('route', {'global_kb_root': d+'/kb', 'query': 'Graf Bessel'}); assert len(rt['channels']['channel_a_relevance'])>=1; print('MAC_PYTHON_SIDECAR_SMOKE_OK')"
-npx --yes @electron/rebuild -f -w better-sqlite3 -v 38.3.0 --arch "${TARGET_ARCH}"
-
-echo "==> [5/6] Building renderer, Electron main, Vault, and Playwright headless shell"
-npm run build
-
-echo "==> [6/6] Packaging macOS DMG & ZIP via electron-builder (--${TARGET_ARCH})"
-npx electron-builder --mac dmg zip "--${TARGET_ARCH}" --publish never
+# electron-builder draws the DMG with Python, which a new Mac does not have.
+export PYTHON_PATH="${PY_DIR}/python/bin/python3"
+npm run package:mac
 
 echo "==> Done! macOS installers created in ${ROOT_DIR}/dist:"
-ls -lh "${ROOT_DIR}/dist/"TSUNAMI-Sci-*-macOS-"${TARGET_ARCH}".*
+ls -lh "${ROOT_DIR}/dist/"TSUNAMI-Sci-*-macOS-"${TARGET_ARCH}".{dmg,zip}
+echo "node_modules now contains native modules for Electron. Run \"npm run rebuild:node\" before running the tests."

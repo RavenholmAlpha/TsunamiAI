@@ -49,6 +49,27 @@ describe("window state", () => {
     expect(loadWindowState(d, screen, min)).toBeUndefined();
   });
 
+  it("fits a window from a larger display onto the one that is left", async () => {
+    const d = await dir();
+    const laptop = { x: 0, y: 25, width: 1680, height: 945 };
+    const restored = (bounds: typeof area) => {
+      saveWindowState(d, { bounds, maximized: false });
+      return loadWindowState(d, [laptop], min)?.bounds;
+    };
+    expect(restored({ x: 300, y: 60, width: 2400, height: 1300 })).toEqual(
+      laptop,
+    );
+    expect(restored({ x: 300, y: 60, width: 1200, height: 1300 })).toEqual({
+      x: 300,
+      y: 25,
+      width: 1200,
+      height: 945,
+    });
+    // Partly beyond the edge by the user's own choice.
+    const moved = { x: 900, y: 60, width: 1200, height: 800 };
+    expect(restored(moved)).toEqual(moved);
+  });
+
   it("grows to the right when there is room", () => {
     const bounds = { x: 100, y: 50, width: 1200, height: 800 };
     expect(resizeRight(bounds, area, 400, 1024)).toEqual({

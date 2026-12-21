@@ -51,6 +51,26 @@ describe("streaming assistant text", () => {
     }
   });
 
+  it("replaces an answer that broke off, but not what was said before the last tool call", () => {
+    const fold = (...events: RunEvent[]) =>
+      streamingForSession(events.reduce(reduceStreaming, {}), "s-1");
+    const text = (...events: RunEvent[]) => fold(...events)?.text;
+    const said = event("assistant.delta", { text: "I look it up." });
+    const call = event("tool.prepared", { toolCallId: "1", tool: "read" });
+    const broken = event("assistant.delta", { text: "The phase " });
+    const retry = event("run.retrying", { attempt: 1, error: "terminated" });
+    expect(text(said, call, broken)).toBe("I look it up.\n\nThe phase ");
+    expect(text(said, call, broken, retry)?.trim()).toBe("I look it up.");
+    expect(fold(broken, retry)).toEqual({
+      runId: "run-1",
+      text: "",
+      retrying: "terminated",
+    });
+    expect(
+      fold(said, call, broken, retry, event("assistant.delta", { text: "It" })),
+    ).toEqual({ runId: "run-1", text: "I look it up.\n\nIt" });
+  });
+
   it("ignores malformed deltas and keeps state identity for unrelated events", () => {
     const state: StreamingText = {};
     expect(reduceStreaming(state, event("assistant.delta", { text: 3 }))).toBe(

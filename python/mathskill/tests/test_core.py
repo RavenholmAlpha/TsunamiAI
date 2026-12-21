@@ -1,5 +1,7 @@
+from concurrent.futures import ThreadPoolExecutor
 import json
 from pathlib import Path
+import re
 
 import pytest
 
@@ -15,6 +17,18 @@ def test_init_is_idempotent_and_does_not_replace_existing_config(tmp_path):
     assert config.read_bytes() == original
     assert (tmp_path / "catalog").is_dir()
     assert (tmp_path / "sources").is_dir()
+
+
+def test_thread_holding_the_project_lock_can_take_it_again(tmp_path):
+    project = Project.init(tmp_path)
+    with project.lock(), Project(tmp_path).lock():
+        pass
+
+
+def test_opening_an_initialized_project_does_not_wait_for_its_lock(tmp_path):
+    project = Project.init(tmp_path)
+    with ThreadPoolExecutor(1) as other_thread, project.lock():
+        assert other_thread.submit(Project.init, tmp_path).result(timeout=5).root == project.root
 
 
 @pytest.mark.parametrize("path", ["../outside", "/outside", "C:\\secret", "\\\\host\\share", "x/../../secret", "file:stream"])
@@ -60,6 +74,13 @@ def test_valid_identifier_and_json_write(tmp_path):
 def test_missing_project_is_not_silently_created(tmp_path):
     with pytest.raises(MathSkillError, match="init"):
         Project(tmp_path)
+
+
+def test_file_is_not_called_missing_if_the_whole_project_was_moved_away(tmp_path):
+    project = Project.init(tmp_path / "library")
+    project.root.rename(tmp_path / "moved away")
+    with pytest.raises(MathSkillError, match=f"^The library folder does not exist: {re.escape(str(project.root))}$"):
+        project.path("catalog/documents/paper.json", must_exist=True)
 
 
 def test_link_escape_rejected_when_symlinks_supported(tmp_path):

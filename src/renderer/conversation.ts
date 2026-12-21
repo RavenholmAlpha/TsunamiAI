@@ -55,16 +55,24 @@ export function groupTranscript(
       currentRun = runsByMessage.get(message.id);
     }
     if (message.role === "tool") {
-      activity ??= emptyActivity(message.id);
-      const pending = [...activity.calls]
-        .reverse()
-        .find(
-          (pair) =>
-            !pair.result &&
-            (!message.toolName || pair.call.toolName === message.toolName),
-        );
+      // Calls of one answer run side by side and end in any order: the id says
+      // which call a result answers. Without one, the order of the calls has to.
+      const answered = (pair: { call: Message; result?: Message }) =>
+        !pair.result &&
+        (message.toolCallId
+          ? pair.call.toolCallId === message.toolCallId
+          : !message.toolName || pair.call.toolName === message.toolName);
+      let pending = activity?.calls.find(answered);
+      // A stopped run keeps what it had said before the calls that the stop ended have
+      // answered: their rows are above that text.
+      for (let at = blocks.length - 1; !pending && at >= 0; at--) {
+        const above = blocks[at]!;
+        if (above.kind === "message" && above.message.role === "user") break;
+        if (above.kind === "activity") pending = above.calls.find(answered);
+      }
       if (pending) pending.result = message;
-      else
+      else {
+        activity ??= emptyActivity(message.id);
         activity.calls.push({
           call: {
             ...message,
@@ -74,6 +82,7 @@ export function groupTranscript(
           },
           result: message,
         });
+      }
       continue;
     }
     if (message.role === "assistant" && message.toolState === "prepared") {

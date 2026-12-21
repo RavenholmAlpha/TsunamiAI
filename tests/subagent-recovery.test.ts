@@ -1,6 +1,6 @@
 import fs from "node:fs/promises";
 import path from "node:path";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   type SubagentResult,
   SubagentService,
@@ -216,6 +216,41 @@ describe("SubagentService.recover", () => {
       record.id,
     ])) as SubagentResult[];
     expect(result).toMatchObject({ answer: "resumed", status: "succeeded" });
+  });
+
+  it("tells the parent of a worker that had ended before the Host was gone, once", async () => {
+    const env = await setup();
+    const deps = {
+      store: env.store,
+      dataDir: env.dataDir,
+      coordinator: env.coordinator,
+      runs: fakeRuns(env.store, "The phase is stationary at t = 0."),
+      emit: () => {},
+      limits: { pollIntervalMs: 5 },
+    };
+    const parent = env.parentSession.id;
+    const before = new SubagentService(deps);
+    const { id } = await before.spawn(
+      { sessionId: parent, permissionMode: "auto" },
+      {
+        description: "phase",
+        prompt: "x",
+        subagent_type: "explore",
+        run_in_background: true,
+      },
+    );
+    await vi.waitFor(() =>
+      expect(before.get(id)?.note).toContain("The phase is stationary"),
+    );
+    const nextHost = () => {
+      const service = new SubagentService(deps);
+      service.recover(() => {});
+      return service.drainNotifications(parent);
+    };
+    expect(nextHost()).toEqual([
+      expect.stringContaining("The phase is stationary at t = 0."),
+    ]);
+    expect(nextHost()).toEqual([]);
   });
 
   it("marks runs stuck mid-tool as failed without resuming", async () => {

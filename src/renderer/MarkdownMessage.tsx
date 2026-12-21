@@ -1,8 +1,12 @@
 import hljs from "highlight.js/lib/common";
-import { marked } from "marked";
+import { marked, type Tokens } from "marked";
 import { memo, useCallback, useEffect, useMemo, useRef } from "react";
 import type { Language } from "../shared/contracts.js";
-import { escapeHtml, isSafeExternalUrl } from "../shared/safe-url.js";
+import {
+  escapeHtml,
+  isSafeExternalUrl,
+  withoutLinks,
+} from "../shared/safe-url.js";
 import type { SciPlotSpec } from "../shared/sci-contracts.js";
 import { normalizeSciPlotSpec } from "../shared/sci-plot-normalize.js";
 import {
@@ -86,20 +90,19 @@ function renderCode(
 `;
 }
 
-renderer.link = function ({
-  href,
-  title,
-  text,
-}: {
-  href: string;
-  title?: string | null;
-  text: string;
-}) {
+renderer.link = function ({ href, title, tokens }: Tokens.Link) {
   const titleAttr = title ? ` title="${escapeHtml(title)}"` : "";
+  // The label is text of the model like the rest: its raw HTML is shown as text.
+  const label = withoutLinks(this.parser.parseInline(tokens));
   // Only absolute http/https/mailto links are clickable; anything else is
   // rendered as plain text so it can never navigate or launch a handler.
-  if (!isSafeExternalUrl(href)) return `<span${titleAttr}>${text}</span>`;
-  return `<a href="${escapeHtml(href)}" target="_blank" rel="noopener noreferrer"${titleAttr}>${text}</a>`;
+  if (!isSafeExternalUrl(href)) return `<span${titleAttr}>${label}</span>`;
+  return `<a href="${escapeHtml(href)}" target="_blank" rel="noopener noreferrer"${titleAttr}>${label || escapeHtml(href)}</a>`;
+};
+
+// No image of the model is fetched: it is shown as the link to it.
+renderer.image = function (image: Tokens.Image) {
+  return this.link({ ...image, type: "link" });
 };
 
 // Model output is untrusted: raw HTML is shown as text instead of injected.
@@ -107,19 +110,10 @@ renderer.html = function ({ text }: { text: string }) {
   return escapeHtml(text);
 };
 
-renderer.image = function ({
-  href,
-  title,
-  text,
-}: {
-  href: string;
-  title?: string | null;
-  text: string;
-}) {
-  const titleAttr = title ? ` title="${escapeHtml(title)}"` : "";
-  if (!isSafeExternalUrl(href) || href.startsWith("mailto:"))
-    return escapeHtml(text);
-  return `<img src="${escapeHtml(href)}" alt="${escapeHtml(text)}"${titleAttr} loading="lazy" referrerpolicy="no-referrer">`;
+// The box lets a page scroll a wide table without changing the table itself.
+const table = renderer.table;
+renderer.table = function (token: Tokens.Table) {
+  return `<div class="md-table">${table.call(this, token)}</div>`;
 };
 
 /** Render untrusted Markdown (with KaTeX math) to HTML with raw HTML and unsafe URLs neutralized. */
@@ -138,6 +132,7 @@ export function renderMarkdown(
     localized.link = renderer.link;
     localized.image = renderer.image;
     localized.html = renderer.html;
+    localized.table = renderer.table;
     const html = marked.parse(markdown, { renderer: localized }) as string;
     return restoreMathPlaceholders(html, placeholders);
   } catch {

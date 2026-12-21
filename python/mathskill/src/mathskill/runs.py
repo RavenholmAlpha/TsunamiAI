@@ -9,6 +9,10 @@ import platform
 import uuid
 
 from .core import MathSkillError, atomic_json, read_json, validate_id
+from .workers import TaskCancelled
+
+# What is said about a run that did not succeed; any other one failed.
+SCIENTIFIC_STATUS = {"success": "computed_not_independently_validated", "cancelled": "cancelled"}
 
 
 def versions():
@@ -21,11 +25,33 @@ def versions():
     return values
 
 
-def compute_record(project, task, timeout=30):
+def cited_evidence(libraries, block_ids: list[str]) -> list[dict]:
+    """Return the cited source blocks and their reviews, each from the first library that has it.
+
+    libraries are (kb_scope, KnowledgeBase) pairs.
+    """
+    from .reviews import apply_reviews
+
+    if len(block_ids) > 100 or not all(isinstance(b, str) for b in block_ids):
+        raise MathSkillError("source_blocks must be a list of at most 100 block IDs")
+    found: dict[str, dict] = {}
+    for kb_scope, kb in libraries:
+        missing = [b for b in block_ids if b not in found]
+        if missing:
+            with kb.project.lock():
+                blocks = apply_reviews(kb.project, kb.find_blocks(missing))
+            found.update({b["block_id"]: {**b, "kb_scope": kb_scope} for b in blocks})
+    unknown = [b for b in block_ids if b not in found]
+    if unknown:
+        raise MathSkillError(f"block not found: {', '.join(unknown)}")
+    return [found[b] for b in block_ids]
+
+
+def compute_record(project, task, timeout=30, libraries=None, should_stop=lambda: False):
+    """Run a task and archive it, with the source blocks it cites from the libraries (see cited_evidence)."""
     from .compute import run_task
     from .knowledge import KnowledgeBase
     from .plotting import render_matplotlib_figure
-    from .reviews import apply_reviews
 
     run_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S") + "-" + uuid.uuid4().hex[:12]
     started = datetime.now(timezone.utc).isoformat()
@@ -36,14 +62,12 @@ def compute_record(project, task, timeout=30):
         if not isinstance(task, dict):
             raise MathSkillError("Task must be a JSON object")
         block_ids = task.get("source_blocks", [])
-        if not isinstance(block_ids, list) or len(block_ids) > 100 or not all(isinstance(b, str) for b in block_ids):
+        if not isinstance(block_ids, list):
             raise MathSkillError("source_blocks must be a list of at most 100 block IDs")
-        kb = KnowledgeBase(project)
-        with project.lock():
-            for block_id in block_ids:
-                evidence.append(kb.get_block(block_id))
-            evidence = apply_reviews(project, evidence)
-        result = run_task(task, timeout=timeout)
+        evidence = cited_evidence(libraries or [("project", KnowledgeBase(project))], block_ids)
+        result = run_task(task, timeout=timeout, should_stop=should_stop)
+    except TaskCancelled:
+        result = {"status": "cancelled", "error": {"type": "TaskCancelled", "message": "cancelled before it ended"}}
     except (ValueError, OSError, KeyError) as exc:
         result = {"status": "error", "error": {"type": type(exc).__name__, "message": str(exc)}}
 
@@ -91,11 +115,10 @@ def compute_record(project, task, timeout=30):
         "result": result,
         "evidence": evidence,
         "environment": versions(),
-        "scientific_status": "computed_not_independently_validated" if result.get("status") == "success" else "failed",
+        "scientific_status": SCIENTIFIC_STATUS.get(result.get("status"), "failed"),
     }
     relative = f"runs/{run_id}.json"
-    with project.lock():
-        atomic_json(project.path(relative), record)
+    atomic_json(project.path(relative), record)
     response = {
         **result,
         "run_id": run_id,
@@ -121,7 +144,7 @@ def list_runs(project, limit: int = 50) -> list[dict]:
             rec = read_json(project.path(path.relative_to(project.root)))
         except Exception:
             continue
-        task = rec.get("task") or {}
+        task = rec.get("task") if isinstance(rec.get("task"), dict) else {}
         res = rec.get("result") or {}
         inner = res.get("result") if isinstance(res.get("result"), dict) else res
         summaries.append(

@@ -9,6 +9,8 @@ import {
 } from "react";
 import type { Language, RunEvent } from "../shared/contracts";
 import { AppIcon } from "./AppIcons";
+import { useHostInterruption } from "./HostStatusBanner";
+import { describeFailure } from "./ui/TechnicalErrorDetails";
 
 /** Output kept in the fallback view; xterm keeps its own bounded scrollback. */
 export const MAX_VIEW_CHARS = 200_000;
@@ -24,6 +26,8 @@ interface Session {
   output: string;
   live: boolean;
   exitCode?: number | null;
+  /** Why it could not be started. */
+  error?: string;
 }
 
 type TerminalMethod =
@@ -108,6 +112,36 @@ function ProjectTerminalPanel({
       current.map((session) => (session.id === id ? update(session) : session)),
     );
 
+  const end = useCallback((id: string, exitCode?: number | null) => {
+    // Without a cursor it does not look as if it waits for input.
+    entriesRef.current.get(id)?.terminal.write("\x1b[?25l");
+    patch(id, (session) =>
+      session.live ? { ...session, live: false, exitCode } : session,
+    );
+  }, []);
+
+  /** Terminals end together with their Host, and a Host that was killed does not say so. */
+  const endLost = useCallback(() => {
+    const open = sessionsRef.current.filter((session) => session.live);
+    if (open.length === 0) return;
+    void request("terminalList", { projectId })
+      .then((value) => {
+        const running = value as Array<{ terminalId: string }>;
+        for (const { id } of open)
+          if (!running.some((item) => item.terminalId === id)) end(id);
+      })
+      .catch(() => undefined);
+  }, [projectId, request, end]);
+  useHostInterruption(endLost);
+
+  const write = useCallback(
+    async (id: string, data: string) => {
+      const answer = await request("terminalWrite", { terminalId: id, data });
+      if ((answer as { ok?: boolean })?.ok === false) end(id);
+    },
+    [request, end],
+  );
+
   useEffect(
     () =>
       subscribe((event) => {
@@ -127,10 +161,9 @@ function ProjectTerminalPanel({
             event.payload.exitCode === null
               ? (event.payload.exitCode as number | null)
               : null;
+          end(id, code);
           patch(id, (session) => ({
             ...session,
-            live: false,
-            exitCode: code,
             output: appendOutput(
               session.output,
               `\n[${zh ? "退出码" : "exit"} ${code === null ? "?" : String(code)}]\n`,
@@ -138,7 +171,7 @@ function ProjectTerminalPanel({
           }));
         }
       }),
-    [subscribe, zh],
+    [subscribe, end, zh],
   );
 
   const active = sessions.find((session) => session.id === activeId);
@@ -197,7 +230,8 @@ function ProjectTerminalPanel({
         data: terminal.onData((data) => {
           if (!sessionsRef.current.find((item) => item.id === activeId)?.live)
             return;
-          void request("terminalWrite", { terminalId: activeId, data });
+          // Whether a terminal survived a lost Host is asked once it is back.
+          void write(activeId, data).catch(() => undefined);
         }),
       };
       const resize = () => {
@@ -225,7 +259,7 @@ function ProjectTerminalPanel({
     } catch (reason) {
       setXtermError(reason instanceof Error ? reason.message : String(reason));
     }
-  }, [activeId, request, runtime]);
+  }, [activeId, request, runtime, write]);
 
   useEffect(
     () => () => {
@@ -264,18 +298,15 @@ function ProjectTerminalPanel({
       setActiveId(session.id);
       inputRef.current?.focus();
     } catch (reason) {
-      const message = reason instanceof Error ? reason.message : String(reason);
+      const id = `local-${sessionSeq++}`;
+      const error = describeFailure(reason, language);
       setSessions((current) => [
         ...current,
-        {
-          id: `local-${sessionSeq++}`,
-          title,
-          output: `${message}\n`,
-          live: false,
-        },
+        { id, title, output: "", live: false, error },
       ]);
+      setActiveId(id);
     }
-  }, [projectId, request, zh]);
+  }, [projectId, request, language, zh]);
 
   useEffect(() => {
     if (!projectId) return;
@@ -315,10 +346,7 @@ function ProjectTerminalPanel({
     setHistoryAt(undefined);
     setDraft("");
     try {
-      await request("terminalWrite", {
-        terminalId: active.id,
-        data: `${value}\r\n`,
-      });
+      await write(active.id, `${value}\r\n`);
     } catch (reason) {
       patch(active.id, (session) => ({
         ...session,
@@ -458,6 +486,25 @@ function ProjectTerminalPanel({
           <span className="terminal-xterm-error">{xtermError}</span>
         )}
       </div>
+      {active && !active.live && (
+        <div className="terminal-ended">
+          <span>
+            {active.error !== undefined
+              ? (zh ? "无法打开终端：" : "The terminal could not be opened: ") +
+                active.error
+              : typeof active.exitCode === "number"
+                ? zh
+                  ? `终端已退出（退出码 ${active.exitCode}）。`
+                  : `The terminal has exited (code ${active.exitCode}).`
+                : zh
+                  ? "这个终端已经结束，其中的命令也不再运行。"
+                  : "This terminal has ended, and its commands are no longer running."}
+          </span>
+          <button type="button" onClick={() => void openShell()}>
+            {zh ? "新建终端" : "New terminal"}
+          </button>
+        </div>
+      )}
       <span className="terminal-aria-status" aria-live="polite">
         {active
           ? active.live

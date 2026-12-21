@@ -1,3 +1,4 @@
+import "./host-dock-icon.js";
 import { spawn } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs/promises";
@@ -16,12 +17,19 @@ import {
   Tray,
   WebContentsView,
 } from "electron";
+import originalFs from "original-fs";
 import { isHostMethod, RuntimeHost } from "../runtime/host.js";
-import { takePendingInstall } from "../runtime/update-manager.js";
+import { hostLog } from "../runtime/host-log.js";
+import { requireProjectFolder } from "../runtime/project-folder.js";
+import {
+  installerCommand,
+  takePendingInstall,
+} from "../runtime/update-manager.js";
 import { selectUpdatePublicKey } from "../runtime/update-public-key.js";
 import {
   type AppSnapshot,
   type HostMethod,
+  type Language,
   PRODUCT,
 } from "../shared/contracts.js";
 import { isSafeExternalUrl } from "../shared/safe-url.js";
@@ -30,7 +38,18 @@ import {
   type BrowserViewLike,
   type BrowserWindowLike,
 } from "./browser-surface.js";
-import { connectOrLaunchHost, HostClient } from "./host-client.js";
+import type { LaunchedHost } from "./host-client.js";
+import { HostConnection } from "./host-connection.js";
+import {
+  hostArguments,
+  launchHostProcess,
+  runHostProcess,
+} from "./host-process.js";
+import {
+  macMenuTemplate,
+  textMenuTemplate,
+  trayMenuTemplate,
+} from "./menus.js";
 import { trayIcon } from "./tray-icon.js";
 import {
   loadWindowState,
@@ -39,12 +58,13 @@ import {
 } from "./window-state.js";
 
 const currentDir = path.dirname(fileURLToPath(import.meta.url));
-const appIconPath = path.join(
+const brandingDir = path.join(
   currentDir,
   "../..",
   app.isPackaged ? "dist-renderer" : "src/renderer/public",
-  "branding/icon.png",
+  "branding",
 );
+const appIconPath = path.join(brandingDir, "icon.png");
 if (process.platform === "win32") {
   app.setAppUserModelId(PRODUCT.appId);
 }
@@ -80,80 +100,65 @@ let mainWindow: BrowserWindow | undefined;
 const sessionWindows = new Set<BrowserWindow>();
 let browserSurface: BrowserSurfaceManager | undefined;
 let tray: Tray | undefined;
-let hostClient: HostClient | undefined;
-let hostProcess: ReturnType<typeof spawn> | undefined;
+let hostConnection: HostConnection | undefined;
+/** Set while the app waits for the end of the Host in order to quit. */
+let hostEnding: Promise<void> | undefined;
+let launchedHost: LaunchedHost | undefined;
+let connectedBefore = false;
 let isQuitting = false;
+/** Language of menus and dialogs; the renderer's settings decide. */
+let language: Language = "zh-CN";
+const text = (zh: string, en: string) => (language === "zh-CN" ? zh : en);
 
 if (isHostProcess) {
-  app
-    .whenReady()
-    .then(async () => {
-      const dataDir = dataDirArg
-        ? path.resolve(dataDirArg)
-        : app.getPath("userData");
-      const host = new RuntimeHost(dataDir, undefined, {
+  const dataDir = dataDirArg
+    ? path.resolve(dataDirArg)
+    : app.getPath("userData");
+  // While only the Host runs, macOS takes it for the app that the user wants to
+  // open and starts nothing.
+  if (process.platform === "darwin" && app.isPackaged)
+    app.on("activate", () => {
+      const bundle = path.resolve(process.execPath, "../../..");
+      spawn(
+        "/usr/bin/open",
+        ["-n", bundle, "--args", `--user-data-dir=${dataDir}`],
+        { stdio: "ignore" },
+      );
+    });
+  runHostProcess(
+    app,
+    dataDir,
+    async () =>
+      new RuntimeHost(dataDir, undefined, {
         manifestPublicKey: await readUpdatePublicKey(),
         // Packaged builds must never install an unsigned update.
         requireSignature: app.isPackaged,
-      });
-      await host.start();
-      let stopped = false;
-      const stop = () => {
-        void host.stop().then(
-          () => {
-            stopped = true;
-            app.quit();
-          },
-          (error) => {
-            console.error("Host finalization failed", error);
-            app.exit(1);
-          },
-        );
-      };
-      process.once("SIGTERM", stop);
-      process.once("SIGINT", stop);
-      app.on("before-quit", (event) => {
-        if (!stopped) {
-          event.preventDefault();
-          stop();
-        }
-      });
-    })
-    .catch((error) => {
-      console.error(error);
-      app.exit(1);
-    });
+        build: await installedBuild(),
+      }),
+  );
 } else {
   const gotLock = app.requestSingleInstanceLock();
   if (!gotLock) app.quit();
   else {
     app.on("second-instance", () => {
-      if (mainWindow) {
-        if (mainWindow.isMinimized()) mainWindow.restore();
-        mainWindow.show();
-        mainWindow.focus();
-      }
+      if (mainWindow) showMainWindow();
     });
     app
       .whenReady()
       .then(async () => {
-        console.log("[Main] App ready, ensuring host...");
+        console.log("[Main] App ready, connecting to the host...");
         const dataDir = app.getPath("userData");
-        await ensureHost(dataDir);
-        console.log("[Main] Host ready, connecting client...");
-        hostClient = new HostClient(dataDir);
-        hostClient.onEvent((event) =>
-          mainWindow?.webContents.send("tsunami:event", event),
-        );
-        await hostClient.connect();
-        console.log("[Main] Client connected, creating window...");
-        installPlatformMenu();
+        const connection = createHostConnection();
+        // A window that says what it is waiting for is better than none.
+        await Promise.race([
+          connection.connect().catch(() => undefined),
+          new Promise((resolve) => setTimeout(resolve, 3_000)),
+        ]);
+        console.log("[Main] Creating window, host:", connection.state);
         createWindow();
         createTray();
-        app.on("activate", () => {
-          if (!mainWindow) createWindow();
-          else mainWindow.show();
-        });
+        installMenus();
+        app.on("activate", showMainWindow);
         app.on("window-all-closed", () => {
           if (process.platform !== "darwin" && !app.isPackaged) {
             isQuitting = true;
@@ -162,24 +167,30 @@ if (isHostProcess) {
         });
         app.on("before-quit", () => {
           isQuitting = true;
+          hostConnection?.close();
           // Hand a prepared, re-verified installer to the OS as we exit.
           const pending = app.isPackaged
             ? takePendingInstall(dataDir)
             : undefined;
           if (pending) {
+            const { file, args } = installerCommand(pending.artifactPath);
+            const failed = (error: unknown) =>
+              console.error("[Main] Launching update installer failed:", error);
             try {
-              spawn(pending.artifactPath, [], {
+              spawn(file, args, {
                 detached: true,
                 stdio: "ignore",
                 windowsHide: false,
-              }).unref();
+              })
+                .on("error", failed)
+                .unref();
             } catch (error) {
-              console.error("[Main] Launching update installer failed:", error);
+              failed(error);
             }
           }
-          if (!app.isPackaged && hostProcess && !hostProcess.killed) {
+          if (!app.isPackaged && launchedHost?.pid && !launchedHost.ended) {
             try {
-              hostProcess.kill();
+              process.kill(launchedHost.pid);
             } catch {
               /* ignore */
             }
@@ -197,30 +208,22 @@ if (isHostProcess) {
   }
 }
 
-function createWindow(): void {
-  const stateDir = app.getPath("userData");
-  const saved = loadWindowState(
-    stateDir,
-    screen.getAllDisplays().map((display) => display.workArea),
-    { width: 1024, height: 680 },
-  );
-  const isMac = process.platform === "darwin";
-  mainWindow = new BrowserWindow({
-    width: saved?.bounds.width ?? 1440,
-    height: saved?.bounds.height ?? 900,
-    ...(saved ? { x: saved.bounds.x, y: saved.bounds.y } : {}),
-    minWidth: 1024,
-    minHeight: 680,
+/** Opens a window that shows the app: the main one or one for a session. */
+function openAppWindow(
+  options: Electron.BrowserWindowConstructorOptions,
+): BrowserWindow {
+  const win = new BrowserWindow({
     title: PRODUCT.name,
     icon: appIconPath,
     backgroundColor: "#FAFAF8",
-    ...(isMac
+    ...(process.platform === "darwin"
       ? {
-          titleBarStyle: "hiddenInset" as const,
-          trafficLightPosition: { x: 14, y: 14 },
+          titleBarStyle: "hiddenInset",
+          trafficLightPosition: { x: 14, y: 12 },
+          // Tells the page where the window buttons are (titlebar-area-*).
+          titleBarOverlay: true,
         }
       : { frame: false }),
-    show: true,
     webPreferences: {
       preload: path.join(currentDir, "preload.cjs"),
       contextIsolation: true,
@@ -228,6 +231,74 @@ function createWindow(): void {
       sandbox: true,
       spellcheck: true,
     },
+    ...options,
+  });
+  const { webContents } = win;
+  webContents.setWindowOpenHandler(({ url }) => {
+    openExternalSafely(url);
+    return { action: "deny" };
+  });
+  // The renderer must never navigate away from the app shell; external links
+  // go to the OS browser instead (if they pass the protocol allowlist).
+  const blockNavigation = (event: Electron.Event, url: string) => {
+    if (url === webContents.getURL()) return;
+    event.preventDefault();
+    openExternalSafely(url);
+  };
+  webContents.on("will-navigate", blockNavigation);
+  webContents.on("will-redirect", blockNavigation);
+  webContents.on("context-menu", (_event, params) => {
+    const items = textMenuTemplate(params, language, (word) =>
+      webContents.replaceMisspelling(word),
+    );
+    if (items.length) Menu.buildFromTemplate(items).popup({ window: win });
+  });
+  return win;
+}
+
+function sendToWindows(channel: string, value: unknown): void {
+  for (const win of [mainWindow, ...sessionWindows])
+    win?.webContents.send(channel, value);
+}
+
+function showMainWindow(): void {
+  if (hostEnding && !isQuitting) {
+    // Opened again before it has quit, the app stays and gets a new Host.
+    void createHostConnection(hostEnding)
+      .connect()
+      .catch(() => undefined);
+    hostEnding = undefined;
+  }
+  if (!mainWindow) createWindow();
+  // It may still be leaving full screen in order to hide.
+  mainWindow?.removeAllListeners("leave-full-screen");
+  if (mainWindow?.isMinimized()) mainWindow.restore();
+  mainWindow?.show();
+  mainWindow?.focus();
+}
+
+function hideMainWindow(): void {
+  // macOS keeps the black space of a full-screen window that is only hidden.
+  if (process.platform === "darwin" && mainWindow?.isFullScreen()) {
+    mainWindow.once("leave-full-screen", () => mainWindow?.hide());
+    mainWindow.setFullScreen(false);
+  } else mainWindow?.hide();
+}
+
+function createWindow(): void {
+  const stateDir = app.getPath("userData");
+  const saved = loadWindowState(
+    stateDir,
+    screen.getAllDisplays().map((display) => display.workArea),
+    { width: 1024, height: 680 },
+  );
+  mainWindow = openAppWindow({
+    width: saved?.bounds.width ?? 1440,
+    height: saved?.bounds.height ?? 900,
+    ...(saved ? { x: saved.bounds.x, y: saved.bounds.y } : {}),
+    minWidth: 1024,
+    minHeight: 680,
+    show: true,
   });
   browserSurface = new BrowserSurfaceManager(
     mainWindow as unknown as BrowserWindowLike,
@@ -292,22 +363,9 @@ function createWindow(): void {
         return;
       }
       event.preventDefault();
-      mainWindow?.hide();
+      hideMainWindow();
     }
   });
-  mainWindow.webContents.setWindowOpenHandler(({ url }) => {
-    openExternalSafely(url);
-    return { action: "deny" };
-  });
-  // The renderer must never navigate away from the app shell; external links
-  // go to the OS browser instead (if they pass the protocol allowlist).
-  const blockNavigation = (event: Electron.Event, url: string) => {
-    if (url === mainWindow?.webContents.getURL()) return;
-    event.preventDefault();
-    openExternalSafely(url);
-  };
-  mainWindow.webContents.on("will-navigate", blockNavigation);
-  mainWindow.webContents.on("will-redirect", blockNavigation);
   mainWindow.webContents.session.setPermissionRequestHandler(
     (_contents, permission, callback) => {
       callback(ALLOWED_PERMISSIONS.has(permission));
@@ -345,35 +403,23 @@ function createWindow(): void {
 
 function createTray(): void {
   try {
-    const brandIcon = nativeImage.createFromPath(appIconPath);
+    const onMac = process.platform === "darwin";
+    // macOS draws an image named "…Template" in the colour of the menu bar.
+    const brandIcon = nativeImage.createFromPath(
+      onMac ? path.join(brandingDir, "trayTemplate.png") : appIconPath,
+    );
     tray = new Tray(
       brandIcon.isEmpty()
         ? trayIcon(nativeImage)
-        : brandIcon.resize({ width: 16, height: 16 }),
+        : onMac
+          ? brandIcon
+          : brandIcon.resize({ width: 16, height: 16 }),
     );
     tray.setToolTip(PRODUCT.name);
-    const showWindow = () => {
-      if (!mainWindow) createWindow();
-      mainWindow?.show();
-      mainWindow?.focus();
-    };
-    tray.setContextMenu(
-      Menu.buildFromTemplate([
-        { label: `Show ${PRODUCT.name}`, click: showWindow },
-        { type: "separator" },
-        {
-          label: "Quit",
-          click: () => {
-            isQuitting = true;
-            app.quit();
-          },
-        },
-      ]),
-    );
-    if (process.platform !== "darwin") {
+    if (!onMac) {
       tray.on("click", () => {
         if (mainWindow?.isVisible()) mainWindow.hide();
-        else showWindow();
+        else showMainWindow();
       });
     }
   } catch {
@@ -381,36 +427,118 @@ function createTray(): void {
   }
 }
 
-async function ensureHost(dataDir: string): Promise<void> {
-  await connectOrLaunchHost(dataDir, () => {
-    const args = app.isPackaged
-      ? ["--host", `--data-dir=${dataDir}`]
-      : [app.getAppPath(), "--host", `--data-dir=${dataDir}`];
-    hostProcess = spawn(process.execPath, args, {
-      detached: app.isPackaged,
-      stdio: "ignore",
-      windowsHide: true,
-      env: { ...process.env, TSUNAMI_HOST: "1" },
-    });
-    if (app.isPackaged) hostProcess.unref();
-    return new Promise<void>((resolve, reject) => {
-      hostProcess!.once("spawn", resolve);
-      hostProcess!.once("error", reject);
+/** Quitting leaves the Host at work, and the Host has no icon of its own. */
+async function quitAndStopWork(): Promise<void> {
+  const connection = hostConnection;
+  for (const window of sessionWindows) window.close();
+  hideMainWindow();
+  hostEnding = connection?.stopHost();
+  await hostEnding;
+  // With another connection the app has been opened again in the meantime.
+  if (connection === hostConnection) app.quit();
+}
+
+/** The connection of the app from now on; it begins when the previous Host has ended. */
+function createHostConnection(previous?: Promise<void>): HostConnection {
+  const dataDir = app.getPath("userData");
+  const log = hostLog(dataDir, "app");
+  const connection = new HostConnection(
+    dataDir,
+    () => launchHost(dataDir, log),
+    log,
+    previous,
+  );
+  let offered = false;
+  connection.onState((state) => {
+    sendToWindows("tsunami:host-state", state);
+    if (state.state !== "connected") return;
+    connectedBefore = true;
+    // Once, as soon as the Host answers: a busy one may take minutes.
+    if (offered) return;
+    offered = true;
+    void offerNewHost(connection).catch((error) => {
+      offered = false;
+      log(`the Host was not replaced: ${error}`);
     });
   });
+  connection.onEvent((event) => {
+    // A new window begins with a snapshot. What happened before is over.
+    if (connectedBefore) sendToWindows("tsunami:event", event);
+  });
+  hostConnection = connection;
+  sendToWindows("tsunami:host-state", connection.state);
+  return connection;
+}
+
+/**
+ * Tells one installed build from another; their version numbers can be the
+ * same. Electron's own fs looks into the archive instead of at it.
+ */
+async function installedBuild(): Promise<string> {
+  const { size, mtimeMs } = await originalFs.promises.stat(app.getAppPath());
+  return `${size}-${Math.floor(mtimeMs / 1000)}`;
+}
+
+/** After an update the Host from before it is still at work, with the old code. */
+async function offerNewHost(connection: HostConnection): Promise<void> {
+  if (!app.isPackaged) return;
+  const build = await installedBuild();
+  const isOld = () => connection.hostBuild !== build;
+  if (!isOld()) return;
+  const snapshot = (await connection.request("snapshot")) as AppSnapshot;
+  setLanguage(snapshot.settings.language);
+  const options: Electron.MessageBoxOptions = {
+    type: "question",
+    message: text(
+      "后台服务还是更新之前的版本",
+      "The background service is still the one from before the update",
+    ),
+    detail: text(
+      "重新启动后台服务之后，新版本才会完全生效。正在运行的任务和文献导入会因此中断。如果选择“稍后”，下次打开应用时会再次询问。",
+      "The new version only takes full effect after the background service has been restarted. This interrupts running tasks and literature imports. If you choose “Later”, you will be asked again the next time you open the app.",
+    ),
+    buttons: [text("现在重新启动", "Restart Now"), text("稍后", "Later")],
+    defaultId: 0,
+    cancelId: 1,
+  };
+  const { response } = await (mainWindow
+    ? dialog.showMessageBox(mainWindow, options)
+    : dialog.showMessageBox(options));
+  // While the question was open, it may have ended for another reason.
+  if (response === 0 && connection === hostConnection && isOld())
+    await connection.restartHost();
+}
+
+async function launchHost(
+  dataDir: string,
+  log: (text: string) => void,
+): Promise<LaunchedHost> {
+  const args = hostArguments(dataDir);
+  launchedHost = await launchHostProcess(
+    process.execPath,
+    app.isPackaged ? args : [app.getAppPath(), ...args],
+    { detached: app.isPackaged, log },
+  );
+  return launchedHost;
 }
 
 function registerIpc(): void {
   const projectRootFor = async (projectId: unknown): Promise<string> => {
     if (typeof projectId !== "string" || !projectId)
       throw new Error("Invalid project ID");
-    if (!hostClient) throw new Error("Runtime Host is not ready");
-    const snapshot = (await hostClient.request("snapshot")) as AppSnapshot;
+    if (!hostConnection) throw new Error("Runtime Host is not ready");
+    const snapshot = (await hostConnection.request("snapshot")) as AppSnapshot;
     const root = snapshot.projects.find(
       (project) => project.id === projectId,
     )?.rootPath;
     if (!root) throw new Error("Project not found");
     return root;
+  };
+  /** For what is shown in Finder or an editor, which need the folder itself. */
+  const projectFolderFor = async (projectId: unknown): Promise<string> => {
+    const root = await projectRootFor(projectId);
+    requireProjectFolder(root, language);
+    return fs.realpath(root);
   };
   const requireSurface = (sender: Electron.WebContents) => {
     assertTrustedRenderer(sender);
@@ -465,9 +593,15 @@ function registerIpc(): void {
     const surface = requireSurface(event.sender);
     if (!bounds || typeof bounds !== "object" || Array.isArray(bounds))
       throw new Error("Invalid browser bounds");
-    surface.setBounds(
-      bounds as { x: number; y: number; width: number; height: number },
-    );
+    // The page measures in its own pixels, the view is placed in the window's.
+    const zoom = event.sender.getZoomFactor();
+    const { x, y, width, height } = bounds as Electron.Rectangle;
+    surface.setBounds({
+      x: x * zoom,
+      y: y * zoom,
+      width: width * zoom,
+      height: height * zoom,
+    });
   });
   ipcMain.handle("tsunami:browser-visible", (event, visible: unknown) => {
     const surface = requireSurface(event.sender);
@@ -535,7 +669,7 @@ function registerIpc(): void {
         (params === null || typeof params !== "object" || Array.isArray(params))
       )
         throw new Error("Invalid params");
-      if (!hostClient) throw new Error("Runtime Host is not ready");
+      if (!hostConnection) throw new Error("Runtime Host is not ready");
       const requestId =
         typeof options.requestId === "string"
           ? options.requestId
@@ -549,12 +683,17 @@ function registerIpc(): void {
       if (state.cancelled.delete(requestId)) controller.abort();
       state.pending.set(requestId, controller);
       try {
-        return await hostClient.request(method, params, {
+        const result = await hostConnection.request(method, params, {
           requestId,
           operationId: options.operationId,
           timeoutMs: options.timeoutMs,
           signal: controller.signal,
         });
+        if (method === "snapshot")
+          setLanguage((result as AppSnapshot).settings.language);
+        if (method === "setSetting")
+          setLanguage((result as AppSnapshot["settings"]).language);
+        return result;
       } finally {
         if (state.pending.get(requestId) === controller) {
           state.pending.delete(requestId);
@@ -563,46 +702,80 @@ function registerIpc(): void {
       }
     },
   );
-  ipcMain.handle("tsunami:pick-project", async (event) => {
+  ipcMain.handle("tsunami:host-state", (event) => {
     assertTrustedRenderer(event.sender);
-    const result = await dialog.showOpenDialog({
-      title: "Open project",
-      properties: ["openDirectory", "createDirectory"],
-    });
-    return result.canceled ? undefined : result.filePaths[0];
+    return hostConnection?.state;
   });
-  ipcMain.handle("tsunami:pick-file", async (event) => {
+  ipcMain.handle("tsunami:retry-host", async (event) => {
     assertTrustedRenderer(event.sender);
-    const result = await dialog.showOpenDialog({
-      title: "Attach file",
-      properties: ["openFile"],
-    });
-    return result.canceled ? undefined : result.filePaths[0];
+    // The window learns the outcome from the state.
+    await hostConnection?.retry().catch(() => undefined);
   });
-  ipcMain.handle("tsunami:pick-literature-files", async (event) => {
+  ipcMain.handle("tsunami:restart-host", async (event) => {
     assertTrustedRenderer(event.sender);
-    const result = await dialog.showOpenDialog({
-      title: "Select scientific literature files (PDF / TeX / Markdown / TXT)",
-      properties: ["openFile", "multiSelections"],
-      filters: [
-        {
-          name: "Scientific Literature",
-          extensions: ["pdf", "tex", "md", "markdown", "txt"],
-        },
-        { name: "All Files", extensions: ["*"] },
-      ],
+    // It has ended; whether a new one started, the window learns from the state.
+    return hostConnection?.restartHost().catch(() => true);
+  });
+  const pickPaths = async (
+    event: Electron.IpcMainInvokeEvent,
+    title: string,
+    options: Electron.OpenDialogOptions,
+  ): Promise<string[] | undefined> => {
+    assertTrustedRenderer(event.sender);
+    const result = await dialog.showOpenDialog(senderWindow(event.sender)!, {
+      title,
+      // macOS shows no title in this dialog.
+      message: title,
+      ...options,
     });
     return result.canceled || result.filePaths.length === 0
       ? undefined
       : result.filePaths;
-  });
-  ipcMain.handle("tsunami:pick-literature-folder", async (event) => {
-    assertTrustedRenderer(event.sender);
-    const result = await dialog.showOpenDialog({
-      title: "Select literature folder for batch ingestion",
-      properties: ["openDirectory"],
+  };
+  ipcMain.handle("tsunami:pick-project", async (event) => {
+    const picked = await pickPaths(event, text("选择文件夹", "Choose folder"), {
+      properties: ["openDirectory", "createDirectory"],
     });
-    return result.canceled ? undefined : result.filePaths[0];
+    return picked?.[0];
+  });
+  ipcMain.handle("tsunami:pick-file", async (event) => {
+    const picked = await pickPaths(event, text("添加图片", "Attach image"), {
+      properties: ["openFile"],
+      filters: [
+        {
+          name: text("图片", "Images"),
+          extensions: ["png", "jpg", "jpeg", "gif", "webp"],
+        },
+      ],
+    });
+    return picked?.[0];
+  });
+  ipcMain.handle("tsunami:pick-literature-files", (event) =>
+    pickPaths(
+      event,
+      text(
+        "选择文献文件（PDF / TeX / Markdown / TXT）",
+        "Select literature files (PDF / TeX / Markdown / TXT)",
+      ),
+      {
+        properties: ["openFile", "multiSelections"],
+        filters: [
+          {
+            name: text("文献", "Literature"),
+            extensions: ["pdf", "tex", "md", "markdown", "txt"],
+          },
+          { name: text("所有文件", "All Files"), extensions: ["*"] },
+        ],
+      },
+    ),
+  );
+  ipcMain.handle("tsunami:pick-literature-folder", async (event) => {
+    const picked = await pickPaths(
+      event,
+      text("选择要批量导入的文献文件夹", "Select literature folder to import"),
+      { properties: ["openDirectory"] },
+    );
+    return picked?.[0];
   });
   ipcMain.handle(
     "tsunami:reveal-project-file",
@@ -614,7 +787,7 @@ function registerIpc(): void {
         relativePath.length > 4096
       )
         throw new Error("Invalid project file path");
-      const root = await fs.realpath(await projectRootFor(projectId));
+      const root = await projectFolderFor(projectId);
       const target = await fs.realpath(path.resolve(root, relativePath));
       const inside = path.relative(root, target);
       if (!inside || inside.startsWith("..") || path.isAbsolute(inside))
@@ -632,7 +805,7 @@ function registerIpc(): void {
     "tsunami:open-project-in",
     async (event, projectId: unknown, target: unknown) => {
       assertTrustedRenderer(event.sender);
-      const root = await fs.realpath(await projectRootFor(projectId));
+      const root = await projectFolderFor(projectId);
       if (target === "explorer") {
         const error = await shell.openPath(root);
         if (error) throw new Error(error);
@@ -660,35 +833,14 @@ function registerIpc(): void {
       )
         throw new Error("Invalid session ID");
       if (!mainWindow) throw new Error("Main window is not ready");
-      const isMac = process.platform === "darwin";
-      const win = new BrowserWindow({
+      const win = openAppWindow({
         width: 1100,
         height: 800,
         minWidth: 720,
         minHeight: 520,
-        title: PRODUCT.name,
-        icon: appIconPath,
-        backgroundColor: "#0B1214",
-        ...(isMac
-          ? {
-              titleBarStyle: "hiddenInset" as const,
-              trafficLightPosition: { x: 14, y: 14 },
-            }
-          : { frame: false }),
-        webPreferences: {
-          preload: path.join(currentDir, "preload.cjs"),
-          contextIsolation: true,
-          nodeIntegration: false,
-          sandbox: true,
-          spellcheck: true,
-        },
       });
       sessionWindows.add(win);
       win.on("closed", () => sessionWindows.delete(win));
-      win.webContents.setWindowOpenHandler(({ url }) => {
-        openExternalSafely(url);
-        return { action: "deny" };
-      });
       const base = mainWindow.webContents.getURL().split("#")[0];
       await win.loadURL(
         `${base}#session=${encodeURIComponent(sessionId)}&standalone=1`,
@@ -706,8 +858,12 @@ function registerIpc(): void {
       isQuitting = true;
       app.quit();
     } else {
-      mainWindow?.hide();
+      hideMainWindow();
     }
+  });
+  ipcMain.handle("tsunami:window-show", async (event) => {
+    assertTrustedRenderer(event.sender);
+    showMainWindow();
   });
   ipcMain.handle("tsunami:window-minimize", async (event) => {
     assertTrustedRenderer(event.sender);
@@ -753,17 +909,19 @@ function registerIpc(): void {
       if (typeof projectId !== "string" || typeof reportId !== "string") {
         throw new Error("Invalid projectId or reportId");
       }
-      if (!hostClient) throw new Error("Runtime Host is not ready");
-      const exported = (await hostClient.request("sciReportExportHtml", {
+      if (!hostConnection) throw new Error("Runtime Host is not ready");
+      const exported = (await hostConnection.request("sciReportExportHtml", {
         projectId,
         reportId,
         defaultTheme: theme === "dark" ? "dark" : "light",
-      })) as { absolutePath: string; html?: string };
+      })) as { absolutePath: string };
       const parentWin = senderWindow(event.sender);
       const saveOpts = {
-        title: "Export Standalone HTML Report",
+        title: text("导出独立 HTML 报告", "Export Standalone HTML Report"),
         defaultPath: exported.absolutePath,
-        filters: [{ name: "HTML Report", extensions: ["html"] }],
+        filters: [
+          { name: text("HTML 报告", "HTML Report"), extensions: ["html"] },
+        ],
       };
       const saveResult = parentWin
         ? await dialog.showSaveDialog(parentWin, saveOpts)
@@ -774,13 +932,8 @@ function registerIpc(): void {
       if (
         path.resolve(saveResult.filePath) !==
         path.resolve(exported.absolutePath)
-      ) {
-        if (typeof exported.html === "string") {
-          await fs.writeFile(saveResult.filePath, exported.html, "utf8");
-        } else {
-          await fs.copyFile(exported.absolutePath, saveResult.filePath);
-        }
-      }
+      )
+        await fs.copyFile(exported.absolutePath, saveResult.filePath);
       shell.showItemInFolder(saveResult.filePath);
       return { ok: true, path: saveResult.filePath };
     },
@@ -792,8 +945,8 @@ function registerIpc(): void {
       if (typeof projectId !== "string" || typeof reportId !== "string") {
         throw new Error("Invalid projectId or reportId");
       }
-      if (!hostClient) throw new Error("Runtime Host is not ready");
-      const exported = (await hostClient.request("sciReportExportHtml", {
+      if (!hostConnection) throw new Error("Runtime Host is not ready");
+      const exported = (await hostConnection.request("sciReportExportHtml", {
         projectId,
         reportId,
         defaultTheme: "light",
@@ -801,9 +954,11 @@ function registerIpc(): void {
       const defaultPdfPath = exported.absolutePath.replace(/\.html$/i, ".pdf");
       const parentWin = senderWindow(event.sender);
       const pdfSaveOpts = {
-        title: "Export Academic PDF Report",
+        title: text("导出学术 PDF 报告", "Export Academic PDF Report"),
         defaultPath: defaultPdfPath,
-        filters: [{ name: "PDF Document", extensions: ["pdf"] }],
+        filters: [
+          { name: text("PDF 文档", "PDF Document"), extensions: ["pdf"] },
+        ],
       };
       const saveResult = parentWin
         ? await dialog.showSaveDialog(parentWin, pdfSaveOpts)
@@ -840,7 +995,7 @@ function registerIpc(): void {
   ipcMain.handle("tsunami:quit-ui", async (event) => {
     assertTrustedRenderer(event.sender);
     isQuitting = true;
-    hostClient?.close();
+    hostConnection?.close();
     mainWindow?.destroy();
     app.quit();
   });
@@ -874,61 +1029,39 @@ function senderWindow(sender: Electron.WebContents): BrowserWindow | undefined {
   return BrowserWindow.fromWebContents(sender) ?? mainWindow;
 }
 
-/** Install standard macOS Edit/Window menu so Cmd+C/V/X/A/Z work in Electron. */
-function installPlatformMenu(): void {
-  if (process.platform !== "darwin") return;
-  Menu.setApplicationMenu(
-    Menu.buildFromTemplate([
-      {
-        label: PRODUCT.name,
-        submenu: [
-          { role: "about" },
-          { type: "separator" },
-          { role: "services" },
-          { type: "separator" },
-          { role: "hide" },
-          { role: "hideOthers" },
-          { role: "unhide" },
-          { type: "separator" },
-          { role: "quit" },
-        ],
-      },
-      {
-        label: "Edit",
-        submenu: [
-          { role: "undo" },
-          { role: "redo" },
-          { type: "separator" },
-          { role: "cut" },
-          { role: "copy" },
-          { role: "paste" },
-          { role: "selectAll" },
-        ],
-      },
-      {
-        label: "View",
-        submenu: [
-          { role: "reload" },
-          { role: "toggleDevTools" },
-          { type: "separator" },
-          { role: "resetZoom" },
-          { role: "zoomIn" },
-          { role: "zoomOut" },
-          { type: "separator" },
-          { role: "togglefullscreen" },
-        ],
-      },
-      {
-        label: "Window",
-        submenu: [
-          { role: "minimize" },
-          { role: "zoom" },
-          { type: "separator" },
-          { role: "front" },
-        ],
-      },
-    ]),
+function installMenus(): void {
+  if (process.platform === "darwin")
+    Menu.setApplicationMenu(
+      Menu.buildFromTemplate(
+        macMenuTemplate(language, {
+          openSettings: () => {
+            showMainWindow();
+            mainWindow?.webContents.send("tsunami:open-settings");
+          },
+          quitAndStopWork,
+        }),
+      ),
+    );
+  tray?.setContextMenu(
+    Menu.buildFromTemplate(
+      trayMenuTemplate(language, {
+        show: showMainWindow,
+        quit: () => {
+          isQuitting = true;
+          app.quit();
+        },
+        // Windows cannot ask a process without windows to finish in good order.
+        quitAndStopWork:
+          process.platform === "win32" ? undefined : quitAndStopWork,
+      }),
+    ),
   );
+}
+
+function setLanguage(next: Language): void {
+  if (next === language) return;
+  language = next;
+  installMenus();
 }
 
 registerIpc();

@@ -90,6 +90,17 @@ describe("dockOrchestrator.resolveDockReveal", () => {
     });
   });
 
+  it("does not promise a sandbox for a script that only runs in its own process", () => {
+    const running = resolveDockReveal(
+      makeEvent("tool.running", { tool: "sci_run_script" }),
+      ctx,
+    )!;
+    expect(formatRevealReason(running, "zh-CN")).not.toMatch(/沙箱|隔离/);
+    expect(formatRevealReason(running, "en-US")).not.toMatch(
+      /sandbox|isolated/i,
+    );
+  });
+
   it("auto-opens literature panel on ingest/radar/route/show and focuses blockId", () => {
     const show = resolveDockReveal(
       makeEvent("tool.prepared", {
@@ -112,6 +123,72 @@ describe("dockOrchestrator.resolveDockReveal", () => {
       panel: "literature",
       autoOpen: true,
     });
+  });
+
+  it("only marks the literature panel when a task of the user ends", () => {
+    const byUser = { sessionId: undefined, runId: undefined };
+    const finished = (payload: Record<string, unknown>) =>
+      resolveDockReveal(makeEvent("sci.task.finished", payload, byUser), ctx);
+    expect(
+      finished({ jobId: "j1", kind: "batch_ingest", status: "succeeded" }),
+    ).toEqual({
+      panel: "literature",
+      autoOpen: false,
+      activityKind: "updated",
+      reasonZh: "导入文献：已完成",
+      reasonEn: "Import papers: finished",
+    });
+    expect(
+      finished({ jobId: "j2", kind: "radar_scan", status: "cancelled" }),
+    ).toMatchObject({
+      autoOpen: false,
+      activityKind: "updated",
+      reasonZh: "扫描雷达目录：已停止",
+      reasonEn: "Radar scan: stopped",
+    });
+    expect(
+      finished({
+        jobId: "j3",
+        kind: "rebuild",
+        status: "failed",
+        error: "disk full",
+      }),
+    ).toMatchObject({
+      autoOpen: false,
+      activityKind: "attention",
+      reasonZh: "重建索引：出错停止",
+      reasonEn: "Index rebuild: stopped with an error",
+    });
+    // The events that accompany it add nothing; they must not open the panel either.
+    for (const type of ["sci.ingest.completed", "sci.radar.completed"])
+      expect(
+        resolveDockReveal(
+          makeEvent(type, { batch: true, ingestedCount: 0 }, byUser),
+          ctx,
+        ),
+      ).toBeNull();
+    expect(
+      resolveDockReveal(makeEvent("sci.radar.completed"), ctx),
+    ).toMatchObject({ panel: "literature", autoOpen: true });
+  });
+
+  it("shows a report as being written only while its run works on it", () => {
+    const told = (status: string) =>
+      resolveDockReveal(
+        makeEvent("sci.report.updated", { reportId: "report-1", status }),
+        ctx,
+      );
+    expect(told("deriving")).toMatchObject({
+      panel: "report",
+      activityKind: "running",
+    });
+    expect(told("completed")).toMatchObject({
+      panel: "report",
+      activityKind: "updated",
+    });
+    // The run has ended, by itself or by a stop, and left the report as it is.
+    expect(told("unfinished")).toBeNull();
+    expect(told("failed")).toBeNull();
   });
 
   it("auto-opens reviews panel with attention tone on sci.review.proposed", () => {

@@ -4,6 +4,7 @@ import { describe, expect, it } from "vitest";
 import {
   completeSlashInput,
   filterSlashCommands,
+  parseModePrompt,
   parseSlashQuery,
   SLASH_COMMANDS,
   type SlashCommand,
@@ -126,6 +127,40 @@ describe("composer slash commands", () => {
     ]);
     for (const command of SLASH_COMMANDS.filter((c) => c.group === "navigate"))
       expect(views.has(command.id), command.id).toBe(true);
+  });
+
+  it("takes a prompt behind the command of a mode", () => {
+    const question = "谐振子基态的能量是多少？";
+    expect(parseModePrompt(`/solve ${question}`)).toEqual({
+      mode: "solve",
+      prompt: question,
+    });
+    // Chinese is often typed without a space.
+    expect(parseModePrompt(`/solve${question}`)).toEqual({
+      mode: "solve",
+      prompt: question,
+    });
+    expect(parseModePrompt("  /Plan\nfirst\n\nsecond \n")).toEqual({
+      mode: "plan",
+      prompt: "first\n\nsecond",
+    });
+    expect(parseModePrompt("/run the tests")?.mode).toBe("execute");
+    expect(parseModePrompt("/goal ship it")?.mode).toBe("goal");
+  });
+
+  it("leaves every other text as it is", () => {
+    for (const text of [
+      "",
+      "/solve",
+      "/solve  \n",
+      "/solver crashes",
+      "/solve-it now",
+      "/run/media/disk is full",
+      "//solve this",
+      "what does /solve do?",
+      "/compute the integral",
+    ])
+      expect(parseModePrompt(text), text).toBeUndefined();
   });
 
   it("labels every command in both languages", () => {

@@ -2,6 +2,8 @@ import { useCallback, useEffect, useState } from "react";
 import type { Language } from "../../shared/contracts.js";
 import type { SciDoctorReport } from "../../shared/sci-contracts.js";
 import { StatusBadge } from "../ui/index.js";
+import { describeFailure } from "../ui/TechnicalErrorDetails";
+import { doctorFaults, explainKernelError } from "./libraryTaskText";
 
 type SciKernelMethod = "sciDoctor" | "setSetting";
 
@@ -58,6 +60,17 @@ export function SciKernelSettings({
     setAutoGroundAllModes(initialAutoGroundAllModes);
   }, [initialAutoGroundAllModes]);
 
+  const showFailure = useCallback(
+    (reason: unknown) => {
+      const text = explainKernelError(
+        describeFailure(reason, language),
+        language,
+      ).replace(/[.。]$/, "");
+      setError(`${text}${language === "zh-CN" ? "。" : "."}`);
+    },
+    [language],
+  );
+
   const checkDoctor = useCallback(async () => {
     setBusy(true);
     setError(undefined);
@@ -68,11 +81,11 @@ export function SciKernelSettings({
       )) as SciDoctorReport;
       setDoctor(report);
     } catch (reason) {
-      setError(reason instanceof Error ? reason.message : String(reason));
+      showFailure(reason);
     } finally {
       setBusy(false);
     }
-  }, [projectId, request]);
+  }, [projectId, request, showFailure]);
 
   useEffect(() => {
     void checkDoctor();
@@ -117,7 +130,7 @@ export function SciKernelSettings({
           : "Scientific kernel & Global KB settings saved and verified",
       );
     } catch (reason) {
-      setError(reason instanceof Error ? reason.message : String(reason));
+      showFailure(reason);
     } finally {
       setBusy(false);
     }
@@ -307,11 +320,11 @@ export function SciKernelSettings({
           </button>
         </div>
       </form>
-      {doctor?.error ? (
-        <p className="maintenance-alert" role="alert">
-          {doctor.error}
+      {doctorFaults(doctor, language).map((fault) => (
+        <p key={fault} className="maintenance-alert" role="alert">
+          {fault}
         </p>
-      ) : null}
+      ))}
       {error ? (
         <p className="maintenance-alert" role="alert">
           {error}

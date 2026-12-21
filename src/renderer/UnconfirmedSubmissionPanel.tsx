@@ -1,6 +1,7 @@
 import { useState } from "react";
 import type { Language } from "../shared/contracts.js";
 import type { MessageSubmission } from "./messageSubmissions.js";
+import { describeFailure } from "./ui/TechnicalErrorDetails";
 
 export function UnconfirmedSubmissionPanel({
   submission,
@@ -46,7 +47,7 @@ export function UnconfirmedSubmissionPanel({
         {submission.mode} · {submission.permissionMode} ·{" "}
         {submission.providerId}
       </small>
-      {error && <p role="alert">{error}</p>}
+      {error && <p role="alert">{describeFailure(error, language)}</p>}
       <div className="message-queue-item">
         <button type="button" disabled={busy} onClick={() => void act(onRetry)}>
           {zh ? "重试原请求" : "Retry original request"}

@@ -28,6 +28,20 @@ describe("approval full argument review", () => {
     ).toBe("");
   });
 
+  it("shows the code of a script, not only the title the agent gave it", () => {
+    const code = "import os\nos.remove('library.db')";
+    expect(
+      renderToStaticMarkup(
+        <ApprovalArguments
+          language="zh-CN"
+          args={{ title: "Plot the spectrum", code }}
+        />,
+      ),
+    ).toContain(
+      `<code class="approval-banner-args">${renderToStaticMarkup(<>{code}</>)}</code>`,
+    );
+  });
+
   it("supports keyboard expansion and bounded content on desktop and narrow screens", async () => {
     const browser = await chromium.launch({ headless: true });
     try {

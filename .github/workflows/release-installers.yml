@@ -129,10 +129,8 @@ jobs:
         include:
           - arch: arm64
             runner: macos-15
-            rust_triple: aarch64-apple-darwin
           - arch: x64
             runner: macos-15-intel
-            rust_triple: x86_64-apple-darwin
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
     steps:
@@ -143,31 +141,18 @@ jobs:
           node-version-file: .nvmrc
           cache: npm
 
-      - name: Fetch pinned upstreams
-        run: node scripts/fetch-upstream.mjs --build
-
-      - name: Install & build Engine workspace
-        run: npm --prefix engine ci --ignore-scripts && npm --prefix engine run build:offline
-
-      - name: Install Node dependencies
-        run: npm ci
-
-      - name: Install Playwright Chromium
-        run: npx playwright install chromium
-
-      - name: Stage update public key
+      - name: Store the update public key
         env:
           SECRET_PUBKEY: ${{ secrets.TSUNAMI_UPDATE_PUBLIC_KEY }}
         run: |
-          PUB_FILE="${RUNNER_TEMP}/update-public.pem"
           if [ -n "${SECRET_PUBKEY}" ]; then
-            printf '%s\n' "${SECRET_PUBKEY}" > "${PUB_FILE}"
+            printf '%s\n' "${SECRET_PUBKEY}" > "${RUNNER_TEMP}/update-public.pem"
+            echo "TSUNAMI_UPDATE_PUBLIC_KEY_FILE=${RUNNER_TEMP}/update-public.pem" >> "$GITHUB_ENV"
           else
-            node -e "const c=require('crypto'),fs=require('fs'); const {publicKey}=c.generateKeyPairSync('ed25519'); fs.writeFileSync(process.argv[1], publicKey.export({type:'spki',format:'pem'}));" "${PUB_FILE}"
+            echo "::warning::The secret TSUNAMI_UPDATE_PUBLIC_KEY is not set. The app will refuse every update."
           fi
-          echo "TSUNAMI_UPDATE_PUBLIC_KEY_FILE=${PUB_FILE}" >> "$GITHUB_ENV"
 
-      - name: Build and package macOS ${{ matrix.arch }} DMG & ZIP
+      - name: Build, check and package macOS ${{ matrix.arch }} DMG & ZIP
         env:
           CSC_IDENTITY_AUTO_DISCOVERY: "false"
         run: bash scripts/build-mac-installer.sh "${{ matrix.arch }}"

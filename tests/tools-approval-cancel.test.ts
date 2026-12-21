@@ -7,8 +7,10 @@ import { executeTool } from "../src/runtime/tools.js";
 it.each([false, true])(
   "preserves write targets when cancelled during validation (exists=%s)",
   async (exists) => {
-    const root = await fs.mkdtemp(
-      path.join(os.tmpdir(), "tsunami-write-abort-"),
+    // The tool works on the real path; macOS reaches its temporary folder
+    // through a link.
+    const root = await fs.realpath(
+      await fs.mkdtemp(path.join(os.tmpdir(), "tsunami-write-abort-")),
     );
     const target = path.join(root, "target.txt");
     const controller = new AbortController();

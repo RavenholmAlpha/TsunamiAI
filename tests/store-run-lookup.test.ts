@@ -39,3 +39,23 @@ describe("RuntimeStore run lookups", () => {
     expect(store.getRun("run_missing")).toBeUndefined();
   });
 });
+
+describe("RuntimeStore projects", () => {
+  it("says in the language of the interface that a path is no folder", async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), "tsunami-projects-"));
+    const store = new RuntimeStore(path.join(dir, "data"));
+    cleanups.push(async () => {
+      store.close();
+      await fs.rm(dir, { recursive: true, force: true, maxRetries: 5 });
+    });
+    const file = path.join(dir, "论文.pdf");
+    await fs.writeFile(file, "");
+    expect(() => store.createProject({ rootPath: file })).toThrow(
+      `这个路径不是文件夹，不能作为项目打开：${file}`,
+    );
+    store.setSetting("language", "en-US");
+    expect(() => store.createProject({ rootPath: file })).toThrow(
+      `Project path is not a directory: ${file}`,
+    );
+  });
+});

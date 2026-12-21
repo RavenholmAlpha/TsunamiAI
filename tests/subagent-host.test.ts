@@ -5,6 +5,7 @@ import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { HostClient } from "../src/desktop/host-client.js";
 import { RuntimeHost } from "../src/runtime/host.js";
+import { SCI_READONLY_TOOLS } from "../src/runtime/sci/sci-policy.js";
 
 const roots: string[] = [];
 afterEach(async () => {
@@ -179,6 +180,7 @@ describe("Host subagent lifecycle", () => {
           "vault_snapshot",
           "vault_search",
           "vault_list_leases",
+          ...SCI_READONLY_TOOLS,
         ]).toContain(name);
       const messages = JSON.stringify(env.childBody?.messages);
       expect(messages).toContain("independent read-only verification");

@@ -49,6 +49,20 @@ function machO64Fixture(): Buffer {
   return bytes;
 }
 
+it("starts the kernel without loading modules from the current folder", async () => {
+  const folder = await mkTemp("tsunami-sci-cwd-");
+  await fs.writeFile(path.join(folder, "json.py"), "raise SystemExit(7)\n");
+  const before = process.cwd();
+  const sci = new SciRuntimeManager(before);
+  runtimes.push(sci);
+  process.chdir(folder);
+  try {
+    await expect(sci.call("ping")).resolves.toBeTruthy();
+  } finally {
+    process.chdir(before);
+  }
+});
+
 describe("TSUNAMI Sci identity, cross-platform IPC, and staging", () => {
   it("uses an independent scientific AppID, branding, and pipe prefix", () => {
     expect(PRODUCT.appId).toBe("com.tsunami.sci");
@@ -495,11 +509,7 @@ describe("TSUNAMI Sci end-to-end Python sidecar and tool provider", () => {
       },
       persistSession: false,
       approveProject: true,
-      mcpTools: {
-        url: mcpEndpoint.url,
-        token: mcpEndpoint.token,
-        tools: mcpEndpoint.tools,
-      },
+      mcpTools: mcpEndpoint,
     });
 
     try {

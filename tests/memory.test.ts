@@ -144,19 +144,16 @@ module.exports = { services: {
     expect(artifact.source).toBe("vault");
   });
 
-  it("finds the packaged Vault dist under Electron resources", async () => {
+  it("finds the packaged Vault bundle under Electron resources", async () => {
     const root = await fs.mkdtemp(
       path.join(os.tmpdir(), "tsunami-vault-resources-"),
     );
     roots.push(root);
     const entry = path.join(
       root,
-      "upstream",
-      "vault",
-      "dist",
-      "src",
-      "core",
-      "index.js",
+      "app.asar",
+      "dist-electron",
+      "vault-bundle.cjs",
     );
     await fs.mkdir(path.dirname(entry), { recursive: true });
     await fs.writeFile(entry, "module.exports = { services: {} };\n", "utf8");

@@ -42,4 +42,9 @@ describe("scrubbedEnv", () => {
     });
     expect(env).toEqual({ PATH: "/bin", HOME: "/home/u" });
   });
+
+  it("keeps the address of the ssh agent, which git push and ssh need", () => {
+    const env = { SSH_AUTH_SOCK: "/private/tmp/agent/Listeners" };
+    expect(scrubbedEnv({ ...env, NPM_AUTH: "x" })).toEqual(env);
+  });
 });

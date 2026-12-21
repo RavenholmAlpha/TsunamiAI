@@ -7,11 +7,14 @@ import subprocess
 import sys
 from pathlib import Path
 
+from matplotlib.font_manager import fontManager
 import pytest
 
 from mathskill.compute import execute_task, run_task
 from mathskill.core import Project
+from mathskill.figure_fonts import CHINESE_FONTS
 from mathskill.knowledge import KnowledgeBase
+from mathskill.plotting import render_matplotlib_figure
 from mathskill.runs import compute_record, list_runs, read_run
 from mathskill.script_runner import run_scientific_script
 from mathskill.sections import extract_conventions, infer_doc_role
@@ -283,7 +286,9 @@ def test_persistent_sidecar_jsonl_rpc(tmp_path):
         def rpc(req_id, method, params=None):
             proc.stdin.write(json.dumps({"id": req_id, "method": method, "params": params or {}}) + "\n")
             proc.stdin.flush()
-            return json.loads(proc.stdout.readline())
+            while "event" in (frame := json.loads(proc.stdout.readline())):
+                pass  # the kernel reports the processes it starts
+            return frame
 
         r1 = rpc("1", "init", {"project_root": str(proj_dir)})
         assert r1["ok"] is True
@@ -455,3 +460,153 @@ def test_sidecar_async_job_and_source_file_read(tmp_path):
     assert final_status["status"] == "succeeded"
     assert final_status["result"]["status"] == "success"
 
+
+
+def test_script_whose_plot_has_undefined_points_succeeds_and_is_archived(tmp_path):
+    project = Project.init(tmp_path)
+    code = (
+        "data = [[0, float('nan')], [1, 2.0], [2, float('inf')]]\n"
+        "path = emit_plot_spec({'title': 'f', 'series': [{'name': 'f', 'data': data}]})\n"
+        "print(open(path).read())\n"
+        "(SCI_ARTIFACT_DIR / 'own.sci-plot.json').write_text('{\"series\": [{\"data\": [[0, NaN], [1, 1e999]]}]}')\n"
+    )
+
+    result = run_scientific_script(project, code=code, timeout=60)
+
+    assert result["status"] == "success"
+    own, emitted = result["plot_specs"]
+    assert emitted["series"][0]["data"] == [[0, None], [1, 2.0], [2, None]]
+    assert own["series"][0]["data"] == [[0, None], [1, None]]
+    assert "NaN" not in result["stdout"] and "Infinity" not in result["stdout"]
+    assert read_run(project, result["run_id"])["result"]["plot_specs"] == result["plot_specs"]
+
+
+def test_every_figure_and_plot_of_a_script_is_kept(tmp_path):
+    code = """
+import matplotlib.pyplot as plt
+for value in (1, 2):
+    fig, ax = plt.subplots()
+    ax.plot([0, value])
+    print(save_figure(fig)["png"])
+    emit_plot_spec({"title": f"plot {value}", "series": [{"name": "a", "data": [[0, value]]}]})
+    emit_plot_spec({"title": f"spectrum {value}", "series": [{"name": "a", "data": [[0, value]]}]}, "spectrum")
+"""
+    result = run_scientific_script(Project.init(tmp_path), code=code, timeout=60)
+
+    assert result["status"] == "success", result["stderr"]
+    assert sorted(spec["title"] for spec in result["plot_specs"]) == ["plot 1", "plot 2", "spectrum 1", "spectrum 2"]
+    images = sorted(Path(path).name for path in result["image_artifacts"])
+    assert images == ["figure.png", "figure.svg", "figure_2.png", "figure_2.svg"]
+    assert [Path(line).name for line in result["stdout"].split()] == ["figure.png", "figure_2.png"]
+    first, second = (tmp_path / path for path in result["image_artifacts"] if path.endswith(".png"))
+    assert first.read_bytes() != second.read_bytes()
+
+
+def test_calculation_that_overflows_gives_what_is_finite():
+    """The mean of the points is too large for a float."""
+    result = run_task(
+        {
+            "operation": "param_sweep",
+            "symbols": {"x": {"real": True}},
+            "variable": "x",
+            "range": [700, 709.7],
+            "expression": "exp(x)",
+        }
+    )
+
+    assert result["status"] == "success", result
+    statistics = result["result"]["statistics"]["exp(x)"]
+    assert statistics["mean"] is None and statistics["max"] > 1e307
+    assert any("null" in warning for warning in result["warnings"])
+
+
+# --- Chinese text in figures ---------------------------------------------------
+
+LABELS = ["{}的概率", "{}光子 $\\chi_e^2$"]  # mathtext draws the second one with fonts of its own
+
+needs_chinese_font = pytest.mark.skipif(
+    not {font.name for font in fontManager.ttflist}.intersection(CHINESE_FONTS),
+    reason="no font with Chinese characters is installed",
+)
+
+
+@needs_chinese_font
+@pytest.mark.parametrize("label", LABELS)
+def test_chinese_text_of_a_plot_is_not_drawn_as_boxes(label, caplog, recwarn):
+    def drawn(word: str) -> str:
+        axis = {"label": label.format(word)}
+        series = [{"name": label.format(word), "data": [[0, -1], [1, 1]]}] * 2
+        return render_matplotlib_figure({"title": label.format(word), "xAxis": axis, "series": series})[0]
+
+    assert drawn("偏振") != drawn("辐射")
+    assert not caplog.records and not recwarn.list
+
+
+@needs_chinese_font
+def test_chinese_text_in_figures_of_a_script(tmp_path):
+    code = f"""
+import matplotlib.pyplot as plt
+plt.rcParams["font.sans-serif"] = ["SimHei"]  # what many examples do, whether it is installed or not
+for number, label in enumerate({LABELS!r}):
+    for word in ("偏振", "辐射"):
+        fig, ax = plt.subplots()
+        ax.set(title=label.format(word), xlabel="角度 α−β (m⁻¹)", ylabel="$-1$")
+        save_figure(fig, f"{{word}}{{number}}")
+        fig.savefig(SCI_ARTIFACT_DIR / f"{{word}}{{number}}.pdf")
+"""
+    result = run_scientific_script(Project.init(tmp_path), code=code)
+
+    assert (result["status"], result["stderr"]) == ("success", "")
+    folder = tmp_path / "runs/artifacts" / result["run_id"]
+    for number in range(len(LABELS)):
+        assert (folder / f"偏振{number}.png").read_bytes() != (folder / f"辐射{number}.png").read_bytes()
+
+
+@needs_chinese_font
+@pytest.mark.parametrize(
+    "setting",
+    [
+        "plt.rcParams['font.family'] = 'serif'",
+        "plt.rcParams['font.family'] = 'sans-serif'",
+        "plt.rcParams.update({'font.family': 'STIXGeneral', 'mathtext.fontset': 'stix'})",
+        "plt.rcParams['font.family'] = ['Times New Roman', 'serif']",
+        "plt.style.use('seaborn-v0_8-whitegrid')",
+        "plt.style.use('classic')",
+        "plt.rcdefaults()",
+        "import matplotlib; matplotlib.rc('font', family='serif', size=12)",
+    ],
+)
+def test_chinese_text_in_figures_of_a_script_that_chooses_its_fonts(setting, tmp_path):
+    code = f"""
+import matplotlib.pyplot as plt
+{setting}
+for number, label in enumerate({LABELS!r}):
+    for word in ("偏振", "辐射"):
+        with plt.rc_context({{"font.size": 9}}):
+            fig, ax = plt.subplots()
+            ax.plot([0, 1], label=label.format(word))
+            ax.set(title=label.format(word), xlabel="角度 α−β")
+            ax.legend()
+            save_figure(fig, f"{{word}}{{number}}")
+"""
+    result = run_scientific_script(Project.init(tmp_path), code=code)
+
+    assert (result["status"], result["stderr"]) == ("success", "")
+    folder = tmp_path / "runs/artifacts" / result["run_id"]
+    for number in range(len(LABELS)):
+        assert (folder / f"偏振{number}.png").read_bytes() != (folder / f"辐射{number}.png").read_bytes()
+
+
+@needs_chinese_font
+def test_font_that_is_not_installed_is_named_once(tmp_path):
+    code = """
+import matplotlib.pyplot as plt
+plt.rcParams["font.family"] = "No Such Font"
+fig, ax = plt.subplots()
+ax.set(title="辐射概率", xlabel="光子能量", ylabel="概率")
+save_figure(fig)
+"""
+    result = run_scientific_script(Project.init(tmp_path), code=code)
+
+    assert result["status"] == "success"
+    assert result["stderr"].count("No Such Font") == 1 and "Glyph" not in result["stderr"]

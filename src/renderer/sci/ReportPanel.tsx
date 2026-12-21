@@ -1,97 +1,161 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import {
+  Fragment,
+  memo,
+  useCallback,
+  useEffect,
+  useMemo,
+  useState,
+} from "react";
 import { createPortal } from "react-dom";
 import type { Language, RunEvent } from "../../shared/contracts.js";
 import type { SciBlockRecord } from "../../shared/sci-contracts.js";
+import {
+  renderInlineMath,
+  renderLatexHtml,
+} from "../../shared/sci-inline-math.js";
 import type {
   SciReportFigure,
   SciSolveReport,
   SciSolveReportListItem,
 } from "../../shared/sci-report-contracts.js";
+import {
+  checkStatusLabel,
+  citedRunLabel,
+  citedRunStatus,
+  derivationStatusLabel,
+  emptyRouteText,
+  methodFieldLabel,
+  reportHeading,
+  reportStatusLabel,
+  routeStatusLabel,
+  runStatusLabel,
+} from "../../shared/sci-report-labels.js";
 import { AppIcon } from "../AppIcons";
 import { MarkdownMessage } from "../MarkdownMessage";
 import type { DockRequest } from "../RightDock";
-import { renderLatexHtml } from "./mathRender";
+import { describeFailure } from "../ui/TechnicalErrorDetails";
+import { LoadFailure } from "./LoadFailure";
+import { type Loaded, useLoaded } from "./libraryData";
+import { explainKernelError } from "./libraryTaskText";
 import { PdfPageViewer } from "./PdfPageViewer";
 import { SciChart } from "./SciChart";
+import { readSourceFile } from "./sourceFile";
 import "./sci-report.css";
 
 export interface ReportPanelProps {
   projectId?: string;
-  sessionId?: string;
   language: Language;
   request: DockRequest;
   subscribe: (listener: (event: RunEvent) => void) => () => void;
-  focusReportId?: string;
-  focusSeq?: number;
+  /** The reports of the project, and which of them is open. */
+  reports: Loaded<SciSolveReportListItem[]>;
+  reportId?: string;
+  onReportChange?: (reportId: string) => void;
   expanded?: boolean;
   onExpandedChange?: (expanded: boolean) => void;
   onOpenSourceBlock?: (blockId: string) => void;
 }
 
-interface SourceFilePayload {
-  base64?: string;
-  mimeType?: string;
-  relativePath?: string;
+/** A short text of the model: its formulas rendered, the rest as text. */
+export const Tex = memo(function Tex({ text }: { text: string }) {
+  return (
+    <span
+      dangerouslySetInnerHTML={{
+        __html: renderInlineMath(text, (tex) => renderLatexHtml(tex)),
+      }}
+    />
+  );
+});
+
+function sourceConventions(conventions: string | undefined, zh: boolean) {
+  return conventions ? (
+    <div style={{ color: "var(--muted)" }}>
+      {zh ? "该文献的约定：" : "Conventions of this source: "}
+      {conventions}
+    </div>
+  ) : null;
+}
+
+function notLoaded(name: string, reason: unknown, language: Language): string {
+  const why = explainKernelError(describeFailure(reason, language), language);
+  return language === "zh-CN"
+    ? `无法载入 ${name}：${why}`
+    : `Could not load ${name}: ${why}`;
 }
 
 function FigureBlock({
   figure,
   index,
   projectId,
+  reportId,
   language,
   request,
 }: {
   figure: SciReportFigure;
   index: number;
   projectId?: string;
+  reportId: string;
   language: Language;
   request: DockRequest;
 }) {
   const zh = language === "zh-CN";
-  const hasInteractive = Boolean(figure.plotSpec);
+  const { figureId, runId } = figure;
+  const omitted = useLoaded(
+    useCallback(async () => {
+      const params = { projectId, reportId, figureId, runId };
+      const res = await request("sciReportFigure", params);
+      return (res as { figure: SciReportFigure }).figure.plotSpec;
+    }, [projectId, reportId, figureId, runId, request]),
+    Boolean(figure.plotOmitted && projectId),
+  );
+  const plotSpec = figure.plotSpec ?? omitted.data;
+  const hasInteractive = Boolean(plotSpec || figure.plotOmitted);
   const hasStatic = Boolean(figure.staticImagePath);
   const [viewMode, setViewMode] = useState<"interactive" | "static">(
     hasInteractive ? "interactive" : "static",
   );
   const [staticSrc, setStaticSrc] = useState<string>();
   const [staticLoading, setStaticLoading] = useState(false);
+  const [staticError, setStaticError] = useState("");
 
   useEffect(() => {
-    if (viewMode !== "static" || !figure.staticImagePath || !projectId) return;
+    const path = figure.staticImagePath;
+    if (viewMode !== "static" || !path || !projectId) return;
     if (staticSrc) return;
     let alive = true;
     setStaticLoading(true);
-    void request("sciReadSourceFile", {
-      projectId,
-      relativePath: figure.staticImagePath,
-    })
-      .then((res) => {
-        if (!alive) return;
-        const payload = res as SourceFilePayload | undefined;
-        if (payload?.base64) {
-          const mime =
-            payload.mimeType ||
-            (figure.staticImagePath?.endsWith(".svg")
-              ? "image/svg+xml"
-              : "image/png");
-          setStaticSrc(`data:${mime};base64,${payload.base64}`);
-        }
+    setStaticError("");
+    void readSourceFile(request, { projectId, relativePath: path })
+      .then((file) => {
+        if (!file.base64) throw new Error(file.mime_type);
+        if (alive) setStaticSrc(`data:${file.mime_type};base64,${file.base64}`);
       })
-      .catch(() => undefined)
+      .catch((reason: unknown) => {
+        if (alive) setStaticError(notLoaded(path, reason, language));
+      })
       .finally(() => {
         if (alive) setStaticLoading(false);
       });
     return () => {
       alive = false;
     };
-  }, [viewMode, figure.staticImagePath, projectId, request, staticSrc]);
+  }, [
+    viewMode,
+    figure.staticImagePath,
+    projectId,
+    request,
+    staticSrc,
+    language,
+  ]);
 
   const exportCsv = () => {
-    if (!figure.plotSpec) return;
-    const rows = ["series,x,y"];
-    for (const s of figure.plotSpec.series) {
+    if (!plotSpec) return;
+    const heatmap = plotSpec.chartType === "heatmap";
+    const rows = [heatmap ? "series,x,y,z" : "series,x,y"];
+    for (const s of plotSpec.series) {
       for (const pt of s.data) {
-        rows.push(`${JSON.stringify(s.name)},${pt[0] ?? ""},${pt[1] ?? ""}`);
+        const values = [pt[0], pt[1], ...(heatmap ? [pt[2]] : [])];
+        rows.push([JSON.stringify(s.name), ...values].join(","));
       }
     }
     const blob = new Blob([rows.join("\n")], {
@@ -108,7 +172,7 @@ function FigureBlock({
       <div className="sci-fig-head">
         <div className="sci-fig-title">
           <span className="sci-sec-num">Fig. {index}</span>
-          {figure.title}
+          <Tex text={figure.title} />
         </div>
         <div style={{ display: "flex", gap: 5 }}>
           {hasInteractive && hasStatic && (
@@ -130,7 +194,7 @@ function FigureBlock({
                   : "Interactive"}
             </button>
           )}
-          {hasInteractive && (
+          {plotSpec && (
             <button
               type="button"
               className="sci-rep-btn compact"
@@ -142,14 +206,26 @@ function FigureBlock({
         </div>
       </div>
 
-      {viewMode === "interactive" && figure.plotSpec ? (
+      {viewMode === "interactive" && plotSpec ? (
         <SciChart
-          spec={figure.plotSpec}
+          spec={plotSpec}
           language={language}
           height={260}
           compact
           publicationFrame
         />
+      ) : viewMode === "interactive" && omitted.error !== undefined ? (
+        <LoadFailure
+          loaded={omitted}
+          what={zh ? "这张图" : "This figure"}
+          language={language}
+        />
+      ) : viewMode === "interactive" && figure.plotOmitted ? (
+        <div className="sci-fig-static">
+          <span style={{ fontSize: 11.5, color: "var(--muted)" }}>
+            {zh ? "正在加载数据图…" : "Loading the plot…"}
+          </span>
+        </div>
       ) : (
         <div className="sci-fig-static">
           {staticLoading ? (
@@ -160,7 +236,11 @@ function FigureBlock({
             <img src={staticSrc} alt={figure.title} />
           ) : (
             <span style={{ fontSize: 11.5, color: "var(--muted)" }}>
-              {figure.staticImagePath ?? (zh ? "暂无图像" : "No image")}
+              {figure.staticImagePath
+                ? staticError
+                : zh
+                  ? "这张图没有可绘制的数据。"
+                  : "This figure has no data that can be drawn."}
             </span>
           )}
         </div>
@@ -168,7 +248,7 @@ function FigureBlock({
 
       {(figure.caption || figure.runId) && (
         <figcaption className="sci-fig-cap">
-          <span>{figure.caption ?? ""}</span>
+          <Tex text={figure.caption ?? ""} />
           {figure.runId && <code className="mono">{figure.runId}</code>}
         </figcaption>
       )}
@@ -190,12 +270,12 @@ function formatConditionText(raw: string): string {
 
 export function ReportPanel({
   projectId,
-  sessionId,
   language,
   request,
   subscribe,
-  focusReportId,
-  focusSeq,
+  reports,
+  reportId,
+  onReportChange,
   expanded: controlledExpanded,
   onExpandedChange,
   onOpenSourceBlock,
@@ -211,10 +291,14 @@ export function ReportPanel({
     [onExpandedChange],
   );
 
-  const [reports, setReports] = useState<SciSolveReportListItem[]>([]);
-  const [selectedId, setSelectedId] = useState<string>();
-  const [report, setReport] = useState<SciSolveReport>();
-  const [loading, setLoading] = useState(false);
+  const content = useLoaded(
+    useCallback(async () => {
+      const res = await request("sciReportRead", { projectId, reportId });
+      return (res as { report?: SciSolveReport })?.report;
+    }, [projectId, reportId, request]),
+    Boolean(projectId && reportId),
+  );
+  const { data: report, reload: reloadReport } = content;
   const [notice, setNotice] = useState<{ text: string; isError?: boolean }>();
   const [exporting, setExporting] = useState<"html" | "pdf" | "card" | null>(
     null,
@@ -235,106 +319,44 @@ export function ReportPanel({
   }, [expanded, setExpanded]);
 
   // Expanded view right-side inspector state (verbatim block + PDF page viewer)
-  const [inspectedBlockId, setInspectedBlockId] = useState<string>();
+  const [pickedBlockId, setPickedBlockId] = useState<string>();
+  const inspectedBlockId =
+    pickedBlockId ?? report?.knowledgeRoute.channelA[0]?.blockId;
   const [inspectedBlock, setInspectedBlock] = useState<SciBlockRecord>();
   const [inspectedPdf, setInspectedPdf] = useState<{
     base64: string;
     page: number;
     title: string;
   }>();
+  const [inspectError, setInspectError] = useState("");
 
-  const loadList = useCallback(
-    async (preferReportId?: string) => {
-      if (!projectId) {
-        setReports([]);
-        setSelectedId(undefined);
-        setReport(undefined);
-        return;
-      }
-      try {
-        const res = (await request("sciReportsList", { projectId })) as {
-          reports?: SciSolveReportListItem[];
-        };
-        const items = Array.isArray(res?.reports) ? res.reports : [];
-        setReports(items);
-        setSelectedId((prev) => {
-          if (
-            preferReportId &&
-            items.some((i) => i.reportId === preferReportId)
-          )
-            return preferReportId;
-          if (prev && items.some((i) => i.reportId === prev)) return prev;
-          const sessionMatch = sessionId
-            ? items.find((i) => i.sessionId === sessionId)
-            : undefined;
-          return sessionMatch?.reportId ?? items[0]?.reportId;
-        });
-      } catch {
-        setReports([]);
-      }
-    },
-    [projectId, sessionId, request],
+  useEffect(
+    () =>
+      subscribe((event) => {
+        if (
+          reportId &&
+          event.type === "sci.report.updated" &&
+          event.payload.reportId === reportId
+        )
+          void reloadReport();
+      }),
+    [subscribe, reportId, reloadReport],
   );
 
-  const loadReport = useCallback(
-    async (reportId: string) => {
-      if (!projectId) return;
-      setLoading(true);
-      try {
-        const res = (await request("sciReportRead", {
-          projectId,
-          reportId,
-        })) as { report?: SciSolveReport };
-        if (res?.report) {
-          setReport(res.report);
-          const firstAnchor = res.report.knowledgeRoute.channelA[0]?.blockId;
-          if (firstAnchor) setInspectedBlockId((cur) => cur ?? firstAnchor);
-        }
-      } catch (err) {
-        setNotice({
-          text: err instanceof Error ? err.message : String(err),
-          isError: true,
-        });
-      } finally {
-        setLoading(false);
-      }
-    },
-    [projectId, request],
-  );
-
+  // What was picked in the report that was open before says nothing about this one.
   useEffect(() => {
-    void loadList(focusReportId);
-  }, [loadList, focusReportId, focusSeq]);
-
-  useEffect(() => {
-    if (selectedId) {
-      void loadReport(selectedId);
-    } else {
-      setReport(undefined);
-    }
-  }, [selectedId, loadReport]);
-
-  useEffect(() => {
-    return subscribe((event) => {
-      if (event.projectId && projectId && event.projectId !== projectId) return;
-      if (event.type === "sci.report.updated") {
-        const updatedId =
-          typeof event.payload?.reportId === "string"
-            ? event.payload.reportId
-            : undefined;
-        void loadList(updatedId);
-        if (updatedId) {
-          setSelectedId(updatedId);
-          void loadReport(updatedId);
-        }
-      }
-    });
-  }, [subscribe, projectId, loadList, loadReport]);
+    setActiveSectionId("sec-goal");
+    setPickedBlockId(undefined);
+    setInspectedBlock(undefined);
+    setInspectedPdf(undefined);
+    setInspectError("");
+  }, [reportId]);
 
   // Hydrate inspected source block & PDF preview in expanded view
   useEffect(() => {
     if (!expanded || !inspectedBlockId || !projectId) return;
     let alive = true;
+    setInspectError("");
     void request("sciShow", { projectId, blockId: inspectedBlockId })
       .then(async (res) => {
         if (!alive) return;
@@ -347,36 +369,49 @@ export function ReportPanel({
           block.relative_path.toLowerCase().endsWith(".pdf")
         ) {
           try {
-            const pdfRes = (await request("sciReadSourceFile", {
+            const pdfRes = await readSourceFile(request, {
               projectId,
               relativePath: block.relative_path,
-            })) as SourceFilePayload;
-            if (alive && pdfRes?.base64) {
+            });
+            if (alive && pdfRes.base64) {
               setInspectedPdf({
                 base64: pdfRes.base64,
                 page: block.page_index_1based ?? 1,
                 title: block.title ?? block.document_id,
               });
             }
-          } catch {
-            if (alive) setInspectedPdf(undefined);
+          } catch (reason) {
+            if (!alive) return;
+            setInspectedPdf(undefined);
+            setInspectError(notLoaded(block.relative_path, reason, language));
           }
         } else {
           setInspectedPdf(undefined);
         }
       })
-      .catch(() => undefined);
+      .catch((reason: unknown) => {
+        if (!alive) return;
+        setInspectedBlock(undefined);
+        setInspectedPdf(undefined);
+        setInspectError(notLoaded(inspectedBlockId, reason, language));
+      });
     return () => {
       alive = false;
     };
-  }, [expanded, inspectedBlockId, projectId, request]);
+  }, [expanded, inspectedBlockId, projectId, request, language]);
 
   const handleAnchorClick = (blockId: string) => {
-    setInspectedBlockId(blockId);
+    setPickedBlockId(blockId);
     if (!expanded && onOpenSourceBlock) {
       onOpenSourceBlock(blockId);
     }
   };
+
+  const showFailure = (what: string, reason: unknown) =>
+    setNotice({
+      text: `${what}${zh ? "：" : ": "}${describeFailure(reason, language)}`,
+      isError: true,
+    });
 
   const handleExportHtml = async () => {
     if (!projectId || !report) return;
@@ -414,10 +449,7 @@ export function ReportPanel({
         });
       }
     } catch (err) {
-      setNotice({
-        text: err instanceof Error ? err.message : String(err),
-        isError: true,
-      });
+      showFailure(zh ? "导出失败" : "The export failed", err);
     } finally {
       setExporting(null);
     }
@@ -444,10 +476,7 @@ export function ReportPanel({
         window.print();
       }
     } catch (err) {
-      setNotice({
-        text: err instanceof Error ? err.message : String(err),
-        isError: true,
-      });
+      showFailure(zh ? "导出失败" : "The export failed", err);
     } finally {
       setExporting(null);
     }
@@ -467,12 +496,12 @@ export function ReportPanel({
           ? `已沉淀为四元方法卡并写入知识库（${res.cardId ?? "OK"}）`
           : `Promoted 4-tuple MethodCard to knowledge base (${res.cardId ?? "OK"})`,
       });
-      await loadReport(report.reportId);
+      await reloadReport();
     } catch (err) {
-      setNotice({
-        text: err instanceof Error ? err.message : String(err),
-        isError: true,
-      });
+      showFailure(
+        zh ? "沉淀方法卡失败" : "The method card could not be stored",
+        err,
+      );
     } finally {
       setExporting(null);
     }
@@ -492,6 +521,10 @@ export function ReportPanel({
       (report.knowledgeRoute?.channelB?.length ?? 0)
     );
   }, [report]);
+
+  /** A method card of the report that is not in the knowledge base yet. */
+  const cardToStore =
+    report?.summary.candidateMethodCard && !report.summary.promotedCardId;
 
   // Global sequential counters for equations and figures across steps
   const numberedSteps = useMemo(() => {
@@ -584,11 +617,6 @@ export function ReportPanel({
           </div>
         </div>
       </div>
-      {loading && (
-        <div style={{ fontSize: 11.5, color: "var(--muted)" }}>
-          {zh ? "正在加载报告…" : "Loading report..."}
-        </div>
-      )}
     </div>
   ) : (
     <>
@@ -599,28 +627,37 @@ export function ReportPanel({
           </span>
           {report.goal.conventions.length > 0 && (
             <span>
-              CONVENTIONS:{" "}
-              {report.goal.conventions
-                .map((c) => `${c.name}=${c.value}`)
-                .join(" · ")}
+              {zh ? "约定：" : "Conventions: "}
+              <Tex
+                text={report.goal.conventions
+                  .map((c) => `${c.name}=${c.value}`)
+                  .join(" · ")}
+              />
             </span>
           )}
         </div>
-        <h1 className="sci-doc-title">{report.title}</h1>
+        <h1 className="sci-doc-title">
+          <Tex text={report.title} />
+        </h1>
         <div className="sci-meta-bar">
           <span className="sci-meta-tag accent">
-            KB ROUTE: A({report.knowledgeRoute.channelA.length}) · M(
+            {zh ? "知识库" : "Library"} A(
+            {report.knowledgeRoute.channelA.length}) · M(
             {report.knowledgeRoute.channelM.length}) · B(
             {report.knowledgeRoute.channelB.length})
           </span>
           <span
-            className={`sci-meta-tag ${report.status === "completed" ? "ok" : "accent"}`}
+            className={`sci-meta-tag ${report.status === "completed" ? "ok" : report.status === "unfinished" || report.status === "failed" ? "warn" : "accent"}`}
           >
-            STATUS: {report.status.toUpperCase()}
+            {reportStatusLabel(report.status, zh)}
           </span>
-          <span className="sci-meta-tag">STEPS: {report.steps.length}</span>
+          <span className="sci-meta-tag">
+            {zh
+              ? `${report.steps.length} 个步骤`
+              : `Steps: ${report.steps.length}`}
+          </span>
           {report.mode === "review" && (
-            <span className="sci-meta-tag warn">MODE: REVIEW</span>
+            <span className="sci-meta-tag warn">{zh ? "审稿" : "Review"}</span>
           )}
         </div>
       </header>
@@ -637,6 +674,7 @@ export function ReportPanel({
         {report.goal.targetExpression && (
           <div className="sci-eq-block">
             <div
+              className="sci-eq-math"
               dangerouslySetInnerHTML={{
                 __html: renderLatexHtml(report.goal.targetExpression, true),
               }}
@@ -671,7 +709,10 @@ export function ReportPanel({
                         key={`${c.name}-${idx}`}
                         style={{ marginRight: 10 }}
                       >
-                        <strong>{c.name}</strong>: {c.value}
+                        <strong>
+                          <Tex text={c.name} />
+                        </strong>
+                        : <Tex text={c.value} />
                       </span>
                     ))}
                   </td>
@@ -708,7 +749,7 @@ export function ReportPanel({
             className="mono"
             style={{ fontSize: 10, color: "var(--muted)" }}
           >
-            {report.knowledgeRoute.status.toUpperCase()}
+            {routeStatusLabel(report.knowledgeRoute.status, zh)}
             {typeof report.knowledgeRoute.durationMs === "number"
               ? ` · ${report.knowledgeRoute.durationMs}ms`
               : ""}
@@ -736,8 +777,9 @@ export function ReportPanel({
                     <td className="mono sci-kb-src" title={a.documentId}>
                       {a.documentId}
                     </td>
-                    <td>
+                    <td className="sci-cell-prose">
                       <strong>{a.title}</strong> — {a.excerpt}
+                      {sourceConventions(a.conventions, zh)}
                     </td>
                     <td>
                       <button
@@ -761,9 +803,9 @@ export function ReportPanel({
                     >
                       {m.documentId ?? m.cardId ?? "framework"}
                     </td>
-                    <td>
+                    <td className="sci-cell-prose">
                       <strong>{m.title}</strong>: {m.validityRegime}
-                      {m.conventions ? ` [${m.conventions}]` : ""}
+                      {sourceConventions(m.conventions, zh)}
                     </td>
                     <td>
                       {m.blockId ? (
@@ -786,7 +828,7 @@ export function ReportPanel({
                     <td className="mono sci-kb-src" title={b.cardId}>
                       {b.cardId}
                     </td>
-                    <td>
+                    <td className="sci-cell-prose">
                       <strong>{b.title}</strong> —{" "}
                       {b.transformationEffect || b.mathematicalForm}
                     </td>
@@ -812,10 +854,7 @@ export function ReportPanel({
           </div>
         ) : (
           <div style={{ fontSize: 11.8, color: "var(--muted)" }}>
-            {report.knowledgeRoute.note ??
-              (zh
-                ? "本地知识库未命中直接条目，基于第一性原理与符号/数值内核求解。"
-                : "No direct local KB hits; solved from first principles with symbolic/numeric verification.")}
+            {emptyRouteText(report.knowledgeRoute, zh)}
           </div>
         )}
       </section>
@@ -850,7 +889,7 @@ export function ReportPanel({
               <div className="sci-step-head">
                 <div className="sci-step-title">
                   <span className="sci-step-code">{step.stepId}</span>
-                  {step.title}
+                  <Tex text={step.title} />
                 </div>
                 <div className="sci-step-badges">
                   <span
@@ -862,13 +901,20 @@ export function ReportPanel({
                           : ""
                     }`}
                   >
-                    {step.derivationStatus.toUpperCase()}
+                    {derivationStatusLabel(step.derivationStatus, zh)}
                   </span>
-                  {(step.runIds ?? []).map((rid) => (
-                    <span key={rid} className="sci-meta-tag accent">
-                      RUN {rid.slice(-8)}
-                    </span>
-                  ))}
+                  {(step.runIds ?? []).map((rid) => {
+                    const status = citedRunStatus(step, rid);
+                    return (
+                      <span
+                        key={rid}
+                        className={`sci-meta-tag ${status === "success" ? "accent" : "warn"}`}
+                      >
+                        {zh ? "计算" : "Run"}{" "}
+                        {citedRunLabel(rid.slice(-12), status, zh)}
+                      </span>
+                    );
+                  })}
                 </div>
               </div>
 
@@ -880,14 +926,24 @@ export function ReportPanel({
               )}
 
               {equations.map((eq, eIdx) => (
-                <div key={`${step.stepId}-eq-${eIdx}`} className="sci-eq-block">
-                  <div
-                    dangerouslySetInnerHTML={{
-                      __html: renderLatexHtml(eq.latex, true),
-                    }}
-                  />
-                  <span className="sci-eq-num">{eq.resolvedLabel}</span>
-                </div>
+                <Fragment key={`${step.stepId}-eq-${eIdx}`}>
+                  <div className="sci-eq-block">
+                    <div
+                      className="sci-eq-math"
+                      dangerouslySetInnerHTML={{
+                        __html: renderLatexHtml(eq.latex, true),
+                      }}
+                    />
+                    <span className="sci-eq-num">
+                      <Tex text={eq.resolvedLabel} />
+                    </span>
+                  </div>
+                  {eq.note?.trim() && (
+                    <div className="sci-eq-note">
+                      <Tex text={eq.note} />
+                    </div>
+                  )}
+                </Fragment>
               ))}
 
               {step.reviewDiff && (
@@ -895,7 +951,7 @@ export function ReportPanel({
                   <div className="sci-diff-grid">
                     <div className="sci-diff-col orig">
                       <div className="sci-diff-label">
-                        ORIGINAL {step.reviewDiff.label ?? ""}
+                        ORIGINAL <Tex text={step.reviewDiff.label ?? ""} />
                       </div>
                       <div
                         dangerouslySetInnerHTML={{
@@ -925,7 +981,7 @@ export function ReportPanel({
                       marginBottom: 6,
                     }}
                   >
-                    {step.reviewDiff.note}
+                    <Tex text={step.reviewDiff.note} />
                   </div>
                 </>
               )}
@@ -988,7 +1044,10 @@ export function ReportPanel({
                             style={{ marginRight: 8 }}
                             onClick={() => handleAnchorClick(bid)}
                           >
-                            {bid.slice(0, 12)} ↗
+                            {bid.slice(0, 12)}
+                            {report.uncheckedBlockIds?.includes(bid) &&
+                              (zh ? "（未核对）" : " (unchecked)")}{" "}
+                            ↗
                           </button>
                         ))}
                       </td>
@@ -1009,28 +1068,32 @@ export function ReportPanel({
                       marginBottom: 4,
                     }}
                   >
-                    {tbl.title}
+                    <Tex text={tbl.title} />
                   </div>
-                  <table className="sci-data-table">
-                    <thead>
-                      <tr>
-                        {tbl.headers.map((h, hi) => (
-                          <th key={hi}>{h}</th>
-                        ))}
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {tbl.rows.map((row, ri) => (
-                        <tr key={ri}>
-                          {row.map((cell, ci) => (
-                            <td key={ci} className="mono">
-                              {cell}
-                            </td>
+                  <div className="sci-table-scroll">
+                    <table className="sci-data-table">
+                      <thead>
+                        <tr>
+                          {tbl.headers.map((h, hi) => (
+                            <th key={hi}>
+                              <Tex text={h} />
+                            </th>
                           ))}
                         </tr>
-                      ))}
-                    </tbody>
-                  </table>
+                      </thead>
+                      <tbody>
+                        {tbl.rows.map((row, ri) => (
+                          <tr key={ri}>
+                            {row.map((cell, ci) => (
+                              <td key={ci} className="mono">
+                                <Tex text={cell} />
+                              </td>
+                            ))}
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
                 </div>
               ))}
 
@@ -1040,19 +1103,21 @@ export function ReportPanel({
                   figure={figure}
                   index={index}
                   projectId={projectId}
+                  reportId={report.reportId}
                   language={language}
                   request={request}
                 />
               ))}
 
               {(step.hydratedRuns ?? [])
-                .filter((r) => r.code || r.stdout)
+                .filter((r) => r.code || r.stdout || r.error)
                 .map((run) => (
                   <details key={run.runId} className="sci-run-details">
                     <summary>
                       <span>
-                        {zh ? "可复现计算脚本" : "Reproducible Script"} ·{" "}
-                        <code className="mono">{run.runId}</code> ({run.status})
+                        {zh ? "计算记录" : "Run"} ·{" "}
+                        <code className="mono">{run.runId}</code> (
+                        {runStatusLabel(run.status, zh)})
                       </span>
                       {run.code && (
                         <button
@@ -1072,6 +1137,11 @@ export function ReportPanel({
                     {run.code && (
                       <pre className="sci-run-pre">
                         <code>{run.code}</code>
+                      </pre>
+                    )}
+                    {run.error && (
+                      <pre className="sci-run-pre">
+                        <code>{run.error}</code>
                       </pre>
                     )}
                     {run.stdout && (
@@ -1098,48 +1168,52 @@ export function ReportPanel({
         </div>
 
         {report.summary.independentChecks.length > 0 && (
-          <table className="sci-data-table" style={{ marginBottom: 10 }}>
-            <thead>
-              <tr>
-                <th>{zh ? "检验类别" : "Check"}</th>
-                <th>{zh ? "状态" : "Status"}</th>
-                <th>{zh ? "证据与结果" : "Detail"}</th>
-              </tr>
-            </thead>
-            <tbody>
-              {report.summary.independentChecks.map((chk, idx) => (
-                <tr key={idx}>
-                  <td>
-                    <strong>{chk.kind}</strong>
-                  </td>
-                  <td>
-                    <span
-                      className={`sci-meta-tag ${chk.status === "pass" ? "ok" : chk.status === "warning" || chk.status === "fail" ? "warn" : ""}`}
-                    >
-                      {chk.status.toUpperCase()}
-                    </span>
-                  </td>
-                  <td>
-                    {chk.detail}
-                    {chk.runId && (
-                      <code
-                        className="mono"
-                        style={{ marginLeft: 6, color: "var(--muted)" }}
-                      >
-                        [{chk.runId}]
-                      </code>
-                    )}
-                  </td>
+          <div className="sci-table-scroll" style={{ marginBottom: 10 }}>
+            <table className="sci-data-table">
+              <thead>
+                <tr>
+                  <th>{zh ? "检验类别" : "Check"}</th>
+                  <th>{zh ? "状态" : "Status"}</th>
+                  <th>{zh ? "证据与结果" : "Detail"}</th>
                 </tr>
-              ))}
-            </tbody>
-          </table>
+              </thead>
+              <tbody>
+                {report.summary.independentChecks.map((chk, idx) => (
+                  <tr key={idx}>
+                    <td className="sci-cell-name">
+                      <strong>
+                        <Tex text={chk.kind} />
+                      </strong>
+                    </td>
+                    <td>
+                      <span
+                        className={`sci-meta-tag ${chk.status === "pass" ? "ok" : chk.status === "warning" || chk.status === "fail" ? "warn" : ""}`}
+                      >
+                        {checkStatusLabel(chk.status, zh)}
+                      </span>
+                    </td>
+                    <td className="sci-cell-prose">
+                      <Tex text={chk.detail} />
+                      {chk.runId && (
+                        <code
+                          className="mono"
+                          style={{ marginLeft: 6, color: "var(--muted)" }}
+                        >
+                          [{citedRunLabel(chk.runId, chk.runStatus, zh)}]
+                        </code>
+                      )}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
         )}
 
         <div className="sci-outcome-grid">
           <div className="sci-box-warn">
             <div className="sci-box-kicker" style={{ color: "var(--warning)" }}>
-              FAILED ROUTES &amp; VALIDITY BOUNDARIES
+              {reportHeading("failedRoutes", zh)}
             </div>
             {report.summary.failedRoutes.length > 0 ||
             report.summary.openQuestions.length > 0 ? (
@@ -1147,13 +1221,13 @@ export function ReportPanel({
                 {report.summary.failedRoutes.map((f, i) => (
                   <li key={`f-${i}`}>
                     <strong>{zh ? "已排除路线：" : "Excluded: "}</strong>
-                    {f}
+                    <Tex text={f} />
                   </li>
                 ))}
                 {report.summary.openQuestions.map((q, i) => (
                   <li key={`q-${i}`}>
                     <strong>{zh ? "适用限制/疑点：" : "Limitation: "}</strong>
-                    {q}
+                    <Tex text={q} />
                   </li>
                 ))}
               </ul>
@@ -1171,11 +1245,12 @@ export function ReportPanel({
               className="sci-box-kicker"
               style={{ color: "var(--accent-strong)" }}
             >
-              EXECUTIVE SOLUTION SUMMARY
+              {reportHeading("answer", zh)}
             </div>
             {report.summary.finalFormulaLatex && (
               <div className="sci-eq-block" style={{ margin: "6px 0 8px" }}>
                 <div
+                  className="sci-eq-math"
                   dangerouslySetInnerHTML={{
                     __html: renderLatexHtml(
                       report.summary.finalFormulaLatex,
@@ -1196,11 +1271,33 @@ export function ReportPanel({
               </ul>
             ) : (
               <span style={{ color: "var(--muted)" }}>
-                {zh ? "详见上方分步推导。" : "See derivation steps above."}
+                {report.steps.length === 0
+                  ? zh
+                    ? "还没有解答。"
+                    : "No answer yet."
+                  : zh
+                    ? "详见上方分步推导。"
+                    : "See derivation steps above."}
               </span>
             )}
           </div>
         </div>
+
+        {(report.followUps ?? []).map((followUp, index) => (
+          <div key={`follow-up-${index}`} style={{ marginTop: 10 }}>
+            <strong>{zh ? "追问" : "Follow-up"}</strong>
+            <MarkdownMessage content={followUp.question} language={language} />
+            {followUp.answer && (
+              <>
+                <strong>{zh ? "回答" : "Answer"}</strong>
+                <MarkdownMessage
+                  content={followUp.answer}
+                  language={language}
+                />
+              </>
+            )}
+          </div>
+        ))}
 
         {report.summary.candidateMethodCard && (
           <div className="sci-mc-panel" id="sec-methodcard">
@@ -1209,11 +1306,15 @@ export function ReportPanel({
                 className="sci-box-kicker"
                 style={{ color: "var(--accent-strong)", margin: 0 }}
               >
-                CANDIDATE 4-TUPLE METHODCARD
+                {reportHeading(
+                  cardToStore ? "candidateCard" : "storedCard",
+                  zh,
+                )}
               </div>
               {report.summary.promotedCardId ? (
                 <span className="sci-meta-tag ok">
-                  PROMOTED · {report.summary.promotedCardId}
+                  {zh ? "已写入知识库" : "PROMOTED"} ·{" "}
+                  {report.summary.promotedCardId}
                 </span>
               ) : (
                 <button
@@ -1234,20 +1335,22 @@ export function ReportPanel({
               )}
             </div>
             <div>
-              <strong>Mathematical Form:</strong>{" "}
-              {report.summary.candidateMethodCard.mathematicalForm}
+              <strong>{methodFieldLabel("mathematicalForm", zh)}</strong>{" "}
+              <Tex text={report.summary.candidateMethodCard.mathematicalForm} />
             </div>
             <div>
-              <strong>Core Obstacle:</strong>{" "}
-              {report.summary.candidateMethodCard.coreObstacle}
+              <strong>{methodFieldLabel("coreObstacle", zh)}</strong>{" "}
+              <Tex text={report.summary.candidateMethodCard.coreObstacle} />
             </div>
             <div>
-              <strong>Transformation Effect:</strong>{" "}
-              {report.summary.candidateMethodCard.transformationEffect}
+              <strong>{methodFieldLabel("transformationEffect", zh)}</strong>{" "}
+              <Tex
+                text={report.summary.candidateMethodCard.transformationEffect}
+              />
             </div>
             <div>
-              <strong>Validity Regime:</strong>{" "}
-              {report.summary.candidateMethodCard.validityRegime}
+              <strong>{methodFieldLabel("validityRegime", zh)}</strong>{" "}
+              <Tex text={report.summary.candidateMethodCard.validityRegime} />
             </div>
           </div>
         )}
@@ -1255,6 +1358,7 @@ export function ReportPanel({
     </>
   );
 
+  const listed = reports.data ?? [];
   const panelElement = (
     <div
       className={`sci-report-panel${expanded ? " is-expanded" : ""}`}
@@ -1272,16 +1376,24 @@ export function ReportPanel({
               {zh ? "返回分栏" : "Back"}
             </button>
           )}
-          {reports.length > 0 && (
+          {listed.length > 0 && (
             <select
               className="sci-report-select"
               aria-label={zh ? "选择解题报告" : "Select Solve Report"}
-              value={selectedId ?? ""}
-              onChange={(e) => setSelectedId(e.target.value || undefined)}
+              value={reportId ?? ""}
+              onChange={(e) => onReportChange?.(e.target.value)}
             >
-              {reports.map((item) => (
+              {!reportId && (
+                <option value="" disabled>
+                  {zh ? "选择报告…" : "Choose a report…"}
+                </option>
+              )}
+              {listed.map((item) => (
                 <option key={item.reportId} value={item.reportId}>
-                  {item.title} ({item.stepCount} steps)
+                  {item.title}
+                  {zh
+                    ? `（${item.stepCount} 步 · ${reportStatusLabel(item.status, zh)}）`
+                    : ` (steps: ${item.stepCount} · ${reportStatusLabel(item.status, zh)})`}
                 </option>
               ))}
             </select>
@@ -1290,7 +1402,7 @@ export function ReportPanel({
             type="button"
             className="sci-rep-btn compact"
             title={zh ? "刷新报告列表" : "Refresh reports"}
-            onClick={() => void loadList(selectedId)}
+            onClick={() => void reports.reload()}
           >
             <AppIcon name="refresh" size={12} />
           </button>
@@ -1353,6 +1465,16 @@ export function ReportPanel({
           </button>
         </div>
       )}
+      <LoadFailure
+        loaded={reports}
+        what={zh ? "解题报告列表" : "The list of solve reports"}
+        language={language}
+      />
+      <LoadFailure
+        loaded={content}
+        what={zh ? "解题报告" : "The solve report"}
+        language={language}
+      />
 
       {expanded && report ? (
         <div className="sci-report-expanded-grid">
@@ -1364,7 +1486,6 @@ export function ReportPanel({
               onClick={() => scrollToSection("sec-goal")}
             >
               <span>§ 0 {zh ? "问题目标与约定" : "Goal & Conventions"}</span>
-              <span className="sci-report-toc-st">GOAL</span>
             </button>
             <button
               type="button"
@@ -1391,9 +1512,7 @@ export function ReportPanel({
                   § 2.{idx + 1} {s.stepId}
                 </span>
                 <span className="sci-report-toc-st">
-                  {s.derivationStatus === "supported_under_assumptions"
-                    ? "PASS"
-                    : "STEP"}
+                  {derivationStatusLabel(s.derivationStatus, zh)}
                 </span>
               </button>
             ))}
@@ -1403,10 +1522,9 @@ export function ReportPanel({
               onClick={() => scrollToSection("sec-audit")}
             >
               <span>§ 3 {zh ? "检验与最终解答" : "Checks & Summary"}</span>
-              <span className="sci-report-toc-st">END</span>
             </button>
 
-            {report.summary.candidateMethodCard && (
+            {cardToStore && (
               <button
                 type="button"
                 className="sci-report-toc-foot sci-report-toc-foot-btn"
@@ -1421,7 +1539,7 @@ export function ReportPanel({
                     marginBottom: 4,
                   }}
                 >
-                  METHODCARD CANDIDATE
+                  {reportHeading("candidateCard", zh)}
                 </div>
                 <div>
                   {zh
@@ -1444,6 +1562,11 @@ export function ReportPanel({
                   </span>
                 )}
               </div>
+              {inspectError && (
+                <div style={{ fontSize: 11.5, color: "var(--muted)" }}>
+                  {inspectError}
+                </div>
+              )}
               {inspectedPdf ? (
                 <PdfPageViewer
                   base64={inspectedPdf.base64}
@@ -1469,7 +1592,7 @@ export function ReportPanel({
                     <span>{inspectedBlock.block_id.slice(0, 12)}</span>
                   </div>
                 </>
-              ) : (
+              ) : inspectError ? null : (
                 <div style={{ fontSize: 11.5, color: "var(--muted)" }}>
                   {zh
                     ? "点击报告 § 1 或推导步骤中的任意文献锚点，在此同步查看原文与 PDF 页面。"
@@ -1502,13 +1625,20 @@ export function ReportPanel({
                       {card.title}
                     </div>
                     <div>
-                      <strong>Form:</strong> {card.mathematicalForm}
+                      <strong>
+                        {methodFieldLabel("mathematicalForm", zh)}
+                      </strong>{" "}
+                      {card.mathematicalForm}
                     </div>
                     <div>
-                      <strong>Obstacle:</strong> {card.coreObstacle}
+                      <strong>{methodFieldLabel("coreObstacle", zh)}</strong>{" "}
+                      {card.coreObstacle}
                     </div>
                     <div>
-                      <strong>Effect:</strong> {card.transformationEffect}
+                      <strong>
+                        {methodFieldLabel("transformationEffect", zh)}
+                      </strong>{" "}
+                      {card.transformationEffect}
                     </div>
                   </div>
                 ))}
@@ -1517,7 +1647,15 @@ export function ReportPanel({
           </aside>
         </div>
       ) : (
-        <div className="sci-report-body">{reportContent}</div>
+        <div className="sci-report-body">
+          {report || (!reportId && reports.data)
+            ? reportContent
+            : (reportId ? content : reports).loading && (
+                <div style={{ fontSize: 11.5, color: "var(--muted)" }}>
+                  {zh ? "正在加载报告…" : "Loading report..."}
+                </div>
+              )}
+        </div>
       )}
     </div>
   );

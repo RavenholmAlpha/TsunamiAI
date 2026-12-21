@@ -1,12 +1,16 @@
 import assert from "node:assert/strict";
-import { execFile, spawn } from "node:child_process";
 import fs from "node:fs/promises";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { HostClient, waitForHost } from "../src/desktop/host-client.js";
+import {
+  killPackagedHost,
+  packagedApp,
+  startPackagedHost,
+} from "./packaged-app.js";
 
-const executable = path.resolve("dist/smoke-install-final27/TSUNAMI.exe");
+const app = packagedApp();
 const root = await fs.mkdtemp(
   path.join(os.tmpdir(), "tsunami-packaged-abort-"),
 );
@@ -38,13 +42,10 @@ const address = server.address();
 if (!address || typeof address !== "object")
   throw new Error("Server did not start");
 
-const host = spawn(executable, ["--host", `--data-dir=${dataDir}`], {
-  windowsHide: true,
-  stdio: "ignore",
-});
+const host = startPackagedHost(app, dataDir);
 const client = new HostClient(dataDir);
 try {
-  await waitForHost(dataDir, 10_000);
+  await waitForHost(dataDir, 20_000);
   const project = (await client.request("createProject", {
     rootPath: projectRoot,
     name: "Packaged abort",
@@ -89,11 +90,7 @@ try {
   console.log(JSON.stringify({ ok: true, runId: run.runId }));
 } finally {
   client.close();
-  await new Promise<void>((resolve) =>
-    execFile("taskkill.exe", ["/PID", String(host.pid), "/T", "/F"], () =>
-      resolve(),
-    ),
-  );
+  await killPackagedHost(host);
   await new Promise<void>((resolve) => server.close(() => resolve()));
   await fs.rm(root, {
     recursive: true,

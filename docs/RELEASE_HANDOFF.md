@@ -51,7 +51,7 @@ After inputs are reviewed, run build:search-tools and build:update-key, then ins
 
 ## Release Acceptance Work
 
-1. Build the actual Windows package in a controlled environment. Verify bundled resources resolve inside ASAR/extraResources, native modules load, and required search/browser binaries are present. The [packaged Host smoke](<tests/packaged-host.ts>) is only one check, not full installation acceptance.
+1. Build the actual Windows package in a controlled environment. Verify bundled resources resolve inside ASAR/extraResources, native modules load, and required search/browser binaries are present. The [package check](<tests/packaged-check.ts>), which runs before an installer is built, is only one check, not full installation acceptance.
 2. On a clean standard-user Windows machine or VM, test installation, launch, project creation, real rg/fd search, terminal discovery, browser operations, restart recovery, upgrade and explicit uninstall-data policy. Record exact artifact hashes, OS version and failures.
 3. Exercise signed update acceptance and tamper rejection with a real release artifact. Test failed download, partial persistence, rollback, and crash boundaries. Review marker claim and artifact replacement races before claiming exactly-once installation.
 4. Run POSIX process-group tests on an appropriate runner. Do not infer Unix permission or process-tree correctness from Windows results.

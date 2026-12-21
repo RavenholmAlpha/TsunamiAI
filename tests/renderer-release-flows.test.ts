@@ -187,10 +187,13 @@ async function openFixture(
             ];
           if (method === "sessionContext") return undefined;
           if (method === "listProjectFiles") return ["README.md", "src/app.ts"];
-          if (method === "gitStatus") return "fatal: not a git repository";
+          if (method === "gitStatus") return "## main...origin/main";
           if (method === "gitLog") return "";
           if (method === "enqueueMessage") {
-            if (enqueueFailure) throw new Error("Fixture Host is unavailable");
+            if (enqueueFailure)
+              throw new Error(
+                "Error invoking remote method 'tsunami:request': Error: Fixture Host is unavailable",
+              );
             const queue = snapshot.queuedMessages ?? [];
             const existing = queue.find((message) => message.id === params.id);
             if (existing) return existing;
@@ -391,7 +394,9 @@ describe("release workspace interactions", () => {
       await page.locator(".error-banner").waitFor();
       expect(await input.inputValue()).toBe("Do not lose this draft");
       const banner = page.locator(".error-banner");
-      expect(await banner.innerText()).toContain("请求失败。查看技术详情。");
+      expect(await banner.innerText()).toContain(
+        "请求失败：Fixture Host is unavailable",
+      );
       const technical = banner.locator(".technical-error-details");
       const summary = technical.locator("summary");
       await summary.focus();

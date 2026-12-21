@@ -9,7 +9,13 @@ import type {
   Session,
 } from "../shared/contracts.js";
 import { normalizeThinkingLevel } from "../shared/contracts.js";
-import type { ImageBlock } from "./attachments.js";
+import { explainProviderError } from "../shared/provider-error.js";
+import type { SciSolveReport } from "../shared/sci-report-contracts.js";
+import {
+  AttachmentService,
+  type ImageBlock,
+  resolveMessageImages,
+} from "./attachments.js";
 import {
   EngineAdapter,
   type EngineAdapterEvent,
@@ -42,18 +48,25 @@ import {
 } from "./retry-policy.js";
 import { isSciTool, type SciToolTier } from "./sci/sci-policy.js";
 import {
+  type ContinuedSolveReport,
+  continueSolveReport,
+  conversationReport,
   createGroundedSolveReport,
+  endSolveReport,
   extractSolveQueries,
   formatAutoGroundPromptContext,
+  formatNoReportNote,
   formatPhase0RoutePromptContext,
   reconcileSolveReportAfterRun,
+  reportBeforeRun,
 } from "./sci/sci-report-store.js";
 import type { SciRuntimeManager } from "./sci/sci-runtime.js";
-import { createSciToolProvider } from "./sci/sci-tools.js";
+import { createSciToolProvider, type SciToolContext } from "./sci/sci-tools.js";
 import type { SecretStore } from "./secrets.js";
+import { knowsUserMessage } from "./session-fork.js";
 import type { SkillsManager } from "./skills.js";
 import type { SmoothContextController } from "./smooth-context.js";
-import { canonicalToolArgs, type RuntimeStore } from "./store.js";
+import { brokenOff, canonicalToolArgs, type RuntimeStore } from "./store.js";
 import type { SubagentService } from "./subagent-service.js";
 import { createSubagentToolProvider } from "./subagent-tools.js";
 import { buildSystemPrompt } from "./system-prompt.js";
@@ -81,6 +94,14 @@ export interface ApprovalRequest {
   tool: string;
   args: Record<string, unknown>;
   risk: string;
+}
+
+/** What a run is given that goes on after its Host was lost. */
+interface ResumedRun {
+  /** Takes the place of its message if the Engine knows that already. */
+  prompt: string;
+  attachmentIds: string[];
+  note?: string;
 }
 
 export class AgentEngine {
@@ -160,6 +181,7 @@ export class AgentEngine {
       startedAt: string;
       digest: Promise<string | undefined>;
       executionBaseline?: string;
+      ended?: boolean;
     }
   >();
   private readonly toolEvidenceTasks = new Set<Promise<void>>();
@@ -169,7 +191,7 @@ export class AgentEngine {
       await Promise.allSettled([...this.toolEvidenceTasks]);
     if (this.toolEvidenceErrors.length)
       throw new AggregateError(
-        this.toolEvidenceErrors,
+        this.toolEvidenceErrors.splice(0),
         "Tool evidence persistence failed",
       );
   }
@@ -249,6 +271,8 @@ export class AgentEngine {
     providerId?: string,
     attachments?: { images: ImageBlock[]; attachmentIds: string[] },
     overrides?: RunOverrides,
+    /** Records what the caller keeps of the run; if it throws, the run does not start. */
+    record?: (runId: string) => void,
   ): RunSummary {
     if (AgentEngine.closing.has(this.store))
       throw new Error("Runtime Host is stopping");
@@ -273,24 +297,32 @@ export class AgentEngine {
       : providers.find((candidate) => candidate.enabled);
     if (providerId && !provider)
       throw new Error("Selected model provider is unavailable");
-    const userMessage = this.store.addMessage(sessionId, "user", prompt);
-    if (attachments?.attachmentIds.length)
-      this.store.linkMessageAttachments(
-        userMessage.id,
-        attachments.attachmentIds,
-      );
-    const run = this.store.createRun(
-      sessionId,
-      provider?.id,
-      provider?.modelId,
-      userMessage.id,
-    );
-    this.store.setRunConfig(run.id, {
-      effectiveConfig,
-      mode,
-      permissionMode,
-      ...(provider ? { providerId: provider.id } : {}),
-    });
+    // Recorded as a whole or not at all: a run that nothing works on blocks its session.
+    const run = this.store.db
+      .transaction(() => {
+        const userMessage = this.store.addMessage(sessionId, "user", prompt);
+        if (attachments?.attachmentIds.length)
+          this.store.linkMessageAttachments(
+            userMessage.id,
+            attachments.attachmentIds,
+          );
+        const queued = this.store.createRun(
+          sessionId,
+          provider?.id,
+          provider?.modelId,
+          userMessage.id,
+        );
+        this.store.setRunConfig(queued.id, {
+          effectiveConfig,
+          mode,
+          permissionMode,
+          ...(provider ? { providerId: provider.id } : {}),
+          ...(overrides ? { overrides } : {}),
+        });
+        record?.(queued.id);
+        return queued;
+      })
+      .immediate();
     this.runOverrides.set(run.id, overrides ?? {});
     return this.launch(
       run,
@@ -307,7 +339,8 @@ export class AgentEngine {
   /**
    * Continue an interrupted run in its existing Engine session. Engine reloads the
    * persisted transcript by session id, so the agent sees everything it did
-   * before the crash. `allowUnknown` must only be set after the user confirmed
+   * before the crash; if its message is not there yet, the run is given it again.
+   * `allowUnknown` must only be set after the user confirmed
    * how a tool call with an uncertain outcome should be treated.
    */
   resume(
@@ -342,14 +375,36 @@ export class AgentEngine {
           (config.providerId ? candidate.id === config.providerId : true),
       );
     if (!provider) throw new Error("The run's model provider is unavailable");
-    if (!this.store.reopenRun(runId, options.allowUnknown === true))
-      throw new Error(`Run cannot be resumed from status ${previous.status}`);
-    this.store.setRunConfig(runId, {
-      ...config,
-      permissionMode: effectiveConfig.permissionMode,
-      effectiveConfig,
-    });
+    // As a whole, like a start: a run that cannot be resumed now can be resumed later.
+    const resumed = this.store.db
+      .transaction(() => {
+        if (!this.store.reopenRun(runId, options.allowUnknown === true))
+          throw new Error(
+            `Run cannot be resumed from status ${previous.status}`,
+          );
+        this.store.setRunConfig(runId, {
+          ...config,
+          permissionMode: effectiveConfig.permissionMode,
+          effectiveConfig,
+        });
+        return this.store.emit({
+          type: "run.resumed",
+          projectId: project.id,
+          sessionId: session.id,
+          runId,
+          payload: { allowUnknown: options.allowUnknown === true },
+        });
+      })
+      .immediate();
+    this.emit(resumed);
+    // Runs of earlier versions have them only in the record of their sub-agent.
+    const overrides: RunOverrides =
+      config.overrides ?? this.subagents?.forSession(session.id) ?? {};
+    this.runOverrides.set(runId, overrides);
     const run = this.store.getRun(runId) as RunSummary;
+    const message = this.store
+      .listMessages(session.id)
+      .find(({ id }) => id === run.userMessageId);
     const prompt = [
       "The previous run of this task was interrupted (the host stopped before it finished).",
       "Review the conversation so far, check the current state of the workspace, and continue from where you left off.",
@@ -358,22 +413,20 @@ export class AgentEngine {
     ]
       .filter(Boolean)
       .join(" ");
-    this.fire({
-      type: "run.resumed",
-      projectId: project.id,
-      sessionId: session.id,
-      runId,
-      payload: { allowUnknown: options.allowUnknown === true },
-    });
     return this.launch(
       run,
       session,
       project,
-      prompt,
+      message?.text ?? prompt,
       config.mode as AgentMode,
       effectiveConfig.permissionMode,
       provider,
       [],
+      message && {
+        prompt,
+        attachmentIds: (message.attachments ?? []).map(({ id }) => id),
+        note: options.note,
+      },
     );
   }
 
@@ -386,6 +439,7 @@ export class AgentEngine {
     permissionMode: PermissionMode,
     provider: ProviderConfig | undefined,
     images: ImageBlock[],
+    resumed?: ResumedRun,
   ): RunSummary {
     const owners = AgentEngine.owners.get(this.store) ?? new Set<AgentEngine>();
     owners.add(this);
@@ -436,34 +490,18 @@ export class AgentEngine {
       return changesPromise;
     };
     this.changeFinalizers.set(run.id, finishChanges);
-    this.fire({
-      type: "run.queued",
-      projectId: project.id,
-      sessionId,
-      runId: run.id,
-      payload: { mode, permissionMode },
-    });
-    const execution = this.execute(
-      run,
-      session,
-      project.id,
-      project.rootPath,
-      prompt,
-      mode,
-      permissionMode,
-      provider,
-      baseline,
-      finishChanges,
-      images,
-    ).catch(async (error) => {
-      await finishChanges();
-      if (
-        error &&
-        typeof error === "object" &&
-        "code" in error &&
-        error.code === "RUN_FINALIZATION_FAILED"
-      )
-        throw error;
+    // Part of the execution, so that an error here ends the run like any other.
+    const queue = async () => {
+      this.store.setSessionMode(sessionId, mode);
+      this.fire({
+        type: "run.queued",
+        projectId: project.id,
+        sessionId,
+        runId: run.id,
+        payload: { mode, permissionMode },
+      });
+    };
+    const endAfterError = (error: unknown) => {
       if (this.cancelledRuns.has(run.id)) {
         this.store.updateRun(run.id, "cancelled");
         this.store.setSessionStatus(sessionId, "cancelled");
@@ -472,11 +510,12 @@ export class AgentEngine {
         this.cancelledRuns.delete(run.id);
         return;
       }
-      const message = error instanceof Error ? error.message : String(error);
+      const message = this.describeEnding(error);
       // A run already recorded as succeeded stays succeeded: a failing
       // bookkeeping step after the answer must not flip it (sub-agent callers
       // have already read the result as a success).
-      if (this.store.getRun(run.id)?.status === "succeeded") {
+      const ended = this.store.getRun(run.id);
+      if (ended?.status === "succeeded") {
         this.fire({
           type: "run.post_success_error",
           projectId: project.id,
@@ -484,11 +523,27 @@ export class AgentEngine {
           runId: run.id,
           payload: { error: message },
         });
+        this.fire({
+          type: "run.finished",
+          projectId: project.id,
+          sessionId,
+          runId: run.id,
+          payload: {
+            status: "succeeded",
+            tokens: ended.tokens,
+            durationMs: ended.durationMs,
+          },
+        });
         return;
       }
       this.store.updateRun(run.id, "failed");
       this.store.setSessionStatus(sessionId, "failed");
-      this.store.addMessage(sessionId, "assistant", message);
+      try {
+        this.store.keepUnfinishedAnswer(run.id, "failed");
+        this.store.addMessage(sessionId, "assistant", message);
+      } catch {
+        // The event below tells the user.
+      }
       this.fire({
         type: "run.failed",
         projectId: project.id,
@@ -496,7 +551,39 @@ export class AgentEngine {
         runId: run.id,
         payload: { error: message },
       });
-    });
+    };
+    const execution = queue()
+      .then(() =>
+        this.execute(
+          run,
+          session,
+          project.id,
+          project.rootPath,
+          prompt,
+          mode,
+          permissionMode,
+          provider,
+          baseline,
+          finishChanges,
+          images,
+          resumed,
+        ),
+      )
+      .catch(async (error) => {
+        try {
+          await finishChanges();
+        } catch {
+          // The run has to end also without a list of the files it changed.
+        }
+        endAfterError(error);
+        if (
+          error &&
+          typeof error === "object" &&
+          "code" in error &&
+          error.code === "RUN_FINALIZATION_FAILED"
+        )
+          throw error;
+      });
     this.executions.set(run.id, execution);
     const finish = () => {
       this.executions.delete(run.id);
@@ -543,10 +630,18 @@ export class AgentEngine {
     }
     this.cancelledRuns.add(runId);
     this.controllers.get(runId)?.abort();
+    // Its tool calls end with the Engine; what they left to the background would go on.
+    this.sciRuntime?.cancelRun(runId);
     const adapter = this.adapters.get(runId);
     const execution = this.executions.get(runId);
     this.store.updateRun(runId, "cancelled");
-    this.fire({ type: "run.cancelled", runId, payload: {} });
+    this.store.keepUnfinishedAnswer(runId, "cancelled");
+    this.fire({
+      type: "run.cancelled",
+      sessionId: run.sessionId,
+      runId,
+      payload: {},
+    });
     // A cancelled parent must not leave its sub-agents running unobserved.
     await Promise.all([
       this.subagents?.cancelChildren(run.sessionId),
@@ -568,6 +663,7 @@ export class AgentEngine {
     baseline: Promise<string | undefined>,
     finishChanges: () => Promise<void>,
     images: ImageBlock[],
+    resumed?: ResumedRun,
   ): Promise<void> {
     this.executionVersions.set(run.id, await baseline);
     if (!provider)
@@ -576,6 +672,7 @@ export class AgentEngine {
       );
     const controller = this.controllers.get(run.id);
     if (!controller) throw new Error("Run controller missing");
+    if (controller.signal.aborted) throw new Error("Run cancelled");
     this.store.updateRun(run.id, "running");
     this.fire({
       type: "run.started",
@@ -689,8 +786,54 @@ export class AgentEngine {
           },
         });
     }
-    let effectivePrompt = prompt;
+    const transcript = {
+      dir: path.join(this.dataDir, "engine", session.id, "sessions"),
+      sessionId: session.id,
+      projectRoot: cwd,
+    };
+    const goesOn =
+      resumed !== undefined &&
+      (await knowsUserMessage({
+        ...transcript,
+        text: prompt,
+        since: run.startedAt,
+      }));
+    const picturesOf = (attachmentIds: string[], owner = session.id) =>
+      resolveMessageImages(
+        new AttachmentService(this.store, this.dataDir),
+        attachmentIds,
+        provider,
+        owner,
+        projectId,
+      );
+    if (resumed && !goesOn) images = await picturesOf(resumed.attachmentIds);
+    const unheard = goesOn
+      ? []
+      : await this.unheardMessages(run, transcript, provider.contextWindow);
+    if (provider.capabilities.images) {
+      const earlier = await Promise.all(
+        unheard.map(({ pictures, sessionId: owner }) =>
+          picturesOf(pictures, owner).catch(() => []),
+        ),
+      );
+      images = [...earlier.flat(), ...images];
+    }
+    const request = goesOn
+      ? resumed.prompt
+      : [
+          unheard.length > 0 &&
+            "The user wrote this earlier in the conversation. You did not receive it, because the run was stopped or failed before that:",
+          ...unheard.map(
+            ({ text }) => `<earlier_message>\n${text}\n</earlier_message>`,
+          ),
+          prompt,
+          resumed?.note,
+        ]
+          .filter(Boolean)
+          .join("\n\n");
+    let effectivePrompt = request;
     let activeReportId: string | undefined;
+    let continued: ContinuedSolveReport | undefined;
     const executedSciRunIds: string[] = [];
 
     const globalKbRoot = this.resolveGlobalKbRoot();
@@ -698,9 +841,25 @@ export class AgentEngine {
     // Phase 0 Automatic Knowledge Grounding:
     // - Solve Report Mode: always routes across federated Global + Project KB and seeds a live report.
     // - General Modes (execute / plan / goal): automatically checks Global + Project KB when enabled,
-    //   injecting compact literature & MethodCard context only when actual hits exist (zero bloat if empty).
+    //   injecting compact literature & MethodCard context only when actual hits exist or a Chinese question may find more in English.
     if (mode === "solve") {
-      const queries = extractSolveQueries(prompt);
+      let latest: SciSolveReport | undefined;
+      try {
+        latest = conversationReport({
+          projectRoot: cwd,
+          sessionId: session.id,
+          parentOf: (id) => this.store.getSession(id)?.parentSessionId,
+          askedIn: (id) =>
+            this.store.listMessages(id).filter(({ role }) => role === "user"),
+        });
+      } catch {
+        // The message can be answered without the reports of earlier ones.
+      }
+      const earlier = latest && reportBeforeRun(latest, run.id);
+      const queries = extractSolveQueries(
+        prompt,
+        earlier?.before.goal.question,
+      );
       const t0 = Date.now();
       let routeResult: unknown;
       let routeError: string | undefined;
@@ -725,59 +884,93 @@ export class AgentEngine {
         }
       }
       const durationMs = Date.now() - t0;
-      const grounded = createGroundedSolveReport({
-        projectRoot: cwd,
-        projectId,
-        sessionId: session.id,
-        runId: run.id,
-        prompt,
-        routeResult,
-        durationMs,
-        routeError,
-      });
-      activeReportId = grounded.reportId;
-      const kbHits =
-        grounded.knowledgeRoute.channelA.length +
-        grounded.knowledgeRoute.channelM.length +
-        grounded.knowledgeRoute.channelB.length;
-      if (kbHits > 0) {
+      try {
+        const outcome = { routeResult, durationMs, routeError };
+        let grounded: SciSolveReport;
+        let route: SciSolveReport["knowledgeRoute"];
+        if (latest) {
+          ({ report: grounded, knowledgeRoute: route } = continueSolveReport(
+            latest,
+            {
+              projectRoot: cwd,
+              runId: run.id,
+              prompt,
+              queries,
+              ...outcome,
+            },
+          ));
+          continued = earlier && {
+            ...earlier,
+            message: prompt,
+            knowledgeRoute: route,
+          };
+        } else {
+          grounded = createGroundedSolveReport({
+            projectRoot: cwd,
+            projectId,
+            sessionId: session.id,
+            runId: run.id,
+            prompt,
+            ...outcome,
+          });
+          route = grounded.knowledgeRoute;
+        }
+        activeReportId = grounded.reportId;
+        const kbHits =
+          route.channelA.length + route.channelM.length + route.channelB.length;
+        if (kbHits > 0) {
+          this.fire({
+            type: "sci.kb.grounded",
+            projectId,
+            sessionId: session.id,
+            runId: run.id,
+            payload: {
+              mode,
+              totalHits: kbHits,
+              channelA: route.channelA.length,
+              channelM: route.channelM.length,
+              channelB: route.channelB.length,
+              topDocs: route.channelA.map((a) => a.title),
+              topCards: route.channelB.map((b) => b.title),
+              durationMs,
+              query: queries.rawQuery,
+            },
+          });
+        }
         this.fire({
-          type: "sci.kb.grounded",
+          type: "sci.report.updated",
           projectId,
           sessionId: session.id,
           runId: run.id,
           payload: {
-            mode,
-            totalHits: kbHits,
-            channelA: grounded.knowledgeRoute.channelA.length,
-            channelM: grounded.knowledgeRoute.channelM.length,
-            channelB: grounded.knowledgeRoute.channelB.length,
-            topDocs: grounded.knowledgeRoute.channelA.map((a) => a.title),
-            topCards: grounded.knowledgeRoute.channelB.map((b) => b.title),
+            reportId: grounded.reportId,
+            status: grounded.status,
+            title: grounded.title,
+            kbHits,
+            channelA: route.channelA.length,
+            channelM: route.channelM.length,
+            channelB: route.channelB.length,
             durationMs,
-            query: queries.rawQuery,
+            routeStatus: route.status,
           },
         });
+        const continues = Boolean(earlier) || grounded.steps.length > 0;
+        effectivePrompt = `${formatPhase0RoutePromptContext(grounded, route, continues)}\n\n${goesOn ? "" : "User problem:\n"}${request}`;
+      } catch (error) {
+        // The problem can be solved without a report, for example if the project folder is read-only.
+        if (!activeReportId)
+          try {
+            this.store.addMessage(
+              session.id,
+              "assistant",
+              formatNoReportNote(this.store.getSettings().language, error),
+            );
+          } catch {
+            // The answer counts, with or without the note.
+          }
       }
-      this.fire({
-        type: "sci.report.updated",
-        projectId,
-        sessionId: session.id,
-        runId: run.id,
-        payload: {
-          reportId: grounded.reportId,
-          status: grounded.status,
-          title: grounded.title,
-          kbHits,
-          channelA: grounded.knowledgeRoute.channelA.length,
-          channelM: grounded.knowledgeRoute.channelM.length,
-          channelB: grounded.knowledgeRoute.channelB.length,
-          durationMs,
-          routeStatus: grounded.knowledgeRoute.status,
-        },
-      });
-      effectivePrompt = `${formatPhase0RoutePromptContext(grounded)}\n\nUser problem:\n${prompt}`;
     } else if (
+      !goesOn &&
       this.sciRuntime &&
       this.store.getSettings().sciAutoGroundAllModes !== "0" &&
       prompt.trim().length >= 6
@@ -803,7 +996,10 @@ export class AgentEngine {
         const autoContext = formatAutoGroundPromptContext(
           routeResult,
           durationMs,
+          prompt,
         );
+        if (autoContext)
+          effectivePrompt = `${autoContext.text}\n\nUser request:\n${request}`;
         if (autoContext && autoContext.totalHits > 0) {
           this.fire({
             type: "sci.kb.grounded",
@@ -823,13 +1019,44 @@ export class AgentEngine {
               query: queries.rawQuery,
             },
           });
-          effectivePrompt = `${autoContext.text}\n\nUser request:\n${prompt}`;
         }
       } catch {
         // Non-fatal: never block normal agent execution if KB routing fails or times out
       }
     }
 
+    /** The report says how the run ended, whatever the end was. */
+    const settleReport = (
+      end: (reportId: string) => SciSolveReport | undefined,
+    ): void => {
+      if (!activeReportId) return;
+      let report: SciSolveReport | undefined;
+      try {
+        report = end(activeReportId);
+      } catch {
+        // The outcome of the run counts, whether or not its report can be written.
+      }
+      // Not fire(): the end of a stopped run is announced before its report is settled.
+      this.emit(
+        this.store.emit({
+          type: "sci.report.updated",
+          projectId,
+          sessionId: session.id,
+          runId: run.id,
+          payload: {
+            reportId: activeReportId,
+            // Also for a report out of reach: the window still shows it as being written.
+            status: report?.status ?? "unfinished",
+            title: report?.title,
+            stepCount: report?.steps.length,
+            figureCount: report?.steps.reduce(
+              (acc, s) => acc + (s.figures?.length ?? 0),
+              0,
+            ),
+          },
+        }),
+      );
+    };
     const engineResult = await this.runWithPi(
       provider,
       session,
@@ -845,15 +1072,42 @@ export class AgentEngine {
       images,
       {
         activeReportId,
-        onReportActive: (id) => {
+        continued,
+        prompt,
+        onContinued: (next) => {
+          continued = next;
+        },
+        onReportActive: (id, anotherProblem) => {
+          // The model went on in another report; nothing ends this one any more.
+          if (id !== activeReportId)
+            settleReport((previous) =>
+              anotherProblem
+                ? reconcileSolveReportAfterRun(cwd, previous, {
+                    executedRunIds: executedSciRunIds.splice(0),
+                    before: continued?.before,
+                  })
+                : endSolveReport(
+                    cwd,
+                    previous,
+                    "unfinished",
+                    continued?.before,
+                  ),
+            );
           activeReportId = id;
         },
         onSciRunCompleted: (sciRunId) => {
           if (sciRunId) executedSciRunIds.push(sciRunId);
         },
       },
-    );
+    ).catch((error: unknown) => {
+      const status = controller.signal.aborted ? "unfinished" : "failed";
+      settleReport((id) => endSolveReport(cwd, id, status, continued?.before));
+      throw error;
+    });
     if (controller.signal.aborted || engineResult.cancelled) {
+      settleReport((id) =>
+        endSolveReport(cwd, id, "unfinished", continued?.before),
+      );
       await finishChanges();
       this.store.updateRun(run.id, "cancelled");
       this.store.setSessionStatus(session.id, "cancelled");
@@ -866,35 +1120,29 @@ export class AgentEngine {
     // A settled run with no assistant text is not a success. Substituting a
     // reassuring sentence here is what made a broken turn look completed while
     // the run stayed recorded as succeeded.
-    const finalText = engineResult.text.trim();
-    if (!finalText)
-      throw new Error(
-        "Engine settled without producing a final assistant message; the turn produced no output",
+    const answer = engineResult.text.trim();
+    if (!answer) {
+      settleReport((id) =>
+        endSolveReport(cwd, id, "failed", continued?.before),
       );
-    if (activeReportId) {
-      const reconciled = reconcileSolveReportAfterRun(cwd, activeReportId, {
+      throw new Error(
+        this.describeFailure(
+          engineResult.cutOff
+            ? "The model reached its output limit before it wrote an answer (finish reason: length)"
+            : "Engine settled without producing a final assistant message; the turn produced no output",
+        ),
+      );
+    }
+    const finalText = engineResult.cutOff
+      ? brokenOff(answer, "cutOff", this.store.getSettings().language)
+      : answer;
+    settleReport((id) =>
+      reconcileSolveReportAfterRun(cwd, id, {
         finalText,
         executedRunIds: executedSciRunIds,
-      });
-      if (reconciled) {
-        this.fire({
-          type: "sci.report.updated",
-          projectId,
-          sessionId: session.id,
-          runId: run.id,
-          payload: {
-            reportId: reconciled.reportId,
-            status: reconciled.status,
-            title: reconciled.title,
-            stepCount: reconciled.steps.length,
-            figureCount: reconciled.steps.reduce(
-              (acc, s) => acc + (s.figures?.length ?? 0),
-              0,
-            ),
-          },
-        });
-      }
-    }
+        before: continued?.before,
+      }),
+    );
     const tokens = engineResult.tokens;
     const usage = engineResult.usage;
     const cost = runCost(usage, provider.pricing);
@@ -902,10 +1150,6 @@ export class AgentEngine {
     const durationMs = Date.now() - Date.parse(run.startedAt);
     this.store.updateRun(run.id, "succeeded", { tokens, durationMs });
     this.store.setSessionStatus(session.id, "completed");
-    this.vault.appendResult(session.id, finalText);
-    this.vault.endSession(session.id, "completed");
-    if (session.contextMode === "smooth") await this.smooth?.onTurnSettled();
-    await finishChanges();
     this.fire({
       type: "assistant.final",
       projectId,
@@ -920,6 +1164,10 @@ export class AgentEngine {
         ...(activeReportId ? { reportId: activeReportId } : {}),
       },
     });
+    this.vault.appendResult(session.id, finalText);
+    this.vault.endSession(session.id, "completed");
+    if (session.contextMode === "smooth") await this.smooth?.onTurnSettled();
+    await finishChanges();
     this.fire({
       type: "run.finished",
       projectId,
@@ -937,6 +1185,75 @@ export class AgentEngine {
     this.adapters.delete(run.id);
   }
 
+  /**
+   * The messages right before the one of a run that never reached the model, oldest first, each with
+   * the pictures of it and the conversation they belong to. What is too long for the model is cut.
+   */
+  private async unheardMessages(
+    run: RunSummary,
+    transcript: { dir: string; sessionId: string; projectRoot: string },
+    contextWindow: number | undefined,
+  ): Promise<Array<{ text: string; pictures: string[]; sessionId: string }>> {
+    const asked = this.store
+      .listMessages(run.sessionId)
+      .filter(({ role }) => role === "user");
+    const own = asked.findIndex(({ id }) => id === run.userMessageId);
+    // A message that did not fit would be refused again, and every one that follows with it.
+    let room = (contextWindow ?? 128_000) / 4;
+    const unheard: Array<{
+      text: string;
+      pictures: string[];
+      sessionId: string;
+    }> = [];
+    for (let index = own - 1; index >= 0; index -= 1) {
+      const message = asked[index];
+      if (!message) break;
+      const { text, createdAt: since } = message;
+      const theirs = this.store.runOfMessage(message);
+      // A branch has copies of messages whose runs belong to the conversation that it comes from,
+      // or are gone with it. Only the Engine's own transcript tells whether it got such a message.
+      const isCopied = theirs?.sessionId !== run.sessionId;
+      if (!isCopied && theirs?.status === "succeeded") break;
+      if (
+        await knowsUserMessage({
+          ...transcript,
+          since,
+          // The Engine writes a command such as /skill:name in words of its own.
+          ...(text.startsWith("/")
+            ? { until: asked[index + 1]?.createdAt }
+            : { text }),
+        })
+      )
+        break;
+      // Without a transcript the Engine knows none of them; what has no run was not stopped.
+      if (!theirs && !(await knowsUserMessage({ ...transcript, since: "" })))
+        break;
+      // Often it is just sent again.
+      if (
+        text === asked[own]?.text ||
+        unheard.some((other) => other.text === text)
+      )
+        continue;
+      const original =
+        isCopied && theirs
+          ? this.store
+              .listMessages(theirs.sessionId)
+              .find(({ id }) => id === theirs.userMessageId)
+          : message;
+      const tokens = Math.ceil(text.length / 2);
+      const isCut = tokens > room;
+      room -= isCut ? 1000 : tokens;
+      unheard.unshift({
+        text: isCut
+          ? `${text.slice(0, 2000)}\n[… ${text.length - 2000} more characters of this message are left out, because it is too long]`
+          : text,
+        pictures: (original?.attachments ?? []).map(({ id }) => id),
+        sessionId: original?.sessionId ?? run.sessionId,
+      });
+    }
+    return unheard;
+  }
+
   private async runWithPi(
     provider: ProviderConfig,
     session: Session,
@@ -952,7 +1269,10 @@ export class AgentEngine {
     images: ImageBlock[] = [],
     solveHooks?: {
       activeReportId?: string;
-      onReportActive?: (reportId: string) => void;
+      continued?: ContinuedSolveReport;
+      onReportActive?: SciToolContext["onReportActive"];
+      prompt?: string;
+      onContinued?: SciToolContext["onContinued"];
       onSciRunCompleted?: (sciRunId: string) => void;
     },
   ): Promise<{
@@ -960,6 +1280,8 @@ export class AgentEngine {
     tokens: number;
     usage: RunUsage;
     cancelled: boolean;
+    /** The model service has ended the answer at its length limit. */
+    cutOff?: boolean;
   }> {
     const rawCredential =
       provider.protocol !== "openai-codex" && provider.credentialRef
@@ -1000,10 +1322,8 @@ export class AgentEngine {
     const projectRecord = this.store
       .listProjects()
       .find((p) => p.id === projectId);
-    const savedExternalRoots = this.store.getDocument<string[]>(
-      "sci-external-roots",
-      projectId,
-    );
+    const externalRootsOf = (owner: string) =>
+      this.store.getDocument<string[]>("sci-external-roots", owner);
     const sciProvider =
       this.sciRuntime && provider.capabilities.tools
         ? createSciToolProvider(this.sciRuntime, {
@@ -1014,16 +1334,20 @@ export class AgentEngine {
             runId,
             tier: sciTier,
             activeReportId: solveHooks?.activeReportId,
+            continued: solveHooks?.continued,
             onReportActive: solveHooks?.onReportActive,
-            externalLiteratureRoots:
-              savedExternalRoots ?? projectRecord?.externalLiteratureRoots,
+            prompt: solveHooks?.prompt,
+            onContinued: solveHooks?.onContinued,
+            externalLiteratureRoots: [
+              ...new Set([
+                ...(externalRootsOf("__global__") ?? []),
+                ...(externalRootsOf(projectId) ??
+                  projectRecord?.externalLiteratureRoots ??
+                  []),
+              ]),
+            ],
             defaultEmbeddingProfile: settings.sciEmbeddingProfile,
             store: this.store,
-            approve:
-              permissionMode === "yolo" || permissionMode === "full"
-                ? undefined
-                : (request) =>
-                    this.approval({ ...request, runId, sessionId: session.id }),
             onEvent: (type, payload) => {
               if (
                 (type === "sci.compute.completed" ||
@@ -1033,11 +1357,13 @@ export class AgentEngine {
               ) {
                 solveHooks?.onSciRunCompleted?.(payload.runId);
               }
+              // A library task may end after the run that started it.
               this.fire({
                 type,
                 projectId,
-                sessionId: session.id,
-                runId,
+                ...(this.executions.has(runId) && !this.ignoredRuns.has(runId)
+                  ? { sessionId: session.id, runId }
+                  : {}),
                 payload,
               });
             },
@@ -1061,6 +1387,17 @@ export class AgentEngine {
                 )
               : undefined,
           );
+    // Before the tools are offered: a budget that does not fit the model ends the run here.
+    const goalId = sessionGoalId(this.store, session.id);
+    const budgetProxy = goalId
+      ? await startBudgetProxy(
+          this.store,
+          goalId,
+          runId,
+          provider,
+          this.controllers.get(runId)!.signal,
+        )
+      : undefined;
     const mcpEndpoint = toolProvider
       ? await startMcpToolEndpoint(
           toolProvider,
@@ -1082,31 +1419,13 @@ export class AgentEngine {
           return undefined;
         })
       : undefined;
-    const goalId = sessionGoalId(this.store, session.id);
-    const budgetProxy = goalId
-      ? await startBudgetProxy(
-          this.store,
-          goalId,
-          runId,
-          provider,
-          this.controllers.get(runId)!.signal,
-        )
-      : undefined;
     const configuredThinking = normalizeThinkingLevel(settings.thinkingLevel);
     const thinkingLevel: EngineThinkingLevel | undefined =
       configuredThinking === "auto" ? undefined : configuredThinking;
     const adapter = new EngineAdapter({
       projectRoot: cwd,
       ...(thinkingLevel ? { thinkingLevel } : {}),
-      ...(mcpEndpoint
-        ? {
-            mcpTools: {
-              url: mcpEndpoint.url,
-              token: mcpEndpoint.token,
-              tools: mcpEndpoint.tools,
-            },
-          }
-        : {}),
+      ...(mcpEndpoint ? { mcpTools: mcpEndpoint } : {}),
       model: {
         protocol: provider.protocol,
         baseUrl: budgetProxy?.baseUrl ?? provider.baseUrl,
@@ -1118,6 +1437,7 @@ export class AgentEngine {
         ...(oauthCredential ? { oauthCredential } : {}),
         providerName: provider.name,
         reasoning: provider.capabilities.reasoning,
+        ...(provider.capabilities.images ? { input: ["text", "image"] } : {}),
       },
       sessionDir: path.join(this.dataDir, "engine", session.id, "sessions"),
       sessionId: session.id,
@@ -1207,10 +1527,12 @@ export class AgentEngine {
     this.adapters.set(runId, adapter);
     if (!adapter.status.available) {
       await adapter.dispose();
+      await budgetProxy?.dispose();
       await mcpEndpoint?.close();
       this.adapters.delete(runId);
       throw new Error(adapter.status.reason ?? "Engine RPC is unavailable");
     }
+    const hostTools = new Set(mcpEndpoint?.tools.map(({ name }) => name));
     try {
       const policy = this.retryPolicy;
       const allEvents: EngineAdapterEvent[] = [];
@@ -1219,6 +1541,14 @@ export class AgentEngine {
       const firstMessage =
         notes.length > 0 ? [...notes, prompt].join("\n\n") : prompt;
       for (let attempt = 1; ; attempt += 1) {
+        // Stopped while this was prepared, when there was no Engine yet to tell so.
+        if (this.controllers.get(runId)?.signal.aborted)
+          return {
+            text: "",
+            tokens: extractEngineTokens(allEvents),
+            usage: extractEngineUsage(allEvents),
+            cancelled: true,
+          };
         budgetProxy?.setAttempt(attempt);
         const result = await adapter.run({
           message:
@@ -1232,7 +1562,7 @@ export class AgentEngine {
           // hanging the session forever.
           idleTimeoutMs: 10 * 60_000,
           onEvent: (event) =>
-            this.mapEngineEvent(event, projectId, session.id, runId),
+            this.mapEngineEvent(event, projectId, session.id, runId, hostTools),
         });
         await this.drainToolEvidence();
         allEvents.push(...result.events);
@@ -1255,6 +1585,7 @@ export class AgentEngine {
             tokens: extractEngineTokens(allEvents),
             usage: extractEngineUsage(allEvents),
             cancelled: false,
+            cutOff: wasCutOff(result.events),
           };
         // The Engine session is persisted, so a retry continues after the tool
         // results already recorded instead of replaying them. Only a failure
@@ -1266,7 +1597,7 @@ export class AgentEngine {
           signal?.aborted ||
           classifyProviderError(failure) !== "transient"
         )
-          throw new Error(`Engine agent failed: ${failure}`);
+          throw new Error(this.describeFailure(failure));
         const delayMs = backoffDelayMs(attempt, policy, retryAfterMs(failure));
         this.store.updateRun(runId, "waiting");
         this.fire({
@@ -1325,11 +1656,34 @@ export class AgentEngine {
     }
   }
 
+  private describeEnding(error: unknown): string {
+    if (!(error instanceof AggregateError))
+      return error instanceof Error ? error.message : String(error);
+    const reasons = (cause: unknown): string =>
+      cause instanceof AggregateError
+        ? cause.errors.map(reasons).join("\n")
+        : String(cause);
+    const what =
+      this.store.getSettings().language === "zh-CN"
+        ? "这次任务没有正常结束，所以标为失败。已显示的回答和已写入的文件仍然保留。"
+        : "This task did not end in order and is marked as failed. The answer shown and the files written are kept.";
+    return `${what}\n\n${reasons(error)}`;
+  }
+
+  private describeFailure(failure: string): string {
+    const { what, advice } = explainProviderError(
+      failure,
+      this.store.getSettings().language,
+    );
+    return `${what}${advice}\n\n${failure}`;
+  }
+
   private mapEngineEvent(
     event: EngineAdapterEvent,
     projectId: string,
     sessionId: string,
     runId: string,
+    hostTools: ReadonlySet<string>,
   ): void {
     if (event.type === "message_update") {
       if (!("assistantMessageEvent" in event)) return;
@@ -1342,6 +1696,17 @@ export class AgentEngine {
           runId,
           payload: { text: delta.delta, source: "engine" },
         });
+      return;
+    }
+    if (event.type === "auto_retry_start") {
+      const { attempt, maxAttempts, delayMs, errorMessage } = event.raw;
+      this.fire({
+        type: "run.retrying",
+        projectId,
+        sessionId,
+        runId,
+        payload: { attempt, maxAttempts, delayMs, error: errorMessage },
+      });
       return;
     }
     if (
@@ -1382,6 +1747,7 @@ export class AgentEngine {
           `${tool} ${JSON.stringify(toolEvent.args ?? {})}`,
           tool,
           "prepared",
+          toolEvent.toolCallId,
         );
         this.fire({
           type: "tool.prepared",
@@ -1421,9 +1787,28 @@ export class AgentEngine {
         });
       }
       if (toolEvent.type === "tool_execution_end") {
-        const state = toolEvent.isError ? "failed" : "succeeded";
-        const text = engineContentText(toolEvent.result);
-        this.store.addMessage(sessionId, "tool", text, tool, state);
+        // The stop of the run ended this call. All that a tool of the Host says then is meant for
+        // the model; the user reads it in the state.
+        const stopped =
+          toolEvent.isError === true &&
+          this.controllers.get(runId)?.signal.aborted === true;
+        const state = stopped
+          ? "cancelled"
+          : toolEvent.isError
+            ? "failed"
+            : "succeeded";
+        const text =
+          stopped && hostTools.has(tool)
+            ? ""
+            : engineContentText(toolEvent.result);
+        this.store.addMessage(
+          sessionId,
+          "tool",
+          text,
+          tool,
+          state,
+          toolEvent.toolCallId,
+        );
         this.fire({
           type: `tool.${state}`,
           projectId,
@@ -1447,7 +1832,7 @@ export class AgentEngine {
           toolCallId: toolEvent.toolCallId,
           tool: toolEvent.toolName,
           args: toolEvent.args,
-          result: toolEvent.result,
+          result: withoutBinary(toolEvent.result),
           isError: toolEvent.isError,
         },
       });
@@ -1457,6 +1842,13 @@ export class AgentEngine {
         toolEvent.toolCallId
       ) {
         const start = this.toolStarts.get(evidenceKey);
+        // Some models use an ID again in their next answer. It names the first call only.
+        if (
+          start?.ended ||
+          this.store.hasTrustedToolExecution(runId, toolEvent.toolCallId)
+        )
+          return;
+        if (start) start.ended = true;
         const root =
           this.store.getRunConfig(runId)?.effectiveConfig?.projectRoot;
         const endDigest = root
@@ -1535,7 +1927,7 @@ export class AgentEngine {
       projectId,
       sessionId,
       runId,
-      payload: { raw: event.raw },
+      payload: { raw: withoutBinary(event.raw) },
     });
   }
 
@@ -1547,7 +1939,7 @@ export class AgentEngine {
   ): RunEvent | undefined {
     if (input.runId && this.ignoredRuns.has(input.runId)) return;
     const event = this.store.emit(input);
-    this.emit(event);
+    // Before the listener is called: if it throws, the end is not announced a second time.
     if (
       input.runId &&
       [
@@ -1566,6 +1958,7 @@ export class AgentEngine {
       cleanup.unref?.();
       this.ignoredRuns.set(input.runId, cleanup);
     }
+    this.emit(event);
     return event;
   }
 }
@@ -1693,9 +2086,25 @@ export function runCost(
   return Math.round(cost * 1_000_000) / 1_000_000;
 }
 
+/**
+ * A picture goes from the tool to the model inside the Engine. In the events it would only be a
+ * long text that nobody shows, repeated by every event that quotes the tool result.
+ */
+function withoutBinary(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(withoutBinary);
+  if (!isRecord(value)) return value;
+  if (typeof value.data === "string" && typeof value.mimeType === "string")
+    return { ...value, data: `[${value.data.length} characters omitted]` };
+  return Object.fromEntries(
+    Object.entries(value).map(([key, item]) => [key, withoutBinary(item)]),
+  );
+}
+
 function engineContentText(value: unknown): string {
   if (typeof value === "string") return value;
   if (isRecord(value)) {
+    if (typeof value.data === "string" && typeof value.mimeType === "string")
+      return "";
     if (typeof value.text === "string") return value.text;
     if (Array.isArray(value.content)) return engineContentText(value.content);
     if (typeof value.stdout === "string" || typeof value.stderr === "string")
@@ -1731,6 +2140,17 @@ export function hasToolInFlight(
   return open.size > 0 || anonymous > 0;
 }
 
+/** Whether the model service ended the last answer at its length limit. */
+function wasCutOff(events: readonly EngineAdapterEvent[]): boolean {
+  const last = [...events]
+    .reverse()
+    .find(({ type, raw }) => type === "message_end" && isRecord(raw.message));
+  return (
+    isRecord(last?.raw.message) && last.raw.message.stopReason === "length"
+  );
+}
+
+/** The error of the last answer. An answer that broke off and was asked for again does not count. */
 function extractEngineFailure(
   events: readonly EngineAdapterEvent[],
 ): string | undefined {
@@ -1752,6 +2172,8 @@ function extractEngineFailure(
       (stopReason === "error" || event.type === "message_end")
     )
       return errorMessage;
+    if (event.type === "message_end" && message?.role === "assistant")
+      return undefined;
   }
   return undefined;
 }

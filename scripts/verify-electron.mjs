@@ -9,4 +9,4 @@ const run = (command, args) => {
 // Rebuild native modules for Electron before compiling and checking the packaged host.
 run("npm", ["run", "rebuild:electron"]);
 run("npm", ["run", "build:electron"]);
-run("npm", ["run", "verify:packaged-host"]);
+run("npm", ["run", "verify:package"]);

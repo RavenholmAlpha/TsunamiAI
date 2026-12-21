@@ -28,3 +28,16 @@ export function terminateProcessTree(child: ChildProcess): void {
   }
   child.kill("SIGTERM");
 }
+
+/**
+ * Kill what is left of an owned child tree: descendants that outlived the child, or a child that
+ * ignores SIGTERM. Windows has no process groups; taskkill above is already unconditional.
+ */
+export function killProcessGroup(child: ChildProcess): void {
+  if (process.platform === "win32" || !child.pid) return;
+  try {
+    process.kill(-child.pid, "SIGKILL");
+  } catch {
+    // Nothing is left of the group.
+  }
+}

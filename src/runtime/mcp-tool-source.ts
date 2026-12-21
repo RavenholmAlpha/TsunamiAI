@@ -8,6 +8,11 @@ export interface McpAgentTool {
   name: string;
   description: string;
   parameters: Record<string, unknown>;
+  /**
+   * The Engine runs the tool calls of one model message at the same time. A message with a call
+   * of a sequential tool is run call by call instead, in the order the model wrote them.
+   */
+  executionMode?: "sequential";
 }
 
 export interface McpAgentToolProvider {
@@ -23,6 +28,8 @@ export interface McpToolEndpoint {
   url: string;
   token: string;
   tools: McpAgentTool[];
+  /** Whether the Host is working on a tool call. */
+  busy(): boolean;
   close(): Promise<void>;
 }
 
@@ -32,6 +39,8 @@ export const MAX_MCP_TOOLS_PER_RUN = 128;
 export const MAX_MCP_TOOL_SCHEMA_BYTES = 64 * 1024;
 export const MAX_MCP_TOOL_SCHEMAS_BYTES = 1024 * 1024;
 export const MAX_MCP_TOOL_CALLS_IN_FLIGHT = 16;
+/** By then the Engine has ended the calls of a stopped run, or the Host has ended the Engine. */
+const STOP_GRACE_MS = 2_000;
 
 /**
  * MCP clients live in the Host, but Engine tools execute in the Engine child process.
@@ -117,7 +126,7 @@ export async function startMcpToolEndpoint(
 
   const server = http.createServer((req, res) => {
     const reply = (status: number, body: unknown) => {
-      if (res.writableEnded || res.destroyed) return;
+      if (signal?.aborted || res.writableEnded || res.destroyed) return;
       let serialized: string;
       try {
         serialized = stringifyBounded(body, MAX_RESPONSE_BYTES);
@@ -168,7 +177,7 @@ export async function startMcpToolEndpoint(
       chunks.push(chunk);
     });
     req.on("end", () => {
-      if (res.writableEnded || res.destroyed) return;
+      if (signal?.aborted || res.writableEnded || res.destroyed) return;
       let payload: unknown;
       try {
         payload = JSON.parse(Buffer.concat(chunks).toString("utf8"));
@@ -216,19 +225,26 @@ export async function startMcpToolEndpoint(
   });
   const { port } = server.address() as AddressInfo;
   let closing: Promise<void> | undefined;
+  const cancelCalls = () => {
+    for (const controller of inflight) controller.abort();
+    inflight.clear();
+  };
   const close = (): Promise<void> => {
     if (closing) return closing;
     signal?.removeEventListener("abort", onAbort);
-    for (const controller of inflight) controller.abort();
-    inflight.clear();
+    cancelCalls();
     closing = new Promise<void>((resolve) => {
       server.close(() => resolve());
       server.closeAllConnections();
     });
     return closing;
   };
+  // The run was stopped. The Engine is told so a moment later and then ends its calls itself. An
+  // answer or a broken connection before that would be their result for the model, and the Engine
+  // would go on with the next call or ask the model again.
   const onAbort = () => {
-    void close();
+    cancelCalls();
+    setTimeout(() => void close(), STOP_GRACE_MS).unref();
   };
   signal?.addEventListener("abort", onAbort, { once: true });
   if (signal?.aborted) {
@@ -239,12 +255,36 @@ export async function startMcpToolEndpoint(
     url: `http://127.0.0.1:${port}/call`,
     token,
     tools,
+    busy: () => inflight.size > 0,
     close,
   };
 }
 
 const RUNTIME = `
-function toEngineContent(result, failed) {
+// Not fetch: the Engine ends it after 300 s without an answer, but a tool may wait for the user,
+// a sub-agent or a computation for longer.
+function post(body, signal) {
+  return new Promise((resolve, reject) => {
+    const request = http.request(URL_, {
+      method: "POST",
+      agent: false,
+      headers: { "content-type": "application/json", authorization: "Bearer " + TOKEN },
+      signal,
+    }, async (response) => {
+      try {
+        const chunks = [];
+        for await (const chunk of response) chunks.push(chunk);
+        resolve({ status: response.statusCode, body: JSON.parse(Buffer.concat(chunks).toString("utf8")) });
+      } catch (error) {
+        reject(error);
+      }
+    });
+    request.on("error", reject);
+    request.end(body);
+  });
+}
+
+function toEngineContent(result) {
   const raw = result && Array.isArray(result.content) ? result.content : [];
   const blocks = [];
   const textParts = [];
@@ -266,7 +306,7 @@ function toEngineContent(result, failed) {
     textParts.push(JSON.stringify(result.structuredContent, null, 2));
   }
   const merged = textParts.join("\\n") || (blocks.length ? "(Tool returned image content)" : "(MCP tool returned no content)");
-  blocks.unshift({ type: "text", text: (failed ? "MCP tool reported an error: " : "") + merged });
+  blocks.unshift({ type: "text", text: merged });
   return blocks;
 }
 
@@ -277,22 +317,19 @@ export default function tsunamiMcpTools(engine) {
       label: spec.name,
       description: spec.description,
       parameters: spec.parameters,
+      executionMode: spec.executionMode,
       async execute(_id, params, signal) {
-        try {
-          const response = await fetch(URL_, {
-            method: "POST",
-            headers: { "content-type": "application/json", authorization: "Bearer " + TOKEN },
-            body: JSON.stringify({ name: spec.name, arguments: params && typeof params === "object" ? params : {} }),
-            signal,
-          });
-          const body = await response.json();
-          if (!response.ok) throw new Error(body && body.error ? body.error : "HTTP " + response.status);
-          const result = body.result;
-          const failed = Boolean(result && result.isError);
-          return { content: toEngineContent(result, failed), details: { mcp: true, failed } };
-        } catch (e) {
-          return { content: [{ type: "text", text: "MCP tool failed: " + (e && e.message ? e.message : String(e)) }], details: { mcp: true, failed: true } };
-        }
+        const { status, body } = await post(
+          JSON.stringify({ name: spec.name, arguments: params && typeof params === "object" ? params : {} }),
+          signal,
+        ).catch((error) => {
+          throw signal?.aborted ? new Error("The user stopped this call before it had a result.") : error;
+        });
+        if (status !== 200) throw new Error(body && body.error ? body.error : "HTTP " + status);
+        const content = toEngineContent(body.result);
+        // The Engine takes a call for failed only if it throws. Some models accept no images in an error.
+        if (body.result && body.result.isError) throw new Error(content[0].text);
+        return { content, details: { mcp: true } };
       },
     });
   }
@@ -306,6 +343,7 @@ export function buildMcpToolExtension(endpoint: {
   tools: McpAgentTool[];
 }): string {
   return [
+    `import http from "node:http";`,
     `const URL_ = ${JSON.stringify(endpoint.url)};`,
     `const TOKEN = ${JSON.stringify(endpoint.token)};`,
     `const TOOLS = ${JSON.stringify(endpoint.tools)};`,

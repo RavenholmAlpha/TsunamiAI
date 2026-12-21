@@ -11,11 +11,15 @@ Implements:
 
 from __future__ import annotations
 
+from collections.abc import Callable
+import functools
 import math
+import sys
 from typing import Iterable
 
 from .cards import card_structural_text, classify_text_taxonomy
-from .normalization import decontextualize_query, token_set
+from .normalization import decontextualize_query, token_set, tokenize_for_fts
+from .relevance import Question, is_back_matter
 
 
 def rrf_fuse(
@@ -31,6 +35,18 @@ def rrf_fuse(
         for rank_idx, item_id in enumerate(ids, 1):
             scores[item_id] = scores.get(item_id, 0.0) + weight / (k_rrf + rank_idx)
     return sorted(scores.items(), key=lambda kv: (-kv[1], kv[0]))
+
+
+@functools.lru_cache(maxsize=50_000)
+def _structural_tokens(text: str) -> frozenset[str]:
+    # Every question looks at every card of the library, and reading them again takes most of a second.
+    return frozenset(map(sys.intern, token_set(text)))
+
+
+@functools.lru_cache(maxsize=50_000)
+def _title_tokens(title: str) -> frozenset[str]:
+    # A section without a heading has the name of its file: "0457_Author_2010_Electron-positron_pairs".
+    return frozenset(map(sys.intern, tokenize_for_fts(title.replace("_", " ")).split()))
 
 
 def _jaccard(a: set[str], b: set[str]) -> float:
@@ -65,20 +81,20 @@ def mmr_select(
     score_key: str,
     limit: int,
     mmr_diversity: float,
+    structural_tokens: dict[str, set[str]],
 ) -> list[dict]:
     """Select top candidates via Technique- and Work-Aware Maximal Marginal Relevance."""
     if limit <= 0 or not candidates:
         return []
     mu = max(0.0, min(1.0, float(mmr_diversity)))
-    pool = sorted(candidates, key=lambda c: (-c[score_key], c.get("card_id", c.get("radar_id", ""))))
+    pool = sorted(candidates, key=lambda c: (-c[score_key], c["card_id"]))
     max_s = max(c[score_key] for c in pool)
 
     prepared = []
     for c in pool:
         norm_rel = (c[score_key] / max_s) if max_s > 0 else 0.0
         tech_set = set(c.get("techniques") or [])
-        tok_set = token_set(card_structural_text(c) + " " + c.get("section_title", c.get("title", "")))
-        prepared.append((c, norm_rel, tech_set, tok_set))
+        prepared.append((c, norm_rel, tech_set, structural_tokens[c["card_id"]]))
 
     selected: list[tuple[dict, float, set[str], set[str]]] = []
     remaining = list(prepared)
@@ -118,14 +134,17 @@ def score_router_channels(
     slots: tuple[int, int, int],
     channel_a_hits: list[dict],
     cards: list[dict],
-    raw_text_by_doc: dict[str, str],
-    conventions_by_doc: dict[str, dict],
+    find_in_documents: Callable[[set[str]], dict[str, set[str]]],
+    conventions_of: Callable[[str], dict],
     fts_card_ranks: dict[str, int] | None = None,
     vec_card_sims: dict[str, float] | None = None,
     radar_entries: list[dict] | None = None,
     exclude_same_context: bool = False,
 ) -> dict:
-    """Compute Channel M (Framework Bridge) and Channel B (Cross-Domain Inspiration) rankings."""
+    """Compute Channel M (Framework Bridge) and Channel B (Cross-Domain Inspiration) rankings.
+
+    find_in_documents returns, by document ID, which of the given tokens each document contains.
+    """
     slot_a, slot_m, slot_b = slots
     eff_abstract = (abstract_query or "").strip() or decontextualize_query(raw_query)
     inferred_domains = set(classify_text_taxonomy(raw_query)["context_domains"])
@@ -136,6 +155,7 @@ def score_router_channels(
 
     q_raw_tokens = token_set(raw_query)
     q_abs_tokens = token_set(eff_abstract)
+    q_combined_tokens = q_raw_tokens | q_abs_tokens
 
     # Combine L1 method cards and optional eligible L0 radar entries into unified candidate records
     all_candidates: list[dict] = []
@@ -159,14 +179,17 @@ def score_router_channels(
             )
 
     struct_tok_map = {
-        c["card_id"]: token_set(card_structural_text(c) + " " + c.get("section_title", ""))
+        c["card_id"]: _structural_tokens(card_structural_text(c) + " " + c.get("section_title", ""))
         for c in all_candidates
     }
+    # Scores only ask which query tokens a surface text contains, so a paper's full text is
+    # looked up once instead of being tokenised again for each of its cards.
+    document_tokens = find_in_documents(q_combined_tokens)
     surface_tok_map = {
-        c["card_id"]: token_set(
-            (raw_text_by_doc.get(c["document_id"], "") if c.get("document_id") else c.get("envelope_excerpt", ""))
-            + " "
-            + c.get("section_title", "")
+        c["card_id"]: (
+            document_tokens.get(c["document_id"], set()) | _structural_tokens(c.get("section_title", ""))
+            if c.get("document_id")
+            else token_set(c.get("envelope_excerpt", "") + " " + c.get("section_title", ""))
         )
         for c in all_candidates
     }
@@ -177,30 +200,41 @@ def score_router_channels(
     fts_card_ranks = fts_card_ranks or {}
     vec_card_sims = vec_card_sims or {}
 
+    def has_place(card: dict, question: Question, tokens: set[str]) -> bool:
+        if is_back_matter(card.get("section_title", "")):
+            return False
+        return card["card_id"] in vec_card_sims or question.is_matched_by(tokens)
+
+    framework_question = Question(f"{raw_query} {eff_abstract}", to_titles=True)
+    method_question = Question(eff_abstract)
+
     # 1. Channel M: Framework, Regime Criteria & Caveat Bridge (Reviews & Textbooks)
     m_candidates: list[dict] = []
-    q_combined_tokens = q_raw_tokens | q_abs_tokens
     for c in all_candidates:
         if c.get("doc_role") not in {"review", "textbook"}:
             continue
         cid = c["card_id"]
-        lex_m = 0.6 * _idf_weighted_overlap(q_combined_tokens, struct_tok_map[cid] | surface_tok_map[cid], struct_idf)
+        # A paper on the subject has sections that are not, so a card is judged by its own text. The
+        # extraction rules write the same phrases into thousands of cards: of those only the title
+        # tells the subject, and it counts twice for every card.
+        own, title = struct_tok_map[cid], _title_tokens(c.get("section_title", ""))
+        if not has_place(c, framework_question, title if c.get("origin_kind") == "heuristic_index" else own):
+            continue
+        lex_m = 0.3 * sum(_idf_weighted_overlap(q_combined_tokens, tokens, struct_idf) for tokens in (own, title))
         fts_bonus = (1.0 / (10.0 + fts_card_ranks[cid])) if cid in fts_card_ranks else 0.0
         vec_m = max(0.0, vec_card_sims.get(cid, 0.0))
         regime_bonus = 0.12 if c.get("validity_regime") else 0.0
         score_m = (0.5 * vec_m + 0.5 * lex_m + fts_bonus + regime_bonus) if cid in vec_card_sims else (lex_m + fts_bonus + regime_bonus)
         if score_m > 0.02:
-            doc_id = c.get("document_id")
             m_candidates.append(
                 {
                     **c,
                     "channel": "M",
                     "result_role": "framework_and_validity_bridge",
                     "framework_score": round(score_m, 6),
-                    "conventions": conventions_by_doc.get(doc_id) if doc_id else None,
                 }
             )
-    channel_m = mmr_select(m_candidates, "framework_score", slot_m, mmr_diversity=0.3)
+    channel_m = mmr_select(m_candidates, "framework_score", slot_m, 0.3, struct_tok_map)
 
     # 2. Channel B: Cross-Domain Inspiration via Contrastive Score + Technique-Aware MMR
     chan_a_works = {h.get("work_id") or h.get("document_id") for h in channel_a_hits[:slot_a]}
@@ -216,6 +250,9 @@ def score_router_channels(
         c_contexts = set(c.get("context_domains") or [])
         shares_context = bool(active_contexts and (c_contexts & active_contexts))
         if exclude_same_context and shares_context:
+            continue
+
+        if not has_place(c, method_question, struct_tok_map[cid]):
             continue
 
         # Structural similarity on de-jargonized 4-tuple + technique/branch tokens
@@ -247,7 +284,6 @@ def score_router_channels(
         if contrastive_score <= 0.02:
             continue
 
-        doc_id = c.get("document_id")
         b_candidates.append(
             {
                 **c,
@@ -256,11 +292,12 @@ def score_router_channels(
                 "sim_method": round(sim_method, 6),
                 "sim_surface": round(sim_surface, 6),
                 "contrastive_score": round(contrastive_score, 6),
-                "conventions": conventions_by_doc.get(doc_id) if doc_id else None,
             }
         )
 
-    channel_b = mmr_select(b_candidates, "contrastive_score", slot_b, mmr_diversity=mmr_diversity)
+    channel_b = mmr_select(b_candidates, "contrastive_score", slot_b, mmr_diversity, struct_tok_map)
+    for selected in channel_m + channel_b:
+        selected["conventions"] = conventions_of(selected["document_id"]) if selected["document_id"] else None
 
     return {
         "query_plan": {

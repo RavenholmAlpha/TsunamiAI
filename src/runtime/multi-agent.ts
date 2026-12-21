@@ -407,6 +407,8 @@ export class MultiAgentCoordinator {
   recover(): string[] {
     const recovered: string[] = [];
     for (const group of this.store.listUnfinishedAgentGroups()) {
+      // This Host takes requests before it comes to its recovery: the batch is one of its own.
+      if (this.batches.has(group.id)) continue;
       const tasks = normalizeTaskSpecs(group.tasks);
       const restored = new Map<string, AgentTaskResult>();
       for (const state of group.taskStates) {

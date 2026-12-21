@@ -6,10 +6,25 @@ import type {
   SciRunDetail,
   SciRunSummary,
 } from "../../shared/sci-contracts.js";
+import { renderLatexHtml } from "../../shared/sci-inline-math.js";
 import { normalizeSciPlotSpec } from "../../shared/sci-plot-normalize.js";
 import type { DockRequest } from "../RightDock";
-import { renderLatexHtml } from "./mathRender";
+import { describeFailure } from "../ui/TechnicalErrorDetails";
+import { LoadFailure } from "./LoadFailure";
+import { useLoaded } from "./libraryData";
 import { SciChart } from "./SciChart";
+
+/** How many of the latest runs are listed; the archive may hold more. */
+const LISTED_RUNS = 50;
+const JOB_POLL_MS = 2000;
+
+const JOB_STATUS: Record<SciJobRecord["status"], [string, string]> = {
+  queued: ["等待中", "Waiting"],
+  running: ["运行中", "Running"],
+  succeeded: ["已完成", "Done"],
+  failed: ["失败", "Failed"],
+  cancelled: ["已取消", "Cancelled"],
+};
 
 export interface ComputeAuditPanelProps {
   projectId?: string;
@@ -29,6 +44,8 @@ function formatSciStatus(status: string | undefined, zh: boolean): string {
     supported_under_assumptions: ["假设下成立", "Supported"],
     partially_checked: ["部分核验", "Partial"],
     disputed: ["存在争议", "Disputed"],
+    cancelled: ["已取消", "Cancelled"],
+    failed: ["失败", "Failed"],
   };
   return map[status]?.[zh ? 0 : 1] ?? status;
 }
@@ -60,8 +77,6 @@ export function ComputeAuditPanel({
     "output",
   );
   const [copiedCode, setCopiedCode] = useState(false);
-  const [runs, setRuns] = useState<SciRunSummary[]>([]);
-  const [jobs, setJobs] = useState<SciJobRecord[]>([]);
   const [selected, setSelected] = useState<SciRunDetail>();
   const [busy, setBusy] = useState(false);
   const [liveActivity, setLiveActivity] = useState<string>();
@@ -77,25 +92,53 @@ export function ComputeAuditPanel({
   const [plotTitle, setPlotTitle] = useState("Bessel Functions J0 & J1");
   const [livePlot, setLivePlot] = useState<SciPlotSpec>();
 
-  const loadRuns = useCallback(async () => {
-    if (!projectId) return;
-    setError(undefined);
-    try {
-      const [res, jobRes] = await Promise.all([
-        request("sciRuns", {
-          projectId,
-          limit: 50,
-        }) as Promise<{ runs?: SciRunSummary[] }>,
-        request("sciJobStatus", { projectId }).catch(() => ({
-          jobs: [],
-        })) as Promise<{ jobs?: SciJobRecord[] }>,
-      ]);
-      setRuns(res.runs ?? []);
-      setJobs(jobRes.jobs ?? []);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-    }
-  }, [projectId, request]);
+  const runs = useLoaded(
+    useCallback(
+      async () =>
+        (
+          (await request("sciRuns", {
+            projectId,
+            limit: LISTED_RUNS,
+          })) as { runs: SciRunSummary[] }
+        ).runs,
+      [projectId, request],
+    ),
+    Boolean(projectId),
+  );
+  const jobs = useLoaded(
+    useCallback(
+      async () =>
+        (
+          (await request("sciJobStatus", { projectId })) as {
+            jobs: SciJobRecord[];
+          }
+        ).jobs,
+      [projectId, request],
+    ),
+    Boolean(projectId),
+  );
+  const { reload: reloadRuns } = runs;
+  const { reload: reloadJobs } = jobs;
+  const refresh = useCallback(
+    () => Promise.all([reloadRuns(), reloadJobs()]),
+    [reloadRuns, reloadJobs],
+  );
+  const activeJobs = jobs.data
+    ?.filter((job) => job.status === "queued" || job.status === "running")
+    .map((job) => job.job_id)
+    .join(" ");
+  useEffect(() => {
+    if (activeJobs === undefined) return;
+    // A job that is not active any more has left a run.
+    void reloadRuns();
+    if (!activeJobs) return;
+    const timer = window.setInterval(() => void reloadJobs(), JOB_POLL_MS);
+    return () => window.clearInterval(timer);
+  }, [activeJobs, reloadJobs, reloadRuns]);
+  const showFailure = useCallback(
+    (reason: unknown) => setError(describeFailure(reason, language)),
+    [language],
+  );
 
   const rerunSelected = async (detail: SciRunDetail) => {
     if (!projectId) return;
@@ -121,9 +164,9 @@ export function ComputeAuditPanel({
           task: detail.task,
         });
       }
-      await loadRuns();
+      await refresh();
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      showFailure(err);
     } finally {
       setBusy(false);
     }
@@ -133,9 +176,9 @@ export function ComputeAuditPanel({
     if (!projectId) return;
     try {
       await request("sciJobCancel", { projectId, jobId });
-      await loadRuns();
+      await refresh();
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      showFailure(err);
     }
   };
 
@@ -152,24 +195,20 @@ export function ComputeAuditPanel({
         setSelected(detail);
         setTab("runs");
       } catch (err) {
-        setError(err instanceof Error ? err.message : String(err));
+        showFailure(err);
       } finally {
         setBusy(false);
       }
     },
-    [projectId, request],
+    [projectId, request, showFailure],
   );
-
-  useEffect(() => {
-    void loadRuns();
-  }, [loadRuns]);
 
   useEffect(() => {
     if (!focusRunId || !projectId) return;
     setTab("runs");
-    void loadRuns();
+    void refresh();
     void openRun(focusRunId);
-  }, [focusRunId, focusSeq, projectId, loadRuns, openRun]);
+  }, [focusRunId, focusSeq, projectId, refresh, openRun]);
 
   useEffect(() => {
     if (!subscribe || !projectId) return;
@@ -203,7 +242,7 @@ export function ComputeAuditPanel({
         event.type === "sci.script.completed"
       ) {
         setLiveActivity(undefined);
-        void loadRuns();
+        void refresh();
         const runId =
           typeof event.payload.runId === "string"
             ? event.payload.runId
@@ -221,7 +260,7 @@ export function ComputeAuditPanel({
         setLiveActivity(undefined);
       }
     });
-  }, [subscribe, projectId, zh, loadRuns, openRun]);
+  }, [subscribe, projectId, zh, refresh, openRun]);
 
   const runQuickPlot = async () => {
     if (!projectId || !plotExpr.trim()) return;
@@ -254,9 +293,9 @@ export function ComputeAuditPanel({
         const normalized = normalizeSciPlotSpec(res.result.plot_spec);
         if (normalized) setLivePlot(normalized);
       }
-      await loadRuns();
+      await refresh();
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      showFailure(err);
     } finally {
       setBusy(false);
     }
@@ -293,13 +332,19 @@ export function ComputeAuditPanel({
       <div className="sci-tabs" role="tablist">
         <button
           type="button"
+          role="tab"
+          aria-selected={tab === "runs"}
           className={`sci-tab${tab === "runs" ? " active" : ""}`}
           onClick={() => setTab("runs")}
         >
-          {zh ? `计算留档 (${runs.length})` : `Runs Archive (${runs.length})`}
+          {zh ? "计算留档" : "Runs Archive"}
+          {runs.data &&
+            ` (${runs.data.length}${runs.data.length === LISTED_RUNS ? "+" : ""})`}
         </button>
         <button
           type="button"
+          role="tab"
+          aria-selected={tab === "plot"}
           className={`sci-tab${tab === "plot" ? " active" : ""}`}
           onClick={() => setTab("plot")}
         >
@@ -409,32 +454,43 @@ export function ComputeAuditPanel({
             <button
               type="button"
               className="sci-mini-btn"
-              onClick={() => void loadRuns()}
+              onClick={() => {
+                setError(undefined);
+                void refresh();
+              }}
             >
               {zh ? "刷新留档与作业" : "Refresh runs & jobs"}
             </button>
           </div>
 
-          {jobs.length > 0 && (
+          <LoadFailure
+            loaded={jobs}
+            what={zh ? "后台作业" : "The background jobs"}
+            language={language}
+          />
+          {jobs.data && jobs.data.length > 0 && (
             <div className="sci-card">
               <div className="sci-card-head">
                 <strong>
                   {zh
-                    ? `后台异步计算作业 (${jobs.length})`
-                    : `Async Compute Jobs (${jobs.length})`}
+                    ? `后台异步计算作业 (${jobs.data.length})`
+                    : `Async Compute Jobs (${jobs.data.length})`}
                 </strong>
               </div>
-              {jobs.slice(0, 6).map((job) => (
+              {jobs.data.slice(0, 6).map((job) => (
                 <div key={job.job_id} className="sci-row">
                   <code className="sci-badge-mono">{job.job_id}</code>
                   <span style={{ flex: 1, fontSize: 11.5 }}>
                     {job.title ?? job.kind} (
                     {Math.round(job.elapsed_ms / 100) / 10}s)
+                    {job.error && (
+                      <span className="sci-card-meta">{job.error}</span>
+                    )}
                   </span>
                   <span
                     className={`sci-pill ${job.status === "succeeded" ? "ok" : job.status === "failed" ? "err" : "warn"}`}
                   >
-                    {job.status}
+                    {JOB_STATUS[job.status][zh ? 0 : 1]}
                   </span>
                   {(job.status === "queued" || job.status === "running") && (
                     <button
@@ -641,14 +697,25 @@ export function ComputeAuditPanel({
             </div>
           )}
 
-          {runs.length === 0 ? (
+          <LoadFailure
+            loaded={runs}
+            what={zh ? "计算留档" : "The archived runs"}
+            language={language}
+          />
+          {!runs.data ? (
+            runs.loading && (
+              <p className="dock-artifact-hint">
+                {zh ? "正在加载…" : "Loading…"}
+              </p>
+            )
+          ) : runs.data.length === 0 ? (
             <p className="dock-artifact-hint">
               {zh
                 ? "暂无计算留档。所有 sci_compute / sci_plot / sci_run_script 执行都会自动保存在 runs/。"
                 : "No archived runs yet. Every sci_compute / sci_plot / sci_run_script execution is archived in runs/."}
             </p>
           ) : (
-            runs.map((run) => (
+            runs.data.map((run) => (
               <div key={run.run_id} className="sci-card">
                 <div className="sci-card-head">
                   <strong className="sci-card-title" title={run.operation}>

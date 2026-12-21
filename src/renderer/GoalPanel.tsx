@@ -20,6 +20,7 @@ import {
   GoalScheduleFormDialog,
 } from "./GoalScheduleFormDialog.js";
 import { Button, EmptyState, type Status, StatusBadge } from "./ui/index.js";
+import { describeFailure } from "./ui/TechnicalErrorDetails";
 
 export type MultiAgentTaskStatus =
   | "pending"
@@ -396,7 +397,7 @@ function executionModeLabel(mode: string, zh: boolean): string {
       : "Trusted local";
 }
 
-/** "20 步 · 200k tokens · 1h · 2 并发" for a set of execution limits. */
+/** "20 次运行 · 200k tokens · 1h · 2 并发" for a set of execution limits. */
 function limitsSummary(
   limits:
     | { steps?: number; tokens?: number; timeMs?: number; concurrency?: number }
@@ -406,7 +407,7 @@ function limitsSummary(
   if (!limits) return zh ? "未声明限制" : "No declared limits";
   const parts: string[] = [];
   if (typeof limits.steps === "number")
-    parts.push(zh ? `${limits.steps} 步` : `${limits.steps} steps`);
+    parts.push(zh ? `${limits.steps} 次运行` : `${limits.steps} runs`);
   if (typeof limits.tokens === "number")
     parts.push(`${formatTokens(limits.tokens)} tokens`);
   if (typeof limits.timeMs === "number")
@@ -452,6 +453,7 @@ export function GoalPanel({
 }: GoalPanelProps) {
   const text = { ...defaultGoalPanelCopy, ...labels, ...copy };
   const zh = /[\u3400-\u9fff]/.test(text.title);
+  const language = zh ? "zh-CN" : "en-US";
   const [actionBusy, setActionBusy] = useState<string>();
   const actionLock = useRef(false);
   const [actionError, setActionError] = useState<string>();
@@ -491,7 +493,7 @@ export function GoalPanel({
             .join(" · "),
         );
     } catch (error) {
-      setAgentError(error instanceof Error ? error.message : String(error));
+      setAgentError(describeFailure(error, language));
     } finally {
       setSubagentBusy(undefined);
     }
@@ -593,7 +595,7 @@ export function GoalPanel({
       }
       setTasksText("");
     } catch (reason) {
-      setAgentResult(reason instanceof Error ? reason.message : String(reason));
+      setAgentResult(describeFailure(reason, language));
     } finally {
       setAgentBusy(false);
     }
@@ -649,7 +651,7 @@ export function GoalPanel({
       </header>
       {actionError && (
         <div role="alert" className="goal-panel-alert">
-          {actionError}
+          {describeFailure(actionError, language)}
         </div>
       )}
       {goals.length === 0 && (

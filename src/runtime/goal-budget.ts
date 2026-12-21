@@ -1,7 +1,9 @@
 import crypto from "node:crypto";
 import { once } from "node:events";
 import http from "node:http";
-import type { ProviderConfig } from "../shared/contracts.js";
+import { DecoratorHandler, type Dispatcher, fetch as fetchModel } from "undici";
+import type { Goal, ProviderConfig } from "../shared/contracts.js";
+import { environmentDispatcher } from "./http-dispatcher.js";
 import type { RuntimeStore } from "./store.js";
 export interface GoalBudgetLedger {
   activeMs: number;
@@ -19,7 +21,7 @@ export interface GoalBudgetLedger {
     attemptId: string;
     kind: string;
     reserved: number;
-    status: "reserved" | "charged";
+    status: "reserved" | "charged" | "released";
     reportedTokens?: number;
     timestamp: string;
   }[];
@@ -27,6 +29,17 @@ export interface GoalBudgetLedger {
   accounting: "conservative_context_reservation";
   currencyCap: "unsupported";
 }
+/** How a goal is called that only keeps the limits of a planned task or of a batch. */
+export const SCHEDULE_BUDGET = "Scheduled execution: ";
+export const BATCH_BUDGET = "Batch execution budget";
+
+/** Whether the user has not set this goal: it keeps the limits of a planned task or of a batch. */
+export function isExecutionBudget({
+  objective,
+}: Pick<Goal, "objective">): boolean {
+  return objective === BATCH_BUDGET || objective.startsWith(SCHEDULE_BUDGET);
+}
+
 export function sessionGoalId(
   store: RuntimeStore,
   sessionId: string,
@@ -66,6 +79,19 @@ export function readBudget(
     }
   );
 }
+
+/** A call that does not fit the budget, however often it is repeated. */
+class BudgetRefusal extends Error {}
+
+/**
+ * The Engine repeats a failed call unless the answer says "out of budget" (its
+ * packages/ai/src/utils/retry.ts), the Host unless the status is 400.
+ */
+const NOT_AGAIN = " The goal is out of budget, so the call is not repeated.";
+
+/** The connection to the model did not come about or broke off before an answer. */
+class ModelUnreachable extends Error {}
+
 export function assertGoalTokenAdmission(
   store: RuntimeStore,
   goalId: string,
@@ -80,7 +106,7 @@ export function assertGoalTokenAdmission(
     goal.budget.tokens - committed - contextBound,
   );
   if (output < 1)
-    throw new Error(
+    throw new BudgetRefusal(
       "GOAL_BUDGET_EXCEEDED: " +
         JSON.stringify({
           reason: "declared context bound does not fit remaining tokens",
@@ -170,6 +196,23 @@ export function chargeCall(
     })
     .immediate();
 }
+/** Gives back what was reserved for a call that the model never got. */
+function releaseCall(
+  store: RuntimeStore,
+  goalId: string,
+  callId: string,
+): void {
+  store.db
+    .transaction(() => {
+      const ledger = readBudget(store, goalId);
+      const call = ledger.calls.find((c) => c.callId === callId);
+      if (!call || call.status !== "reserved") return;
+      call.status = "released";
+      ledger.reservedTokens -= call.reserved;
+      store.saveDocument("goal-budget", goalId, ledger);
+    })
+    .immediate();
+}
 export function recoverBudget(store: RuntimeStore, goalId: string): void {
   for (const call of readBudget(store, goalId).calls)
     chargeCall(store, goalId, call.callId);
@@ -238,6 +281,21 @@ export function recordComputeUsage(
     })
     .immediate();
 }
+
+/** The reasons behind undici's "fetch failed", from the outside in. */
+function reasonOf(error: Error): string {
+  const reasons: string[] = [];
+  for (
+    let cause = error.cause as NodeJS.ErrnoException | undefined;
+    cause;
+    cause = cause.cause as NodeJS.ErrnoException | undefined
+  )
+    // undici says this, too, when it was the proxy that refused.
+    if (cause.message !== "Request was cancelled.")
+      reasons.push(cause.message || cause.code || cause.name);
+  return reasons.join(": ") || error.message;
+}
+
 export async function startBudgetProxy(
   store: RuntimeStore,
   goalId: string,
@@ -261,6 +319,7 @@ export async function startBudgetProxy(
   const errors: unknown[] = [];
   const local = new AbortController();
   const requestSignal = AbortSignal.any([signal, local.signal]);
+  const dispatcher = environmentDispatcher();
   const waitWritable = (response: http.ServerResponse) =>
     new Promise<void>((resolve, reject) => {
       if (response.destroyed) {
@@ -287,6 +346,7 @@ export async function startBudgetProxy(
     response: http.ServerResponse,
   ) => {
     let callId: string | undefined;
+    let sent = false;
     let reportedTokens: number | undefined;
     let inputTokens = 0;
     let outputTokens = 0;
@@ -296,7 +356,8 @@ export async function startBudgetProxy(
         const parsed = JSON.parse(
           line.startsWith("data:") ? line.slice(5).trim() : line,
         );
-        const usage = parsed.usage ?? parsed.message?.usage;
+        const usage =
+          parsed.usage ?? (parsed.message ?? parsed.response)?.usage;
         if (!usage) return;
         if (Number.isSafeInteger(usage.total_tokens))
           reportedTokens = Math.max(reportedTokens ?? 0, usage.total_tokens);
@@ -380,12 +441,35 @@ export async function startBudgetProxy(
       ])
         if (typeof request.headers[key] === "string")
           headers[key] = request.headers[key] as string;
-      const upstream = await fetch(target, {
+      const upstream = await fetchModel(target, {
         method: "POST",
         headers,
         body: JSON.stringify(data),
         signal: requestSignal,
         redirect: "error",
+        dispatcher: dispatcher.compose(
+          (dispatch) => (options, handler) =>
+            dispatch(
+              options,
+              Object.assign(new DecoratorHandler(handler), {
+                // The request has its connection, through a proxy if need be.
+                onRequestStart(
+                  controller: Dispatcher.DispatchController,
+                  context: unknown,
+                ) {
+                  sent = true;
+                  handler.onRequestStart?.(controller, context);
+                },
+              }),
+            ),
+        ),
+      }).catch((error: Error) => {
+        // The run was stopped: nobody waits for an answer.
+        if (requestSignal.aborted) throw error;
+        const address = URL.canParse(base) ? new URL(base).origin : base;
+        throw new ModelUnreachable(
+          `GOAL_MODEL_UNREACHABLE: ${address}: ${reasonOf(error)}`,
+        );
       });
       response.writeHead(upstream.status, {
         "content-type":
@@ -416,18 +500,22 @@ export async function startBudgetProxy(
       response.end();
     } catch (error) {
       if (!response.destroyed && !response.writableEnded) {
+        const refused = error instanceof BudgetRefusal;
+        const status = error instanceof ModelUnreachable ? 503 : 429;
         if (!response.headersSent)
-          response.writeHead(429, { "content-type": "application/json" });
+          response.writeHead(refused ? 400 : status, {
+            "content-type": "application/json",
+          });
+        const message = error instanceof Error ? error.message : String(error);
         response.end(
           JSON.stringify({
-            error: {
-              message: error instanceof Error ? error.message : String(error),
-            },
+            error: { message: refused ? message + NOT_AGAIN : message },
           }),
         );
       }
     } finally {
-      if (callId) chargeCall(store, goalId, callId, reportedTokens);
+      if (callId && sent) chargeCall(store, goalId, callId, reportedTokens);
+      else if (callId) releaseCall(store, goalId, callId);
     }
   };
   const server = http.createServer((request, response) => {
@@ -454,7 +542,7 @@ export async function startBudgetProxy(
       local.abort();
       server.closeAllConnections();
       server.close(() => resolve());
-    });
+    }).then(() => dispatcher.destroy());
     return closing;
   };
   const onAbort = () => {

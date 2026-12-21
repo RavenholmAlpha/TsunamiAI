@@ -9,8 +9,8 @@ import {
 } from "./goalVerificationOperation";
 import { Select, useModalDialog } from "./index";
 import {
+  describeFailure,
   TechnicalErrorDetails,
-  userFacingError,
 } from "./TechnicalErrorDetails";
 
 interface ExecutionEvidence {
@@ -467,13 +467,7 @@ export function GoalVerificationDialog({
           )}
         {error && (
           <div role="alert">
-            {userFacingError(
-              error,
-              zh ? "zh-CN" : "en-US",
-              zh
-                ? "未验证：请重新读取证据或查询操作状态。"
-                : "Not verified: reload evidence or query operation status.",
-            )}
+            {describeFailure(error, zh ? "zh-CN" : "en-US")}
             <TechnicalErrorDetails
               value={error}
               language={zh ? "zh-CN" : "en-US"}

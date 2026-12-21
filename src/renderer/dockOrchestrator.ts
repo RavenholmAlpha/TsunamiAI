@@ -1,5 +1,7 @@
 import type { Language, RunEvent } from "../shared/contracts.js";
+import type { SciLibraryTaskKind } from "../shared/sci-contracts.js";
 import type { DockPanelId } from "./rightDockState";
+import { taskKindTitle } from "./sci/libraryTaskText";
 
 export type PanelActivityKind = "running" | "updated" | "attention";
 
@@ -12,7 +14,6 @@ export interface PanelActivityState {
 export interface DockFocusHint {
   runId?: string;
   blockId?: string;
-  reportId?: string;
   browserUrl?: string;
   seq: number;
 }
@@ -29,7 +30,6 @@ export interface DockRevealDecision {
   /** Focus target inside the opened panel (e.g. newly produced compute run or block). */
   focusRunId?: string;
   focusBlockId?: string;
-  focusReportId?: string;
   browserUrl?: string;
   /** Human-readable toast/status description of what the agent just triggered. */
   reasonZh: string;
@@ -152,15 +152,15 @@ export function resolveDockReveal(
   }
 
   if (event.type === "sci.report.updated") {
-    const reportId = payloadString(payload, "reportId", "report_id");
     const status = payloadString(payload, "status");
+    // The run has ended and left the report as it is: nothing is being written.
+    if (status === "unfinished" || status === "failed") return null;
     const isCompleted = status === "completed";
     return {
       panel: "report",
       autoOpen: true,
       activityKind: isCompleted ? "updated" : "running",
       preferredWidth: 720,
-      focusReportId: reportId,
       reasonZh: isCompleted
         ? "结构化解题报告已生成并同步"
         : status === "grounding"
@@ -232,6 +232,31 @@ export function resolveDockReveal(
       reasonEn: `Global KB auto-grounded: ${total} hits (A:${a} · M:${m} · B:${b})`,
     };
   }
+
+  // A library task can end long after the user started it: whoever reads something else by then
+  // is only told so.
+  if (event.type === "sci.task.finished") {
+    const kind = payload.kind as SciLibraryTaskKind;
+    const [zh, en] =
+      payload.status === "failed"
+        ? ["出错停止", "stopped with an error"]
+        : payload.status === "cancelled"
+          ? ["已停止", "stopped"]
+          : ["已完成", "finished"];
+    return {
+      panel: "literature",
+      autoOpen: false,
+      activityKind: payload.status === "failed" ? "attention" : "updated",
+      reasonZh: `${taskKindTitle(kind, "zh-CN")}：${zh}`,
+      reasonEn: `${taskKindTitle(kind, "en-US")}: ${en}`,
+    };
+  }
+  if (
+    !event.runId &&
+    (event.type === "sci.radar.completed" ||
+      (event.type === "sci.ingest.completed" && payload.batch === true))
+  )
+    return null;
 
   if (event.type === "sci.ingest.completed") {
     const docId = payloadString(payload, "documentId");
@@ -344,13 +369,11 @@ export function resolveDockReveal(
     }
 
     if (REPORT_AUTO_OPEN_TOOLS.has(tool)) {
-      const reportId = payloadArgString(payload, "report_id", "reportId");
       return {
         panel: "report",
         autoOpen: isStart || isDone,
         activityKind: kind,
         preferredWidth: 720,
-        focusReportId: reportId,
         reasonZh: isDone ? "解题报告章节已更新" : "正在写入结构化解题报告",
         reasonEn: isDone
           ? "Solve Report section updated"
@@ -374,7 +397,7 @@ export function resolveDockReveal(
             : tool === "sci_run_script"
               ? isDone
                 ? "科学脚本已执行完成"
-                : "正在隔离沙箱中运行 Python 科学脚本…"
+                : "正在独立进程中运行 Python 科学脚本…"
               : isDone
                 ? "科学计算已完成"
                 : "正在执行符号/数值计算…",
@@ -386,7 +409,7 @@ export function resolveDockReveal(
             : tool === "sci_run_script"
               ? isDone
                 ? "Scientific script finished"
-                : "Running isolated Python scientific script…"
+                : "Running Python scientific script in its own process…"
               : isDone
                 ? "Scientific computation finished"
                 : "Running symbolic/numeric computation…",

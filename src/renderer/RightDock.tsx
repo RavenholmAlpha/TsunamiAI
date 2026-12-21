@@ -15,6 +15,7 @@ import type {
   RunEvent,
   RunSummary,
 } from "../shared/contracts.js";
+import type { SciSolveReportListItem } from "../shared/sci-report-contracts.js";
 import { AppIcon, type AppIconName } from "./AppIcons";
 import { ArtifactPanel } from "./ArtifactPanel";
 import { BrowserPanel } from "./BrowserPanel";
@@ -39,10 +40,12 @@ import {
 } from "./rightDockState";
 import { ComputeAuditPanel } from "./sci/ComputeAuditPanel";
 import { LiteraturePanel } from "./sci/LiteraturePanel";
+import type { Loaded } from "./sci/libraryData";
 import { ReportPanel } from "./sci/ReportPanel";
 import { ReviewSignoffPanel } from "./sci/ReviewSignoffPanel";
 import { TerminalPanel } from "./TerminalPanel";
 import { Button, EmptyState } from "./ui/primitives";
+import { describeFailure } from "./ui/TechnicalErrorDetails";
 import { useSessionHistory } from "./useSessionHistory";
 
 const GROWN_KEY = "tsunami_right_dock_window_grown";
@@ -89,6 +92,10 @@ export interface RightDockProps {
   /** Deep-link / auto-reveal focus target inside the active panel. */
   focusHint?: DockFocusHint;
   onPendingReviewsChange?: (count: number) => void;
+  /** The solve reports of the project, and which of them the report panel shows. */
+  reports?: Loaded<SciSolveReportListItem[]>;
+  reportId?: string;
+  onReportChange?: (reportId: string) => void;
   reportExpanded?: boolean;
   onReportExpandedChange?: (expanded: boolean) => void;
   onOpenSourceBlock?: (blockId: string) => void;
@@ -317,7 +324,11 @@ function DefaultChat({
             role={history.error ? "alert" : "status"}
           >
             <span>
-              {history.error ?? (zh ? "正在加载记录…" : "Loading history…")}
+              {history.error
+                ? describeFailure(history.error, language)
+                : zh
+                  ? "正在加载记录…"
+                  : "Loading history…"}
             </span>
             {history.error && (
               <button
@@ -470,8 +481,7 @@ function ChangesPanel({
           );
       })
       .catch((reason) => {
-        if (active)
-          setDetail(reason instanceof Error ? reason.message : String(reason));
+        if (active) setDetail(describeFailure(reason, language));
       })
       .finally(() => {
         if (active) setLoading(false);
@@ -479,7 +489,7 @@ function ChangesPanel({
     return () => {
       active = false;
     };
-  }, [projectId, request, latestRun?.endedAt, reloadToken]);
+  }, [projectId, request, latestRun?.endedAt, reloadToken, language]);
 
   const reload = () => setReloadToken((token) => token + 1);
   const changes = latestRun?.changes ?? [];
@@ -904,7 +914,7 @@ export function AgentsPanel({
             .join(" · "),
         );
     } catch (caught) {
-      setError(caught instanceof Error ? caught.message : String(caught));
+      setError(describeFailure(caught, language));
     } finally {
       setBusy(undefined);
     }
@@ -1048,6 +1058,9 @@ export function RightDock({
   panelCounts,
   focusHint,
   onPendingReviewsChange,
+  reports,
+  reportId,
+  onReportChange,
   reportExpanded,
   onReportExpandedChange,
   onOpenSourceBlock,
@@ -1147,18 +1160,20 @@ export function RightDock({
       );
     if (activePanel === "report")
       return (
-        <ReportPanel
-          projectId={projectId}
-          sessionId={sessionId}
-          language={language}
-          request={request}
-          subscribe={subscribe}
-          focusReportId={focusHint?.reportId}
-          focusSeq={focusHint?.seq}
-          expanded={reportExpanded}
-          onExpandedChange={onReportExpandedChange}
-          onOpenSourceBlock={onOpenSourceBlock}
-        />
+        reports && (
+          <ReportPanel
+            projectId={projectId}
+            language={language}
+            request={request}
+            subscribe={subscribe}
+            reports={reports}
+            reportId={reportId}
+            onReportChange={onReportChange}
+            expanded={reportExpanded}
+            onExpandedChange={onReportExpandedChange}
+            onOpenSourceBlock={onOpenSourceBlock}
+          />
+        )
       );
     if (activePanel === "literature")
       return (

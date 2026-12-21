@@ -33,10 +33,10 @@ export function approvalOperation(args: unknown): string {
     record.expression ??
     record.query ??
     record.source ??
+    record.code ??
     record.title ??
     record.block_id ??
-    record.run_id ??
-    record.code;
+    record.run_id;
   return typeof primary === "string"
     ? primary
     : JSON.stringify(record, null, 2);

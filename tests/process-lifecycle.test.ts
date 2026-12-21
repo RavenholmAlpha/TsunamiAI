@@ -5,9 +5,10 @@ import path from "node:path";
 import { expect, it } from "vitest";
 import { terminateOwnedProcess } from "../src/runtime/process-lifecycle.js";
 
-it.skipIf(process.platform !== "win32")(
-  "terminates an owned parent and its live descendant on Windows",
-  async () => {
+// The shell commands of the Engine run in process groups of their own.
+it.each([{ detached: false }, { detached: true }])(
+  "terminates an owned parent and its live descendant (detached: $detached)",
+  async ({ detached }) => {
     const root = await fs.mkdtemp(
       path.join(os.tmpdir(), "tsunami-process-tree-"),
     );
@@ -18,7 +19,7 @@ it.skipIf(process.platform !== "win32")(
     await fs.writeFile(
       path.join(root, "parent.cjs"),
       `const {spawn}=require('node:child_process');
-const child=spawn(process.execPath,[require('node:path').join(__dirname,'descendant.cjs')],{stdio:'ignore',env:process.env});
+const child=spawn(process.execPath,[require('node:path').join(__dirname,'descendant.cjs')],{stdio:'ignore',env:process.env,detached:${detached}});
 child.once('spawn',()=>process.stdout.write(String(child.pid)+'\\n'));
 setInterval(()=>{},1000);
 `,

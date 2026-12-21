@@ -26,8 +26,8 @@
 
 ## 已实现能力
 
-- **知识库与两级建库**：支持只读零拷贝 L0 发现雷达（`radar-scan`，快速摸底上千篇未筛选 PDF）与 L1 受管不可变快照（`ingest`，支持 `--defer-index` 批量加速），自动提取小节父子结构（`sections`）及单位/度规约定（`conventions`）。
-- **双轨索引与三通道动态路由**：原文轨 + 问题无关四元方法论卡片轨（`card-extract` / `card-add`），内置 LanceDB Tantivy BM25、RRF 混合检索（`--mode hybrid`）与 `route` 三槽动态路由（通道 A 精确同构 / 通道 M 综述近似判据与雷区 / 通道 B 跨界启发，支持 `--lambda-inspire` 表面惩罚旋钮与基于 `techniques` 的 MMR 多样性采样）。
+- **知识库与两级建库**：支持只读零拷贝 L0 发现雷达（`radar-scan`，快速摸底上千篇未筛选 PDF）与 L1 受管不可变快照（`ingest`，只把新文献追加到索引；`--defer-index` 可推迟到最后统一 `rebuild`），自动提取小节父子结构（`sections`）及单位/度规约定（`conventions`）。
+- **双轨索引与三通道动态路由**：原文轨 + 问题无关四元方法论卡片轨（`card-extract` / `card-add`），内置 LanceDB 原生 BM25 全文索引、RRF 混合检索（`--mode hybrid`）与 `route` 三槽动态路由（通道 A 精确同构 / 通道 M 综述近似判据与雷区 / 通道 B 跨界启发，支持 `--lambda-inspire` 表面惩罚旋钮与基于 `techniques` 的 MMR 多样性采样）。
 - **计算**：支持实数/复数双域（`domain="complex"`）、全套特殊函数（贝塞尔/汉克尔/艾里、拉盖尔/拉盖尔-高斯径向模、厄米/勒让德/球谐、超几何等）、无穷区间与多维符号/SciPy 振荡数值积分（内置 $2\pi$ 周期 Jacobi-Anger 约化与贝塞尔零点分段）、通用积分变换（Fourier/Hankel/Laplace/平面波 $\delta$/Graf 展开）、级数求和、通用矩阵与 Pauli/Dirac 旋量收缩（`matrix_algebra`）、表象无关 4D 协变 Dirac 迹（`dirac_trace`），以及受限真空两体 `2->2` 截面核。
 - **留档**：完整任务、软件环境、结果、引用证据与失败记录；转录和推导核查分别以追加事件保存。
 - **Skill**：`.agents/skills/math-research/SKILL.md`，指导检索、列约定、实际计算、独立检查和报告；不安装到全局。
@@ -66,6 +66,8 @@
 ```powershell
 .\.venv\Scripts\python.exe -m pytest -q
 ```
+
+macOS/Linux 使用 `.venv/bin/python -m pytest -q`。测试不要求已安装 mathskill 包本身，只需要锁文件中的依赖。
 
 测试使用隔离合成资料、真实 LanceDB、已知解析积分和归一化案例，包括异目录恢复与 Windows junction 防护。实际验证记录见 [框架验证报告](docs/framework-verification.md)。
 

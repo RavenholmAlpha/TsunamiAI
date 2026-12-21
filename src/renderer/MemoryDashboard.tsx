@@ -13,6 +13,10 @@ import type {
   WorkstationLock,
 } from "../runtime/workstations.js";
 import type { Language } from "../shared/contracts";
+import type {
+  SciFederatedKbStats,
+  SciReviewProposal,
+} from "../shared/sci-contracts.js";
 import {
   formatDateTime,
   formatDuration,
@@ -31,7 +35,10 @@ import {
   rankDesks,
   summarizeBoard,
 } from "./memoryDashboardModel.js";
+import { LoadFailure } from "./sci/LoadFailure.js";
+import { useLoaded } from "./sci/libraryData.js";
 import { Button, EmptyState } from "./ui/index.js";
+import { describeFailure } from "./ui/TechnicalErrorDetails";
 import {
   normalizeVaultGraph,
   VaultGraphPanel,
@@ -55,9 +62,7 @@ export type MemoryDashboardRequest = (
     | "listWorktrees"
     | "createWorktree"
     | "removeWorktree"
-    | "sciDocuments"
-    | "sciRadarList"
-    | "sciCards"
+    | "sciKbStats"
     | "sciRuns"
     | "sciReviewList",
   params: Record<string, unknown>,
@@ -69,6 +74,8 @@ const TICK_MS = 1000;
 const PREVIEW_ROWS = 5;
 /** recall() cap; a full page means "at least this many". */
 const MEMORY_CAP = 50;
+/** Runs asked for; a full page means "at least this many". */
+const RUNS_CAP = 100;
 const EXPANDED_KEY = "tsunami.memory.expanded";
 
 const COPY = {
@@ -194,10 +201,6 @@ const EMPTY_BOARD: WorkstationBoard = {
   desks: [],
 };
 
-function message(reason: unknown): string {
-  return reason instanceof Error ? reason.message : String(reason);
-}
-
 /** A card preview can receive the same row twice (two runs, one scope). */
 function dedupeRows<T>(rows: readonly T[], identity: (row: T) => string): T[] {
   const seen = new Set<string>();
@@ -272,13 +275,6 @@ export function MemoryDashboard({
   );
   const [memories, setMemories] = useState<MemoryEntry[]>([]);
   const [worktrees, setWorktrees] = useState<WorktreeRow[]>([]);
-  const [sciStats, setSciStats] = useState<{
-    radar: number;
-    docs: number;
-    cards: number;
-    runs: number;
-    pendingReviews: number;
-  }>();
   const [errors, setErrors] = useState<Partial<Record<Source, string>>>({});
   const [query, setQuery] = useState("");
   const [now, setNow] = useState(() => Date.now());
@@ -289,10 +285,13 @@ export function MemoryDashboard({
         await run();
         setErrors((current) => ({ ...current, [source]: undefined }));
       } catch (reason) {
-        setErrors((current) => ({ ...current, [source]: message(reason) }));
+        setErrors((current) => ({
+          ...current,
+          [source]: describeFailure(reason, language),
+        }));
       }
     },
-    [],
+    [language],
   );
   const scope = useMemo(() => (projectId ? { projectId } : {}), [projectId]);
 
@@ -340,43 +339,47 @@ export function MemoryDashboard({
     [projectId, request, settle],
   );
 
-  const loadSciStats = useCallback(async () => {
-    if (!projectId) {
-      setSciStats(undefined);
-      return;
-    }
-    try {
-      const [docsRes, radRes, cardsRes, runsRes, revRes] = await Promise.all([
-        request("sciDocuments", { projectId }).catch(() => ({ documents: [] })),
-        request("sciRadarList", { projectId }).catch(() => ({ entries: [] })),
-        request("sciCards", { projectId }).catch(() => ({ cards: [] })),
-        request("sciRuns", { projectId, limit: 100 }).catch(() => ({
-          runs: [],
-        })),
-        request("sciReviewList", { projectId }).catch(() => ({
-          proposals: [],
-        })),
-      ]);
-      const proposals =
-        (revRes as { proposals?: Array<{ status?: string }> })?.proposals ?? [];
-      setSciStats({
-        docs: ((docsRes as { documents?: unknown[] })?.documents ?? []).length,
-        radar: ((radRes as { entries?: unknown[] })?.entries ?? []).length,
-        cards: ((cardsRes as { cards?: unknown[] })?.cards ?? []).length,
-        runs: ((runsRes as { runs?: unknown[] })?.runs ?? []).length,
-        pendingReviews: proposals.filter((p) => p.status === "pending").length,
-      });
-    } catch {
-      /* ignore optional scientific stats when uninitialized */
-    }
-  }, [projectId, request]);
+  const showScience = Boolean(projectId) && !expanded;
+  const library = useLoaded(
+    useCallback(
+      async () =>
+        ((await request("sciKbStats", { projectId })) as SciFederatedKbStats)
+          .combined,
+      [projectId, request],
+    ),
+    showScience,
+  );
+  const runs = useLoaded(
+    useCallback(async () => {
+      const { runs: latest } = (await request("sciRuns", {
+        projectId,
+        limit: RUNS_CAP,
+      })) as { runs: unknown[] };
+      return latest.length;
+    }, [projectId, request]),
+    showScience,
+  );
+  const pendingReviews = useLoaded(
+    useCallback(async () => {
+      const { proposals } = (await request("sciReviewList", {
+        projectId,
+      })) as { proposals: SciReviewProposal[] };
+      return proposals.filter((item) => item.status === "pending").length;
+    }, [projectId, request]),
+    showScience,
+  );
+  const science = [library, runs, pendingReviews];
+  const failedScience = science.find(({ error }) => error !== undefined);
+  const reloadScience = () => {
+    for (const part of science) void part.reload();
+  };
 
-  const refreshAll = useCallback(() => {
+  const refreshAll = () => {
     void loadLive();
     void loadMemory(query);
     void loadWorktrees();
-    void loadSciStats();
-  }, [loadLive, loadMemory, loadSciStats, loadWorktrees, query]);
+    if (projectId) reloadScience();
+  };
 
   // The summary polls only while the grid is on screen; the full panels poll
   // on their own once a card is open.
@@ -393,8 +396,7 @@ export function MemoryDashboard({
     if (expanded) return;
     void loadMemory(query);
     void loadWorktrees();
-    void loadSciStats();
-  }, [expanded, loadMemory, loadSciStats, loadWorktrees]);
+  }, [expanded, loadMemory, loadWorktrees]);
 
   useEffect(() => {
     const tick = setInterval(() => setNow(Date.now()), TICK_MS);
@@ -511,6 +513,7 @@ export function MemoryDashboard({
         <section className="memdash-full" style={transitionName(expanded)}>
           {expanded === "agents" || expanded === "relations" ? (
             <WorkstationPanel
+              language={language}
               copy={copy.workstations}
               projectId={projectId}
               request={request}
@@ -518,6 +521,7 @@ export function MemoryDashboard({
             />
           ) : expanded === "locks" || expanded === "graph" ? (
             <VaultGraphPanel
+              language={language}
               copy={copy.vaultGraph}
               projectId={projectId}
               onRequest={request}
@@ -628,60 +632,80 @@ export function MemoryDashboard({
         ))}
       </div>
 
-      {sciStats && (
-        <div
-          className="memdash-kpis sci-dash-kpi-bar"
-          aria-label={
-            language === "zh-CN"
-              ? "科研证据与计算总览"
-              : "Scientific Research KPIs"
-          }
-        >
-          {[
-            {
-              label: language === "zh-CN" ? "L0 文献雷达" : "L0 Radar",
-              value: String(sciStats.radar),
-              note: language === "zh-CN" ? "只读候选" : "read-only pool",
-            },
-            {
-              label: language === "zh-CN" ? "L1 不可变文献" : "L1 Documents",
-              value: String(sciStats.docs),
-              note: language === "zh-CN" ? "可溯源快照" : "immutable snapshots",
-            },
-            {
-              label: language === "zh-CN" ? "方法论卡片" : "MethodCards",
-              value: String(sciStats.cards),
-              note: language === "zh-CN" ? "四元结构索引" : "4-tuple indices",
-            },
-            {
-              label: language === "zh-CN" ? "计算留档" : "Compute Runs",
-              value: String(sciStats.runs),
-              note: language === "zh-CN" ? "runs/ 审计链" : "archived runs",
-            },
-            {
-              label: language === "zh-CN" ? "待人工签核" : "Pending Sign-offs",
-              value: String(sciStats.pendingReviews),
-              note:
-                sciStats.pendingReviews > 0
-                  ? language === "zh-CN"
-                    ? "需人工复核"
-                    : "human review needed"
-                  : language === "zh-CN"
-                    ? "已清空"
-                    : "clear",
-              alert: sciStats.pendingReviews > 0,
-            },
-          ].map((item) => (
-            <div
-              key={item.label}
-              className={"memdash-kpi" + (item.alert ? " alert" : "")}
-            >
-              <span className="memdash-kpi-label">{item.label}</span>
-              <strong className="memdash-kpi-value">{item.value}</strong>
-              <small>{item.note}</small>
-            </div>
-          ))}
-        </div>
+      {projectId && (
+        <>
+          <div
+            className="memdash-kpis sci-dash-kpi-bar"
+            aria-label={
+              language === "zh-CN"
+                ? "科研证据与计算总览"
+                : "Scientific Research KPIs"
+            }
+          >
+            {[
+              {
+                label: language === "zh-CN" ? "L0 文献雷达" : "L0 Radar",
+                value: library.data?.radar_entries.toLocaleString(language),
+                note: language === "zh-CN" ? "只读候选" : "read-only pool",
+              },
+              {
+                label: language === "zh-CN" ? "L1 不可变文献" : "L1 Documents",
+                value: library.data?.documents.toLocaleString(language),
+                note:
+                  language === "zh-CN" ? "可溯源快照" : "immutable snapshots",
+              },
+              {
+                label: language === "zh-CN" ? "方法论卡片" : "MethodCards",
+                value: library.data?.method_cards.toLocaleString(language),
+                note: language === "zh-CN" ? "四元结构索引" : "4-tuple indices",
+              },
+              {
+                label: language === "zh-CN" ? "计算留档" : "Compute Runs",
+                value:
+                  runs.data === undefined
+                    ? undefined
+                    : cappedCount(runs.data, RUNS_CAP),
+                note: language === "zh-CN" ? "runs/ 审计链" : "archived runs",
+              },
+              {
+                label:
+                  language === "zh-CN" ? "待人工签核" : "Pending Sign-offs",
+                value: pendingReviews.data?.toString(),
+                note:
+                  pendingReviews.data === undefined
+                    ? ""
+                    : pendingReviews.data > 0
+                      ? language === "zh-CN"
+                        ? "需人工复核"
+                        : "human review needed"
+                      : language === "zh-CN"
+                        ? "已清空"
+                        : "clear",
+                alert: Boolean(pendingReviews.data),
+              },
+            ].map((item) => (
+              <div
+                key={item.label}
+                className={"memdash-kpi" + (item.alert ? " alert" : "")}
+              >
+                <span className="memdash-kpi-label">{item.label}</span>
+                <strong className="memdash-kpi-value">
+                  {item.value ?? "—"}
+                </strong>
+                <small>{item.note}</small>
+              </div>
+            ))}
+          </div>
+          <LoadFailure
+            loaded={{
+              error: failedScience?.error,
+              loading: science.some(({ loading }) => loading),
+              reload: reloadScience,
+            }}
+            what={language === "zh-CN" ? "科研数据" : "The scientific data"}
+            language={language}
+          />
+        </>
       )}
 
       <div className="memdash-grid">

@@ -1,5 +1,6 @@
 import { useState } from "react";
 import type { MemoryUpdate } from "../runtime/memory.js";
+import { describeFailure } from "./ui/TechnicalErrorDetails";
 
 export type MemoryRequest = (
   method: "rememberMemory" | "searchMemory" | "updateMemory" | "forgetMemory",
@@ -212,7 +213,7 @@ export function MemoryPanel({
       </div>
       {error && (
         <p className="inline-error" role="alert">
-          Memory: {error}
+          Memory: {describeFailure(error, zh ? "zh-CN" : "en-US")}
         </p>
       )}
       <div className="product-list">

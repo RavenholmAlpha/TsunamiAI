@@ -14,6 +14,7 @@ import {
   PanelHeader,
   StatusBadge,
 } from "./ui/primitives";
+import { describeFailure } from "./ui/TechnicalErrorDetails";
 
 export type BrowserRequest =
   | ((
@@ -514,7 +515,7 @@ function AgentBrowserPanel({
         {error && (
           <p className="inline-error" role="alert">
             {zh ? "浏览器：" : "Browser: "}
-            {error}
+            {describeFailure(error, language)}
           </p>
         )}
 
@@ -531,7 +532,9 @@ function AgentBrowserPanel({
               </p>
             )}
             {frameError && (
-              <figcaption className="inline-error">{frameError}</figcaption>
+              <figcaption className="inline-error">
+                {describeFailure(frameError, language)}
+              </figcaption>
             )}
           </figure>
         )}
@@ -760,7 +763,7 @@ function NativeBrowserView({
       </form>
       {(error || active?.error) && (
         <div className="browser-native-error" role="alert">
-          {error || active?.error}
+          {error ? describeFailure(error, language) : active?.error}
         </div>
       )}
       <div ref={viewportRef} className="browser-native-viewport">

@@ -48,12 +48,14 @@ def test_tampering_blocks_search_and_rebuild_restores_index(tmp_path):
     rebuilt = store.rebuild()
     assert rebuilt["ok"]
     assert store.search("alpha")[0]["block_id"] == original
+    # A paper whose source was changed is set aside: it is not quoted, and a rebuild cannot bring it back.
     (store.project.root / "sources/doc/x.txt").write_text("changed", encoding="utf-8")
     assert not store.verify()["ok"]
-    with pytest.raises(MathSkillError):
-        store.search("alpha")
-    with pytest.raises(MathSkillError):
-        store.rebuild()
+    assert store.search("alpha") == []
+    assert [(paper["document_id"], paper["file"]) for paper in store.rebuild()["set_aside"]] == [
+        ("doc", "sources/doc/x.txt")
+    ]
+    assert store.search("alpha") == []
 
 
 def test_tex_and_pdf_locations(tmp_path):
@@ -141,10 +143,11 @@ def test_catalog_tamper_cannot_be_rebuilt_as_verified_quote(tmp_path):
     block["text"] = "fabricated source quotation"
     catalog.write_text(json.dumps(block) + "\n", encoding="utf-8")
     assert not store.verify()["ok"]
-    with pytest.raises(MathSkillError):
-        store.search("fabricated")
-    with pytest.raises(MathSkillError):
-        store.rebuild()
+    assert store.search("fabricated") == []
+    # A rebuild reads the text again from the source, which is what it was.
+    assert [fix["document_id"] for fix in store.rebuild()["repaired"]] == ["quote"]
+    assert store.search("fabricated") == []
+    assert store.search("original")[0]["text"] == "original source quotation"
 
 
 def test_missing_lancedb_projection_detected_and_rebuilt(tmp_path):
@@ -384,7 +387,7 @@ def test_public_list_blocks_returns_verified_records(tmp_path):
     assert blocks[0]["document_id"] == "b"
     assert store.list_blocks("other") == []
 
-def test_failed_rebuild_validation_preserves_existing_block_projection(tmp_path):
+def test_rebuild_does_not_replace_the_vectors_by_one_of_an_unknown_block(tmp_path):
     store = kb(tmp_path)
     source = store.project.root / "one.txt"
     source.write_text("one", encoding="utf-8")
@@ -394,16 +397,14 @@ def test_failed_rebuild_validation_preserves_existing_block_projection(tmp_path)
                "dimension": 2, "dtype": "float32", "metric": "l2", "normalization": "none",
                "document_prefix": "", "query_prefix": "", "preprocessing_version": "1"}
     store.add_vectors(profile, [{"block_id": bid, "vector": [1.0, 0.0]}])
-    before_version = store._db().open_table("blocks").version
     before_blocks = store._db().open_table("blocks").to_arrow().to_pylist()
     before_vectors = store._db().open_table(store._vector_table("p")).to_arrow().to_pylist()
     catalog = store.project.root / "catalog/vectors/p.jsonl"
     catalog.write_text('{"block_id":"missing","document_id":"one","vector":[1,0]}\n', encoding="utf-8")
-    with pytest.raises(MathSkillError):
-        store.rebuild()
-    assert store._db().open_table("blocks").version == before_version
+    assert store.rebuild()["repaired"] == [{"file": "catalog/vectors/p.jsonl"}]
     assert store._db().open_table("blocks").to_arrow().to_pylist() == before_blocks
     assert store._db().open_table(store._vector_table("p")).to_arrow().to_pylist() == before_vectors
+    assert store.verify() == {"ok": True, "issues": []}
 
 
 def test_multiword_lexical_and_matches_separated_terms(tmp_path):

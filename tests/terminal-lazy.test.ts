@@ -87,6 +87,18 @@ it("loads xterm only after opening the terminal and keeps keyboard input working
       '["B-terminal"]',
     );
     expect(await switched.locator("#kills").innerText()).toBe("0");
+    // The Host knows the terminal no longer, so the text has not arrived.
+    const gone = await browser.newPage();
+    await gone.goto(`http://127.0.0.1:${address.port}/?gone=1`);
+    await gone.getByRole("button", { name: "Toggle terminal" }).click();
+    await gone.locator(".xterm-helper-textarea").waitFor({ state: "attached" });
+    expect(await gone.locator(".terminal-ended").count()).toBe(0);
+    await gone.locator(".xterm-helper-textarea").focus();
+    await gone.keyboard.type("x");
+    await gone
+      .locator(".terminal-ended")
+      .getByText("This terminal has ended")
+      .waitFor();
     const fallback = await browser.newPage();
     await fallback.route("**/*terminal-runtime*.js", (route) => route.abort());
     await fallback.goto(`http://127.0.0.1:${address.port}`);

@@ -1,13 +1,17 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
 import fs from "node:fs/promises";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { HostClient, waitForHost } from "../src/desktop/host-client.js";
 import type { Project, Session } from "../src/shared/contracts.js";
+import {
+  killPackagedHost,
+  packagedApp,
+  startPackagedHost,
+} from "./packaged-app.js";
 
-const executable = path.resolve("dist/smoke-install-final27/TSUNAMI.exe");
+const app = packagedApp();
 const root = await fs.mkdtemp(
   path.join(os.tmpdir(), "tsunami-crash-recovery-"),
 );
@@ -37,29 +41,9 @@ await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
 const address = server.address();
 assert(address && typeof address === "object");
 
-async function killTree(pid: number | undefined): Promise<void> {
-  if (!pid) return;
-  await new Promise<void>((resolve) => {
-    const killer = spawn("taskkill.exe", ["/PID", String(pid), "/T", "/F"], {
-      windowsHide: true,
-      stdio: "ignore",
-    });
-    killer.once("exit", () => resolve());
-    killer.once("error", () => resolve());
-  });
-}
-
-async function stopHost(child: ReturnType<typeof spawn>): Promise<void> {
-  await killTree(child.pid);
-  await new Promise((resolve) => setTimeout(resolve, 500));
-}
-
-const first = spawn(executable, ["--host", `--data-dir=${dataDir}`], {
-  windowsHide: true,
-  stdio: "ignore",
-});
+const first = startPackagedHost(app, dataDir);
 let firstClient: HostClient | undefined;
-let second: ReturnType<typeof spawn> | undefined;
+let second: ReturnType<typeof startPackagedHost> | undefined;
 let secondClient: HostClient | undefined;
 try {
   await waitForHost(dataDir, 20_000);
@@ -88,13 +72,10 @@ try {
     permissionMode: "auto",
   })) as { runId: string };
   await requestSeen;
-  await stopHost(first);
+  await killPackagedHost(first);
   firstClient.close();
 
-  second = spawn(executable, ["--host", `--data-dir=${dataDir}`], {
-    windowsHide: true,
-    stdio: "ignore",
-  });
+  second = startPackagedHost(app, dataDir);
   await waitForHost(dataDir, 20_000);
   secondClient = new HostClient(dataDir);
   const snapshot = (await secondClient.request("snapshot")) as {
@@ -129,8 +110,8 @@ try {
 } finally {
   firstClient?.close();
   secondClient?.close();
-  await killTree(first.pid);
-  await killTree(second?.pid);
+  await killPackagedHost(first);
+  if (second) await killPackagedHost(second);
   await new Promise<void>((resolve) => server.close(() => resolve()));
   await fs.rm(root, {
     recursive: true,

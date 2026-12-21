@@ -1,4 +1,6 @@
 import fs from "node:fs/promises";
+import http from "node:http";
+import type { AddressInfo } from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -80,6 +82,67 @@ it("rejects unsupported image attachments at Host IPC before persisting a messag
 });
 
 describe("image attachment delivery", () => {
+  it("sends the picture of a message to a model that reads pictures", async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "tsunami-picture-"));
+    roots.push(root);
+    const dataBase64 =
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+    const requests: string[] = [];
+    const server = http.createServer(async (request, response) => {
+      let body = "";
+      for await (const chunk of request) body += chunk;
+      requests.push(body);
+      response.writeHead(200, { "content-type": "text/event-stream" });
+      response.end(
+        'data: {"choices":[{"delta":{"content":"A point."},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n',
+      );
+    });
+    await new Promise<void>((resolve) =>
+      server.listen(0, "127.0.0.1", resolve),
+    );
+    const host = new RuntimeHost(path.join(root, "data"), 60 * 60 * 1000);
+    const client = new HostClient(host.dataDir);
+    try {
+      await host.start();
+      const { id: projectId } = (await client.request("createProject", {
+        rootPath: root,
+      })) as { id: string };
+      const { id: sessionId } = (await client.request("createSession", {
+        projectId,
+      })) as { id: string };
+      await client.request("saveProvider", {
+        id: "vision",
+        name: "Vision",
+        protocol: "openai-chat",
+        baseUrl: `http://127.0.0.1:${(server.address() as AddressInfo).port}/v1`,
+        modelId: "vision",
+        apiKey: "fixture",
+        tools: true,
+        images: true,
+      });
+      const picture = (await client.request("attachData", {
+        name: "point.png",
+        mimeType: "image/png",
+        dataBase64,
+        projectId,
+        sessionId,
+      })) as { id: string };
+      await client.request("sendMessage", {
+        sessionId,
+        prompt: "What is this?",
+        providerId: "vision",
+        attachmentIds: [picture.id],
+      });
+      await expect.poll(() => requests.length, { timeout: 45_000 }).toBe(1);
+      expect(requests[0]).toContain(dataBase64);
+    } finally {
+      client.close();
+      await host.stop();
+      server.closeAllConnections();
+      await new Promise((resolve) => server.close(resolve));
+    }
+  }, 60_000);
+
   it("reads only owned, unchanged image bytes and links metadata to a user message", async () => {
     const root = await fs.mkdtemp(path.join(os.tmpdir(), "tsunami-image-"));
     roots.push(root);

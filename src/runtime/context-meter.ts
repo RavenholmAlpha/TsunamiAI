@@ -4,6 +4,7 @@ import type {
   ContextUsage,
   ContextUsageCategories,
 } from "../shared/contracts.js";
+import { samePath } from "./paths.js";
 
 type Entry = {
   type?: string;
@@ -141,10 +142,7 @@ export async function readSessionContextUsage(input: {
     }
     if (records[0]?.type !== "session" || records[0].id !== input.sessionId)
       continue;
-    if (
-      path.resolve(records[0].cwd ?? "").toLowerCase() !==
-      path.resolve(input.cwd).toLowerCase()
-    )
+    if (!samePath(records[0].cwd ?? "", input.cwd))
       throw new Error(
         "Engine session cwd differs from this project's root; refusing silent history reset",
       );

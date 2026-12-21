@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 import hashlib
 import logging
 import re
@@ -126,12 +127,15 @@ def _make_section_id(document_id: str, file_id: str, index: int, title: str) -> 
 
 
 def extract_sections_for_document(
-    project_root: Path,
+    locate: Callable[[str], Path],
     document: dict,
     blocks: list[dict],
     explicit_doc_role: str | None = None,
 ) -> list[dict]:
-    """Group raw blocks into logical Parent Sections across PDF, TeX, and Markdown sources."""
+    """Group raw blocks into logical Parent Sections across PDF, TeX, and Markdown sources.
+
+    locate returns where a file of the document, named by its relative_path, can be read.
+    """
     blocks_by_file: dict[str, list[dict]] = {}
     for b in blocks:
         blocks_by_file.setdefault(b["file_id"], []).append(b)
@@ -144,7 +148,7 @@ def extract_sections_for_document(
             continue
         file_id = f_rec["file_id"]
         rel_path = f_rec["relative_path"]
-        full_path = project_root / rel_path
+        full_path = locate(rel_path)
         suffix = full_path.suffix.lower()
         file_blocks = blocks_by_file.get(file_id, [])
 

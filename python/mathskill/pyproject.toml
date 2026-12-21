@@ -8,16 +8,19 @@ version = "0.1.0"
 description = "Local evidence-backed mathematical research framework"
 requires-python = ">=3.12"
 dependencies = [
-  "lancedb>=0.41,<0.42",
+  "lancedb>=0.41,<0.42; sys_platform != 'darwin' or platform_machine != 'x86_64'",
+  # The last release with a package for Intel Macs.
+  "lancedb==0.25.3; sys_platform == 'darwin' and platform_machine == 'x86_64'",
   "sympy>=1.14,<1.15",
   "scipy>=1.17,<1.19",
   "matplotlib>=3.9,<4",
   "pypdf>=6,<7",
-  "filelock>=3,<5",
+  "filelock>=3.13,<5",
+  "PyYAML>=6,<7",
 ]
 
 [project.optional-dependencies]
-dev = ["pytest>=8,<10", "PyYAML>=6,<7"]
+dev = ["pytest>=8,<10"]
 embeddings = ["sentence-transformers>=3,<6"]
 onnx = ["onnxruntime>=1.19,<2", "tokenizers>=0.20,<1"]
 

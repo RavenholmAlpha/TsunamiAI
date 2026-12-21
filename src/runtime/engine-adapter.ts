@@ -15,11 +15,15 @@ import {
   type ExecutionMode,
   requireExecutionMode,
 } from "./execution-isolation.js";
-import { buildMcpToolExtension, type McpAgentTool } from "./mcp-tool-source.js";
+import {
+  buildMcpToolExtension,
+  type McpToolEndpoint,
+} from "./mcp-tool-source.js";
 import { PATH_PERMISSION_SOURCE } from "./path-policy-source.js";
 import { terminateOwnedProcess } from "./process-lifecycle.js";
-import { SCI_READONLY_TOOLS } from "./sci/sci-policy.js";
+import { SCI_MUTATION_RISKS, SCI_READONLY_TOOLS } from "./sci/sci-policy.js";
 import { installSearchTools } from "./search-tools.js";
+import { findSessionFile } from "./session-fork.js";
 import {
   buildSmoothProjectionExtension,
   SMOOTH_PROJECTION_EXTENSION_FILE,
@@ -132,7 +136,7 @@ export interface EngineAdapterOptions {
    * Expose MCP tools connected in the Host. Tool calls are forwarded to the
    * per-run loopback endpoint started by `startMcpToolEndpoint`.
    */
-  mcpTools?: { url: string; token: string; tools: McpAgentTool[] };
+  mcpTools?: Pick<McpToolEndpoint, "url" | "token" | "tools" | "busy">;
 }
 
 export interface EngineVaultToolsOptions {
@@ -201,7 +205,8 @@ export interface EngineRunOptions {
    * Maximum time with no Engine event before the run is failed closed. This is an
    * idle budget, not a total runtime cap, so a legitimately long task keeps
    * running as long as it reports progress. Paused while Engine waits for a human
-   * approval, which is an unbounded wait by design.
+   * approval, which is an unbounded wait by design, or for a tool that runs in the
+   * Host, such as a sub-agent.
    */
   idleTimeoutMs?: number;
   onEvent?: (event: EngineAdapterEvent) => void;
@@ -304,13 +309,11 @@ export function detectEngineRpcEntry(
     .resourcesPath;
   if (resourcesPath) {
     addCandidate(
-      join(resourcesPath, "upstream", "tsunami-coding-agent", "rpc-entry.js"),
-    );
-    addCandidate(
       join(
         resourcesPath,
         "upstream",
         "tsunami-coding-agent",
+        "dist",
         "bundle",
         "rpc-entry.js",
       ),
@@ -537,11 +540,10 @@ export class EngineAdapter {
     return response.data;
   }
 
-  /** MCP tools are never offered to tool-less or read-only (plan) runs. */
+  /** A read-only (plan) run gets those of them that READ_ONLY_TOOL_NAMES lists. */
   private hasMcpTools(): boolean {
     return (
       this.options.enableTools !== false &&
-      !this.options.readOnlyTools &&
       (this.options.mcpTools?.tools.length ?? 0) > 0
     );
   }
@@ -628,19 +630,24 @@ export class EngineAdapter {
     }
     if (this.options.persistSession === false) args.push("--no-session");
     else args.push("--session-dir", sessionDir);
-    if (this.options.sessionId)
-      args.push("--session-id", this.options.sessionId);
+    if (this.options.sessionId) {
+      // By ID, Engine only finds a transcript with exactly this folder name and
+      // silently starts an empty one after the folder was renamed or linked.
+      const transcript =
+        this.options.persistSession === false
+          ? undefined
+          : await findSessionFile(
+              sessionDir,
+              this.options.sessionId,
+              this.options.projectRoot,
+            );
+      if (transcript) args.push("--session", transcript);
+      else args.push("--session-id", this.options.sessionId);
+    }
     if (this.options.approveProject) args.push("--approve");
     if (this.options.enableTools === false) args.push("--no-tools");
     else if (this.options.readOnlyTools) {
-      const readTools = [...READ_ONLY_TOOL_NAMES];
-      if (this.hasMcpTools() && this.options.mcpTools) {
-        const readSet = new Set<string>(READ_ONLY_TOOL_NAMES);
-        for (const tool of this.options.mcpTools.tools) {
-          if (readSet.has(tool.name)) readTools.push(tool.name as never);
-        }
-      }
-      args.push("--tools", [...new Set(readTools)].join(","));
+      args.push("--tools", READ_ONLY_TOOL_NAMES.join(","));
     } else {
       // Engine treats --tools as a registry allowlist, including extension tools.
       const tools = executionToolNames();
@@ -1053,7 +1060,7 @@ export class EngineAdapter {
   /**
    * Resolve once the run has produced no event for idleTimeoutMs. The clock is
    * suspended while Engine waits on a human approval, so an operator thinking it
-   * over never trips the budget.
+   * over never trips the budget, and while the Host works on a tool call.
    */
   private startIdleWatchdog(
     run: ActiveRun,
@@ -1073,7 +1080,7 @@ export class EngineAdapter {
     let timer: ReturnType<typeof setInterval> | undefined;
     const expired = new Promise<EngineProcessExitEvent>((resolvePromise) => {
       timer = setInterval(() => {
-        if (run.awaitingApproval > 0) {
+        if (run.awaitingApproval > 0 || this.options.mcpTools?.busy()) {
           run.lastActivity = Date.now();
           return;
         }
@@ -1213,8 +1220,17 @@ export class EngineAdapter {
       // completely silent.
       this.activeRun.lastActivity = Date.now();
     }
-    this.options.onEvent?.(event);
-    this.activeRun?.onEvent?.(event);
+    try {
+      this.options.onEvent?.(event);
+      this.activeRun?.onEvent?.(event);
+    } catch (error) {
+      // Nobody else catches this, and the run would wait for an end that nobody has noticed.
+      this.activeRun?.resolveSettled({
+        type: "process_exit",
+        error: error instanceof Error ? error.message : String(error),
+      });
+      return;
+    }
     if (event.type === "agent_settled") this.activeRun?.resolveSettled(event);
   }
 
@@ -1428,7 +1444,7 @@ function extractAssistantText(events: readonly EngineAdapterEvent[]): string {
 
 /** Engine can accept a prompt and still settle after a provider error. Surface
  * that terminal error so the host cannot record an empty failed turn as a
- * successful run. */
+ * successful run. An answer that broke off and was asked for again does not count. */
 function extractEngineRunError(
   events: readonly EngineAdapterEvent[],
 ): string | undefined {
@@ -1463,6 +1479,12 @@ function extractEngineRunError(
       if (typeof message === "string" && message.trim().length > 0)
         return message;
     }
+    if (
+      event.type === "message_end" &&
+      isRecord(raw.message) &&
+      raw.message.role === "assistant"
+    )
+      return undefined;
   }
   return undefined;
 }
@@ -1522,10 +1544,11 @@ export function buildPermissionExtension(
   const aliases = options.includeCompatibilityTools
     ? compatibilityToolsSource()
     : "";
-  return `import { promises as fs, lstatSync, realpathSync } from "node:fs";
-import { homedir } from "node:os";
+  return `import { promises as fs, existsSync, lstatSync, readdirSync, realpathSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
+${aliases && `import { ${ENGINE_TOOL_IMPORTS.join(", ")} } from "@tsunami/coding-agent";`}
 
 const ROOT = ${root};
 const MODE = ${mode};
@@ -1563,7 +1586,8 @@ export function dangerousCommand(value) {
   return DANGEROUS_COMMAND_PATTERNS.some((pattern) => pattern.test(value));
 }
 
-const MUTATING_TOOLS = ["write", "edit", "bash", "powershell", "write_file", "run_command", "sci_run_script", "sci_ingest", "sci_radar_scan", "sci_card_extract", "sci_card_add"];
+const SCI_RISKS = ${JSON.stringify(SCI_MUTATION_RISKS)};
+const MUTATING_TOOLS = ["write", "edit", "bash", "powershell", "write_file", "run_command", ...Object.keys(SCI_RISKS)];
 const FILE_TOOLS = ["read", "write", "edit", "grep", "find", "ls", "read_file", "write_file", "list_files", "search_files"];
 const OPTIONAL_PATH_TOOLS = ["grep", "find", "ls", "list_files", "search_files"];
 const SHELL_TOOLS = ["bash", "powershell", "run_command"];
@@ -1577,17 +1601,25 @@ export function decision(event) {
   const invalidPath = FILE_TOOLS.includes(name) && (typeof effectivePath !== "string" || !effectivePath.trim() || effectivePath.includes(String.fromCharCode(0)));
   const command = input.command ?? input.cmd;
   const invalidCommand = SHELL_TOOLS.includes(name) && (typeof command !== "string" || !command.trim() || command.includes(String.fromCharCode(0)));
-  const boundary = FILE_TOOLS.includes(name) && !invalidPath ? pathBoundary(name, effectivePath) : { outside: false };
+  // What goes into the library can be read there.
+  const source = name === "sci_ingest" && typeof input.source === "string" ? input.source.replace(/^~(?=$|[\\\\/])/, homedir()) : undefined;
+  const boundary = FILE_TOOLS.includes(name) && !invalidPath ? pathBoundary(name, effectivePath) : source ? pathBoundary(name, source) : { outside: false };
   const invalid = invalidPath ? "A valid non-empty file path is required." : invalidCommand ? "A valid non-empty shell command is required." : boundary.invalid;
   const outside = boundary.outside;
   const dangerous = SHELL_TOOLS.includes(name) && dangerousCommand(command);
   const external = name.startsWith("mcp_");
   const mutating = MUTATING_TOOLS.includes(name) || VAULT_MUTATIONS.includes(name) || external;
   // auto also asks for external MCP effects; server annotations are not a trust boundary.
+  // It asks before the library is changed or a script runs, too.
   // full: only escapes from the project root; yolo: nothing.
-  const needsApproval = MODE === "ask" ? mutating || outside : MODE === "auto" ? dangerous || outside || external : MODE === "full" ? outside : false;
-  const risk = outside ? "The target is outside the project root." : external ? "An external MCP server may read, modify or transmit data." : dangerous ? "The command may have destructive or external side effects." : "The agent requested a mutating operation.";
-  return { needsApproval, risk, name, input, invalid };
+  const needsApproval = MODE === "ask" ? mutating || outside : MODE === "auto" ? dangerous || outside || external || Object.hasOwn(SCI_RISKS, name) : MODE === "full" ? outside : false;
+  const risk = SCI_RISKS[name] ?? (outside ? "The target is outside the project root." : external ? "An external MCP server may read, modify or transmit data." : dangerous ? "The command may have destructive or external side effects." : "The agent requested a mutating operation.");
+  return { needsApproval, risk, name, input, invalid, enginePath: typeof input.path === "string" ? boundary.enginePath : undefined, target: boundary.target };
+}
+
+// The model reads the name of the file, not the URL that carried it to the Engine.
+function named(content, url, name) {
+  return content.map((block) => block.type === "text" ? { ...block, text: block.text.replaceAll(url, name) } : block);
 }
 
 export default function tsunamiPermissionExtension(engine) {
@@ -1600,6 +1632,9 @@ export default function tsunamiPermissionExtension(engine) {
         ALLOWED_TOOLS.includes(name) && (!READ_ONLY_TOOLS || READ_ONLY_TOOLS.includes(name))));
     });
   }
+  engine.on("before_agent_start", (event) => {
+    skillPaths = (event.systemPromptOptions.skills ?? []).map(({ filePath, baseDir }) => path.basename(filePath) === "SKILL.md" ? baseDir : filePath);
+  });
   engine.on("tool_call", async (event, ctx) => {
     const current = decision(event);
     if (ALLOWED_TOOLS && !ALLOWED_TOOLS.includes(current.name)) {
@@ -1609,15 +1644,28 @@ export default function tsunamiPermissionExtension(engine) {
       return { block: true, reason: "Plan mode is read-only; " + current.name + " is not available until the plan is executed." };
     }
     if (current.invalid) return { block: true, reason: current.invalid };
-    if (!current.needsApproval) return;
+    const allow = () => {
+      if (!current.enginePath) return;
+      const typed = event.input.path;
+      redirected.set(event.toolCallId, [current.enginePath, path.isAbsolute(typed) ? current.target : path.relative(ROOT, current.target) || "."]);
+      event.input.path = current.enginePath;
+    };
+    if (!current.needsApproval) return allow();
     if (!ctx.hasUI) return { block: true, terminate: true, reason: "TSUNAMI cannot approve this operation while the UI is unavailable." };
     const request = JSON.stringify({ tool: current.name, args: current.input, risk: current.risk });
     try {
       const approved = await ctx.ui.confirm("TSUNAMI permission", request);
-      if (approved !== true) return { block: true, terminate: MODE === "ask", reason: "TSUNAMI permission was denied." };
+      if (approved !== true) return { block: true, reason: "The user refused this operation. Do not try to reach the same effect in another way; go on without it, or ask the user how to proceed." };
     } catch {
       return { block: true, terminate: true, reason: "TSUNAMI could not obtain approval; the operation was blocked." };
     }
+    allow();
+  });
+  const redirected = new Map();
+  engine.on("tool_result", (event) => {
+    const [url, name] = redirected.get(event.toolCallId) ?? [];
+    if (!redirected.delete(event.toolCallId)) return;
+    return { content: named(event.content, url, name) };
   });
 
 ${aliases}
@@ -1625,17 +1673,22 @@ ${aliases}
 `;
 }
 
+/** What the compatibility tools take from the Engine, which resolves its own name for extensions. */
+const ENGINE_TOOL_IMPORTS = [
+  "createBashToolDefinition",
+  "createLocalBashOperations",
+  "createLocalPowerShellOperations",
+  "createPowerShellToolDefinition",
+  "createReadToolDefinition",
+  "DEFAULT_MAX_BYTES",
+  "DEFAULT_MAX_LINES",
+  "formatSize",
+];
+
 function compatibilityToolsSource(): string {
   return `
 function result(text, details) {
   return { content: [{ type: "text", text: String(text) }], details };
-}
-
-function safeTarget(value) {
-  const absolute = path.resolve(ROOT, String(value ?? ""));
-  const relative = path.relative(ROOT, absolute);
-  if (relative === ".." || relative.startsWith(".." + path.sep) || path.isAbsolute(relative)) throw new Error("Path is outside the project root");
-  return absolute;
 }
 
 engine.registerTool({
@@ -1644,36 +1697,64 @@ engine.registerTool({
   description: "Write UTF-8 content to a file in the project.",
   parameters: { type: "object", properties: { path: { type: "string" }, content: { type: "string" } }, required: ["path", "content"] },
   async execute(_id, params) {
-    const target = safeTarget(params.path);
+    // Its place was judged before the call came here.
+    const target = targetPath("write_file", path.resolve(ROOT, String(params.path)));
     await fs.mkdir(path.dirname(target), { recursive: true });
     await fs.writeFile(target, String(params.content), "utf8");
-    return result("Wrote " + path.relative(ROOT, target));
+    // The project may be open under another name than the one in this path.
+    const [folder, file] = [realPath(ROOT), physicalPath(target)];
+    return result("Wrote " + (contained(folder, file) ? path.relative(folder, file) : target));
   },
 });
 
 engine.registerTool({
   name: "read_file",
   label: "Read file",
-  description: "Read a UTF-8 text file from the project.",
-  parameters: { type: "object", properties: { path: { type: "string" } }, required: ["path"] },
-  async execute(_id, params) {
-    const target = safeTarget(params.path);
-    return result(await fs.readFile(target, "utf8"));
+  description: "Read a UTF-8 text file from the project. Output is truncated to " + DEFAULT_MAX_LINES + " lines or " + formatSize(DEFAULT_MAX_BYTES) + " (whichever is hit first). Use offset/limit for large files.",
+  parameters: { type: "object", properties: { path: { type: "string" }, offset: { type: "number" }, limit: { type: "number" } }, required: ["path"] },
+  async execute(id, params, signal, onUpdate, ctx) {
+    // Its place was judged before the call came here.
+    const target = targetPath("read_file", path.resolve(ROOT, String(params.path)));
+    const url = pathToFileURL(target).href;
+    const read = await createReadToolDefinition(ROOT).execute(id, { ...params, path: url }, signal, onUpdate, ctx);
+    return { ...read, content: named(read.content, url, path.isAbsolute(String(params.path)) ? target : path.relative(ROOT, target)) };
   },
 });
+
+const COMMAND_TOOLS = ["run_command", "git_status", "git_diff"];
+const WINDOWS = process.platform === "win32";
+
+// The shell tool of the Engine bounds the output and ends everything that the command has started.
+async function runInShell(id, command, timeout, signal, onUpdate, ctx) {
+  let exitCode = null;
+  const local = WINDOWS ? createLocalPowerShellOperations() : createLocalBashOperations();
+  const operations = {
+    async exec(...call) {
+      const ended = await local.exec(...call);
+      exitCode = ended.exitCode;
+      return ended;
+    },
+  };
+  const shell = (WINDOWS ? createPowerShellToolDefinition : createBashToolDefinition)(ROOT, { operations });
+  try {
+    const { content, details } = await shell.execute(id, { command, timeout: timeout / 1000 }, signal, onUpdate, ctx);
+    return { content, details: { ...details, exitCode, killed: false } };
+  } catch (error) {
+    return result(error.message, { exitCode, killed: exitCode === null, failed: true });
+  }
+}
+
+// The Engine drops the details of a tool that throws, and with them the exit code.
+engine.on("tool_result", (event) =>
+  COMMAND_TOOLS.includes(event.toolName) && event.details?.failed ? { isError: true } : undefined);
 
 engine.registerTool({
   name: "run_command",
   label: "Run command",
-  description: "Run a command in the project working directory.",
+  description: "Run a command in the project working directory. Returns stdout and stderr. Output is truncated to last " + DEFAULT_MAX_LINES + " lines or " + formatSize(DEFAULT_MAX_BYTES) + " (whichever is hit first). If truncated, full output is saved to a temp file.",
   parameters: { type: "object", properties: { command: { type: "string" }, timeoutMs: { type: "number" } }, required: ["command"] },
-  async execute(_id, params, signal, _onUpdate, ctx) {
-    const command = String(params.command);
-    const executable = process.platform === "win32" ? "powershell.exe" : "sh";
-    const args = process.platform === "win32" ? ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", command] : ["-lc", command];
-    const executed = await engine.exec(executable, args, { cwd: ROOT, signal, timeout: Number(params.timeoutMs ?? 120000) });
-    return result((executed.stdout + executed.stderr).trim() || "(no output)", { exitCode: executed.code, killed: executed.killed });
-  },
+  execute: (id, params, signal, onUpdate, ctx) =>
+    runInShell(id, String(params.command), Number(params.timeoutMs ?? 120000), signal, onUpdate, ctx),
 });
 
 engine.registerTool({
@@ -1681,12 +1762,8 @@ engine.registerTool({
   label: "Git status",
   description: "Show the current Git status.",
   parameters: { type: "object", properties: {} },
-  async execute(_id, _params, signal, _onUpdate, ctx) {
-    const executable = process.platform === "win32" ? "powershell.exe" : "sh";
-    const args = process.platform === "win32" ? ["-NoProfile", "-NonInteractive", "-Command", "git status --short --branch"] : ["-lc", "git status --short --branch"];
-    const executed = await engine.exec(executable, args, { cwd: ROOT, signal, timeout: 30000 });
-    return result((executed.stdout + executed.stderr).trim() || "(clean)", { exitCode: executed.code, killed: executed.killed });
-  },
+  execute: (id, _params, signal, onUpdate, ctx) =>
+    runInShell(id, "git -c core.quotePath=false status --short --branch", 30000, signal, onUpdate, ctx),
 });
 
 engine.registerTool({
@@ -1694,13 +1771,8 @@ engine.registerTool({
   label: "Git diff",
   description: "Show the current Git diff.",
   parameters: { type: "object", properties: { staged: { type: "boolean" } } },
-  async execute(_id, params, signal, _onUpdate, ctx) {
-    const command = params.staged ? "git diff --cached" : "git diff";
-    const executable = process.platform === "win32" ? "powershell.exe" : "sh";
-    const args = process.platform === "win32" ? ["-NoProfile", "-NonInteractive", "-Command", command] : ["-lc", command];
-    const executed = await engine.exec(executable, args, { cwd: ROOT, signal, timeout: 30000 });
-    return result((executed.stdout + executed.stderr).trim() || "(no changes)", { exitCode: executed.code, killed: executed.killed });
-  },
+  execute: (id, params, signal, onUpdate, ctx) =>
+    runInShell(id, "git -c core.quotePath=false diff" + (params.staged ? " --cached" : ""), 30000, signal, onUpdate, ctx),
 });
 `;
 }

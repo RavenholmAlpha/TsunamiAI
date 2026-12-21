@@ -1,9 +1,10 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import type { Language, RunEvent } from "../../shared/contracts.js";
 import type {
-  SciBatchIngestResult,
   SciBlockRecord,
+  SciCardPage,
   SciDoctorReport,
+  SciDocumentPage,
   SciDocumentSummary,
   SciEmbeddingProfile,
   SciFederatedKbStats,
@@ -11,11 +12,21 @@ import type {
   SciKbScope,
   SciMethodCard,
   SciRadarEntry,
+  SciRadarPage,
   SciRouteResult,
-  SciSourceFilePayload,
 } from "../../shared/sci-contracts.js";
+import { emptyRouteText } from "../../shared/sci-report-labels.js";
 import type { DockRequest } from "../RightDock";
+import { describeFailure } from "../ui/TechnicalErrorDetails";
+import { LibraryFaults } from "./LibraryFaults";
+import { LibraryList } from "./LibraryList";
+import { LibraryTaskList } from "./LibraryTaskList";
+import { LoadFailure } from "./LoadFailure";
+import { type LoadPage, useLoaded, usePagedList } from "./libraryData";
+import { useLibraryTasks } from "./libraryTasks";
+import { doctorFaults, explainKernelError } from "./libraryTaskText";
 import { PdfPageViewer } from "./PdfPageViewer";
+import { readSourceFile } from "./sourceFile";
 
 type SubTab = "route" | "docs" | "radar" | "cards" | "vector";
 
@@ -28,6 +39,13 @@ export interface LiteraturePanelProps {
   focusSeq?: number;
   onInsertPrompt?: (text: string) => void;
 }
+
+const documentKey = (item: SciDocumentSummary) =>
+  `${item.kb_scope ?? "kb"}-${item.document_id}`;
+const radarKey = (item: SciRadarEntry) =>
+  `${item.kb_scope ?? "kb"}-${item.radar_id}`;
+const cardKey = (item: SciMethodCard) =>
+  `${item.kb_scope ?? "kb"}-${item.card_id}`;
 
 export function LiteraturePanel({
   projectId,
@@ -44,6 +62,7 @@ export function LiteraturePanel({
   const [ingestTargetScope, setIngestTargetScope] =
     useState<SciKbScope>("global");
   const [busy, setBusy] = useState(false);
+  const [storing, setStoring] = useState(false);
   const [dragOver, setDragOver] = useState(false);
   const [error, setError] = useState<string>();
 
@@ -65,15 +84,6 @@ export function LiteraturePanel({
     snippet?: string;
   }>();
 
-  // Corpus / stats / radar / cards / doctor / external authorized roots
-  const [kbStats, setKbStats] = useState<SciFederatedKbStats>();
-  const [documents, setDocuments] = useState<SciDocumentSummary[]>([]);
-  const [radarEntries, setRadarEntries] = useState<SciRadarEntry[]>([]);
-  const [cards, setCards] = useState<SciMethodCard[]>([]);
-  const [profiles, setProfiles] = useState<SciEmbeddingProfile[]>([]);
-  const [doctor, setDoctor] = useState<SciDoctorReport>();
-  const [externalRoots, setExternalRoots] = useState<string[]>([]);
-
   // Forms
   const [ingestSource, setIngestSource] = useState("");
   const [ingestId, setIngestId] = useState("");
@@ -84,64 +94,126 @@ export function LiteraturePanel({
   const effectiveScope: SciKbQueryScope = projectId ? queryScope : "global";
 
   const scopeBaseParams = useCallback(
-    (scopeOverride?: SciKbQueryScope): Record<string, unknown> => ({
+    (): Record<string, unknown> => ({
       ...(projectId ? { projectId } : {}),
-      scope: scopeOverride ?? effectiveScope,
+      scope: effectiveScope,
     }),
     [projectId, effectiveScope],
   );
+  const showFailure = useCallback(
+    (reason: unknown) =>
+      setError(explainKernelError(describeFailure(reason, language), language)),
+    [language],
+  );
 
-  const loadCorpus = useCallback(async () => {
-    setError(undefined);
-    const params = scopeBaseParams();
-    try {
-      const [statsRes, docRes, radRes, cardRes, profRes, docHealth, extRes] =
-        await Promise.all([
-          request("sciKbStats", projectId ? { projectId } : {}).catch(
-            () => undefined,
-          ),
-          request("sciDocuments", params).catch(() => ({
-            documents: [],
-          })),
-          request("sciRadarList", params).catch(() => ({ entries: [] })),
-          request("sciCards", params).catch(() => ({ cards: [] })),
-          request("sciProfiles", params).catch(() => ({ profiles: [] })),
-          request("sciDoctor", projectId ? { projectId } : {}).catch(
-            () => undefined,
-          ),
-          request("sciExternalRoots", projectId ? { projectId } : {}).catch(
-            () => ({
-              roots: [],
-            }),
-          ),
-        ]);
-      if (
-        statsRes &&
-        typeof statsRes === "object" &&
-        "combined" in statsRes &&
-        "global" in statsRes &&
-        "project" in statsRes
-      ) {
-        setKbStats(statsRes as SciFederatedKbStats);
-      }
-      setDocuments(
-        (docRes as { documents?: SciDocumentSummary[] })?.documents ?? [],
-      );
-      setRadarEntries((radRes as { entries?: SciRadarEntry[] })?.entries ?? []);
-      setCards((cardRes as { cards?: SciMethodCard[] })?.cards ?? []);
-      setProfiles(
-        (profRes as { profiles?: SciEmbeddingProfile[] })?.profiles ?? [],
-      );
-      if (docHealth) setDoctor(docHealth as SciDoctorReport);
-      setExternalRoots((extRes as { roots?: string[] })?.roots ?? []);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-    }
-  }, [projectId, request, scopeBaseParams]);
+  // What the library holds. A project folder that is gone is an error only to a
+  // request for the project alone: beside the global library it counts as empty.
+  const projectOnly = effectiveScope === "project";
+  const stats = useLoaded(
+    useCallback(
+      () =>
+        request("sciKbStats", {
+          ...(projectId ? { projectId } : {}),
+          ...(projectOnly ? { scope: "project" } : {}),
+        }) as Promise<SciFederatedKbStats>,
+      [projectId, projectOnly, request],
+    ),
+  );
+  const documents = usePagedList(
+    useCallback<LoadPage<SciDocumentSummary>>(
+      async (page) => {
+        const found = (await request("sciDocuments", {
+          ...scopeBaseParams(),
+          ...page,
+        })) as SciDocumentPage;
+        return { items: found.documents, total: found.total };
+      },
+      [request, scopeBaseParams],
+    ),
+    documentKey,
+    tab === "docs",
+  );
+  const radarEntries = usePagedList(
+    useCallback<LoadPage<SciRadarEntry>>(
+      async (page) => {
+        const found = (await request("sciRadarList", {
+          ...scopeBaseParams(),
+          ...page,
+        })) as SciRadarPage;
+        return { items: found.entries, total: found.total };
+      },
+      [request, scopeBaseParams],
+    ),
+    radarKey,
+    tab === "radar",
+  );
+  const cards = usePagedList(
+    useCallback<LoadPage<SciMethodCard>>(
+      async (page) => {
+        const found = (await request("sciCards", {
+          ...scopeBaseParams(),
+          ...page,
+        })) as SciCardPage;
+        return { items: found.cards, total: found.total };
+      },
+      [request, scopeBaseParams],
+    ),
+    cardKey,
+    tab === "cards",
+  );
+  const externalRoots = useLoaded(
+    useCallback(
+      async () =>
+        (
+          (await request(
+            "sciExternalRoots",
+            projectId ? { projectId } : {},
+          )) as { roots: string[] }
+        ).roots,
+      [projectId, request],
+    ),
+    tab === "radar",
+  );
+  const profiles = useLoaded(
+    useCallback(
+      async () =>
+        (
+          (await request("sciProfiles", scopeBaseParams())) as {
+            profiles: SciEmbeddingProfile[];
+          }
+        ).profiles,
+      [request, scopeBaseParams],
+    ),
+    tab === "vector",
+  );
+  const doctor = useLoaded(
+    useCallback(
+      () =>
+        request(
+          "sciDoctor",
+          projectId ? { projectId } : {},
+        ) as Promise<SciDoctorReport>,
+      [projectId, request],
+    ),
+    tab === "vector",
+  );
 
-  useEffect(() => {
-    void loadCorpus();
-  }, [loadCorpus]);
+  const reloadLibrary = () => {
+    void stats.reload();
+    if (tab === "docs") documents.reload();
+    if (tab === "radar") radarEntries.reload();
+    if (tab === "cards") cards.reload();
+  };
+  const latestReload = useRef(reloadLibrary);
+  latestReload.current = reloadLibrary;
+  const reloadTimer = useRef<number>(undefined);
+  // The end of a task is seen by polling and announced by up to two events: reload once.
+  const onLibraryChange = useCallback(() => {
+    window.clearTimeout(reloadTimer.current);
+    reloadTimer.current = window.setTimeout(() => latestReload.current(), 100);
+  }, []);
+  useEffect(() => () => window.clearTimeout(reloadTimer.current), []);
+  const library = useLibraryTasks(projectId, request, onLibraryChange);
 
   const runRoute = async () => {
     if (!rawQuery.trim()) return;
@@ -163,7 +235,7 @@ export function LiteraturePanel({
       })) as SciRouteResult;
       setRouteResult(res);
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      showFailure(err);
     } finally {
       setBusy(false);
     }
@@ -184,12 +256,12 @@ export function LiteraturePanel({
           setPdfPreview(undefined);
         }
       } catch (err) {
-        setError(err instanceof Error ? err.message : String(err));
+        showFailure(err);
       } finally {
         setBusy(false);
       }
     },
-    [projectId, request],
+    [projectId, request, showFailure],
   );
 
   useEffect(() => {
@@ -200,26 +272,26 @@ export function LiteraturePanel({
 
   useEffect(() => {
     if (!subscribe) return;
+    // Events of other projects count too: they may have changed the global library.
     return subscribe((event) => {
-      if (event.projectId && projectId && event.projectId !== projectId) return;
       if (
+        event.type === "sci.task.finished" ||
         event.type === "sci.ingest.completed" ||
         event.type === "sci.radar.completed"
-      ) {
-        void loadCorpus();
-      }
+      )
+        onLibraryChange();
     });
-  }, [subscribe, projectId, loadCorpus]);
+  }, [subscribe, onLibraryChange]);
 
   const openBlockPdfPage = async (block: SciBlockRecord) => {
     setBusy(true);
     setError(undefined);
     try {
-      const file = (await request("sciReadSourceFile", {
+      const file = await readSourceFile(request, {
         ...(projectId ? { projectId } : {}),
         relativePath: block.relative_path,
         ...(block.kb_scope ? { kbScope: block.kb_scope } : {}),
-      })) as SciSourceFilePayload;
+      });
       if (!file.base64) {
         throw new Error(zh ? "该文件不是可预览 PDF" : "File is not a PDF");
       }
@@ -230,97 +302,41 @@ export function LiteraturePanel({
         snippet: block.text.replace(/\s+/g, " ").slice(0, 140),
       });
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      showFailure(err);
     } finally {
       setBusy(false);
     }
   };
 
-  const runBatchFeed = async (
+  const startImport = (
     sources: string[],
-    targetScopeOverride?: SciKbScope,
+    targetScope: SciKbScope = projectId ? ingestTargetScope : "global",
   ) => {
-    const cleaned = sources.map((s) => s.trim()).filter(Boolean);
-    if (cleaned.length === 0) return;
-    const targetScope: SciKbScope =
-      targetScopeOverride ?? (projectId ? ingestTargetScope : "global");
-    setBusy(true);
-    setError(undefined);
-    setStatusNotice(undefined);
-    try {
-      const res = (await request("sciBatchIngest", {
+    setTab("docs");
+    void library.start({
+      method: "sciBatchIngest",
+      params: {
         ...(projectId ? { projectId } : {}),
-        sources: cleaned,
+        sources,
         scope: targetScope,
         docRole: ingestRole,
         autoExtractCards: true,
         autoEmbed: true,
-      })) as SciBatchIngestResult;
-      const scopeName =
-        targetScope === "global"
-          ? zh
-            ? "全局知识库"
-            : "Global KB"
-          : zh
-            ? "当前项目库"
-            : "Project KB";
-      if (res.ingested_count > 0) {
-        const skipPart =
-          res.skipped_count > 0
-            ? zh
-              ? `（跳过 ${res.skipped_count} 篇重复）`
-              : ` (${res.skipped_count} duplicates skipped)`
-            : "";
-        const failPart =
-          res.failed_count > 0
-            ? zh
-              ? ` · ${res.failed_count} 篇失败`
-              : ` · ${res.failed_count} failed`
-            : "";
-        setStatusNotice(
-          zh
-            ? `已喂入${scopeName} ${res.ingested_count} 篇文献${skipPart} · 切分 ${res.blocks_added} 知识块 · 自动提炼 ${res.cards_created} 张四元方法卡${failPart}`
-            : `Fed ${res.ingested_count} doc(s) into ${scopeName}${skipPart} · ${res.blocks_added} blocks · ${res.cards_created} 4-tuple MethodCards extracted${failPart}`,
-        );
-      } else if (res.skipped_count > 0) {
-        setStatusNotice(
-          zh
-            ? `所选 ${res.skipped_count} 篇文献已在${scopeName}中（SHA-256 自动去重）`
-            : `All ${res.skipped_count} selected file(s) are already in ${scopeName} (SHA-256 deduplicated)`,
-        );
-      } else if (res.failed_count > 0) {
-        setError(
-          res.failed
-            .slice(0, 2)
-            .map((f) => `${f.source}: ${f.error}`)
-            .join(" | "),
-        );
-      }
-      await loadCorpus();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setBusy(false);
-    }
+      },
+    });
   };
 
   const handlePickFilesFeed = async () => {
     const picked = await window.tsunami?.pickLiteratureFiles?.();
-    if (!picked || picked.length === 0) return;
-    setTab("docs");
-    await runBatchFeed(picked);
+    if (picked?.length) startImport(picked);
   };
 
   const handlePickFolderFeed = async () => {
-    const picked =
-      (await window.tsunami?.pickLiteratureFolder?.()) ??
-      (await window.tsunami?.pickProject?.());
-    if (!picked) return;
-    setTab("docs");
-    await runBatchFeed([picked]);
+    const picked = await window.tsunami?.pickLiteratureFolder?.();
+    if (picked) startImport([picked]);
   };
 
-  const handleDropFiles = async (event: React.DragEvent<HTMLDivElement>) => {
+  const handleDropFiles = (event: React.DragEvent<HTMLDivElement>) => {
     event.preventDefault();
     event.stopPropagation();
     setDragOver(false);
@@ -342,70 +358,68 @@ export function LiteraturePanel({
       );
       return;
     }
-    await runBatchFeed(paths);
+    startImport(paths);
   };
 
   const handlePromoteDocToGlobal = async (documentId: string) => {
     if (!projectId) return;
-    setBusy(true);
+    setStoring(true);
     setError(undefined);
     setStatusNotice(undefined);
     try {
       const res = (await request("sciPromoteDocToGlobal", {
         projectId,
         documentId,
-      })) as { cards_created?: number };
+      })) as {
+        cards_created?: number;
+        already_ingested?: boolean;
+        document?: { document_id?: string };
+      };
       setStatusNotice(
-        zh
-          ? `已将「${documentId}」升至全局知识库 · 同步 ${res.cards_created ?? 0} 张方法卡，跨所有项目生效`
-          : `Promoted "${documentId}" to Global KB · ${res.cards_created ?? 0} MethodCards synced across all projects`,
+        res.already_ingested
+          ? zh
+            ? `全局知识库中已有这篇文献（${res.document?.document_id ?? documentId}），没有重复保存。`
+            : `The global library already has this paper (${res.document?.document_id ?? documentId}); nothing was stored again.`
+          : zh
+            ? `已将「${documentId}」升至全局知识库 · 同步 ${res.cards_created ?? 0} 张方法卡，跨所有项目生效`
+            : `Promoted "${documentId}" to Global KB · ${res.cards_created ?? 0} MethodCards synced across all projects`,
       );
-      await loadCorpus();
+      onLibraryChange();
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      showFailure(err);
+    } finally {
+      setStoring(false);
+    }
+  };
+
+  const saveExternalRoots = async (roots: string[]) => {
+    setBusy(true);
+    setError(undefined);
+    try {
+      await request("sciUpdateExternalRoots", {
+        ...(projectId ? { projectId } : {}),
+        roots,
+      });
+      await externalRoots.reload();
+      return true;
+    } catch (err) {
+      showFailure(err);
+      return false;
     } finally {
       setBusy(false);
     }
   };
 
-  const addExternalRoot = async () => {
+  const addExternalRoot = async (known: string[]) => {
     const picked = await window.tsunami?.pickProject?.();
     if (!picked) return;
-    setBusy(true);
-    setError(undefined);
-    try {
-      const next = [...new Set([...externalRoots, picked])];
-      const res = (await request("sciUpdateExternalRoots", {
-        ...(projectId ? { projectId } : {}),
-        roots: next,
-      })) as { roots?: string[] };
-      setExternalRoots(res.roots ?? next);
+    if (await saveExternalRoots([...new Set([...known, picked])])) {
       setRadarSource(picked);
       setStatusNotice(
         zh
           ? `已授权全局外部文献目录：${picked}`
           : `Authorized external literature folder: ${picked}`,
       );
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const removeExternalRoot = async (rootToRemove: string) => {
-    setBusy(true);
-    try {
-      const next = externalRoots.filter((r) => r !== rootToRemove);
-      const res = (await request("sciUpdateExternalRoots", {
-        ...(projectId ? { projectId } : {}),
-        roots: next,
-      })) as { roots?: string[] };
-      setExternalRoots(res.roots ?? next);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setBusy(false);
     }
   };
 
@@ -419,7 +433,7 @@ export function LiteraturePanel({
     if (!src) return;
     const targetScope: SciKbScope =
       scopeOverride ?? (projectId ? ingestTargetScope : "global");
-    setBusy(true);
+    setStoring(true);
     setError(undefined);
     setStatusNotice(undefined);
     try {
@@ -436,91 +450,72 @@ export function LiteraturePanel({
         document_id?: string;
         block_count?: number;
         cards_created?: number;
+        already_ingested?: boolean;
       };
       setStatusNotice(
-        zh
-          ? `已入库${targetScope === "global" ? "全局知识库" : "当前项目"}：${res.document_id ?? docId}（${res.block_count ?? 0} 块 · ${res.cards_created ?? 0} 张方法卡）`
-          : `Ingested into ${targetScope} KB: ${res.document_id ?? docId} (${res.block_count ?? 0} blocks · ${res.cards_created ?? 0} MethodCards)`,
+        res.already_ingested
+          ? zh
+            ? `${targetScope === "global" ? "全局知识库" : "当前项目的知识库"}中已有这篇文献（${res.document_id}），没有重复入库。`
+            : `The ${targetScope} library already has this paper (${res.document_id}); nothing was stored again.`
+          : zh
+            ? `已入库${targetScope === "global" ? "全局知识库" : "当前项目"}：${res.document_id ?? docId}（${res.block_count ?? 0} 块 · ${res.cards_created ?? 0} 张方法卡）`
+            : `Ingested into ${targetScope} KB: ${res.document_id ?? docId} (${res.block_count ?? 0} blocks · ${res.cards_created ?? 0} MethodCards)`,
       );
       setIngestSource("");
       setIngestId("");
-      await loadCorpus();
+      onLibraryChange();
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      showFailure(err);
     } finally {
-      setBusy(false);
+      setStoring(false);
     }
   };
 
-  const handleRadarScan = async () => {
-    if (!radarSource.trim()) return;
-    setBusy(true);
-    setError(undefined);
-    setStatusNotice(undefined);
-    try {
-      const res = (await request("sciRadarScan", {
+  const startRadarScan = (source: string, batchId?: string) =>
+    void library.start({
+      method: "sciRadarScan",
+      params: {
         ...(projectId ? { projectId } : {}),
-        source: radarSource.trim(),
+        source,
+        ...(batchId ? { batchId } : {}),
         scope: "global",
-      })) as { scanned_files?: number; total_radar_entries?: number };
-      setStatusNotice(
-        zh
-          ? `L0 零拷贝扫描完成：本次 ${res.scanned_files ?? 0} 篇，总计 ${res.total_radar_entries ?? 0} 条`
-          : `L0 scan complete: ${res.scanned_files ?? 0} scanned, ${res.total_radar_entries ?? 0} total`,
-      );
-      await loadCorpus();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setBusy(false);
-    }
-  };
+      },
+    });
 
-  const handleCardExtract = async () => {
-    setBusy(true);
-    setError(undefined);
-    try {
-      const res = (await request("sciCardExtract", scopeBaseParams())) as {
-        cards_created?: number;
-      };
-      setStatusNotice(
-        zh
-          ? `已提取四元方法论卡片：${res.cards_created ?? 0} 张`
-          : `Extracted ${res.cards_created ?? 0} 4-tuple MethodCards`,
-      );
-      await loadCorpus();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setBusy(false);
-    }
-  };
+  const startCardExtract = () =>
+    void library.start({
+      method: "sciCardExtract",
+      // Without a scope, the cards of both libraries are extracted.
+      params:
+        effectiveScope === "federated" ? { projectId } : scopeBaseParams(),
+    });
 
-  const handleMaintenance = async (method: "sciCheck" | "sciRebuild") => {
-    setBusy(true);
-    setError(undefined);
-    try {
-      const maintenanceScope: SciKbScope =
-        effectiveScope === "project" && projectId ? "project" : "global";
-      const res = (await request(method, {
+  const startMaintenance = (method: "sciCheck" | "sciRebuild") =>
+    void library.start({
+      method,
+      params: {
         ...(projectId ? { projectId } : {}),
-        scope: maintenanceScope,
-      })) as Record<string, unknown>;
-      setStatusNotice(JSON.stringify(res));
-      await loadCorpus();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setBusy(false);
-    }
-  };
+        scope: effectiveScope === "project" ? "project" : "global",
+      },
+    });
 
+  const {
+    global: globalStats,
+    project: projectStats,
+    combined,
+  } = stats.data ?? {};
   const activeStats =
     effectiveScope === "global"
-      ? kbStats?.global
+      ? globalStats
       : effectiveScope === "project"
-        ? kbStats?.project
-        : kbStats?.combined;
+        ? projectStats
+        : combined;
+  const counted = (label: string, count: number | undefined) =>
+    count === undefined
+      ? label
+      : `${label} (${count.toLocaleString(language)})`;
+
+  const routeHits = Object.values(routeResult?.channels ?? {}).flat().length;
 
   const renderScopePill = (scope?: SciKbScope) => {
     if (!scope) return null;
@@ -553,7 +548,6 @@ export function LiteraturePanel({
           <button
             type="button"
             className="sci-mini-btn primary"
-            disabled={busy}
             onClick={() => void handlePickFilesFeed()}
           >
             {zh ? "+ 喂入文献" : "+ Feed Papers"}
@@ -561,38 +555,53 @@ export function LiteraturePanel({
         </div>
 
         <div className="sci-kb-kpi-grid" aria-label="Knowledge Base Growth">
-          <div className="sci-kb-kpi-cell">
-            <span className="sci-kb-kpi-value">
-              {activeStats?.documents ?? documents.length}
-            </span>
-            <span className="sci-kb-kpi-label">
-              {zh ? "文献快照" : "Papers"}
-            </span>
-          </div>
-          <div className="sci-kb-kpi-cell">
-            <span className="sci-kb-kpi-value">
-              {activeStats?.blocks ??
-                documents.reduce((acc, d) => acc + (d.block_count || 0), 0)}
-            </span>
-            <span className="sci-kb-kpi-label">{zh ? "语义块" : "Blocks"}</span>
-          </div>
-          <div className="sci-kb-kpi-cell">
-            <span className="sci-kb-kpi-value">
-              {activeStats?.method_cards ?? cards.length}
-            </span>
-            <span className="sci-kb-kpi-label">
-              {zh ? "四元方法卡" : "MethodCards"}
-            </span>
-          </div>
-          <div className="sci-kb-kpi-cell">
-            <span className="sci-kb-kpi-value">
-              {activeStats?.domains?.length ?? 0}
-            </span>
-            <span className="sci-kb-kpi-label">
-              {zh ? "覆盖领域" : "Domains"}
-            </span>
-          </div>
+          {(
+            [
+              [zh ? "文献快照" : "Papers", activeStats?.documents],
+              [zh ? "语义块" : "Blocks", activeStats?.blocks],
+              [zh ? "四元方法卡" : "MethodCards", activeStats?.method_cards],
+              [zh ? "覆盖领域" : "Domains", activeStats?.domains.length],
+            ] as const
+          ).map(([label, value]) => (
+            <div key={label} className="sci-kb-kpi-cell">
+              <span className="sci-kb-kpi-value">
+                {value?.toLocaleString(language) ?? "—"}
+              </span>
+              <span className="sci-kb-kpi-label">{label}</span>
+            </div>
+          ))}
         </div>
+        <LoadFailure
+          loaded={stats}
+          what={zh ? "知识库统计" : "The library statistics"}
+          language={language}
+        />
+        {(["global", "project"] as const)
+          .filter((scope) => [scope, "federated"].includes(effectiveScope))
+          .map((scope) => (
+            <LibraryFaults
+              key={scope}
+              stats={scope === "global" ? globalStats : projectStats}
+              name={
+                effectiveScope !== "federated"
+                  ? undefined
+                  : scope === "global"
+                    ? zh
+                      ? "全局知识库"
+                      : "Global library"
+                    : zh
+                      ? "项目知识库"
+                      : "Project library"
+              }
+              language={language}
+              onRebuild={() =>
+                void library.start({
+                  method: "sciRebuild",
+                  params: { ...(projectId ? { projectId } : {}), scope },
+                })
+              }
+            />
+          ))}
 
         {projectId && (
           <div className="sci-scope-bar">
@@ -618,11 +627,11 @@ export function LiteraturePanel({
                 </button>
               ))}
             </div>
-            {(kbStats?.project?.documents ?? 0) > 0 && (
+            {globalStats && projectStats && projectStats.documents > 0 && (
               <span className="sci-kb-kpi-label">
                 {zh
-                  ? `全局 ${kbStats?.global?.documents ?? 0} · 项目 ${kbStats?.project?.documents ?? 0}`
-                  : `Global ${kbStats?.global?.documents ?? 0} · Project ${kbStats?.project?.documents ?? 0}`}
+                  ? `全局 ${globalStats.documents.toLocaleString(language)} · 项目 ${projectStats.documents.toLocaleString(language)}`
+                  : `Global ${globalStats.documents.toLocaleString(language)} · Project ${projectStats.documents.toLocaleString(language)}`}
               </span>
             )}
           </div>
@@ -639,19 +648,17 @@ export function LiteraturePanel({
             ],
             [
               "docs",
-              zh ? `文献 (${documents.length})` : `Docs (${documents.length})`,
+              counted(zh ? "文献" : "Docs", activeStats?.documents),
               zh ? "喂入文献与快照管理" : "Feed & Manage Literature",
             ],
             [
               "radar",
-              zh
-                ? `雷达 (${radarEntries.length})`
-                : `Radar (${radarEntries.length})`,
+              counted(zh ? "雷达" : "Radar", activeStats?.radar_entries),
               zh ? "L0 发现雷达" : "L0 Discovery Radar",
             ],
             [
               "cards",
-              zh ? `方法卡 (${cards.length})` : `Cards (${cards.length})`,
+              counted(zh ? "方法卡" : "Cards", activeStats?.method_cards),
               zh ? "四元方法卡片库" : "4-Tuple MethodCards",
             ],
             [
@@ -685,6 +692,11 @@ export function LiteraturePanel({
           {statusNotice}
         </div>
       )}
+      <LibraryTaskList
+        library={library}
+        language={language}
+        onError={showFailure}
+      />
 
       {inspectedBlock && (
         <div className="sci-verbatim-box">
@@ -746,6 +758,14 @@ export function LiteraturePanel({
             <span className="sci-pill warn">
               D: {inspectedBlock.derivation_status}
             </span>
+            {inspectedBlock.unreadable_reviews && (
+              <span
+                className="sci-pill err"
+                title={inspectedBlock.unreadable_reviews.join("\n")}
+              >
+                {zh ? "有核查记录无法读取" : "A review cannot be read"}
+              </span>
+            )}
           </div>
           <pre className="sci-verbatim-pre">{inspectedBlock.text}</pre>
           {pdfPreview && (
@@ -861,7 +881,21 @@ export function LiteraturePanel({
             </div>
           </div>
 
-          {routeResult && (
+          {routeResult && !routeHits && (
+            <p className="dock-artifact-hint" role="status">
+              {emptyRouteText(
+                {
+                  status: "empty",
+                  translatedTerms: routeResult.query_plan.translated_terms,
+                },
+                zh,
+              )}
+              {zh
+                ? "可以换一个英文名称再检索。"
+                : " Try another English name for it."}
+            </p>
+          )}
+          {routeResult && routeHits > 0 && (
             <>
               <div className="sci-channel-group">
                 <div className="sci-channel-title">
@@ -1061,7 +1095,7 @@ export function LiteraturePanel({
               setDragOver(true);
             }}
             onDragLeave={() => setDragOver(false)}
-            onDrop={(e) => void handleDropFiles(e)}
+            onDrop={handleDropFiles}
           >
             <div className="sci-dropzone-head">
               <strong>
@@ -1099,21 +1133,13 @@ export function LiteraturePanel({
               <button
                 type="button"
                 className="sci-mini-btn primary"
-                disabled={busy}
                 onClick={() => void handlePickFilesFeed()}
               >
-                {busy
-                  ? zh
-                    ? "正在解析入库…"
-                    : "Ingesting…"
-                  : zh
-                    ? "选择文献文件（支持多选）"
-                    : "Select Papers (Multi)"}
+                {zh ? "选择文献文件（支持多选）" : "Select Papers (Multi)"}
               </button>
               <button
                 type="button"
                 className="sci-mini-btn"
-                disabled={busy}
                 onClick={() => void handlePickFolderFeed()}
               >
                 {zh ? "批量导入文件夹" : "Import Folder"}
@@ -1121,16 +1147,14 @@ export function LiteraturePanel({
               <button
                 type="button"
                 className="sci-mini-btn"
-                disabled={busy}
-                onClick={() => void handleCardExtract()}
+                onClick={startCardExtract}
               >
                 {zh ? "重提方法卡" : "Re-extract Cards"}
               </button>
               <button
                 type="button"
                 className="sci-mini-btn"
-                disabled={busy}
-                onClick={() => void loadCorpus()}
+                onClick={reloadLibrary}
               >
                 {zh ? "刷新" : "Refresh"}
               </button>
@@ -1181,27 +1205,42 @@ export function LiteraturePanel({
                 <button
                   type="button"
                   className="sci-mini-btn primary"
-                  disabled={busy || !ingestSource.trim()}
+                  disabled={storing || !ingestSource.trim()}
                   onClick={() => void handleIngest()}
                 >
-                  {zh ? "入库 L1" : "Ingest L1"}
+                  {storing
+                    ? zh
+                      ? "正在入库…"
+                      : "Ingesting…"
+                    : zh
+                      ? "入库 L1"
+                      : "Ingest L1"}
                 </button>
               </div>
+              <p className="sci-dropzone-hint">
+                {zh
+                  ? "这里给出的文件夹会作为一篇文献入库（如 TeX 工程）。要导入许多论文，请用上面的「批量导入文件夹」。"
+                  : "A folder given here becomes one document, such as a TeX project. Use Import Folder above for many papers."}
+              </p>
             </div>
           </details>
 
-          {documents.length === 0 ? (
-            <p className="dock-artifact-hint">
-              {zh
+          <LibraryList
+            list={documents}
+            language={language}
+            what={zh ? "文献列表" : "The list of papers"}
+            searchLabel={
+              zh ? "搜索标题、编号或文件名" : "Search titles, IDs or file names"
+            }
+            empty={
+              zh
                 ? "知识库尚未录入文献。点击上方「选择文献文件」或直接拖入论文 PDF / TeX / Markdown 即可开始累积。"
-                : "No literature ingested yet. Drop PDF / TeX / Markdown files above or use Select Papers to start building your Global KB."}
-            </p>
-          ) : (
-            documents.map((doc) => (
-              <div
-                key={`${doc.kb_scope ?? "kb"}-${doc.document_id}`}
-                className="sci-card"
-              >
+                : "No literature ingested yet. Drop PDF / TeX / Markdown files above or use Select Papers to start building your Global KB."
+            }
+            keyOf={documentKey}
+          >
+            {(doc) => (
+              <div className="sci-card">
                 <div className="sci-card-head">
                   <strong className="sci-card-title">{doc.title}</strong>
                   <div className="sci-row">
@@ -1213,7 +1252,7 @@ export function LiteraturePanel({
                       <button
                         type="button"
                         className="sci-mini-btn primary"
-                        disabled={busy}
+                        disabled={storing}
                         onClick={() =>
                           void handlePromoteDocToGlobal(doc.document_id)
                         }
@@ -1231,8 +1270,8 @@ export function LiteraturePanel({
                   {doc.version_label && <span>{doc.version_label}</span>}
                 </div>
               </div>
-            ))
-          )}
+            )}
+          </LibraryList>
         </>
       )}
 
@@ -1248,65 +1287,65 @@ export function LiteraturePanel({
               <button
                 type="button"
                 className="sci-mini-btn"
-                disabled={busy}
-                onClick={() => void addExternalRoot()}
+                disabled={busy || !externalRoots.data}
+                onClick={() => void addExternalRoot(externalRoots.data ?? [])}
               >
                 {zh ? "+ 授权目录" : "+ Authorize folder"}
               </button>
             </div>
-            {externalRoots.length === 0 ? (
+            <LoadFailure
+              loaded={externalRoots}
+              what={zh ? "已授权目录" : "The authorized folders"}
+              language={language}
+            />
+            {externalRoots.data?.length === 0 && (
               <span className="dock-artifact-hint">
                 {zh
                   ? "可授权本机 Zotero / 论文库目录，支持零拷贝 L0 雷达扫描或一键批量喂入全局知识库。"
                   : "Authorize a local Zotero/papers folder for zero-copy L0 radar scanning or one-click batch feeding into the Global KB."}
               </span>
-            ) : (
-              externalRoots.map((rootPath) => (
-                <div key={rootPath} className="sci-row">
-                  <code className="sci-badge-mono" style={{ flex: 1 }}>
-                    {rootPath}
-                  </code>
-                  <button
-                    type="button"
-                    className="sci-mini-btn primary"
-                    disabled={busy}
-                    onClick={() => void runBatchFeed([rootPath], "global")}
-                  >
-                    {zh ? "批量喂入全局" : "Feed to Global"}
-                  </button>
-                  <button
-                    type="button"
-                    className="sci-mini-btn"
-                    disabled={busy}
-                    onClick={() => {
-                      setRadarSource(rootPath);
-                      void request("sciRadarScan", {
-                        ...(projectId ? { projectId } : {}),
-                        source: rootPath,
-                        batchId: "external",
-                        scope: "global",
-                      })
-                        .then(() => loadCorpus())
-                        .catch((err) =>
-                          setError(
-                            err instanceof Error ? err.message : String(err),
-                          ),
-                        );
-                    }}
-                  >
-                    {zh ? "L0 扫描" : "Scan L0"}
-                  </button>
-                  <button
-                    type="button"
-                    className="sci-mini-btn"
-                    disabled={busy}
-                    onClick={() => void removeExternalRoot(rootPath)}
-                  >
-                    ×
-                  </button>
-                </div>
-              ))
             )}
+            {externalRoots.data?.map((rootPath, _index, roots) => (
+              <div key={rootPath} className="sci-row">
+                <code className="sci-badge-mono" style={{ flex: 1 }}>
+                  {rootPath}
+                </code>
+                <button
+                  type="button"
+                  className="sci-mini-btn primary"
+                  onClick={() => startImport([rootPath], "global")}
+                >
+                  {zh ? "批量喂入全局" : "Feed to Global"}
+                </button>
+                <button
+                  type="button"
+                  className="sci-mini-btn"
+                  onClick={() => {
+                    setRadarSource(rootPath);
+                    startRadarScan(rootPath, "external");
+                  }}
+                >
+                  {zh ? "L0 扫描" : "Scan L0"}
+                </button>
+                <button
+                  type="button"
+                  className="sci-mini-btn"
+                  disabled={busy}
+                  aria-label={
+                    zh
+                      ? `取消授权 ${rootPath}`
+                      : `Remove the authorization of ${rootPath}`
+                  }
+                  onClick={() =>
+                    void saveExternalRoots(
+                      roots.filter((root) => root !== rootPath),
+                    )
+                  }
+                >
+                  ×
+                </button>
+              </div>
+            ))}
           </div>
           <div className="sci-row">
             <input
@@ -1323,47 +1362,59 @@ export function LiteraturePanel({
             <button
               type="button"
               className="sci-mini-btn primary"
-              disabled={busy || !radarSource.trim()}
-              onClick={() => void handleRadarScan()}
+              disabled={!radarSource.trim()}
+              onClick={() => startRadarScan(radarSource.trim())}
             >
               {zh ? "L0 扫描" : "Scan L0"}
             </button>
           </div>
-          {radarEntries.map((entry) => (
-            <div
-              key={`${entry.kb_scope ?? "kb"}-${entry.radar_id}`}
-              className="sci-card"
-            >
-              <div className="sci-card-head">
-                <strong>{entry.title}</strong>
-                <div className="sci-row">
-                  {renderScopePill(entry.kb_scope)}
-                  <span className="sci-pill warn">{entry.parse_quality}</span>
+          <LibraryList
+            list={radarEntries}
+            language={language}
+            what={zh ? "雷达条目" : "The radar entries"}
+            searchLabel={zh ? "搜索标题或路径" : "Search titles or paths"}
+            empty={
+              zh
+                ? "雷达中还没有条目。扫描一个文献目录后，这里会列出其中的论文。"
+                : "The radar is empty. Scan a folder of papers to list them here."
+            }
+            keyOf={radarKey}
+          >
+            {(entry) => (
+              <div className="sci-card">
+                <div className="sci-card-head">
+                  <strong>{entry.title}</strong>
+                  <div className="sci-row">
+                    {renderScopePill(entry.kb_scope)}
+                    <span className="sci-pill warn">{entry.parse_quality}</span>
+                  </div>
                 </div>
+                <div className="sci-card-meta">
+                  <span title={entry.source_root ?? undefined}>
+                    {entry.relative_source_path}
+                  </span>
+                  <span>{entry.doc_role}</span>
+                  {entry.page_count ? <span>{entry.page_count} pp</span> : null}
+                </div>
+                {!entry.relative_source_path.startsWith("ext:") && (
+                  <button
+                    type="button"
+                    className="sci-mini-btn"
+                    disabled={storing}
+                    onClick={() =>
+                      void handleIngest(
+                        entry.relative_source_path,
+                        undefined,
+                        "global",
+                      )
+                    }
+                  >
+                    {zh ? "晋升至全局 L1 快照" : "Promote to Global L1"}
+                  </button>
+                )}
               </div>
-              <div className="sci-card-meta">
-                <span>{entry.relative_source_path}</span>
-                <span>{entry.doc_role}</span>
-                {entry.page_count ? <span>{entry.page_count} pp</span> : null}
-              </div>
-              {!entry.relative_source_path.startsWith("ext:") && (
-                <button
-                  type="button"
-                  className="sci-mini-btn"
-                  disabled={busy}
-                  onClick={() =>
-                    void handleIngest(
-                      entry.relative_source_path,
-                      undefined,
-                      "global",
-                    )
-                  }
-                >
-                  {zh ? "晋升至全局 L1 快照" : "Promote to Global L1"}
-                </button>
-              )}
-            </div>
-          ))}
+            )}
+          </LibraryList>
         </>
       )}
 
@@ -1378,46 +1429,64 @@ export function LiteraturePanel({
             <button
               type="button"
               className="sci-mini-btn primary"
-              disabled={busy}
-              onClick={() => void handleCardExtract()}
+              onClick={startCardExtract}
             >
               {zh ? "重新提取卡片" : "Extract Section Cards"}
             </button>
           </div>
-          {cards.map((card) => (
-            <div
-              key={`${card.kb_scope ?? "kb"}-${card.card_id}`}
-              className="sci-card"
-            >
-              <div className="sci-card-head">
-                <strong>{card.section_title ?? card.card_id}</strong>
-                <div className="sci-row">
-                  {renderScopePill(card.kb_scope)}
-                  <span className="sci-pill">{card.origin_kind ?? "card"}</span>
+          <LibraryList
+            list={cards}
+            language={language}
+            what={zh ? "方法卡列表" : "The list of method cards"}
+            searchLabel={
+              zh
+                ? "搜索章节标题、文献编号或方法内容"
+                : "Search section titles, document IDs or methods"
+            }
+            empty={
+              zh
+                ? "还没有方法卡。导入文献后会自动提取。"
+                : "There are no method cards yet. They are extracted when papers are imported."
+            }
+            keyOf={cardKey}
+          >
+            {(card) => (
+              <div className="sci-card">
+                <div className="sci-card-head">
+                  <strong>{card.section_title ?? card.card_id}</strong>
+                  <div className="sci-row">
+                    {renderScopePill(card.kb_scope)}
+                    <span className="sci-pill">
+                      {card.origin_kind ?? "card"}
+                    </span>
+                  </div>
                 </div>
+                <div style={{ fontSize: 11.5 }}>
+                  <strong>Form:</strong> {card.mathematical_form}
+                </div>
+                <div style={{ fontSize: 11.5 }}>
+                  <strong>Obstacle:</strong> {card.core_obstacle}
+                </div>
+                <div style={{ fontSize: 11.5 }}>
+                  <strong>Effect:</strong> {card.transformation_effect}
+                </div>
+                {card.anchor_block_ids?.[0] && (
+                  <button
+                    type="button"
+                    className="sci-mini-btn"
+                    onClick={() =>
+                      void inspectBlock(
+                        card.anchor_block_ids![0]!,
+                        card.kb_scope,
+                      )
+                    }
+                  >
+                    {zh ? "查看锚点原文" : "Inspect Anchor"}
+                  </button>
+                )}
               </div>
-              <div style={{ fontSize: 11.5 }}>
-                <strong>Form:</strong> {card.mathematical_form}
-              </div>
-              <div style={{ fontSize: 11.5 }}>
-                <strong>Obstacle:</strong> {card.core_obstacle}
-              </div>
-              <div style={{ fontSize: 11.5 }}>
-                <strong>Effect:</strong> {card.transformation_effect}
-              </div>
-              {card.anchor_block_ids?.[0] && (
-                <button
-                  type="button"
-                  className="sci-mini-btn"
-                  onClick={() =>
-                    void inspectBlock(card.anchor_block_ids![0]!, card.kb_scope)
-                  }
-                >
-                  {zh ? "查看锚点原文" : "Inspect Anchor"}
-                </button>
-              )}
-            </div>
-          ))}
+            )}
+          </LibraryList>
         </>
       )}
 
@@ -1430,29 +1499,43 @@ export function LiteraturePanel({
                   ? "内置科学计算与全局向量内核状态"
                   : "Built-in Sci & Global Vector Kernel"}
               </strong>
-              <span
-                className={`sci-pill ${doctor?.sidecarReady ? "ok" : "err"}`}
-              >
-                {doctor?.sidecarReady ? "Sidecar Ready" : "Offline"}
-              </span>
+              {doctor.data && (
+                <span
+                  className={`sci-pill ${doctor.data.sidecarReady ? "ok" : "err"}`}
+                >
+                  {doctor.data.sidecarReady ? "Sidecar Ready" : "Offline"}
+                </span>
+              )}
             </div>
-            {doctor?.global_kb_root && (
+            <LoadFailure
+              loaded={doctor}
+              what={zh ? "内核状态" : "The state of the kernel"}
+              language={language}
+            />
+            {doctorFaults(doctor.data, language).map((fault) => (
+              <div key={fault} className="sci-notice-banner err" role="alert">
+                {fault}
+              </div>
+            ))}
+            {doctor.data?.global_kb_root && (
               <div className="sci-card-meta">
                 <span>{zh ? "全局库路径：" : "Global KB:"}</span>
-                <code className="sci-badge-mono">{doctor.global_kb_root}</code>
-              </div>
-            )}
-            {doctor?.pythonExecutable && (
-              <div className="sci-card-meta">
-                <span>Python ({doctor.pythonSource}):</span>
                 <code className="sci-badge-mono">
-                  {doctor.pythonExecutable}
+                  {doctor.data.global_kb_root}
                 </code>
               </div>
             )}
-            {doctor?.versions && (
+            {doctor.data?.pythonExecutable && (
               <div className="sci-card-meta">
-                {Object.entries(doctor.versions).map(([k, v]) => (
+                <span>Python ({doctor.data.pythonSource}):</span>
+                <code className="sci-badge-mono">
+                  {doctor.data.pythonExecutable}
+                </code>
+              </div>
+            )}
+            {doctor.data?.versions && (
+              <div className="sci-card-meta">
+                {Object.entries(doctor.data.versions).map(([k, v]) => (
                   <span key={k} className="sci-pill">
                     {k} {v}
                   </span>
@@ -1463,16 +1546,14 @@ export function LiteraturePanel({
               <button
                 type="button"
                 className="sci-mini-btn"
-                disabled={busy}
-                onClick={() => void handleMaintenance("sciCheck")}
+                onClick={() => startMaintenance("sciCheck")}
               >
                 {zh ? "深层完整性校验" : "Deep Integrity Check"}
               </button>
               <button
                 type="button"
                 className="sci-mini-btn"
-                disabled={busy}
-                onClick={() => void handleMaintenance("sciRebuild")}
+                onClick={() => startMaintenance("sciRebuild")}
               >
                 {zh ? "重建 LanceDB 索引" : "Rebuild LanceDB Index"}
               </button>
@@ -1481,64 +1562,60 @@ export function LiteraturePanel({
 
           <div className="sci-channel-title">
             <span>
-              {zh
-                ? `向量配置 Profiles (${profiles.length})`
-                : `Embedding Profiles (${profiles.length})`}
+              {counted(
+                zh ? "向量配置 Profiles" : "Embedding Profiles",
+                profiles.data?.length,
+              )}
             </span>
           </div>
-          {profiles.length === 0 ? (
+          <LoadFailure
+            loaded={profiles}
+            what={zh ? "向量配置" : "The embedding profiles"}
+            language={language}
+          />
+          {profiles.data?.length === 0 && (
             <p className="dock-artifact-hint">
               {zh
                 ? "当前未配置语义模型，默认启用 LanceDB Tantivy BM25 + 结构词法三通道路由（纯离线零下载）。支持添加 local_onnx / Ollama / local_sentence_transformers 配置。"
                 : "No embedding profile configured. Running offline BM25 + structural routing. Add local_onnx, Ollama, or local_sentence_transformers profiles as needed."}
             </p>
-          ) : (
-            profiles.map((p) => (
-              <div
-                key={`${p.kb_scope ?? "kb"}-${p.profile_id}`}
-                className="sci-card"
-              >
-                <div className="sci-card-head">
-                  <strong>{p.profile_id}</strong>
-                  <div className="sci-row">
-                    {renderScopePill(p.kb_scope)}
-                    <span className="sci-pill">{p.provider}</span>
-                  </div>
-                </div>
-                <div className="sci-card-meta">
-                  <span>{p.model}</span>
-                  <span>dim={p.dimension}</span>
-                  <span>metric={p.metric}</span>
-                </div>
-                <button
-                  type="button"
-                  className="sci-mini-btn primary"
-                  disabled={busy}
-                  onClick={async () => {
-                    setBusy(true);
-                    try {
-                      const res = await request("sciEmbed", {
-                        ...(projectId ? { projectId } : {}),
-                        scope: p.kb_scope ?? "global",
-                        profileId: p.profile_id,
-                        target: "all",
-                      });
-                      setStatusNotice(JSON.stringify(res));
-                      await loadCorpus();
-                    } catch (err) {
-                      setError(
-                        err instanceof Error ? err.message : String(err),
-                      );
-                    } finally {
-                      setBusy(false);
-                    }
-                  }}
-                >
-                  {zh ? "编码全部块/卡片/雷达" : "Embed Blocks/Cards/Radar"}
-                </button>
-              </div>
-            ))
           )}
+          {profiles.data?.map((p) => (
+            <div
+              key={`${p.kb_scope ?? "kb"}-${p.profile_id}`}
+              className="sci-card"
+            >
+              <div className="sci-card-head">
+                <strong>{p.profile_id}</strong>
+                <div className="sci-row">
+                  {renderScopePill(p.kb_scope)}
+                  <span className="sci-pill">{p.provider}</span>
+                </div>
+              </div>
+              <div className="sci-card-meta">
+                <span>{p.model}</span>
+                <span>dim={p.dimension}</span>
+                <span>metric={p.metric}</span>
+              </div>
+              <button
+                type="button"
+                className="sci-mini-btn primary"
+                onClick={() =>
+                  void library.start({
+                    method: "sciEmbed",
+                    params: {
+                      ...(projectId ? { projectId } : {}),
+                      scope: p.kb_scope ?? "global",
+                      profileId: p.profile_id,
+                      target: "all",
+                    },
+                  })
+                }
+              >
+                {zh ? "编码全部块/卡片/雷达" : "Embed Blocks/Cards/Radar"}
+              </button>
+            </div>
+          ))}
         </>
       )}
     </div>

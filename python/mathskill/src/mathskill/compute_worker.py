@@ -5,6 +5,7 @@ import os
 import sys
 
 from .compute import MAX_TASK_BYTES, execute_task
+from .core import without_nonfinite
 
 
 def _apply_posix_memory_guard() -> None:
@@ -33,7 +34,11 @@ def main():
         result = execute_task(json.loads(raw))
     except (ValueError, TypeError, OverflowError, RecursionError, MemoryError) as exc:
         result = {"status": "error", "error": {"type": type(exc).__name__, "message": str(exc)}}
-    print(json.dumps(result, allow_nan=False))
+    try:
+        print(json.dumps(result, allow_nan=False))
+    except ValueError:
+        result.setdefault("warnings", []).append("values that are undefined or too large are given as null")
+        print(json.dumps(without_nonfinite(result)))
 
 
 if __name__ == "__main__":

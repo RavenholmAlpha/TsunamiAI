@@ -116,6 +116,7 @@ const MAX_PAGINATION_PAGES = 100;
 
 export class McpManager {
   private readonly connections = new Map<string, Connection>();
+  private closed = false;
   private readonly authProviders: Map<string, OAuthClientProvider>;
   private readonly onEvent?: (event: McpEvent) => void;
   private readonly clientCapabilities: ClientOptions["capabilities"];
@@ -144,6 +145,7 @@ export class McpManager {
     config = await this.materializeConfig(config);
     validateConfig(config);
     await this.disconnect(config.id);
+    if (this.closed) throw new Error("Runtime Host is stopping");
     const connection: Connection = {
       config: { ...config, enabled: config.enabled !== false },
       stopped: false,
@@ -186,7 +188,9 @@ export class McpManager {
     this.emit({ type: "disconnected", serverId: id });
   }
 
+  /** Ends all connections for good, also those that are still being made. */
   async disconnectAll(): Promise<void> {
+    this.closed = true;
     await Promise.all(
       [...this.connections.keys()].map((id) => this.disconnect(id)),
     );
@@ -261,19 +265,22 @@ export class McpManager {
   }
 
   /** Reconnect enabled records after a host restart. */
+  /** Connects the servers of before at the same time: one that does not answer holds up no other. */
   async reconnectPersisted(): Promise<void> {
-    for (const config of this.listPersistedConfigs()) {
-      if (config.enabled === false) continue;
-      try {
-        await this.connect(config);
-      } catch (error) {
-        this.emit({
-          type: "error",
-          serverId: config.id,
-          error: errorMessage(error),
-        });
-      }
-    }
+    await Promise.all(
+      this.listPersistedConfigs()
+        .filter((config) => config.enabled !== false)
+        .map((config) =>
+          this.connect(config).catch((error) => {
+            if (this.closed) return;
+            this.emit({
+              type: "error",
+              serverId: config.id,
+              error: errorMessage(error),
+            });
+          }),
+        ),
+    );
   }
   getSummary(id: string): McpServerSummary | undefined {
     return this.store.listMcpServers().find((server) => server.id === id);

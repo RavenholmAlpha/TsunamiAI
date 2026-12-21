@@ -115,4 +115,28 @@ describe("packaged update key staging", () => {
     expect(rsaResult.status).not.toBe(0);
     expect(rsaResult.stderr).toContain("Ed25519");
   });
+
+  it("continues without a key only when asked to, and then drops an older one", async () => {
+    const root = await fs.mkdtemp(
+      path.join(os.tmpdir(), "tsunami-update-key-"),
+    );
+    roots.push(root);
+    const staged = path.join(root, "dist-update", "update-public.pem");
+    await fs.mkdir(path.dirname(staged));
+    await fs.writeFile(staged, "a key from an earlier build");
+    const env: NodeJS.ProcessEnv = {
+      ...process.env,
+      ELECTRON_RUN_AS_NODE: "1",
+      TSUNAMI_ALLOW_MISSING_UPDATE_KEY: "1",
+    };
+    delete env.TSUNAMI_UPDATE_PUBLIC_KEY_FILE;
+    const result = spawnSync(process.execPath, [script], {
+      cwd: root,
+      encoding: "utf8",
+      env,
+    });
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.stderr).toContain("will refuse every update");
+    await expect(fs.access(staged)).rejects.toThrow("ENOENT");
+  });
 });

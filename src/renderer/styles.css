@@ -1220,6 +1220,34 @@ select:focus-visible {
   text-decoration: underline;
   flex-shrink: 0;
 }
+/* Nothing is wrong with the work of the user, so this is not in red. */
+.main-area > .host-status,
+.loading-screen > .host-status {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: min(760px, calc(100% - 40px));
+  margin: 10px auto 0;
+  padding: 8px 12px;
+  border-radius: 8px;
+  background: var(--info-bg);
+  color: var(--text);
+}
+.host-status button {
+  margin-left: auto;
+  color: inherit;
+  text-decoration: underline;
+  flex-shrink: 0;
+}
+.host-status button:disabled {
+  opacity: 0.5;
+}
+.loading-screen > .host-status {
+  position: absolute;
+  top: calc(50% + 40px);
+  right: 0;
+  left: 0;
+}
 .conversation-header {
   display: flex;
   align-items: flex-start;
@@ -5010,6 +5038,7 @@ select:focus-visible {
 }
 
 .sc-uninitialized-desc {
+  overflow-wrap: anywhere;
   font-size: 12px;
   line-height: 1.5;
   color: var(--muted);
@@ -6759,10 +6788,13 @@ select:focus-visible {
   border-color: rgba(255, 255, 255, 0.15);
 }
 
+.md-table {
+  margin: 12px 0;
+}
+
 .markdown-body table {
   border-collapse: collapse;
   width: 100%;
-  margin: 12px 0;
   font-size: 12.5px;
 }
 
@@ -8730,6 +8762,11 @@ select:focus-visible {
     position: relative;
   }
 
+  /* The dock lies over this row; its rail stays visible. */
+  .workspace-body:has(> .right-dock) {
+    padding-right: 48px;
+  }
+
   .sidebar-backdrop {
     position: absolute;
     inset: 0;
@@ -9224,7 +9261,24 @@ select:focus-visible {
   padding: 12px;
   opacity: 0.6;
 }
-.mention-menu code {
+.mention-menu .slash-item {
+  grid-template-columns: auto minmax(0, 1fr);
+}
+.mention-menu .slash-item-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.mention-menu .slash-item-name:not(:last-child) {
+  max-width: 260px;
+}
+.mention-menu .slash-item-name:last-child {
+  grid-column: 1 / -1;
+}
+.mention-menu-note {
+  margin: 0;
+  padding: 7px 9px;
+  color: var(--danger);
   font-size: 12px;
 }
 
@@ -9774,6 +9828,24 @@ select:focus-visible {
   inset: auto 8px 8px;
   color: var(--danger);
   font-size: 11px;
+}
+.terminal-ended {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 8px 12px;
+  border-top: 1px solid var(--line);
+  background: var(--info-bg);
+  color: var(--text);
+  font-size: 12px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+.terminal-ended button {
+  flex-shrink: 0;
+  color: inherit;
+  text-decoration: underline;
 }
 .terminal-aria-status {
   position: absolute;
@@ -11206,6 +11278,10 @@ textarea {
   color: var(--text);
 }
 
+.unconfirmed-submission-panel .message-queue-item {
+  flex-wrap: wrap;
+}
+
 .unconfirmed-submission-panel p {
   max-height: 72px;
   overflow: auto;
@@ -11857,17 +11933,23 @@ textarea {
 .modal-actions {
   flex-wrap: wrap;
 }
-@media (max-height: 650px) {
-  .conversation-column {
-    overflow-y: auto;
-  }
-  .conversation-scroll-wrapper {
-    min-height: 150px;
-    flex-shrink: 0;
-  }
-  .conversation-header {
-    flex-shrink: 0;
-  }
+/* What does not fit into the column scrolls behind the composer. */
+.conversation-column {
+  overflow-y: auto;
+}
+.conversation-scroll-wrapper {
+  min-height: 120px;
+  flex-shrink: 0;
+}
+.conversation-header {
+  flex-shrink: 0;
+}
+.composer-wrap {
+  position: sticky;
+  bottom: 0;
+  z-index: var(--z-sticky);
+  border-image:
+    linear-gradient(var(--canvas-bg), var(--canvas-bg)) fill 0 / 0 / 0 100vmax;
 }
 button:focus-visible,
 select:focus-visible,
@@ -12630,6 +12712,53 @@ textarea:focus-visible {
 .main-area > .error-banner > button:hover {
   background: color-mix(in srgb, var(--danger) 12%, transparent);
 }
+/* A failed request: the reason, what it means and the next step, one below the other. */
+.request-failure {
+  align-items: flex-start;
+  max-height: 30vh;
+  overflow-y: auto;
+}
+.request-failure-text {
+  display: grid;
+  flex: 1 1 auto;
+  gap: 4px;
+  justify-items: start;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.request-failure-text > strong {
+  font-weight: 600;
+  white-space: pre-line;
+}
+.request-failure-text > p {
+  margin: 0;
+  color: var(--text);
+}
+.request-failure-text > button {
+  min-height: 28px;
+  margin: 2px 0;
+  padding: 3px 10px;
+  border: 1px solid currentColor;
+  border-radius: var(--radius-sm);
+  text-decoration: none;
+}
+.request-failure-text .technical-error-details button {
+  text-decoration: none;
+}
+.request-failure-text > .technical-error-details {
+  max-width: 100%;
+  margin-top: 0;
+  color: var(--text-muted);
+}
+.main-area > .error-banner > .request-failure-close {
+  position: sticky;
+  top: 0;
+  display: grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+}
 
 /* ─── Session header ─── */
 .conversation-header {
@@ -12878,6 +13007,10 @@ textarea:focus-visible {
   color: var(--danger);
   font-weight: 600;
 }
+.tool-card-state.cancelled {
+  background: var(--surface-2);
+  color: var(--text-muted);
+}
 .tool-status-dot {
   width: 7px;
   height: 7px;
@@ -12887,6 +13020,9 @@ textarea:focus-visible {
 }
 .tool-status-dot.failed {
   background: var(--danger);
+}
+.tool-status-dot.cancelled {
+  background: var(--text-muted);
 }
 .tool-status-dot.running {
   background: var(--warning);

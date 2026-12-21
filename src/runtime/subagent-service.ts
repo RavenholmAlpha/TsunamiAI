@@ -42,6 +42,8 @@ export interface SubagentRecord {
   model?: string;
   /** Background results reach the parent as a notification, not a return. */
   background: boolean;
+  /** The notification, as long as the parent has not had it. */
+  note?: string;
 }
 
 export interface SubagentResult extends SubagentRecord {
@@ -396,6 +398,7 @@ export class SubagentService {
         diffSummary: "",
       }));
     // The caller now holds these results; drop their queued notifications.
+    for (const id of ids) this.forgetNote(id);
     const queue = this.notifications.get(parentSessionId);
     if (queue)
       this.notifications.set(
@@ -457,10 +460,18 @@ export class SubagentService {
     };
   }
 
+  private forgetNote(id: string): void {
+    const record = this.records.get(id);
+    if (!record?.note) return;
+    record.note = undefined;
+    this.deps.store.saveSubagent(record);
+  }
+
   /** Take and clear the notifications waiting for a parent session. */
   drainNotifications(parentSessionId: string): string[] {
     const queue = this.notifications.get(parentSessionId) ?? [];
     this.notifications.delete(parentSessionId);
+    for (const { id } of queue) this.forgetNote(id);
     return queue.map((note) => note.text);
   }
 
@@ -825,7 +836,15 @@ export class SubagentService {
       const record = raw as SubagentRecord;
       if (this.records.has(record.id)) continue;
       this.records.set(record.id, record);
-      if (record.status !== "running") continue;
+      if (record.status !== "running") {
+        // It had ended, but its parent was not told before the Host was gone.
+        if (record.note)
+          this.notifications.set(record.parentSessionId, [
+            ...(this.notifications.get(record.parentSessionId) ?? []),
+            { id: record.id, text: record.note },
+          ]);
+        continue;
+      }
       const status = this.deps.store.getRun(record.runId)?.status;
       let completion: Promise<SubagentResult>;
       if (!status) {
@@ -911,10 +930,9 @@ export class SubagentService {
     });
     if (record.background) {
       const queue = this.notifications.get(record.parentSessionId) ?? [];
-      queue.push({
-        id: record.id,
-        text: `<subagent-notification agentId="${record.id}" status="${record.status}">\n${error ? `Error: ${error}\n` : ""}${answer.slice(0, 2_000)}\n</subagent-notification>`,
-      });
+      record.note = `<subagent-notification agentId="${record.id}" status="${record.status}">\n${error ? `Error: ${error}\n` : ""}${answer.slice(0, 2_000)}\n</subagent-notification>`;
+      this.deps.store.saveSubagent(record);
+      queue.push({ id: record.id, text: record.note });
       this.notifications.set(record.parentSessionId, queue);
       this.deps.emit({
         type: "multi_agent.notification",

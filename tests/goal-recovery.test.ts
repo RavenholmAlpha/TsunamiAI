@@ -637,6 +637,14 @@ it("reconciles interrupted Goal runs on Host restart without replaying their wor
   const controller = new GoalController(store);
   controller.start(goal.id);
   const run = store.createRun(session.id);
+  // Every run starts with this event; without one its history counts as lost.
+  store.emit({
+    projectId: project.id,
+    sessionId: session.id,
+    runId: run.id,
+    type: "run.queued",
+    payload: {},
+  });
   controller.attachRun(goal.id, run.id);
   store.updateGoalRun(run.id, {
     tokens: 45,
@@ -655,7 +663,10 @@ it("reconciles interrupted Goal runs on Host restart without replaying their wor
       durationMs: 200,
       evidence: ["partial"],
     });
-    expect(host.store.listMessages(session.id)).toEqual([]);
+    // Nothing of the run is replayed; the conversation only says that it broke off.
+    expect(
+      host.store.listMessages(session.id).map((message) => message.text),
+    ).toEqual(["（后台服务意外结束，这次任务没有完成。可以重新发送。）"]);
     const recovered = host.store
       .listGoals()
       .find((item) => item.id === goal.id);

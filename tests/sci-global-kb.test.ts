@@ -153,6 +153,16 @@ describe("TSUNAMI Sci Global Knowledge Base & cross-project auto-grounding", () 
     const savedCard = cardReply.structuredContent;
     expect(savedCard.kb_scope).toBe("global");
     expect(events.some((e) => e.type === "sci.ingest.completed")).toBe(true);
+    await expect(
+      providerB.callTool("sci_card_add", {
+        card: {
+          mathematical_form: "f",
+          core_obstacle: "o",
+          transformation_effect: "e",
+          anchor_block_ids: ["blk_of_no_library"],
+        },
+      }),
+    ).rejects.toThrow("No library has these source blocks: blk_of_no_library");
 
     // Project A now immediately sees the distilled card from Project B!
     const providerA = createSciToolProvider(sci, {

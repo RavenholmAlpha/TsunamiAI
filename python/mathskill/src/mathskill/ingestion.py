@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import re
+import stat
+import sys
 from pathlib import Path
 
+from .core import MathSkillError
 from .pdf_extractors import extract_pdf_pages
 
 TEXT_EXTENSIONS = {".md", ".markdown", ".txt", ".tex", ".pdf"}
@@ -13,6 +16,29 @@ SKIP_PARTS = {"cache", "__pycache__", ".git", ".venv", "fonts", "font"}
 
 def wanted(path: Path) -> bool:
     return not any(part.lower() in SKIP_PARTS for part in path.parts) and not path.name.lower().endswith(("_zone.identifier", ":zone.identifier"))
+
+
+def why_unreadable(exc: Exception) -> str:
+    """Return what to tell the user about a file or folder that could not be read."""
+    if not isinstance(exc, OSError):
+        return str(exc)
+    if sys.platform == "darwin" and isinstance(exc, PermissionError):
+        return (
+            f"{exc.strerror}. macOS may be denying access: allow it for this app in System Settings > "
+            "Privacy & Security > Files and Folders, then try again"
+        )
+    return exc.strerror or str(exc)
+
+
+def require_readable(path: Path) -> None:
+    """Raise unless path is a file that can be opened; opening a pipe would wait for ever."""
+    try:
+        if not stat.S_ISREG(path.stat().st_mode):
+            raise MathSkillError("Not a regular file")
+        with path.open("rb"):
+            pass
+    except OSError as exc:
+        raise MathSkillError(why_unreadable(exc)) from exc
 
 
 def extract(

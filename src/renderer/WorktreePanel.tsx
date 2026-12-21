@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import type { Language } from "../shared/contracts";
+import { describeFailure } from "./ui/TechnicalErrorDetails";
 
 interface WorktreeRow {
   id: string;
@@ -122,7 +123,7 @@ export function WorktreePanel({
       </form>
       {error && (
         <p className="worktree-error" role="alert">
-          {error}
+          {describeFailure(error, language)}
         </p>
       )}
       {rows.length === 0 ? (

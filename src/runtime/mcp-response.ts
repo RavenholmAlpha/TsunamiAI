@@ -1,6 +1,6 @@
 import { types } from "node:util";
 
-class McpResponseLimitError extends Error {}
+export class McpResponseLimitError extends Error {}
 
 /** Estimate exact compact JSON UTF-8 size while stringify is producing values. */
 export function stringifyBounded(value: unknown, maxBytes: number): string {

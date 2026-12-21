@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { promises as fs } from "node:fs";
 import { dirname, join, resolve } from "node:path";
+import { samePath } from "./paths.js";
 import {
   SMOOTH_PROJECTION_PHASES,
   type SmoothProjectionPhase,
@@ -889,19 +890,6 @@ function safeJson(value: unknown): string {
   } catch {
     return "";
   }
-}
-
-/**
- * Compare two recorded paths. Windows paths are case-insensitive, and a host
- * that passes the same root with different casing must not be mistaken for a
- * session that ran somewhere else.
- */
-function samePath(left: string, right: string): boolean {
-  const a = resolve(left);
-  const b = resolve(right);
-  return process.platform === "win32"
-    ? a.toLowerCase() === b.toLowerCase()
-    : a === b;
 }
 
 /** Drop a trailing carriage return without pulling a regex escape in here. */

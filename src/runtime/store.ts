@@ -21,6 +21,7 @@ import type {
   RunEvent,
   RunSummary,
   RuntimeStats,
+  ScheduleSummary,
   Session,
   SessionMessagePage,
   SessionMetaPatch,
@@ -34,14 +35,16 @@ import {
   isContextMode,
   isThinkingLevel,
 } from "../shared/contracts.js";
+import type { RunOverrides } from "./agent-engine.js";
 import {
   publicEffectiveConfig,
   resolveExecutionConfig,
   validateBudget,
 } from "./execution-config.js";
-import { readBudget, sessionGoalId } from "./goal-budget.js";
+import { isExecutionBudget, readBudget, sessionGoalId } from "./goal-budget.js";
 import { goalActions, readGoalQuality } from "./goal-quality.js";
-import { stringifyBounded } from "./mcp-response.js";
+import { McpResponseLimitError, stringifyBounded } from "./mcp-response.js";
+import { canonicalPath } from "./paths.js";
 import { computeNextOccurrence, parseSchedule } from "./scheduler-service.js";
 
 export const MAX_DURABLE_EVENT_PAYLOAD_BYTES = 4 * 1024 * 1024;
@@ -111,6 +114,7 @@ export interface RunLaunchConfig {
   permissionMode: PermissionMode;
   providerId?: string;
   goalId?: string;
+  overrides?: RunOverrides;
 }
 
 export interface StoredAgentGroup {
@@ -121,6 +125,57 @@ export interface StoredAgentGroup {
   depth: number;
   status: "running" | "finished" | "aborted";
   tasks: unknown[];
+}
+
+/** Why an answer is not complete; it ends the text that the user has of it. */
+const UNFINISHED: Record<
+  "cancelled" | "interrupted" | "unknown" | "cutOff",
+  Record<Language, string>
+> = {
+  cancelled: {
+    "zh-CN": "（已停止，回答没有完成。）",
+    "en-US": "(Stopped. The answer is not complete.)",
+  },
+  interrupted: {
+    "zh-CN": "（后台服务意外结束，这次任务没有完成。可以重新发送。）",
+    "en-US":
+      "(The background service ended unexpectedly, so this task is not complete. You can send it again.)",
+  },
+  unknown: {
+    "zh-CN":
+      "（后台服务意外结束，当时有工具正在执行，无法确定它是否已经生效。请先检查结果，再决定是否重新发送。）",
+    "en-US":
+      "(The background service ended unexpectedly while a tool was at work, and it is not certain whether the tool took effect. Check that before you send the task again.)",
+  },
+  cutOff: {
+    "zh-CN":
+      "（回答达到了模型的输出长度上限，在这里被截断。发送“继续”可以接着写。）",
+    "en-US":
+      "(The answer reached the output limit of the model and breaks off here. Send “continue” to go on.)",
+  },
+};
+
+/** A text that broke off, and why: below it, and not inside the code block that it has left open. */
+export function brokenOff(
+  text: string,
+  reason: keyof typeof UNFINISHED,
+  language: Language,
+): string {
+  // Within a list, a fence is indented; one that closes the block is too, or it would end the list.
+  let open: { indent: string; fence: string } | undefined;
+  for (const line of text.split("\n")) {
+    const [, indent = "", fence, info] =
+      /^([ \t]*)(`{3,}(?!.*`)|~{3,})(.*)$/.exec(line) ?? [];
+    if (!fence) continue;
+    if (!open) open = { indent, fence };
+    else if (fence.startsWith(open.fence) && !info?.trim()) open = undefined;
+  }
+  return [
+    open ? `${text}\n${open.indent}${open.fence}` : text,
+    UNFINISHED[reason][language],
+  ]
+    .filter(Boolean)
+    .join("\n\n");
 }
 
 export class RuntimeStore {
@@ -202,6 +257,16 @@ export class RuntimeStore {
           .run(record.outputRef, record.runId, record.toolCallId, data);
       })
       .immediate();
+  }
+
+  hasTrustedToolExecution(runId: string, toolCallId: string): boolean {
+    return (
+      this.db
+        .prepare(
+          "SELECT 1 FROM trusted_tool_executions WHERE run_id=? AND tool_call_id=?",
+        )
+        .get(runId, toolCallId) !== undefined
+    );
   }
 
   getTrustedToolExecution(outputRef: string): TrustedToolExecution | undefined {
@@ -347,7 +412,7 @@ export class RuntimeStore {
       CREATE INDEX IF NOT EXISTS idx_sessions_project ON sessions(project_id, updated_at DESC);
       CREATE TABLE IF NOT EXISTS messages (
         id TEXT PRIMARY KEY, session_id TEXT NOT NULL, role TEXT NOT NULL, text TEXT NOT NULL,
-        tool_name TEXT, tool_state TEXT, created_at TEXT NOT NULL,
+        tool_name TEXT, tool_state TEXT, tool_call_id TEXT, created_at TEXT NOT NULL,
         FOREIGN KEY (session_id) REFERENCES sessions(id) ON DELETE CASCADE
       );
       CREATE INDEX IF NOT EXISTS idx_messages_session ON messages(session_id, created_at);
@@ -444,6 +509,12 @@ export class RuntimeStore {
       CREATE INDEX IF NOT EXISTS idx_approvals_status ON approvals(status, created_at);
       CREATE INDEX IF NOT EXISTS idx_approvals_run ON approvals(run_id);
     `);
+    // Tool messages stored before calls had an id keep none: they are paired in call order.
+    const messageColumns = this.db
+      .prepare("PRAGMA table_info(messages)")
+      .all() as Array<{ name: string }>;
+    if (!messageColumns.some((column) => column.name === "tool_call_id"))
+      this.db.exec("ALTER TABLE messages ADD COLUMN tool_call_id TEXT");
     const approvalColumns = this.db
       .prepare("PRAGMA table_info(approvals)")
       .all() as Array<{ name: string }>;
@@ -515,6 +586,12 @@ export class RuntimeStore {
       this.db.exec("ALTER TABLE providers ADD COLUMN context_window INTEGER");
     if (!providerColumns.some((column) => column.name === "pricing_json"))
       this.db.exec("ALTER TABLE providers ADD COLUMN pricing_json TEXT");
+    const scheduleColumns = this.db
+      .prepare("PRAGMA table_info(schedules)")
+      .all() as Array<{ name?: string }>;
+    if (!scheduleColumns.some((column) => column.name === "last_failure_json"))
+      this.db.exec("ALTER TABLE schedules ADD COLUMN last_failure_json TEXT");
+    this.switchOffTasksOfBefore();
     if (
       !this.db.prepare("SELECT 1 FROM settings WHERE key = 'language'").get()
     ) {
@@ -815,10 +892,18 @@ export class RuntimeStore {
   }): Project {
     const rootPath = path.resolve(input.rootPath);
     if (!fs.existsSync(rootPath) || !fs.statSync(rootPath).isDirectory())
-      throw new Error(`Project path is not a directory: ${rootPath}`);
+      throw new Error(
+        this.getSettings().language === "zh-CN"
+          ? `这个路径不是文件夹，不能作为项目打开：${rootPath}`
+          : `Project path is not a directory: ${rootPath}`,
+      );
     const existing = this.db
-      .prepare("SELECT * FROM projects WHERE root_path = ?")
-      .get(rootPath) as Record<string, unknown> | undefined;
+      .prepare(
+        "SELECT * FROM projects WHERE root_path IN (@rootPath, @canonical) ORDER BY root_path = @rootPath DESC",
+      )
+      .get({ rootPath, canonical: canonicalPath(rootPath) }) as
+      | Record<string, unknown>
+      | undefined;
     if (existing) return this.toProject(existing);
     const now = new Date().toISOString();
     const project: Project = {
@@ -992,12 +1077,19 @@ export class RuntimeStore {
       .run(status, now, sessionId);
   }
 
+  setSessionMode(sessionId: string, mode: Session["mode"]): void {
+    this.db
+      .prepare("UPDATE sessions SET mode = ? WHERE id = ?")
+      .run(mode, sessionId);
+  }
+
   addMessage(
     sessionId: string,
     role: Message["role"],
     text: string,
     toolName?: string,
     toolState?: ToolState,
+    toolCallId?: string,
   ): Message {
     const storedText = role === "tool" ? truncateToolMessage(text) : text;
     const message: Message = {
@@ -1007,16 +1099,18 @@ export class RuntimeStore {
       text: storedText,
       ...(toolName ? { toolName } : {}),
       ...(toolState ? { toolState } : {}),
+      ...(toolCallId ? { toolCallId } : {}),
       createdAt: new Date().toISOString(),
     };
     this.db
       .prepare(
-        "INSERT INTO messages(id,session_id,role,text,tool_name,tool_state,created_at) VALUES (@id,@sessionId,@role,@text,@toolName,@toolState,@createdAt)",
+        "INSERT INTO messages(id,session_id,role,text,tool_name,tool_state,tool_call_id,created_at) VALUES (@id,@sessionId,@role,@text,@toolName,@toolState,@toolCallId,@createdAt)",
       )
       .run({
         ...message,
         toolName: toolName ?? null,
         toolState: toolState ?? null,
+        toolCallId: toolCallId ?? null,
       });
     this.db
       .prepare("UPDATE sessions SET updated_at = ? WHERE id = ?")
@@ -1071,7 +1165,7 @@ export class RuntimeStore {
       )
       .all(fromSessionId) as Array<Record<string, unknown>>;
     const insert = this.db.prepare(
-      "INSERT INTO messages(id,session_id,role,text,tool_name,tool_state,created_at) VALUES (?,?,?,?,?,?,?)",
+      "INSERT INTO messages(id,session_id,role,text,tool_name,tool_state,tool_call_id,created_at) VALUES (?,?,?,?,?,?,?,?)",
     );
     let userTurns = 0;
     let copied = 0;
@@ -1088,6 +1182,7 @@ export class RuntimeStore {
           row.text,
           row.tool_name ?? null,
           row.tool_state ?? null,
+          row.tool_call_id ?? null,
           row.created_at,
         );
         copied += 1;
@@ -1185,6 +1280,7 @@ export class RuntimeStore {
       createdAt: String(row.created_at),
       ...(row.tool_name ? { toolName: String(row.tool_name) } : {}),
       ...(row.tool_state ? { toolState: row.tool_state as ToolState } : {}),
+      ...(row.tool_call_id ? { toolCallId: String(row.tool_call_id) } : {}),
     };
     const attachments = this.db
       .prepare(
@@ -1416,6 +1512,7 @@ export class RuntimeStore {
       text: String(r.text),
       ...(r.tool_name ? { toolName: String(r.tool_name) } : {}),
       ...(r.tool_state ? { toolState: r.tool_state as ToolState } : {}),
+      ...(r.tool_call_id ? { toolCallId: String(r.tool_call_id) } : {}),
       createdAt: String(r.created_at),
       ...(attachments.has(String(r.id))
         ? { attachments: attachments.get(String(r.id)) }
@@ -1700,6 +1797,50 @@ export class RuntimeStore {
     return this.recoverStaleRunsDetailed().map((run) => run.runId);
   }
 
+  /**
+   * Keep what a run has said although it has no final answer. The text was on the screen, and
+   * without this message it would be gone with the run.
+   */
+  keepUnfinishedAnswer(
+    runId: string,
+    ending: "failed" | "cancelled" | "interrupted" | "unknown",
+  ): void {
+    const run = this.getRun(runId);
+    if (!run) return;
+    const events = this.db
+      .prepare(
+        `SELECT type, payload_json FROM app_events
+         WHERE run_id = ?
+         AND type IN ('assistant.delta', 'tool.prepared', 'run.retrying', 'run.resumed')
+         ORDER BY sequence`,
+      )
+      .all(runId) as Array<{ type: string; payload_json: string }>;
+    let paragraphs = [""];
+    let brokeOff = false;
+    for (const { type, payload_json } of events) {
+      const { text } = JSON.parse(payload_json) as { text?: unknown };
+      if (type === "tool.prepared") paragraphs.push("");
+      // What was said before has been kept when the run was lost.
+      else if (type === "run.resumed") paragraphs = [""];
+      else if (typeof text === "string") {
+        const before = paragraphs.pop();
+        // The model started this answer again.
+        paragraphs.push(brokeOff ? text : before + text);
+      }
+      brokeOff = type === "run.retrying";
+    }
+    const said = paragraphs
+      .map((text) => text.trim())
+      .filter(Boolean)
+      .join("\n\n");
+    // The reason of a failure is a message of its own.
+    const text =
+      ending === "failed" || (ending === "cancelled" && !said)
+        ? said
+        : brokenOff(said, ending, this.getSettings().language);
+    if (text) this.addMessage(run.sessionId, "assistant", text);
+  }
+
   private recoverPendingApprovals(runIds: string[]): void {
     if (!runIds.length) return;
     const placeholders = runIds.map(() => "?").join(",");
@@ -1866,6 +2007,20 @@ export class RuntimeStore {
     const row = this.db.prepare("SELECT * FROM runs WHERE id = ?").get(id) as
       | Record<string, unknown>
       | undefined;
+    return row ? this.toRunSummary(row) : undefined;
+  }
+
+  /** The run that a message started, also one that a branch has copied with the message. */
+  runOfMessage({
+    createdAt,
+    text,
+  }: Pick<Message, "createdAt" | "text">): RunSummary | undefined {
+    const row = this.db
+      .prepare(
+        `SELECT runs.* FROM runs JOIN messages ON messages.id = runs.user_message_id
+         WHERE messages.created_at = ? AND messages.text = ?`,
+      )
+      .get(createdAt, text) as Record<string, unknown> | undefined;
     return row ? this.toRunSummary(row) : undefined;
   }
 
@@ -2211,6 +2366,11 @@ export class RuntimeStore {
       });
   }
 
+  /** For a goal that no run has worked on. */
+  deleteGoal(id: string): void {
+    this.db.prepare("DELETE FROM goals WHERE id = ?").run(id);
+  }
+
   updateGoal(
     id: string,
     patch: Partial<
@@ -2334,6 +2494,13 @@ export class RuntimeStore {
         };
       })
       .immediate();
+  }
+
+  goalsWithActiveRuns(): string[] {
+    return this.db
+      .prepare("SELECT DISTINCT goal_id FROM goal_runs WHERE status = 'active'")
+      .pluck()
+      .all() as string[];
   }
 
   attachGoalRun(goalId: string, runId: string): GoalRunSummary {
@@ -2707,6 +2874,7 @@ export class RuntimeStore {
     template: string;
     executionConfig?: EffectiveExecutionConfig;
     missedPolicy?: "skip" | "catch-up-once" | "once";
+    enabled?: boolean;
   }): {
     id: string;
     projectId: string;
@@ -2736,7 +2904,7 @@ export class RuntimeStore {
     const intervalMs = schedule.kind === "interval" ? schedule.intervalMs : 0;
     this.db
       .prepare(
-        "INSERT INTO schedules(id,project_id,name,rrule,timezone,enabled,next_run_at,missed_policy,template_json) VALUES (@id,@projectId,@name,@rrule,@timezone,1,@next,@missed,@template)",
+        "INSERT INTO schedules(id,project_id,name,rrule,timezone,enabled,next_run_at,missed_policy,template_json) VALUES (@id,@projectId,@name,@rrule,@timezone,@enabled,@next,@missed,@template)",
       )
       .run({
         id,
@@ -2744,13 +2912,14 @@ export class RuntimeStore {
         name: input.name,
         rrule: expression,
         timezone,
+        enabled: input.enabled === false ? 0 : 1,
         next: next.toISOString(),
         missed: input.missedPolicy ?? "skip",
         template: JSON.stringify({
           prompt: input.template,
           executionConfig:
             input.executionConfig ??
-            resolveExecutionConfig(this, input.projectId),
+            resolveExecutionConfig(this, input.projectId, { limits: {} }),
         }),
       });
     return {
@@ -2761,7 +2930,7 @@ export class RuntimeStore {
       expression,
       timezone,
       template: input.template,
-      enabled: true,
+      enabled: input.enabled !== false,
       nextRunAt: next.toISOString(),
       missedPolicy: input.missedPolicy ?? "skip",
     };
@@ -2780,6 +2949,7 @@ export class RuntimeStore {
     missedPolicy: string;
     executionConfig?: EffectiveExecutionConfig;
     configurationStatus: "ready" | "needs_configuration";
+    lastFailure?: ScheduleSummary["lastFailure"];
   }> {
     const rows = this.db
       .prepare("SELECT * FROM schedules ORDER BY name")
@@ -2803,6 +2973,9 @@ export class RuntimeStore {
         : ("needs_configuration" as const),
       ...(row.next_run_at ? { nextRunAt: String(row.next_run_at) } : {}),
       missedPolicy: String(row.missed_policy),
+      ...(row.last_failure_json
+        ? { lastFailure: JSON.parse(String(row.last_failure_json)) }
+        : {}),
     }));
   }
 
@@ -2839,10 +3012,12 @@ export class RuntimeStore {
       }));
   }
 
+  /** Takes the run of a planned time; false if another has it, or if the time is long past. */
   claimScheduleRun(
     id: string,
     expectedNextRunAt: string,
     now = new Date(),
+    isByHand = false,
   ): boolean {
     const next = this.db
       .prepare(
@@ -2861,13 +3036,18 @@ export class RuntimeStore {
     if (!Number.isFinite(expectedTime)) return false;
     const expression = normalizeScheduleExpression(next.rrule ?? "every 60s");
     const schedule = parseSchedule(expression);
+    // After a pause there is one next run, not one for each time that has passed meanwhile.
     const nextOccurrence = computeNextOccurrence(
       schedule,
-      new Date(expectedTime),
+      new Date(Math.max(expectedTime, now.getTime())),
       next.timezone ?? "UTC",
     );
     const missedPolicy = next.missed_policy ?? "skip";
-    const shouldSkip = now.getTime() > expectedTime && missedPolicy === "skip";
+    // The scheduler looks every 15 s, so it always comes a little late.
+    const shouldSkip =
+      !isByHand &&
+      now.getTime() - expectedTime > 60_000 &&
+      missedPolicy === "skip";
     const result = this.db
       .prepare(
         "UPDATE schedules SET next_run_at = ?, last_run_key = ? WHERE id = ? AND next_run_at = ?",
@@ -2880,6 +3060,8 @@ export class RuntimeStore {
       );
     // The compare-and-swap predicate above is the single-run lease. A second
     // Host that observed the same due row must report that it lost the claim.
+    if (result.changes > 0 && shouldSkip)
+      this.setScheduleFailure(id, `SCHEDULE_MISSED ${expectedNextRunAt}`);
     return result.changes > 0 && !shouldSkip;
   }
 
@@ -2900,8 +3082,9 @@ export class RuntimeStore {
     const expression = patch.expression?.trim() || current.expression;
     const timezone = patch.timezone || current.timezone;
     const parsed = parseSchedule(expression);
+    // While a task was switched off, no time of it was missed.
     const nextRunAt =
-      patch.expression || patch.timezone
+      patch.expression || patch.timezone || (patch.enabled && !current.enabled)
         ? computeNextOccurrence(parsed, new Date(), timezone).toISOString()
         : current.nextRunAt;
     this.db
@@ -2927,6 +3110,9 @@ export class RuntimeStore {
         }),
         id,
       );
+    // Who switches a task on has read why it was off.
+    if (patch.enabled && !current.enabled)
+      this.setScheduleFailure(id, undefined);
     return this.listSchedules().find((schedule) => schedule.id === id)!;
   }
 
@@ -2935,6 +3121,37 @@ export class RuntimeStore {
     enabled: boolean,
   ): ReturnType<RuntimeStore["listSchedules"]>[number] {
     return this.updateSchedule(id, { enabled });
+  }
+
+  /**
+   * Switches the tasks off that a version made which never ran one at its time, but recorded each
+   * as enabled, also those that the window called disabled: none may start by surprise now.
+   */
+  private switchOffTasksOfBefore(): void {
+    if (this.getDocument("migration", "tasks-run-at-their-time")) return;
+    this.db
+      .prepare(
+        "UPDATE schedules SET enabled = 0, last_failure_json = ? WHERE enabled = 1",
+      )
+      .run(
+        JSON.stringify({
+          at: new Date().toISOString(),
+          error: "SCHEDULE_SWITCHED_OFF_BY_UPDATE",
+        }),
+      );
+    this.saveDocument("migration", "tasks-run-at-their-time", true);
+  }
+
+  /** Keeps why a run of the schedule did not start, until one does. */
+  setScheduleFailure(id: string, error: string | undefined): void {
+    this.db
+      .prepare("UPDATE schedules SET last_failure_json = ? WHERE id = ?")
+      .run(
+        error === undefined
+          ? null
+          : JSON.stringify({ at: new Date().toISOString(), error }),
+        id,
+      );
   }
 
   deleteSchedule(id: string): boolean {
@@ -2966,12 +3183,17 @@ export class RuntimeStore {
       )
         throw new Error("Event payload must serialize to an object");
       payload = parsed as Record<string, unknown>;
-    } catch {
-      payload = {
-        truncated: true,
-        reason:
-          "Event payload exceeded the 4 MiB limit, was not serializable, or was not an object",
-      };
+    } catch (error) {
+      payload =
+        error instanceof McpResponseLimitError
+          ? withoutLongTexts(
+              input.payload,
+              "Event payload exceeded the 4 MiB limit",
+            )
+          : {
+              truncated: true,
+              reason: "Event payload was not serializable or not an object",
+            };
       payloadJson = JSON.stringify(payload);
     }
     const boundedInput = { ...input, payload };
@@ -3171,7 +3393,11 @@ export class RuntimeStore {
         providers: this.listProviders(),
         runs: this.listRuns(),
         queuedMessages: this.listQueuedMessages(),
-        goals: this.listGoals(),
+        // A budget of a planned task is no goal of the user, unless it has stopped the task.
+        goals: this.listGoals().filter(
+          (goal) =>
+            goal.status === "budget_exceeded" || !isExecutionBudget(goal),
+        ),
         schedules: this.listSchedules(),
         memories: [],
         skills: this.listSkills(),
@@ -3274,6 +3500,34 @@ export class RuntimeStore {
       ...(typeof row.group_name === "string" && row.group_name
         ? { group: row.group_name }
         : {}),
+    };
+  }
+}
+
+/** What is left of a too large payload, so that the event still says which tool call it belongs to. */
+export function withoutLongTexts(
+  payload: Record<string, unknown>,
+  reason: string,
+): Record<string, unknown> {
+  const note = { truncated: true, reason };
+  const shorten = (_key: string, value: unknown) =>
+    typeof value === "string" && value.length > 1_000
+      ? `[${value.length} characters omitted]`
+      : value;
+  try {
+    const short = JSON.parse(JSON.stringify(payload, shorten));
+    stringifyBounded(short, MAX_DURABLE_EVENT_PAYLOAD_BYTES / 2);
+    return { ...short, ...note };
+  } catch {
+    // It consists of many short values.
+    const scalars = Object.entries(payload).filter(
+      ([key, value]) =>
+        key.length < 100 &&
+        ["string", "number", "boolean"].includes(typeof value),
+    );
+    return {
+      ...JSON.parse(JSON.stringify(Object.fromEntries(scalars), shorten)),
+      ...note,
     };
   }
 }

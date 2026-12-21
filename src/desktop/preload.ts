@@ -3,6 +3,7 @@ import { installRendererHostRequests } from "../renderer/host-request.js";
 import type {
   BrowserSurfaceBounds,
   BrowserSurfaceState,
+  HostConnectionState,
   HostMethod,
   IpcApi,
   RunEvent,
@@ -81,6 +82,21 @@ const api: IpcApi = {
         ipcRenderer.removeListener("tsunami:browser-surface-state", handler);
     },
   },
+  hostConnection: {
+    state: () =>
+      ipcRenderer.invoke("tsunami:host-state") as Promise<HostConnectionState>,
+    onState: (listener: (state: HostConnectionState) => void) => {
+      const handler = (
+        _event: Electron.IpcRendererEvent,
+        state: HostConnectionState,
+      ) => listener(state);
+      ipcRenderer.on("tsunami:host-state", handler);
+      return () => ipcRenderer.removeListener("tsunami:host-state", handler);
+    },
+    retry: () => ipcRenderer.invoke("tsunami:retry-host") as Promise<void>,
+    restart: () =>
+      ipcRenderer.invoke("tsunami:restart-host") as Promise<boolean>,
+  },
   request: invokeHost,
   onEvent: (listener: (event: RunEvent) => void) => {
     const handler = (_event: Electron.IpcRendererEvent, value: RunEvent) =>
@@ -129,6 +145,7 @@ const api: IpcApi = {
   closeWindow: () =>
     ipcRenderer.invoke("tsunami:close-window") as Promise<void>,
   quitUi: () => ipcRenderer.invoke("tsunami:quit-ui") as Promise<void>,
+  showWindow: () => ipcRenderer.invoke("tsunami:window-show") as Promise<void>,
   minimizeWindow: () =>
     ipcRenderer.invoke("tsunami:window-minimize") as Promise<void>,
   maximizeWindow: () =>
@@ -164,6 +181,11 @@ const api: IpcApi = {
     ipcRenderer.on("tsunami:window-maximized-change", handler);
     return () =>
       ipcRenderer.removeListener("tsunami:window-maximized-change", handler);
+  },
+  onOpenSettings: (listener: () => void) => {
+    const handler = () => listener();
+    ipcRenderer.on("tsunami:open-settings", handler);
+    return () => ipcRenderer.removeListener("tsunami:open-settings", handler);
   },
 };
 contextBridge.exposeInMainWorld("tsunamiTransport", api);

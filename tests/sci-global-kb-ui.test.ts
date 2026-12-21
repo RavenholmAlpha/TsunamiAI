@@ -187,14 +187,11 @@ function installGlobalKbFixture(theme: "light" | "dark") {
       if (method === "sciKbStats") return stats;
       if (method === "sciDocuments") {
         const sc = params.scope ?? "federated";
-        return {
-          documents:
-            sc === "global"
-              ? documents.filter((d) => d.kb_scope === "global")
-              : sc === "project"
-                ? documents.filter((d) => d.kb_scope === "project")
-                : documents,
-        };
+        const matches =
+          sc === "federated"
+            ? documents
+            : documents.filter((d) => d.kb_scope === sc);
+        return { documents: matches, total: matches.length };
       }
       if (method === "sciPromoteDocToGlobal") {
         documents = documents.map((d) =>
@@ -246,23 +243,41 @@ function installGlobalKbFixture(theme: "light" | "dark") {
           },
         };
         return {
-          kb_scope: "global",
-          ingested: [
-            {
-              document_id: "fed-paper-new",
-              title: "Asymptotic Saddle-Point Expansion in Wave Physics",
-              block_count: 28,
-              cards_created: 4,
-              source: "D:\\papers\\saddle_point.pdf",
-            },
-          ],
-          skipped: [],
-          failed: [],
-          ingested_count: 1,
-          skipped_count: 0,
-          failed_count: 0,
-          blocks_added: 28,
-          cards_created: 4,
+          job_id: "scijob_feed",
+          kind: "batch_ingest",
+          status: "queued",
+          submitted_at: "2026-12-11T01:00:00.000Z",
+        };
+      }
+      if (method === "sciJobStatus") {
+        if (params.jobId !== "scijob_feed") return { jobs: [] };
+        return {
+          job_id: "scijob_feed",
+          kind: "batch_ingest",
+          status: "succeeded",
+          submitted_at: "2026-12-11T01:00:00.000Z",
+          started_at: "2026-12-11T01:00:00.000Z",
+          finished_at: "2026-12-11T01:00:02.000Z",
+          result: {
+            kb_scope: "global",
+            ingested: [
+              {
+                document_id: "fed-paper-new",
+                title: "Asymptotic Saddle-Point Expansion in Wave Physics",
+                block_count: 28,
+                cards_created: 4,
+                source: "D:\\papers\\saddle_point.pdf",
+              },
+            ],
+            skipped: [],
+            failed: [],
+            ingested_count: 1,
+            skipped_count: 0,
+            failed_count: 0,
+            blocks_added: 28,
+            cards_created: 4,
+            cancelled: false,
+          },
         };
       }
       if (method === "sciCards") {
@@ -282,9 +297,10 @@ function installGlobalKbFixture(theme: "light" | "dark") {
               anchor_block_ids: ["blk_graf_001"],
             },
           ],
+          total: 1,
         };
       }
-      if (method === "sciRadarList") return { entries: [] };
+      if (method === "sciRadarList") return { entries: [], total: 0 };
       if (method === "sciProfiles") return { profiles: [] };
       if (method === "sciExternalRoots") return { roots: [] };
       if (method === "sciDoctor") {
@@ -443,17 +459,12 @@ describe("TSUNAMI Sci Global Knowledge Base UI & Auto-Grounding E2E", () => {
       .getByRole("button", { name: "选择文献文件（支持多选）" })
       .click();
     await page
-      .locator(".sci-panel [role='status']")
-      .waitFor({ state: "visible" });
-    expect(
-      await page.locator(".sci-panel [role='status']").textContent(),
-    ).toContain("已喂入全局知识库 1 篇文献");
-    expect(await page.locator(".sci-kb-kpi-value").nth(0).textContent()).toBe(
-      "3",
-    );
-    expect(await page.locator(".sci-kb-kpi-value").nth(2).textContent()).toBe(
-      "11",
-    );
+      .getByRole("group", { name: "导入文献" })
+      .getByText("已导入 1 篇文献")
+      .waitFor();
+    await expect
+      .poll(() => page.locator(".sci-kb-kpi-value").allTextContents())
+      .toEqual(["3", "80", "11", "3"]);
 
     if (screenshotDir) {
       fs.mkdirSync(screenshotDir, { recursive: true });

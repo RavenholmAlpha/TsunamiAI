@@ -1,7 +1,10 @@
+import { execFile } from "node:child_process";
 import crypto from "node:crypto";
 import fsSync from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
+import { promisify } from "node:util";
+import Database from "better-sqlite3";
 
 export interface UpdateManifest {
   version: string;
@@ -33,6 +36,27 @@ export interface UpdateState {
 
 const STATE_FILE = "update-state.json";
 const PENDING_FILE = "update-pending.json";
+/**
+ * Entries of the data directory that are no user data: installers, the address
+ * and the lock of the running Host, and browser state that changes while
+ * a window is open.
+ */
+const NOT_BACKED_UP = new Set([
+  "updates",
+  PENDING_FILE,
+  "host.json",
+  "host.lock",
+  "host.lock-journal",
+  "Cache",
+  "Code Cache",
+  "Crashpad",
+  "DawnGraphiteCache",
+  "DawnWebGPUCache",
+  "GPUCache",
+  "Partitions",
+  "Shared Dictionary",
+  "blob_storage",
+]);
 
 function isUpdateState(value: unknown): value is UpdateState {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false;
@@ -158,9 +182,14 @@ export class UpdateManager {
         throw new Error("Update SHA-256 does not match manifest");
       const directory = path.join(this.dataDir, "updates");
       await fs.mkdir(directory, { recursive: true });
+      // macOS opens an installer according to its extension (.dmg or .zip).
+      const extension =
+        process.platform === "darwin"
+          ? path.extname(new URL(manifest.url).pathname) || ".dmg"
+          : ".exe";
       const artifactPath = path.join(
         directory,
-        `TSUNAMI-${manifest.version}.exe`,
+        `TSUNAMI-${manifest.version}${extension}`,
       );
       const temporary = `${artifactPath}.${crypto.randomUUID()}.tmp`;
       const handle = await fs.open(temporary, "wx", 0o600);
@@ -198,12 +227,16 @@ export class UpdateManager {
       "tsunami-backups",
       `${Date.now()}-${crypto.randomUUID()}`,
     );
+    const partial = `${backupPath}.partial`;
     await fs.mkdir(path.dirname(backupPath), { recursive: true });
-    await fs.cp(this.dataDir, backupPath, {
-      recursive: true,
-      filter: (source) =>
-        !source.startsWith(path.join(this.dataDir, "updates")),
-    });
+    try {
+      await fs.mkdir(partial, { mode: 0o700 });
+      await copyRunningData(this.dataDir, partial);
+      await fs.rename(partial, backupPath);
+    } catch (error) {
+      await fs.rm(partial, { recursive: true, force: true });
+      throw error;
+    }
     return this.writeState({
       ...current,
       backupPath,
@@ -217,7 +250,14 @@ export class UpdateManager {
     if (!source) throw new Error("No update backup is available");
     await fs.access(source);
     await fs.mkdir(this.dataDir, { recursive: true });
-    await fs.cp(source, this.dataDir, { recursive: true, force: true });
+    // A log of the newer database would be replayed into the restored one.
+    for (const name of await fs.readdir(this.dataDir, { recursive: true })) {
+      const database = name.replace(/-(?:wal|shm)$/, "");
+      if (database !== name && fsSync.existsSync(path.join(source, database)))
+        await fs.rm(path.join(this.dataDir, name), { force: true });
+    }
+    // Backups of older versions contain more than user data.
+    await copyEntries(source, await userData(source), this.dataDir);
   }
 
   async prepareInstall(): Promise<UpdateState> {
@@ -323,6 +363,66 @@ export class UpdateManager {
 }
 
 /**
+ * The entries of a data directory or a backup that belong to the user. Sockets
+ * and the links of Chromium's instance lock belong to a running process.
+ */
+async function userData(directory: string): Promise<string[]> {
+  return (await fs.readdir(directory, { withFileTypes: true }))
+    .filter(
+      (entry) =>
+        (entry.isFile() || entry.isDirectory()) &&
+        !NOT_BACKED_UP.has(entry.name),
+    )
+    .map((entry) => entry.name);
+}
+
+async function copyEntries(
+  from: string,
+  names: string[],
+  to: string,
+): Promise<void> {
+  for (const name of names)
+    await fs.cp(path.join(from, name), path.join(to, name), {
+      recursive: true,
+    });
+}
+
+/** Copies the data directory while the Host is using it. */
+async function copyRunningData(dataDir: string, target: string): Promise<void> {
+  const entries = await userData(dataDir);
+  if (process.platform === "darwin" && entries.length) {
+    // Clones the files on APFS, which Node cannot do: a library of several
+    // gigabytes takes a second and no disk space.
+    try {
+      await promisify(execFile)("/bin/cp", [
+        "-cpR",
+        ...entries.map((name) => path.join(dataDir, name)),
+        target,
+      ]);
+    } catch (error) {
+      const { stderr } = error as { stderr?: string };
+      throw new Error(`Backup failed: ${stderr?.trim() || String(error)}`);
+    }
+  } else await copyEntries(dataDir, entries, target);
+  // Database and write-ahead log cannot be copied as files at one moment.
+  for (const log of await fs.readdir(target, { recursive: true })) {
+    if (!log.endsWith(".db-wal")) continue;
+    const name = log.slice(0, -"-wal".length);
+    for (const suffix of ["", "-wal", "-shm"])
+      await fs.rm(path.join(target, name + suffix), { force: true });
+    const database = new Database(path.join(dataDir, name), { readonly: true });
+    try {
+      // All pages in one step, so that a busy writer cannot restart the copy.
+      await database.backup(path.join(target, name), {
+        progress: () => 0x7fffffff,
+      });
+    } finally {
+      database.close();
+    }
+  }
+}
+
+/**
  * Consumes the pending-install marker written by prepareInstall. Returns the
  * installer only if it still hashes to what was verified; the marker is
  * removed either way so a bad artifact is never retried on every quit.
@@ -384,12 +484,26 @@ export function takePendingInstall(
   return { version, artifactPath };
 }
 
+/** A Windows installer is a program; a Mac disk image or archive is opened. */
+export function installerCommand(
+  artifactPath: string,
+  platform: NodeJS.Platform = process.platform,
+): { file: string; args: string[] } {
+  return platform === "darwin"
+    ? { file: "/usr/bin/open", args: [artifactPath] }
+    : { file: artifactPath, args: [] };
+}
+
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "[::1]"]);
 
-/** Updates come over https; plain http is only allowed to a local test server. */
+/**
+ * Updates come over https; plain http is only allowed to a local test server.
+ * The Mac disk image has more than 550 MB; the time limit is for a server that
+ * stops sending, not for the whole download.
+ */
 export async function readUrl(
   value: string,
-  maxBytes = 512 * 1024 * 1024,
+  maxBytes = 2 * 1024 * 1024 * 1024,
   timeoutMs = 120_000,
 ): Promise<Buffer> {
   if (
@@ -445,6 +559,7 @@ export async function readUrl(
         while (true) {
           const { done, value: chunk } = await reader.read();
           if (done) break;
+          timer.refresh();
           bytes += chunk.byteLength;
           if (bytes > maxBytes)
             throw new Error("Update response exceeds the byte limit");

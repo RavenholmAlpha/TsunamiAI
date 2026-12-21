@@ -1,10 +1,12 @@
 import { execFile } from "node:child_process";
 import crypto from "node:crypto";
 import type { Dirent } from "node:fs";
+import { existsSync, mkdirSync } from "node:fs";
 import fs from "node:fs/promises";
 import net, { type Socket } from "node:net";
 import os from "node:os";
 import path from "node:path";
+import { setGlobalDispatcher } from "undici";
 import type {
   AgentMode,
   HostMethod,
@@ -14,9 +16,11 @@ import type {
   ProviderQuotaInfo,
   QueuedMessage,
   RunEvent,
+  RunSummary,
   SessionMetaPatch,
 } from "../shared/contracts.js";
 import {
+  AGENT_MODES,
   CONTEXT_MODES,
   type ContextMode,
   isRunnableContextMode,
@@ -25,7 +29,11 @@ import {
 } from "../shared/contracts.js";
 import { providerRevision } from "../shared/provider-revision.js";
 import { isReadOnlyRequest } from "../shared/request-policy.js";
-import type { SciReviewProposal } from "../shared/sci-contracts.js";
+import type {
+  SciJobRecord,
+  SciLibraryTaskKind,
+  SciReviewProposal,
+} from "../shared/sci-contracts.js";
 import { AgentEngine, type ApprovalRequest } from "./agent-engine.js";
 import { AttachmentService, resolveMessageImages } from "./attachments.js";
 import { type BrowserActionInput, BrowserManager } from "./browser.js";
@@ -44,12 +52,17 @@ import { GitService } from "./git.js";
 import { createPullRequest, listPullRequests } from "./github.js";
 import {
   assertGoalTokenAdmission,
+  BATCH_BUDGET,
+  isExecutionBudget,
   readBudget,
   recoverBudget,
+  SCHEDULE_BUDGET,
   sessionGoalId,
 } from "./goal-budget.js";
 import { GoalController } from "./goal-controller.js";
 import { recordReview, recordVerification } from "./goal-quality.js";
+import { lockHostStart } from "./host-start-lock.js";
+import { environmentDispatcher } from "./http-dispatcher.js";
 import { getInteractions, type InteractionService } from "./interactions.js";
 import {
   type McpConfigCommand,
@@ -66,27 +79,36 @@ import {
   CodexOAuthBridge,
   type OAuthCredential,
 } from "./oauth-bridge.js";
+import { canonicalPath, samePath } from "./paths.js";
 import { PluginManager } from "./plugins.js";
+import { requireProjectFolder } from "./project-folder.js";
 import { ProviderRegistry } from "./providers.js";
 import { fetchProviderQuota } from "./quota.js";
 import { RequestBudget } from "./request-budget.js";
 import { RequestFrames } from "./request-frames.js";
+import { startLibraryTask } from "./sci/sci-library-tasks.js";
 import { isTrustedVerificationTool } from "./sci/sci-policy.js";
 import { exportSolveReportHtml } from "./sci/sci-report-compiler.js";
 import {
+  conversationReport,
+  endReportOfLostRun,
+  latestSessionReport,
   listSciReports,
   readSciReport,
+  reportForWindow,
   saveSciReport,
 } from "./sci/sci-report-store.js";
 import { SciRuntimeManager } from "./sci/sci-runtime.js";
+import { readSourceFile } from "./sci/sci-source-file.js";
 import { SecretStore } from "./secrets.js";
 import { forkEngineSessionFile } from "./session-fork.js";
+import { adoptLoginShellEnvironment } from "./shell-environment.js";
 import { SkillsManager } from "./skills.js";
 import {
   SmoothContextController,
   type SmoothSummarizeSnapshot,
 } from "./smooth-context.js";
-import { canonicalToolArgs, RuntimeStore } from "./store.js";
+import { canonicalToolArgs, RuntimeStore, withoutLongTexts } from "./store.js";
 import { SubagentService } from "./subagent-service.js";
 import { estimateSystemPromptTokens } from "./system-prompt.js";
 import { TerminalService } from "./terminal.js";
@@ -117,6 +139,10 @@ interface HostInfo {
   token: string;
   pid: number;
   version: string;
+  /** The installed build it was started from. */
+  build?: string;
+  /** The real path of its data directory; older Hosts do not say it. */
+  dataDir?: string;
 }
 
 const HOST_METHODS = [
@@ -263,6 +289,7 @@ const HOST_METHODS = [
   "sciRebuild",
   "sciReportsList",
   "sciReportRead",
+  "sciReportFigure",
   "sciReportExportHtml",
   "sciReportPromoteCard",
   "renameSession",
@@ -348,6 +375,11 @@ function smoothSummaryPrompt(snapshot: SmoothSummarizeSnapshot): string {
 const PROJECT_FILE_MAX_BYTES = 512 * 1024;
 export const MAX_HOST_RESPONSE_BYTES = 4 * 1024 * 1024;
 const MAX_HOST_QUEUED_BYTES = 8 * 1024 * 1024;
+/**
+ * For work on which the kernel itself spends ten minutes at most. Giving up before it does would
+ * only lose the answer, as it goes on all the same.
+ */
+const SCI_WORK_TIMEOUT_MS = 15 * 60_000;
 export const MAX_HOST_CONNECTIONS = 64;
 export const HOST_AUTH_TIMEOUT_MS = 10_000;
 
@@ -408,6 +440,8 @@ export class RuntimeHost {
   private readonly sci = new SciRuntimeManager();
   private readonly sockets = new Set<Socket>();
   private readonly authenticatedSockets = new WeakSet<Socket>();
+  /** Clients that are behind with reading, and the sequence of the last event they were sent. */
+  private readonly lastEventSent = new Map<Socket, number>();
   private readonly hostEpoch = crypto.randomUUID();
   private readonly sessionApprovalRules = new Map<string, Set<string>>();
   private readonly pendingApprovals = new Map<
@@ -451,15 +485,20 @@ export class RuntimeHost {
   }
   private heartbeat?: NodeJS.Timeout;
   private info?: HostInfo;
+  /** Releases the data directory for the next Host. */
+  private unlock?: () => void;
   private started = false;
   private stopping = false;
+  /** Settles when each tool server of before is connected or has failed. */
+  private toolServers?: Promise<void>;
 
   constructor(
     readonly dataDir: string,
     private readonly schedulerIntervalMs = 15_000,
-    updateOptions: {
+    private readonly options: {
       manifestPublicKey?: string;
       requireSignature?: boolean;
+      build?: string;
     } = {},
   ) {
     this.store = new RuntimeStore(dataDir);
@@ -519,7 +558,7 @@ export class RuntimeHost {
       },
       emit: (event) => this.emit(event),
     });
-    this.updates = new UpdateManager(dataDir, "0.1.0", updateOptions);
+    this.updates = new UpdateManager(dataDir, "0.1.0", options);
     this.diagnostics = new DiagnosticsService(path.join(dataDir, "logs"));
     const savedSciPython = this.store.getSettings().sciPythonPath;
     if (savedSciPython) this.sci.setCustomPythonPath(savedSciPython);
@@ -590,12 +629,34 @@ export class RuntimeHost {
 
   async start(): Promise<HostInfo> {
     if (this.started && this.info) return this.info;
+    await fs.mkdir(this.dataDir, { recursive: true });
+    // A second Host would remove the socket of the first and both would run on
+    // the same data, so the lock is kept until this one has stopped.
+    const unlock = lockHostStart(this.dataDir);
+    try {
+      const info = await this.startLocked();
+      this.unlock = unlock;
+      return info;
+    } catch (error) {
+      unlock();
+      throw error;
+    }
+  }
+
+  private async startLocked(): Promise<HostInfo> {
     this.stopping = false;
+    await adoptLoginShellEnvironment();
+    // What the Host asks itself goes the same way: the test of a model must
+    // say what holds for a conversation.
+    setGlobalDispatcher(environmentDispatcher());
     const endpoint = endpointFor(this.dataDir);
     const token = crypto.randomBytes(32).toString("hex");
-    await fs.mkdir(this.dataDir, { recursive: true });
     const existing = await readHostInfo(this.dataDir);
-    if (existing && (await probeHost(existing)))
+    if (
+      existing &&
+      isHostOf(this.dataDir, existing) &&
+      (await probeHost(existing))
+    )
       throw new Error("Runtime Host already running");
     // A malformed or stale host.json must not allow us to unlink a pipe/socket
     // that is actually owned by another live Host. Probe the endpoint itself
@@ -630,7 +691,14 @@ export class RuntimeHost {
       failedServer?.close();
       throw error;
     }
-    this.info = { endpoint, token, pid: process.pid, version: "0.1.0" };
+    this.info = {
+      endpoint,
+      token,
+      pid: process.pid,
+      version: "0.1.0",
+      build: this.options.build,
+      dataDir: canonicalPath(this.dataDir),
+    };
     const hostInfoPath = path.join(this.dataDir, "host.json");
     const hostInfoTemp = `${hostInfoPath}.${process.pid}.${crypto.randomBytes(6).toString("hex")}.tmp`;
     try {
@@ -658,10 +726,37 @@ export class RuntimeHost {
       recoverBudget(this.store, goal.id);
     const recoveredRuns = this.store.recoverStaleRunsDetailed();
     this.goals.recoverRuns();
-    for (const recovered of recoveredRuns)
+    for (const recovered of recoveredRuns) {
+      this.store.keepUnfinishedAnswer(recovered.runId, recovered.status);
+      const lost = this.store.getRun(recovered.runId);
+      const lostIn = this.store.getSession(lost?.sessionId ?? "")?.projectId;
+      const lostProject = this.store
+        .listProjects()
+        .find((project) => project.id === lostIn);
+      try {
+        if (lost && lostProject) {
+          endReportOfLostRun(lostProject.rootPath, lost.sessionId, lost.id);
+          const report = latestSessionReport(
+            lostProject.rootPath,
+            lost.sessionId,
+          );
+          // A window that stayed open still shows it as being written.
+          if (report?.runId === lost.id)
+            this.emit({
+              type: "sci.report.updated",
+              projectId: lostProject.id,
+              sessionId: lost.sessionId,
+              runId: lost.id,
+              payload: { reportId: report.reportId, status: report.status },
+            });
+        }
+      } catch {
+        // A solve report that cannot be written does not keep the Host from starting.
+      }
       this.emit({
         type:
           recovered.status === "unknown" ? "run.unknown" : "run.interrupted",
+        sessionId: this.store.getRun(recovered.runId)?.sessionId,
         runId: recovered.runId,
         payload: {
           reason:
@@ -671,15 +766,26 @@ export class RuntimeHost {
           recoveryStatus: recovered.status,
         },
       });
+    }
     this.store.recoverMessageQueue();
     await this.skills.discover();
-    await this.mcp.reconnectPersisted();
+    // A tool server that does not answer must not hold up the work of the user.
+    this.toolServers = this.mcp.reconnectPersisted();
+    await Promise.race([
+      this.toolServers,
+      new Promise((resolve) => setTimeout(resolve, 2_000)),
+    ]);
+    if (this.stopping) throw new Error("Runtime Host is stopping");
     // Multi-agent batches survive a restart: finished workers keep their
     // results, interrupted ones resume, unknown ones are reported failed.
     try {
       this.coordinator.recover();
       // Model-launched sub-agents: interrupted runs resume on the shared runner.
-      this.subagents.recover((runId) => this.subagentEngine().resume(runId));
+      this.subagents.recover((runId) => {
+        const engine = this.subagentEngine();
+        engine.resume(runId);
+        this.activeAgents.set(runId, engine);
+      });
     } catch (error) {
       this.emit({
         type: "multi_agent.recovery_failed",
@@ -734,6 +840,9 @@ export class RuntimeHost {
     if (this.heartbeat) clearInterval(this.heartbeat);
     this.scheduler = undefined;
     this.heartbeat = undefined;
+    // The requests drained below may wait for a computation that takes minutes. The kernel ends
+    // within seconds, and they with it.
+    const kernelStop = this.sci.stop();
     const engineDrainTask = Promise.allSettled([
       AgentEngine.drainStore(this.store),
       this.coordinator.shutdown(),
@@ -755,8 +864,9 @@ export class RuntimeHost {
     this.smoothStarts.clear();
     await this.browser.close();
     this.terminal.disposeAll();
-    await this.sci.stop();
+    await kernelStop;
     await this.mcp.disconnectAll();
+    await this.toolServers;
     for (const socket of this.sockets) socket.destroy();
     this.sockets.clear();
     await new Promise<void>(
@@ -770,6 +880,8 @@ export class RuntimeHost {
     // process's token after a read/compare window.
     this.info = undefined;
     this.started = false;
+    this.unlock?.();
+    this.unlock = undefined;
     if (this.taskErrors.length)
       throw new AggregateError(
         this.taskErrors,
@@ -815,6 +927,7 @@ export class RuntimeHost {
       frames.close();
       this.sockets.delete(socket);
       this.authenticatedSockets.delete(socket);
+      this.lastEventSent.delete(socket);
     };
     socket.on("close", cleanup);
     socket.on("error", cleanup);
@@ -968,6 +1081,10 @@ export class RuntimeHost {
     method: HostMethod,
     params: Record<string, unknown>,
   ): Promise<unknown> {
+    if (IN_PROJECT_FOLDER.has(method)) {
+      const project = this.projectFor(params);
+      if (project) this.requireProjectFolder(project.id);
+    }
     if (method === "resetSmoothContext") {
       const sessionId = stringParam(params, "sessionId");
       const session = this.store.getSession(sessionId);
@@ -1499,12 +1616,16 @@ export class RuntimeHost {
             | "catch-up-once"
             | "once"
             | undefined) ?? "skip",
+        enabled: params.enabled !== false,
       });
     if (method === "updateSchedule") {
       const schedule = this.store
         .listSchedules()
         .find((s) => s.id === stringParam(params, "scheduleId"));
       if (!schedule) throw new Error("Schedule not found");
+      // An edit that names no model means the model of the project; whatever
+      // else it does not name stays as it is.
+      const kept = schedule.executionConfig;
       return this.store.updateSchedule(schedule.id, {
         ...(params.providerId !== undefined ||
         params.permissionMode !== undefined ||
@@ -1515,10 +1636,12 @@ export class RuntimeHost {
                 this.store,
                 schedule.projectId,
                 {
-                  permissionMode: params.permissionMode,
+                  permissionMode: params.permissionMode ?? kept?.permissionMode,
                   providerId: optionalString(params, "providerId"),
-                  executionMode: params.executionMode,
-                  limits: params.limits,
+                  executionMode: params.executionMode ?? kept?.executionMode,
+                  limits: isRecord(params.limits)
+                    ? { ...kept?.limits, ...params.limits }
+                    : (params.limits ?? kept?.limits),
                 },
               ),
             }
@@ -1558,7 +1681,7 @@ export class RuntimeHost {
     if (method === "listSchedules") return this.store.listSchedules();
     if (method === "setSetting") {
       const key = stringParam(params, "key");
-      const value = stringParam(params, "value");
+      const value = String(params.value);
       if (
         ![
           "language",
@@ -1580,7 +1703,12 @@ export class RuntimeHost {
       if (key === "thinkingLevel" && !isThinkingLevel(value)) {
         throw new Error(`Unsupported thinking level: ${value}`);
       }
-      this.store.setSetting(key, value);
+      this.store.setSetting(
+        key,
+        key === "sciGlobalKbPath"
+          ? await this.chooseGlobalKbRoot(value)
+          : value,
+      );
       if (key === "sciPythonPath") this.sci.setCustomPythonPath(value);
       return this.store.getSettings();
     }
@@ -1670,6 +1798,7 @@ export class RuntimeHost {
     if (method === "terminalStart") {
       const project = this.projectFor(params);
       if (!project) throw new Error("Project not found");
+      this.requireProjectFolder(project.id);
       return this.terminal.start({
         projectId: project.id,
         cwd: project.rootPath,
@@ -2005,11 +2134,7 @@ export class RuntimeHost {
         : undefined;
       const goalId =
         inheritedGoal ??
-        this.createExecutionBudget(
-          projectId,
-          "Batch execution budget",
-          config.limits,
-        );
+        this.createExecutionBudget(projectId, BATCH_BUDGET, config.limits);
       this.store.saveDocument("session-budget-goal", owner.id, goalId);
       const result = this.coordinator.start(
         projectId,
@@ -2112,15 +2237,19 @@ export class RuntimeHost {
     const elapsed = Math.max(0, now - this.budgetLastTick);
     this.budgetLastTick = now;
     try {
+      const runsOf = new Map<string, RunSummary[]>(
+        this.store.goalsWithActiveRuns().map((goalId) => [goalId, []]),
+      );
+      for (const run of this.store.listActiveRuns()) {
+        const goalId = sessionGoalId(this.store, run.sessionId);
+        if (goalId) runsOf.set(goalId, [...(runsOf.get(goalId) ?? []), run]);
+      }
+      // Planned tasks leave many goals behind, and this looks ten times a second.
+      if (!runsOf.size) return;
       for (const goal of this.store.listGoals()) {
         if (this.stopping) break;
-        const attached = this.store
-          .listGoalRuns(goal.id)
-          .filter((r) => r.status === "active");
-        const runs = this.store
-          .listActiveRuns()
-          .filter((r) => sessionGoalId(this.store, r.sessionId) === goal.id);
-        if (!attached.length && !runs.length) continue;
+        const runs = runsOf.get(goal.id);
+        if (!runs) continue;
         const ledger = readBudget(this.store, goal.id);
         if (
           goal.status === "active" &&
@@ -2162,6 +2291,7 @@ export class RuntimeHost {
     const expectedProject = optionalString(params, "projectId");
     if (expectedProject && expectedProject !== session.projectId)
       throw new Error("The selected project does not own this session");
+    this.requireProjectFolder(session.projectId);
     if (this.claimingSessions.has(sessionId))
       throw new Error("This session is already preparing a run");
     this.claimingSessions.add(sessionId);
@@ -2179,14 +2309,14 @@ export class RuntimeHost {
       if (
         optionalString(params, "mode") !== "plan" &&
         latestPlan &&
-        latestPlan.status !== "consumed" &&
+        ["proposed", "approved"].includes(latestPlan.status) &&
         !planId
       )
         throw new Error(
           "PLAN_APPROVAL_REQUIRED: execute the current approved plan by version and digest",
         );
       if (planId) {
-        const plan = this.interactions.consumePlan(
+        const plan = this.interactions.approvedPlan(
           planId,
           sessionId,
           optionalInteger(params, "planVersion") ?? -1,
@@ -2214,7 +2344,8 @@ export class RuntimeHost {
           .find(
             (goal) =>
               goal.projectId === session.projectId &&
-              ["draft", "active", "paused"].includes(goal.status),
+              ["draft", "active", "paused"].includes(goal.status) &&
+              !isExecutionBudget(goal),
           )?.id;
       const selectedProvider = effectiveConfig.providerId;
       const provider = selectedProvider
@@ -2374,20 +2505,24 @@ export class RuntimeHost {
         permissionMode,
         effectiveConfig.providerId,
         { images, attachmentIds },
+        undefined,
+        (runId) => {
+          this.store.setRunConfig(runId, {
+            ...this.store.getRunConfig(runId)!,
+            effectiveConfig,
+            goalId,
+          });
+          if (goalId) this.goals.attachRun(goalId, runId);
+          // Only a run that starts uses the approval up.
+          if (planId)
+            this.interactions.consumePlan(
+              planId,
+              sessionId,
+              optionalInteger(params, "planVersion") ?? -1,
+              stringParam(params, "planDigest"),
+            );
+        },
       );
-      this.store.setRunConfig(run.id, {
-        ...this.store.getRunConfig(run.id)!,
-        effectiveConfig,
-        goalId,
-      });
-      if (goalId) {
-        try {
-          this.goals.attachRun(goalId, run.id);
-        } catch (error) {
-          await engine.abort(run.id);
-          throw error;
-        }
-      }
       this.activeAgents.set(run.id, engine);
       return { runId: run.id };
     } finally {
@@ -2549,6 +2684,7 @@ export class RuntimeHost {
     if (!session) throw new Error("Session not found");
     if (session.contextMode === "smooth")
       throw new Error("Resuming SmoothContext sessions is not supported yet");
+    this.requireProjectFolder(session.projectId);
     if (this.store.hasActiveSessionRun(run.sessionId))
       throw new Error("This session already has an active run");
     const engine = new AgentEngine(
@@ -3154,41 +3290,42 @@ export class RuntimeHost {
       ? this.store.listProjects().find((item) => item.id === projectId)
       : this.store.listProjects()[0];
     if (!project) return "No project configured.";
+    try {
+      this.requireProjectFolder(project.id);
+    } catch (error) {
+      if (diff) throw error;
+      return `fatal: ${(error as Error).message}`;
+    }
     const args = diff
       ? [
           "diff",
+          "--no-ext-diff",
           ...(staged ? ["--cached"] : []),
           ...(filePath ? ["--", filePath] : []),
         ]
       : ["status", "--short", "--branch"];
-    return new Promise((resolve) =>
-      execFile(
-        process.platform === "win32" ? "git.exe" : "git",
-        args,
-        { cwd: project.rootPath, windowsHide: true, maxBuffer: 5_000_000 },
-        async (error, stdout, stderr) => {
-          if (error) {
-            const err = (stderr || error.message || "").toLowerCase();
-            if (err.includes("not a git repository")) {
-              return resolve("fatal: not a git repository");
-            }
-            return resolve(stderr || error.message);
-          }
-          if (diff && !stdout.trim() && filePath && !staged) {
-            try {
-              const fullPath = path.resolve(project.rootPath, filePath);
-              const content = await fs.readFile(fullPath, "utf8");
-              const lines = content.split(/\r?\n/);
-              const header = `diff --git a/${filePath} b/${filePath}\nnew file mode 100644\n--- /dev/null\n+++ b/${filePath}\n@@ -0,0 +1,${lines.length} @@\n`;
-              return resolve(header + lines.map((l) => `+${l}`).join("\n"));
-            } catch {
-              // file doesn't exist or is binary
-            }
-          }
-          resolve(stdout);
-        },
-      ),
+    const { ok, stdout, stderr } = await this.gitService.run(
+      project.rootPath,
+      args,
     );
+    if (!ok) {
+      if (stderr.toLowerCase().includes("not a git repository"))
+        return "fatal: not a git repository";
+      // The panel takes a status without this word for a list of files.
+      return stderr.startsWith("fatal:") ? stderr : `fatal: ${stderr}`;
+    }
+    if (diff && !stdout.trim() && filePath && !staged) {
+      try {
+        const fullPath = path.resolve(project.rootPath, filePath);
+        const content = await fs.readFile(fullPath, "utf8");
+        const lines = content.split(/\r?\n/);
+        const header = `diff --git a/${filePath} b/${filePath}\nnew file mode 100644\n--- /dev/null\n+++ b/${filePath}\n@@ -0,0 +1,${lines.length} @@\n`;
+        return header + lines.map((l) => `+${l}`).join("\n");
+      } catch {
+        // file doesn't exist or is binary
+      }
+    }
+    return stdout;
   }
 
   /**
@@ -3950,32 +4087,28 @@ export class RuntimeHost {
   }> {
     const project = this.projectFor(params);
     if (!project) return { branches: [] };
-    return new Promise((resolve) => {
-      execFile(
-        process.platform === "win32" ? "git.exe" : "git",
-        ["branch", "-a", "--format=%(refname:short)|%(HEAD)"],
-        { cwd: project.rootPath, windowsHide: true },
-        (err, stdout) => {
-          if (err) return resolve({ branches: [] });
-          const lines = stdout.trim().split(/\r?\n/).filter(Boolean);
-          const branches = lines
-            .filter((l) => !l.includes("HEAD detached"))
-            .map((line) => {
-              const [name = "", head = ""] = line.split("|");
-              const trimmedName = name.trim();
-              const isRemote =
-                trimmedName.startsWith("origin/") ||
-                trimmedName.startsWith("upstream/");
-              return {
-                name: trimmedName,
-                current: head.trim() === "*",
-                isRemote,
-              };
-            });
-          resolve({ branches });
-        },
-      );
-    });
+    const result = await this.gitService.run(project.rootPath, [
+      "branch",
+      "-a",
+      "--format=%(refname:short)|%(HEAD)",
+    ]);
+    if (!result.ok) return { branches: [] };
+    const lines = result.stdout.trim().split(/\r?\n/).filter(Boolean);
+    const branches = lines
+      .filter((l) => !l.includes("HEAD detached"))
+      .map((line) => {
+        const [name = "", head = ""] = line.split("|");
+        const trimmedName = name.trim();
+        const isRemote =
+          trimmedName.startsWith("origin/") ||
+          trimmedName.startsWith("upstream/");
+        return {
+          name: trimmedName,
+          current: head.trim() === "*",
+          isRemote,
+        };
+      });
+    return { branches };
   }
 
   private async gitCheckout(
@@ -4055,14 +4188,33 @@ export class RuntimeHost {
       source.contextMode,
       source.id,
     );
+    const leftOut = this.store
+      .listMessages(source.id)
+      .filter(({ role }) => role === "user")[keepUserTurns];
     this.store.copyMessages(source.id, fork.id, keepUserTurns);
     await forkEngineSessionFile({
       sourceDir: path.join(this.dataDir, "engine", source.id, "sessions"),
       sourceSessionId: source.id,
       targetDir: path.join(this.dataDir, "engine", fork.id, "sessions"),
       targetSessionId: fork.id,
-      keepUserTurns,
+      before: leftOut?.createdAt,
     });
+    // The branch has its own copy of the report of its messages at once, not only from its first run.
+    const project = this.store
+      .listProjects()
+      .find(({ id }) => id === source.projectId);
+    if (project && existsSync(project.rootPath))
+      try {
+        conversationReport({
+          projectRoot: project.rootPath,
+          sessionId: fork.id,
+          parentOf: (id) => this.store.getSession(id)?.parentSessionId,
+          askedIn: (id) =>
+            this.store.listMessages(id).filter(({ role }) => role === "user"),
+        });
+      } catch {
+        // Its first run makes the copy then.
+      }
     return fork;
   }
 
@@ -4071,24 +4223,48 @@ export class RuntimeHost {
     if (!run) throw new Error("Run not found");
     const session = this.store.getSession(run.sessionId);
     if (!session) throw new Error("Session not found");
-    for (const activeId of this.activeAgents.keys())
-      if (this.store.getRun(activeId)?.sessionId === session.id)
+    for (const activeId of this.activeAgents.keys()) {
+      const active = this.store.getRun(activeId);
+      const other = active && this.store.getSession(active.sessionId);
+      if (other?.projectId === session.projectId)
         throw new Error("Stop the running agent before rewinding");
+    }
     const project = this.store
       .listProjects()
       .find((item) => item.id === session.projectId);
     if (!project) throw new Error("Project not found");
+    this.requireProjectFolder(project.id);
+    const checkpoints = "refs/tsunami/checkpoints/";
+    const saved = `before-rewind-${run.id}-`;
+    const undo = optionalString(params, "undo");
+    if (
+      undo &&
+      !(
+        undo.startsWith(checkpoints + saved) &&
+        /^\d+$/.test(undo.slice(checkpoints.length + saved.length))
+      )
+    )
+      throw new Error("These files were not saved by a rewind of this run");
+    const ref = undo ?? `${checkpoints}run-${run.id}`;
+    if (params.preview === true)
+      return this.gitService.previewRestore(project.rootPath, ref);
     const result = await this.gitService.restoreSnapshot(
       project.rootPath,
-      `refs/tsunami/checkpoints/run-${run.id}`,
+      ref,
+      `${saved}${Date.now()}`,
     );
-    if (result.ok)
+    if (result.backup)
       this.emit({
         type: "checkpoint.restored",
         projectId: project.id,
         sessionId: session.id,
         runId: run.id,
-        payload: { removed: result.removed },
+        payload: {
+          undo: Boolean(undo),
+          ok: result.ok,
+          backup: result.backup,
+          removed: result.removed,
+        },
       });
     return result;
   }
@@ -4134,6 +4310,14 @@ export class RuntimeHost {
       .find((item) => item.path === path.resolve(targetPath));
     if (record && result.ok) this.store.setWorktreeStatus(record.id, "removed");
     return result;
+  }
+
+  private requireProjectFolder(projectId: string): void {
+    const project = this.store
+      .listProjects()
+      .find((item) => item.id === projectId);
+    if (project)
+      requireProjectFolder(project.rootPath, this.store.getSettings().language);
   }
 
   private projectFor(params: Record<string, unknown>) {
@@ -4456,6 +4640,7 @@ export class RuntimeHost {
       validateExecutionConfig(this.store, schedule.executionConfig);
     } catch (error) {
       this.store.setScheduleEnabled(scheduleId, false);
+      this.store.setScheduleFailure(scheduleId, (error as Error).message);
       throw error;
     }
     if (!schedule.enabled) throw new Error("Schedule is disabled");
@@ -4464,12 +4649,13 @@ export class RuntimeHost {
     if (!Number.isFinite(expectedTime))
       throw new Error("Schedule time is invalid");
 
-    // A manual run is still claimed through the same compare-and-swap path as
-    // the background scheduler. Treat it as occurring at the scheduled time
-    // so a stale schedule is run on demand instead of being silently skipped
-    // by the missed-policy check.
-    const claimNow = new Date(Math.max(Date.now(), expectedTime));
-    if (!this.store.claimScheduleRun(schedule.id, schedule.nextRunAt, claimNow))
+    // A manual run stands for the planned one if that is due, and is claimed like it, so that the
+    // background scheduler does not start it again. Otherwise the planned time stays as it is.
+    const now = new Date();
+    if (
+      expectedTime <= now.getTime() &&
+      !this.store.claimScheduleRun(schedule.id, schedule.nextRunAt, now, true)
+    )
       return {
         status: "skipped",
         scheduleId,
@@ -4487,7 +4673,7 @@ export class RuntimeHost {
   }): Promise<{
     status: "started" | "failed";
     scheduleId: string;
-    sessionId: string;
+    sessionId?: string;
     runId?: string;
     error?: string;
   }> {
@@ -4501,13 +4687,15 @@ export class RuntimeHost {
       schedule.template,
       "execute",
     );
+    let goalId: string | undefined;
+    let run: { runId: string };
     try {
-      const goalId = this.createExecutionBudget(
+      goalId = this.createExecutionBudget(
         schedule.projectId,
-        `Scheduled execution: ${schedule.template.slice(0, 100)}`,
+        SCHEDULE_BUDGET + schedule.template.slice(0, 100),
         schedule.executionConfig.limits,
       );
-      const run = await this.sendMessage({
+      run = await this.sendMessage({
         sessionId: session.id,
         goalId,
         prompt: schedule.template,
@@ -4517,37 +4705,36 @@ export class RuntimeHost {
         providerVersion: schedule.executionConfig.providerConfigRevision,
         executionMode: schedule.executionConfig.executionMode,
       });
-      this.emit({
-        type: "schedule.started",
-        projectId: schedule.projectId,
-        sessionId: session.id,
-        runId: run.runId,
-        payload: {
-          scheduleId: schedule.id,
-          runKey: `${schedule.id}:${schedule.nextRunAt}`,
-        },
-      });
-      return {
-        status: "started",
-        scheduleId: schedule.id,
-        sessionId: session.id,
-        runId: run.runId,
-      };
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
+      // The conversation would stay empty, and no other run would use the budget.
+      this.store.deleteSession(session.id);
+      if (goalId) this.store.deleteGoal(goalId);
+      this.store.setScheduleFailure(schedule.id, message);
       this.emit({
         type: "schedule.failed",
         projectId: schedule.projectId,
-        sessionId: session.id,
         payload: { scheduleId: schedule.id, error: message },
       });
-      return {
-        status: "failed",
-        scheduleId: schedule.id,
-        sessionId: session.id,
-        error: message,
-      };
+      return { status: "failed", scheduleId: schedule.id, error: message };
     }
+    this.store.setScheduleFailure(schedule.id, undefined);
+    this.emit({
+      type: "schedule.started",
+      projectId: schedule.projectId,
+      sessionId: session.id,
+      runId: run.runId,
+      payload: {
+        scheduleId: schedule.id,
+        runKey: `${schedule.id}:${schedule.nextRunAt}`,
+      },
+    });
+    return {
+      status: "started",
+      scheduleId: schedule.id,
+      sessionId: session.id,
+      runId: run.runId,
+    };
   }
 
   /**
@@ -4685,7 +4872,12 @@ export class RuntimeHost {
     )
       return;
     this.store.updateRun(runId, "cancelled");
-    this.emit({ type: "run.cancelled", runId, payload: {} });
+    this.emit({
+      type: "run.cancelled",
+      sessionId: run.sessionId,
+      runId,
+      payload: {},
+    });
   }
   private emit(
     event: Omit<
@@ -4695,24 +4887,62 @@ export class RuntimeHost {
   ): void {
     this.broadcast(this.store.emit(event));
   }
-  private broadcast(event: RunEvent): void {
-    let serialized: string;
+  private eventLine(event: RunEvent): string {
     try {
-      serialized = stringifyBounded({ event }, MAX_HOST_RESPONSE_BYTES);
+      return `${stringifyBounded({ event }, MAX_HOST_RESPONSE_BYTES)}\n`;
     } catch {
-      serialized = JSON.stringify({
-        event: {
-          ...event,
-          payload: {
-            truncated: true,
-            reason: "Event exceeded the 4 MiB IPC response limit",
-          },
-        },
-      });
+      const payload = withoutLongTexts(
+        event.payload,
+        "Event exceeded the 4 MiB IPC response limit",
+      );
+      return `${JSON.stringify({ event: { ...event, payload } })}\n`;
     }
-    const line = `${serialized}\n`;
+  }
+  /**
+   * A client that reads more slowly than events arrive is not sent more than it has room for.
+   * The events are in the store, and it gets them from there when it has read what it was sent.
+   */
+  private sendEvent(
+    socket: Socket,
+    event: RunEvent,
+    line = this.eventLine(event),
+  ): boolean {
+    // An empty queue takes an event of any size.
+    if (
+      !socket.writableNeedDrain ||
+      socket.writableLength + Buffer.byteLength(line, "utf8") <=
+        MAX_HOST_QUEUED_BYTES / 2
+    ) {
+      socket.write(line);
+      return true;
+    }
+    this.lastEventSent.set(socket, event.sequence - 1);
+    socket.once("drain", () => this.sendMissedEvents(socket));
+    return false;
+  }
+  private sendMissedEvents(socket: Socket): void {
+    let sent = this.lastEventSent.get(socket);
+    try {
+      while (sent !== undefined && !socket.destroyed) {
+        const [event] = this.store.listEvents(sent, 1);
+        if (!event) this.lastEventSent.delete(socket);
+        else if (!this.sendEvent(socket, event)) return;
+        sent = event?.sequence;
+      }
+    } catch {
+      // A client that connects again asks for what it has not seen.
+      socket.destroy();
+    }
+  }
+  private broadcast(event: RunEvent): void {
+    const line = this.eventLine(event);
     for (const socket of this.sockets)
-      if (this.authenticatedSockets.has(socket)) this.writeLine(socket, line);
+      if (
+        this.authenticatedSockets.has(socket) &&
+        !socket.destroyed &&
+        !this.lastEventSent.has(socket)
+      )
+        this.sendEvent(socket, event, line);
     if (
       event.runId &&
       [
@@ -4773,14 +5003,13 @@ export class RuntimeHost {
           throw new Error("Missing execution configuration");
         validateExecutionConfig(this.store, schedule.executionConfig);
       } catch (error) {
+        const reason = error instanceof Error ? error.message : String(error);
         this.store.setScheduleEnabled(schedule.id, false);
+        this.store.setScheduleFailure(schedule.id, reason);
         this.emit({
           type: "schedule.needs_configuration",
           projectId: schedule.projectId,
-          payload: {
-            scheduleId: schedule.id,
-            reason: error instanceof Error ? error.message : String(error),
-          },
+          payload: { scheduleId: schedule.id, reason },
         });
         continue;
       }
@@ -4790,11 +5019,34 @@ export class RuntimeHost {
     }
   }
 
+  /** The folder that the user typed for the library, made if it is a new one. */
+  private async chooseGlobalKbRoot(value: string): Promise<string> {
+    const typed = value.trim().replace(/^~(?=$|[\\/])/, os.homedir());
+    if (!typed || typed === this.store.getSettings().sciGlobalKbPath)
+      return typed;
+    if (!path.isAbsolute(typed))
+      throw new Error(
+        `The library folder needs its complete path: ${value.trim()}`,
+      );
+    await fs.mkdir(typed, { recursive: true }).catch((error) => {
+      throw new Error(
+        `The library folder cannot be made: ${typed} (${error.code ?? error.message})`,
+      );
+    });
+    return typed;
+  }
+
+  /**
+   * The folder of the global library. The Host makes its own; one the user chose is made when it
+   * is chosen and never again: if it is gone, the kernel says so instead of starting an empty
+   * library in its place.
+   */
   private sciGlobalKbRoot(): string {
     const configured = this.store.getSettings().sciGlobalKbPath?.trim();
-    return configured
-      ? path.resolve(configured)
-      : path.join(this.dataDir, "sci-global-kb");
+    if (configured) return path.resolve(configured);
+    const own = path.join(this.dataDir, "sci-global-kb");
+    mkdirSync(own, { recursive: true });
+    return own;
   }
 
   private async handleSciMethod(
@@ -4803,7 +5055,15 @@ export class RuntimeHost {
   ): Promise<unknown> {
     const settings = this.store.getSettings();
     const globalKbRoot = this.sciGlobalKbRoot();
-    const project = this.projectFor(params);
+    // Without a project, only the global library is meant: never the library of some project.
+    const project = optionalString(params, "projectId")
+      ? this.projectFor(params)
+      : undefined;
+    if (params.scope === "project" && !project)
+      throw new Error("Project not found");
+    // The kernel would create the folder again, empty, where nobody looks for it.
+    if (params.scope === "project" && project)
+      this.requireProjectFolder(project.id);
 
     if (method === "sciDoctor") {
       return this.sci.doctor(project?.rootPath, globalKbRoot);
@@ -4818,27 +5078,49 @@ export class RuntimeHost {
       auto_init: true,
     };
     const externalRootsKey = project?.id ?? "__global__";
+    // A write concerns one library: the global one unless it names that of the project.
+    const targetScope = params.scope === "project" ? "project" : "global";
+    const embedRoot =
+      targetScope === "project" && project ? project.rootPath : globalKbRoot;
+    const page = (defaultLimit: number) => ({
+      limit: optionalInteger(params, "limit") ?? defaultLimit,
+      offset: optionalInteger(params, "offset") ?? 0,
+      query: optionalString(params, "query"),
+    });
+    const startTask = async (
+      kind: SciLibraryTaskKind,
+      taskParams: Record<string, unknown>,
+    ): Promise<SciJobRecord> => {
+      const { job, ended } = await startLibraryTask(
+        this.sci,
+        kind,
+        taskParams,
+        (type, payload) =>
+          this.emit({
+            type,
+            ...(project ? { projectId: project.id } : {}),
+            payload,
+          }),
+      );
+      void this.own(ended);
+      return job;
+    };
 
     // Global-capable Knowledge Base operations (work with OR without an open project)
     switch (method) {
       case "sciKbStats":
         return this.sci.call("kb_stats", kbParams);
       case "sciDocuments":
-        return this.sci.call("documents", kbParams);
+        return this.sci.call("documents", { ...kbParams, ...page(100) });
       case "sciSections":
         return this.sci.call("sections", {
           ...kbParams,
+          ...page(5),
           document_id: optionalString(params, "documentId"),
         });
       case "sciIngest": {
-        const targetScope =
-          optionalString(params, "scope") ?? (project ? "global" : "global");
         const profileId =
           optionalString(params, "profileId") ?? settings.sciEmbeddingProfile;
-        const embedRoot =
-          targetScope === "project" && project
-            ? project.rootPath
-            : globalKbRoot;
         const apiKey = await this.resolveEmbeddingApiKey(embedRoot, profileId);
         const res = await this.sci.call<Record<string, unknown>>(
           "ingest",
@@ -4863,7 +5145,7 @@ export class RuntimeHost {
             ...(apiKey ? { api_key: apiKey } : {}),
             allow_remote: params.allowRemote === true,
           },
-          { timeoutMs: 180_000 },
+          { timeoutMs: SCI_WORK_TIMEOUT_MS },
         );
         this.emit({
           type: "sci.ingest.completed",
@@ -4880,54 +5162,22 @@ export class RuntimeHost {
         return res;
       }
       case "sciBatchIngest": {
-        const rawSources = Array.isArray(params.sources)
-          ? params.sources.filter(
-              (s): s is string => typeof s === "string" && s.trim().length > 0,
-            )
-          : typeof params.source === "string" && params.source.trim()
-            ? [params.source.trim()]
-            : [];
-        if (rawSources.length === 0) {
-          throw new Error("At least one file or folder path is required");
-        }
-        const targetScope = optionalString(params, "scope") ?? "global";
         const profileId =
           optionalString(params, "profileId") ?? settings.sciEmbeddingProfile;
-        const embedRoot =
-          targetScope === "project" && project
-            ? project.rootPath
-            : globalKbRoot;
         const apiKey = await this.resolveEmbeddingApiKey(embedRoot, profileId);
-        const res = await this.sci.call<Record<string, unknown>>(
-          "batch_ingest",
-          {
-            ...kbParams,
-            scope: targetScope,
-            sources: rawSources,
-            doc_role: optionalString(params, "docRole") ?? "auto",
-            origin_kind: optionalString(params, "originKind") ?? "literature",
-            allow_external_source: true,
-            auto_extract_cards: params.autoExtractCards !== false,
-            auto_embed: params.autoEmbed !== false,
-            ...(profileId ? { profile_id: profileId } : {}),
-            ...(apiKey ? { api_key: apiKey } : {}),
-            allow_remote: params.allowRemote === true,
-          },
-          { timeoutMs: 300_000 },
-        );
-        this.emit({
-          type: "sci.ingest.completed",
-          ...(project ? { projectId: project.id } : {}),
-          payload: {
-            batch: true,
-            kbScope: targetScope,
-            ingestedCount: res.ingested_count,
-            skippedCount: res.skipped_count,
-            blocksAdded: res.blocks_added,
-            cardsCreated: res.cards_created,
-          },
+        return startTask("batch_ingest", {
+          ...kbParams,
+          scope: targetScope,
+          sources: sciImportSources(params),
+          doc_role: optionalString(params, "docRole") ?? "auto",
+          origin_kind: optionalString(params, "originKind") ?? "literature",
+          allow_external_source: true,
+          auto_extract_cards: params.autoExtractCards !== false,
+          auto_embed: params.autoEmbed !== false,
+          ...(profileId ? { profile_id: profileId } : {}),
+          ...(apiKey ? { api_key: apiKey } : {}),
+          allow_remote: params.allowRemote === true,
         });
-        return res;
       }
       case "sciPromoteDocToGlobal": {
         if (!project)
@@ -4949,7 +5199,7 @@ export class RuntimeHost {
             ...(apiKey ? { api_key: apiKey } : {}),
             allow_remote: params.allowRemote === true,
           },
-          { timeoutMs: 180_000 },
+          { timeoutMs: SCI_WORK_TIMEOUT_MS },
         );
         this.emit({
           type: "sci.ingest.completed",
@@ -4977,52 +5227,44 @@ export class RuntimeHost {
             project.externalLiteratureRoots ??
             [])
           : [];
-        const savedRoots = [...new Set([...globalRoots, ...projRoots])];
-        const targetScope = optionalString(params, "scope") ?? "global";
-        const res = await this.sci.call(
-          "radar_scan",
-          {
-            ...kbParams,
-            scope: targetScope,
-            source: stringParam(params, "source"),
-            batch_id: optionalString(params, "batchId") ?? "default",
-            allowed_external_roots: savedRoots,
-          },
-          { timeoutMs: 180_000 },
-        );
-        this.emit({
-          type: "sci.radar.completed",
-          ...(project ? { projectId: project.id } : {}),
-          payload: {
-            batchId: optionalString(params, "batchId") ?? "default",
-            kbScope: targetScope,
-          },
+        const source = stringParam(params, "source");
+        const authorized = [...new Set([...globalRoots, ...projRoots])];
+        // The kernel would say so too, but only when the scan's turn has come.
+        if (!(await isWithinAny(source, [embedRoot, ...authorized])))
+          throw new Error(RADAR_SOURCE_NOT_AUTHORIZED);
+        return startTask("radar_scan", {
+          ...kbParams,
+          scope: targetScope,
+          source,
+          batch_id: optionalString(params, "batchId") ?? "default",
+          allowed_external_roots: authorized,
         });
-        return res;
       }
       case "sciRadarList":
         return this.sci.call("radar_list", {
           ...kbParams,
+          ...page(100),
           batch_id: optionalString(params, "batchId"),
         });
       case "sciCards":
         return this.sci.call("cards", {
           ...kbParams,
+          ...page(100),
           document_id: optionalString(params, "documentId"),
         });
-      case "sciCardExtract":
-        return this.sci.call(
-          "card_extract",
-          {
-            ...kbParams,
-            document_id: optionalString(params, "documentId"),
-          },
-          { timeoutMs: 120_000 },
-        );
+      case "sciCardExtract": {
+        // The kernel extracts in every library if none is named.
+        const { scope, ...allLibraries } = kbParams;
+        return startTask("card_extract", {
+          ...allLibraries,
+          ...(scope === "federated" ? {} : { scope }),
+          document_id: optionalString(params, "documentId"),
+        });
+      }
       case "sciCardAdd":
         return this.sci.call("card_add", {
           ...kbParams,
-          scope: optionalString(params, "scope") ?? "global",
+          scope: targetScope,
           allow_distilled: params.allowDistilled !== false,
           card: params.card,
         });
@@ -5034,22 +5276,18 @@ export class RuntimeHost {
           (project
             ? await this.resolveEmbeddingApiKey(project.rootPath, profileId)
             : undefined);
-        return this.sci.call(
-          "search",
-          {
-            ...kbParams,
-            query: stringParam(params, "query"),
-            mode: optionalString(params, "mode") ?? "fts",
-            limit: typeof params.limit === "number" ? params.limit : 10,
-            document_id: optionalString(params, "documentId"),
-            profile_id: profileId,
-            lex_weight:
-              typeof params.lexWeight === "number" ? params.lexWeight : 0.5,
-            ...(apiKey ? { api_key: apiKey } : {}),
-            allow_remote: params.allowRemote === true,
-          },
-          { timeoutMs: 45_000 },
-        );
+        return this.sci.call("search", {
+          ...kbParams,
+          query: stringParam(params, "query"),
+          mode: optionalString(params, "mode") ?? "fts",
+          limit: typeof params.limit === "number" ? params.limit : 10,
+          document_id: optionalString(params, "documentId"),
+          profile_id: profileId,
+          lex_weight:
+            typeof params.lexWeight === "number" ? params.lexWeight : 0.5,
+          ...(apiKey ? { api_key: apiKey } : {}),
+          allow_remote: params.allowRemote === true,
+        });
       }
       case "sciRoute": {
         const profileId =
@@ -5059,30 +5297,26 @@ export class RuntimeHost {
           (project
             ? await this.resolveEmbeddingApiKey(project.rootPath, profileId)
             : undefined);
-        return this.sci.call(
-          "route",
-          {
-            ...kbParams,
-            query: stringParam(params, "query"),
-            abstract_query: optionalString(params, "abstractQuery"),
-            context_domain: optionalString(params, "contextDomain"),
-            lambda_inspire:
-              typeof params.lambdaInspire === "number"
-                ? params.lambdaInspire
-                : 0.35,
-            mmr_diversity:
-              typeof params.mmrDiversity === "number"
-                ? params.mmrDiversity
-                : 0.45,
-            slots: Array.isArray(params.slots) ? params.slots : [3, 2, 3],
-            profile_id: profileId,
-            include_radar: params.includeRadar === true,
-            exclude_same_context: params.excludeSameContext === true,
-            ...(apiKey ? { api_key: apiKey } : {}),
-            allow_remote: params.allowRemote === true,
-          },
-          { timeoutMs: 45_000 },
-        );
+        return this.sci.call("route", {
+          ...kbParams,
+          query: stringParam(params, "query"),
+          abstract_query: optionalString(params, "abstractQuery"),
+          context_domain: optionalString(params, "contextDomain"),
+          lambda_inspire:
+            typeof params.lambdaInspire === "number"
+              ? params.lambdaInspire
+              : 0.35,
+          mmr_diversity:
+            typeof params.mmrDiversity === "number"
+              ? params.mmrDiversity
+              : 0.45,
+          slots: Array.isArray(params.slots) ? params.slots : [3, 2, 3],
+          profile_id: profileId,
+          include_radar: params.includeRadar === true,
+          exclude_same_context: params.excludeSameContext === true,
+          ...(apiKey ? { api_key: apiKey } : {}),
+          allow_remote: params.allowRemote === true,
+        });
       }
       case "sciShow":
         return this.sci.call("show", {
@@ -5093,13 +5327,20 @@ export class RuntimeHost {
             : {}),
         });
       case "sciReadSourceFile":
-        return this.sci.call("read_source_file", {
-          ...kbParams,
-          relative_path: stringParam(params, "relativePath"),
-          ...(optionalString(params, "kbScope")
-            ? { kb_scope: optionalString(params, "kbScope") }
-            : {}),
-        });
+        return readSourceFile(
+          [
+            ...(project
+              ? [{ scope: "project" as const, root: project.rootPath }]
+              : []),
+            { scope: "global" as const, root: globalKbRoot },
+          ].sort(
+            (a, b) =>
+              Number(b.scope === params.kbScope) -
+              Number(a.scope === params.kbScope),
+          ),
+          stringParam(params, "relativePath"),
+          optionalInteger(params, "offset") ?? 0,
+        );
       case "sciExternalRoots": {
         const globalRoots =
           this.store.getDocument<string[]>(
@@ -5142,55 +5383,65 @@ export class RuntimeHost {
       case "sciProfileAdd":
         return this.sci.call("profile_add", {
           ...kbParams,
-          scope: optionalString(params, "scope") ?? "global",
+          scope: targetScope,
           profile: params.profile,
         });
       case "sciEmbed": {
         const profileId = stringParam(params, "profileId");
-        const targetScope = optionalString(params, "scope") ?? "global";
-        const embedRoot =
-          targetScope === "project" && project
-            ? project.rootPath
-            : globalKbRoot;
         const apiKey = await this.resolveEmbeddingApiKey(embedRoot, profileId);
-        return this.sci.call(
-          "embed",
-          {
-            ...kbParams,
-            scope: targetScope,
-            profile_id: profileId,
-            document_id: optionalString(params, "documentId"),
-            target: optionalString(params, "target") ?? "all",
-            ...(apiKey ? { api_key: apiKey } : {}),
-            allow_remote: params.allowRemote === true,
-          },
-          { timeoutMs: 180_000 },
-        );
+        return startTask("embed", {
+          ...kbParams,
+          scope: targetScope,
+          profile_id: profileId,
+          document_id: optionalString(params, "documentId"),
+          target: optionalString(params, "target") ?? "all",
+          ...(apiKey ? { api_key: apiKey } : {}),
+          allow_remote: params.allowRemote === true,
+        });
       }
       case "sciCheck":
-        return this.sci.call(
-          "check",
-          {
-            ...kbParams,
-            scope: optionalString(params, "scope") ?? "global",
-          },
-          { timeoutMs: 120_000 },
-        );
+        return startTask("check", { ...kbParams, scope: targetScope });
       case "sciRebuild":
-        return this.sci.call(
-          "rebuild",
+        return startTask("rebuild", { ...kbParams, scope: targetScope });
+      case "sciJobStatus": {
+        const answer = await this.sci.call<Partial<SciJobRecord>>(
+          "job_status",
           {
             ...kbParams,
-            scope: optionalString(params, "scope") ?? "global",
+            job_id: optionalString(params, "jobId"),
+            group: optionalString(params, "group"),
           },
-          { timeoutMs: 180_000 },
         );
+        return answer.result
+          ? { ...answer, result: withoutPreviews(answer.result) }
+          : answer;
+      }
+      case "sciJobCancel":
+        return this.sci.call("job_cancel", {
+          job_id: stringParam(params, "jobId"),
+        });
       default:
         break;
     }
 
     if (!project) throw new Error("Project not found for scientific operation");
+    this.requireProjectFolder(project.id);
     const rootParams = { project_root: project.rootPath, auto_init: true };
+    // Sources may be cited from the project's library and from the global one.
+    const citingParams = { ...rootParams, global_kb_root: globalKbRoot };
+    const compute = async (
+      kernelMethod: "compute" | "plot" | "run_script",
+      taskParams: Record<string, unknown>,
+    ) =>
+      withoutPreviews(
+        await this.sci.call<Record<string, unknown>>(kernelMethod, taskParams, {
+          timeoutMs: SCI_WORK_TIMEOUT_MS,
+        }),
+      );
+    const isRunActive = (runId: string) =>
+      ["queued", "running", "waiting"].includes(
+        this.store.getRun(runId)?.status ?? "",
+      );
 
     switch (method) {
       case "sciInit":
@@ -5200,39 +5451,31 @@ export class RuntimeHost {
           typeof params.timeout === "number" && params.timeout > 0
             ? Math.min(params.timeout, 300)
             : 45;
-        const res = await this.sci.call(
-          "compute",
-          {
-            ...rootParams,
-            task: params.task,
-            timeout,
-          },
-          { timeoutMs: (timeout + 15) * 1000 },
-        );
+        const res = await compute("compute", {
+          ...citingParams,
+          task: params.task,
+          timeout,
+        });
         this.emit({
           type: "sci.compute.completed",
           projectId: project.id,
           payload: {
-            runId: (res as Record<string, unknown>)?.run_id,
-            status: (res as Record<string, unknown>)?.status,
+            runId: res.run_id,
+            status: res.status,
           },
         });
         return res;
       }
       case "sciPlot": {
-        const res = await this.sci.call(
-          "plot",
-          {
-            ...rootParams,
-            task: params.task,
-            timeout: 60,
-          },
-          { timeoutMs: 75_000 },
-        );
+        const res = await compute("plot", {
+          ...citingParams,
+          task: params.task,
+          timeout: 60,
+        });
         this.emit({
           type: "sci.plot.completed",
           projectId: project.id,
-          payload: { runId: (res as Record<string, unknown>)?.run_id },
+          payload: { runId: res.run_id },
         });
         return res;
       }
@@ -5241,23 +5484,19 @@ export class RuntimeHost {
           typeof params.timeout === "number" && params.timeout > 0
             ? Math.min(params.timeout, 600)
             : 60;
-        const res = await this.sci.call(
-          "run_script",
-          {
-            ...rootParams,
-            title: optionalString(params, "title") ?? "Scientific Script",
-            code: stringParam(params, "code"),
-            source_blocks: Array.isArray(params.sourceBlocks)
-              ? params.sourceBlocks
-              : [],
-            timeout,
-          },
-          { timeoutMs: (timeout + 20) * 1000 },
-        );
+        const res = await compute("run_script", {
+          ...citingParams,
+          title: optionalString(params, "title") ?? "Scientific Script",
+          code: stringParam(params, "code"),
+          source_blocks: Array.isArray(params.sourceBlocks)
+            ? params.sourceBlocks
+            : [],
+          timeout,
+        });
         this.emit({
           type: "sci.script.completed",
           projectId: project.id,
-          payload: { runId: (res as Record<string, unknown>)?.run_id },
+          payload: { runId: res.run_id },
         });
         return res;
       }
@@ -5273,7 +5512,7 @@ export class RuntimeHost {
         });
       case "sciJobSubmit":
         return this.sci.call("job_submit", {
-          ...rootParams,
+          ...citingParams,
           kind: optionalString(params, "kind") ?? "compute",
           ...(params.task ? { task: params.task } : {}),
           ...(typeof params.code === "string" ? { code: params.code } : {}),
@@ -5285,26 +5524,12 @@ export class RuntimeHost {
             ? { timeout: params.timeout }
             : {}),
         });
-      case "sciJobStatus":
-        return this.sci.call("job_status", {
-          ...rootParams,
-          ...(optionalString(params, "jobId")
-            ? { job_id: optionalString(params, "jobId") }
-            : {}),
-        });
-      case "sciJobCancel":
-        return this.sci.call("job_cancel", {
-          ...rootParams,
-          job_id: stringParam(params, "jobId"),
-        });
       case "sciReviewList": {
         const blockId = optionalString(params, "blockId");
-        const committed = await this.sci
-          .call<{ reviews: unknown[] }>("reviews_list", {
-            ...rootParams,
-            block_id: blockId,
-          })
-          .catch(() => ({ reviews: [] }));
+        const committed = await this.sci.call<{
+          reviews: unknown[];
+          unreadable: unknown[];
+        }>("reviews_list", { ...citingParams, block_id: blockId });
         const proposals = this.store
           .listDocuments<SciReviewProposal>("sci-review-proposals")
           .filter(
@@ -5314,6 +5539,7 @@ export class RuntimeHost {
           .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
         return {
           reviews: committed.reviews,
+          unreadable: committed.unreadable,
           proposals,
         };
       }
@@ -5391,7 +5617,7 @@ export class RuntimeHost {
         };
         const event = await this.sci.call<Record<string, unknown>>(
           "review_add",
-          { ...rootParams, review: reviewPayload },
+          { ...citingParams, review: reviewPayload },
         );
         if (proposalId) {
           const existing = this.store.getDocument<SciReviewProposal>(
@@ -5425,20 +5651,31 @@ export class RuntimeHost {
           reports: listSciReports(
             project.rootPath,
             optionalString(params, "sessionId"),
+            isRunActive,
           ),
         };
-      case "sciReportRead": {
+      case "sciReportRead":
+      case "sciReportFigure": {
         const reportId = stringParam(params, "reportId");
         const report = readSciReport(project.rootPath, reportId, {
           hydrate: true,
+          isRunActive,
         });
         if (!report) throw new Error(`Solve report not found: ${reportId}`);
-        return { report };
+        if (method === "sciReportRead")
+          return { report: reportForWindow(report) };
+        const figureId = stringParam(params, "figureId");
+        const figure = report.steps
+          .flatMap((step) => step.figures ?? [])
+          .find((candidate) => candidate.figureId === figureId);
+        if (!figure) throw new Error(`Figure not found: ${figureId}`);
+        return { figure };
       }
       case "sciReportExportHtml": {
         const reportId = stringParam(params, "reportId");
         const report = readSciReport(project.rootPath, reportId, {
           hydrate: true,
+          isRunActive,
         });
         if (!report) throw new Error(`Solve report not found: ${reportId}`);
         const theme = params.defaultTheme === "dark" ? "dark" : "light";
@@ -5450,22 +5687,21 @@ export class RuntimeHost {
       }
       case "sciReportPromoteCard": {
         const reportId = stringParam(params, "reportId");
-        const report = readSciReport(project.rootPath, reportId, {
-          hydrate: false,
-        });
-        if (!report) throw new Error(`Solve report not found: ${reportId}`);
+        const read = () => {
+          const report = readSciReport(project.rootPath, reportId, {
+            hydrate: false,
+            isRunActive,
+          });
+          if (!report) throw new Error(`Solve report not found: ${reportId}`);
+          return report;
+        };
+        const report = read();
         const candidate = report.summary.candidateMethodCard;
         if (!candidate) {
           throw new Error(
             "This report does not contain a candidate 4-tuple MethodCard.",
           );
         }
-        const anchorIds =
-          candidate.anchorBlockIds && candidate.anchorBlockIds.length > 0
-            ? candidate.anchorBlockIds
-            : report.knowledgeRoute.channelA
-                .map((a) => a.blockId)
-                .filter(Boolean);
         const cardPayload = {
           title: report.title,
           mathematical_form: candidate.mathematicalForm,
@@ -5475,7 +5711,8 @@ export class RuntimeHost {
           context_domains: candidate.contextDomains ?? [],
           math_branches: candidate.mathBranches ?? [],
           techniques: candidate.techniques ?? [],
-          anchor_block_ids: anchorIds,
+          // Without sources of its own, the kernel stores the card with a note of this derivation.
+          anchor_block_ids: candidate.anchorBlockIds ?? [],
           origin_kind: "ai_draft",
         };
         const res = await this.sci.call<Record<string, unknown>>("card_add", {
@@ -5491,9 +5728,11 @@ export class RuntimeHost {
                   ?.card_id === "string"
               ? String((res.card as Record<string, unknown>).card_id)
               : `mc_${reportId.slice(-8)}`;
+        // A run may have written into the report while the kernel was at work.
+        const current = read();
         const updated = saveSciReport(project.rootPath, {
-          ...report,
-          summary: { ...report.summary, promotedCardId: cardId },
+          ...current,
+          summary: { ...current.summary, promotedCardId: cardId },
         });
         this.emit({
           type: "sci.report.updated",
@@ -5581,10 +5820,23 @@ export async function readHostInfo(
       token: value.token,
       pid: value.pid,
       version: value.version,
+      ...(typeof value.build === "string" ? { build: value.build } : {}),
+      ...(typeof value.dataDir === "string" ? { dataDir: value.dataDir } : {}),
     };
   } catch {
     return undefined;
   }
+}
+
+/**
+ * A copied data folder brings along the address of the Host it came from, and
+ * one folder can have several names. An older Host tells its folder only by the
+ * address of its socket.
+ */
+export function isHostOf(dataDir: string, info: HostInfo): boolean {
+  if (info.dataDir) return samePath(info.dataDir, dataDir);
+  const endpoint = endpointFor(dataDir);
+  return info.endpoint === endpoint || samePath(info.endpoint, endpoint);
 }
 
 export async function probeHost(info: HostInfo): Promise<boolean> {
@@ -5644,7 +5896,7 @@ export async function probeHost(info: HostInfo): Promise<boolean> {
   });
 }
 
-async function endpointReachable(endpoint: string): Promise<boolean> {
+export async function endpointReachable(endpoint: string): Promise<boolean> {
   return new Promise((resolve) => {
     const socket = net.createConnection(endpoint);
     const timer = setTimeout(() => {
@@ -5664,6 +5916,43 @@ async function endpointReachable(endpoint: string): Promise<boolean> {
   });
 }
 const SHELL_TOOLS = new Set(["bash", "powershell", "run_command"]);
+
+/** Requests that work in the folder of the project and say so when it is gone. */
+const IN_PROJECT_FOLDER = new Set<HostMethod>([
+  "listProjectTree",
+  "readProjectFile",
+  "writeProjectFile",
+  "gitShowCommit",
+  "gitCommit",
+  "gitAmend",
+  "gitUndoCommit",
+  "gitDiscard",
+  "gitDiscardAll",
+  "gitInit",
+  "gitStage",
+  "gitStageAll",
+  "gitUnstage",
+  "gitUnstageAll",
+  "gitApplyHunk",
+  "gitFetch",
+  "gitPull",
+  "gitPush",
+  "gitCheckout",
+  "gitCreateBranch",
+  "gitDeleteBranch",
+  "gitMergeBranch",
+  "gitStashPush",
+  "gitStashApply",
+  "gitStashPop",
+  "gitStashDrop",
+  "gitStashShow",
+  "gitCheckpoint",
+  "gitRevertCheckpoint",
+  "listPullRequests",
+  "createPullRequest",
+  "createWorktree",
+  "removeWorktree",
+]);
 
 /** Session grants match the complete operation; never an entire tool or program. */
 export function approvalRuleKey(
@@ -5708,6 +5997,14 @@ export function endpointFor(
   if (Buffer.byteLength(direct, "utf8") <= 96) return direct;
   const fallbackBase = platform === "darwin" ? "/tmp" : os.tmpdir();
   return path.join(fallbackBase, `${PRODUCT.pipePrefix}-${hash}.sock`);
+}
+/** Figures are stored with the run, so an answer need not carry them: they can exceed its limit. */
+function withoutPreviews({
+  preview_png_base64: _preview,
+  image_previews: _previews,
+  ...result
+}: Record<string, unknown>): Record<string, unknown> {
+  return result;
 }
 function stringParam(params: Record<string, unknown>, key: string): string {
   const value = params[key];
@@ -5839,6 +6136,49 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+/** The files and folders to import: sources, or a single source. */
+const RADAR_SOURCE_NOT_AUTHORIZED =
+  "这个目录还没有授权给雷达扫描。请先在文献面板点击“+ 授权目录”添加它或它的上级目录，然后重新扫描。 / " +
+  "This folder is not authorized for radar scans. Add it, or a folder above it, with “+ Authorize folder” in the literature panel, then scan again.";
+
+/** Whether an absolute path that exists is one of the folders or lies in one; any other path is left to its reader. */
+async function isWithinAny(
+  target: string,
+  folders: string[],
+): Promise<boolean> {
+  const resolved =
+    path.isAbsolute(target) &&
+    (await fs.realpath(target).catch(() => undefined));
+  if (!resolved) return true;
+  for (const folder of folders) {
+    const relative = path.relative(
+      await fs.realpath(folder).catch(() => path.resolve(folder)),
+      resolved,
+    );
+    if (
+      relative !== ".." &&
+      !relative.startsWith(`..${path.sep}`) &&
+      !path.isAbsolute(relative)
+    )
+      return true;
+  }
+  return false;
+}
+
+function sciImportSources(params: Record<string, unknown>): string[] {
+  const sources = (
+    Array.isArray(params.sources)
+      ? params.sources
+      : [optionalString(params, "source")?.trim()]
+  ).filter(
+    (source): source is string =>
+      typeof source === "string" && source.trim().length > 0,
+  );
+  if (sources.length === 0)
+    throw new Error("At least one file or folder path is required");
+  return sources;
+}
+
 function validateParams(
   method: HostMethod,
   params: Record<string, unknown>,
@@ -5885,7 +6225,82 @@ function validateParams(
     )
       throw new Error(`Invalid parameter: ${key}`);
   };
+  /** Which library is meant, and which part of a list. */
+  const sciLibrary = (maxLimit?: number): void => {
+    optionalEnum("scope", ["federated", "global", "project"]);
+    if (params.scope === "project") requireString("projectId");
+    if (!maxLimit) return;
+    if (params.limit !== undefined) numberParam(params, "limit", 1, maxLimit);
+    if (params.offset !== undefined)
+      numberParam(params, "offset", 0, Number.MAX_SAFE_INTEGER);
+    if (params.query !== undefined && typeof params.query !== "string")
+      throw new Error("Invalid parameter: query");
+  };
+  /** The kernel knows no other IDs: a task that gets one fails only after it was started. */
+  const optionalSciId = (key: string): void => {
+    const id = optionalString(params, key);
+    if (id && !/^[A-Za-z0-9][A-Za-z0-9_.-]{0,99}$/.test(id))
+      throw new Error(
+        `Invalid parameter: ${key} must use 1-100 letters, digits, dots, underscores or hyphens`,
+      );
+  };
   switch (method) {
+    case "sciDocuments":
+    case "sciCards":
+    case "sciRadarList":
+      sciLibrary(500);
+      return;
+    case "sciSections":
+      sciLibrary(50);
+      return;
+    case "sciReadSourceFile":
+      requireString("relativePath");
+      if (params.offset !== undefined)
+        numberParam(params, "offset", 0, Number.MAX_SAFE_INTEGER);
+      return;
+    case "sciBatchIngest":
+      sciLibrary();
+      sciImportSources(params);
+      optionalEnum("docRole", [
+        "auto",
+        "paper",
+        "review",
+        "textbook",
+        "derivation_note",
+      ]);
+      optionalEnum("originKind", ["literature", "user_derivation", "ai_draft"]);
+      optionalSciId("profileId");
+      return;
+    case "sciRadarScan":
+      sciLibrary();
+      requireString("source");
+      optionalSciId("batchId");
+      return;
+    case "sciCardExtract":
+      sciLibrary();
+      optionalSciId("documentId");
+      return;
+    case "sciEmbed":
+      sciLibrary();
+      requireString("profileId");
+      optionalSciId("profileId");
+      optionalSciId("documentId");
+      optionalEnum("target", ["all", "blocks", "cards", "radar"]);
+      return;
+    case "sciCheck":
+    case "sciRebuild":
+      sciLibrary();
+      return;
+    case "sciJobSubmit":
+      optionalEnum("kind", ["compute", "plot", "run_script"]);
+      return;
+    case "sciJobStatus":
+      if (params.jobId !== undefined) requireString("jobId");
+      optionalEnum("group", ["library"]);
+      return;
+    case "sciJobCancel":
+      requireString("jobId");
+      return;
     case "resetSmoothContext":
       requireString("sessionId");
       return;
@@ -5920,7 +6335,7 @@ function validateParams(
       return;
     case "createSession":
       requireString("projectId");
-      optionalEnum("mode", ["plan", "execute", "goal"]);
+      optionalEnum("mode", AGENT_MODES);
       /* ContextMode is a separate axis from AgentMode and never shares a key. */
       optionalEnum("contextMode", CONTEXT_MODES);
       return;
@@ -5947,7 +6362,7 @@ function validateParams(
       if (params.projectId !== undefined) requireString("projectId");
       for (const key of ["providerId", "providerVersion", "goalId"])
         if (params[key] !== undefined) requireString(key);
-      optionalEnum("mode", ["plan", "execute", "goal"]);
+      optionalEnum("mode", AGENT_MODES);
       optionalEnum("permissionMode", ["ask", "auto", "full", "yolo"]);
       if (
         params.attachmentIds !== undefined &&
@@ -6053,7 +6468,14 @@ function validateParams(
       return;
     case "setSetting":
       requireString("key");
-      requireString("value");
+      // The settings page offers to leave these empty.
+      if (
+        params.value !== "" ||
+        !["sciPythonPath", "sciEmbeddingProfile", "sciGlobalKbPath"].includes(
+          String(params.key),
+        )
+      )
+        requireString("value");
       return;
     case "browserOpen":
       requireString("url");
@@ -6081,6 +6503,9 @@ function validateParams(
       return;
     case "rewindRun":
       requireString("runId");
+      optionalString(params, "undo");
+      if (params.preview !== undefined && typeof params.preview !== "boolean")
+        throw new Error("Invalid parameter: preview");
       return;
     case "createWorktree":
       requireString("targetPath");

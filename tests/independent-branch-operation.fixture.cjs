@@ -55,7 +55,6 @@ process.on("unhandledRejection", (error) =>
 );
 const originalHandle = ipcMain.handle.bind(ipcMain);
 let forkDropped = false;
-let preAdmissionRejected = false;
 let queryHeld = false;
 const releaseQueryFile = eventFile + ".release-query";
 async function record(event) {
@@ -75,16 +74,6 @@ ipcMain.handle = (channel, listener) => {
       requestId: options?.requestId,
       params,
     });
-    if (method === "forkSession" && !preAdmissionRejected) {
-      preAdmissionRejected = true;
-      await record({
-        stage: "pre-admission-not-started",
-        operationId: params?.operationId,
-        requestId: options?.requestId,
-        params,
-      });
-      return listener(event, method, params, { ...options, timeoutMs: 0 });
-    }
     const result = await listener(event, method, params, options);
     if (method === "forkSession") {
       await record({

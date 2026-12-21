@@ -86,7 +86,11 @@ it("closes a read handle when cancelled during open", async () => {
 });
 
 it("bounds read_file input and preserves line-range formatting", async () => {
-  const root = await fs.mkdtemp(path.join(os.tmpdir(), "tsunami-read-budget-"));
+  // The tool opens the real path; macOS reaches its temporary folder through
+  // a link.
+  const root = await fs.realpath(
+    await fs.mkdtemp(path.join(os.tmpdir(), "tsunami-read-budget-")),
+  );
   const context = {
     cwd: root,
     permissionMode: "auto" as const,

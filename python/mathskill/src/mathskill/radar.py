@@ -17,8 +17,9 @@ from pypdf import PdfReader
 
 from .cards import _infer_validity_regime, _synthesize_four_tuple, classify_text_taxonomy
 from .core import MathSkillError, sha256_file, validate_id
-from .ingestion import TEXT_EXTENSIONS, wanted
+from .ingestion import TEXT_EXTENSIONS, require_readable, wanted, why_unreadable
 from .normalization import normalize_for_search
+from .pdf_extractors import read_page_text
 from .sections import _detect_pdf_parse_quality, _extract_pdf_outline, infer_doc_role
 
 
@@ -31,10 +32,12 @@ def scan_file_envelope(
 ) -> dict:
     """Read lightweight envelope of a single candidate file in read-only mode."""
     base_root = display_root or project_root
+    source_root = None
     try:
         rel_posix = file_path.relative_to(project_root).as_posix()
     except ValueError:
         rel_posix = "ext:" + file_path.relative_to(base_root).as_posix()
+        source_root = str(base_root)
     digest = sha256_file(file_path)
     size = file_path.stat().st_size
     suffix = file_path.suffix.lower()
@@ -65,7 +68,7 @@ def scan_file_envelope(
             # Read only envelope pages: first 2 pages + last page (keeps 2,000-PDF scan fast!)
             sample_indices = sorted({i for i in (0, 1, page_count - 1) if 0 <= i < page_count})
             for idx in sample_indices:
-                txt = (reader.pages[idx].extract_text() or "").strip()
+                txt = read_page_text(reader.pages[idx])
                 if txt:
                     envelope_blocks.append({"text": txt, "page_index_1based": idx + 1})
         finally:
@@ -107,6 +110,7 @@ def scan_file_envelope(
         "radar_id": radar_id,
         "batch_id": validate_id(batch_id),
         "relative_source_path": rel_posix,
+        "source_root": source_root,
         "sha256": digest,
         "bytes": size,
         "page_count": page_count,
@@ -133,7 +137,9 @@ def collect_radar_candidates(
     source: str | Path,
     *,
     allowed_external_roots: list[str | Path] | None = None,
-) -> tuple[list[Path], Path]:
+) -> tuple[list[Path], Path, list[dict], int]:
+    """Return the files to scan, the folder their shown paths start from, what cannot be read,
+    and how many links were left out."""
     raw = Path(source)
     external_root: Path | None = None
     if raw.is_absolute():
@@ -150,7 +156,10 @@ def collect_radar_candidates(
                 None,
             )
             if matched is None:
-                raise MathSkillError("Radar source path is outside project")
+                raise MathSkillError(
+                    "Radar source path is outside project: the user must authorize the folder first, "
+                    "with “+ 授权目录” / “+ Authorize folder” in the literature panel"
+                )
             path = resolved_src
             external_root = matched
     else:
@@ -167,19 +176,34 @@ def collect_radar_candidates(
     if path.is_file():
         if path.suffix.lower() not in TEXT_EXTENSIONS:
             raise MathSkillError("Unsupported file extension for radar scan")
-        return [path], (external_root or project.root)
+        return [path], (external_root or project.root), [], 0
 
     candidates: list[Path] = []
-    for parent, dirs, names in os.walk(path, followlinks=False):
-        for name in dirs + names:
-            entry = Path(parent) / name
-            if entry.is_symlink() or (entry.is_dir() and os.path.realpath(entry) != str(entry.absolute())):
-                raise MathSkillError(f"Linked path is not allowed in radar scan: {entry}")
-        dirs[:] = [d for d in dirs if wanted(Path(d))]
+    unreadable: list[dict] = []
+    links = 0
+
+    def report(failed_path: str | Path, exc: Exception) -> None:
+        unreadable.append({"source": str(failed_path), "error": why_unreadable(exc)})
+
+    for parent, dirs, names in os.walk(path, followlinks=False, onerror=lambda exc: report(exc.filename, exc)):
+        # Links are left out, as a folder import does: what they point to is not in this folder.
+        linked = {
+            name
+            for name in dirs + names
+            if (entry := Path(parent) / name).is_symlink()
+            or (entry.is_dir() and os.path.realpath(entry) != str(entry.absolute()))
+        }
+        links += sum(1 for name in linked if wanted(Path(name)))
+        dirs[:] = [d for d in dirs if wanted(Path(d)) and d not in linked]
         for n in names:
             candidate = Path(parent) / n
-            if wanted(candidate) and candidate.suffix.lower() in TEXT_EXTENSIONS:
-                candidates.append(candidate)
-    if not candidates:
-        raise MathSkillError("No supported documents found for radar scan")
-    return sorted(candidates), (external_root or project.root)
+            if n not in linked and wanted(candidate) and candidate.suffix.lower() in TEXT_EXTENSIONS:
+                try:
+                    require_readable(candidate)
+                    candidates.append(candidate)
+                except MathSkillError as exc:
+                    report(candidate, exc)
+    if not candidates and not unreadable:
+        left_out = f": {links} {'link was' if links == 1 else 'links were'} left out" if links else ""
+        raise MathSkillError(f"No supported documents found for radar scan{left_out}")
+    return sorted(candidates), (external_root or project.root), unreadable, links

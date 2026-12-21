@@ -2,16 +2,28 @@
 
 from __future__ import annotations
 
+from collections import Counter
+from collections.abc import Callable, Collection, Iterable, Iterator
+from concurrent.futures import ThreadPoolExecutor, wait
+from contextlib import AbstractContextManager, contextmanager, suppress
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+import errno
+import filecmp
+import functools
 import hashlib
+import itertools
 import json
 import math
+import operator
 import os
 import re
 import shutil
 import struct
+import sys
 import tempfile
+import time
 import uuid
-from datetime import datetime, timezone
 from pathlib import Path
 
 import lancedb
@@ -27,17 +39,49 @@ from .cards import (
     extract_section_cards,
     validate_method_card,
 )
-from .core import RESERVED_NAMES, MathSkillError, atomic_json, read_json, sha256_file, validate_id
-from .ingestion import extract, wanted
-from .normalization import tokenize_for_fts
-from .radar import collect_radar_candidates, scan_file_envelope
+from .core import (
+    RESERVED_NAMES,
+    SETTINGS,
+    InvalidId,
+    MathSkillError,
+    atomic_json,
+    jsonl_line,
+    portable_relpath,
+    read_json,
+    read_jsonl,
+    read_jsonl_lines,
+    sha256_file,
+    validate_id,
+)
+from .formulas import formulas_in
+from .ingestion import TEXT_EXTENSIONS, require_readable, wanted, why_unreadable
+from .normalization import query_tokens, tokenize_for_fts
+from .physics_terms import in_english, translated_terms, with_english
+from .preparation import (
+    EXTRACTOR_VERSION,
+    block_index_rows,
+    card_index_rows,
+    compute_block_id,
+    prepare_document,
+    rederive_cards,
+)
+from .radar import collect_radar_candidates
+from .relevance import Question, main_text
 from .retrieval import rrf_fuse, score_router_channels
+from .reviews import check_review
 from .sections import DOC_ROLES, extract_conventions, extract_sections_for_document
+from .workers import TaskCancelled, TaskControl, run_in_workers
 
-EXTRACTOR_VERSION = "1.0"
 ANN_INDEX_THRESHOLD = 20_000
 JSONL_COMPAT_ROW_LIMIT = 256
-SUPPORTED_SOURCE_SUFFIXES = {".md", ".markdown", ".txt", ".tex", ".pdf"}
+SUPPORTED_SOURCE_SUFFIXES = TEXT_EXTENSIONS
+# A batch import publishes finished papers in groups, so they are searchable (and safe from
+# a crash) long before the last one is extracted.
+COMMIT_DOCUMENTS = 64
+COMMIT_INTERVAL_SECONDS = 5.0
+ABANDONED_STAGING_SECONDS = 24 * 3600
+# So many damaged papers and files are named in the statistics of a library.
+MAX_LISTED_FAULTS = 50
 IGNORED_BATCH_DIRS = {".git", ".hg", ".svn", "node_modules", "__pycache__", ".venv", "venv"}
 
 
@@ -63,17 +107,19 @@ def safe_document_id_for_path(
         # Preserve human-readable ASCII prefix while avoiding CJK slug collisions
         base = f"{ascii_slug[:48]}-{suffix_hash[:6]}"
     else:
-        base = ascii_slug[:60]
+        base = ascii_slug[:60].rstrip(".")
+    # Two IDs that differ only in capitals name the same files on most Macs and on Windows.
+    taken = {existing.casefold() for existing in existing_ids}
     candidate = base
     counter = 2
-    while candidate in existing_ids:
+    while candidate.casefold() in taken:
         candidate = f"{base[:50]}-{counter}"
         counter += 1
     return validate_id(candidate)
 
 FTS_CONFIG = (
     FTS(
-        with_position=True,
+        with_position=False,
         base_tokenizer="whitespace",
         lower_case=True,
         stem=False,
@@ -85,17 +131,299 @@ FTS_CONFIG = (
 )
 
 
-def _compute_block_id(chunk_without_id: dict) -> str:
-    body = {k: v for k, v in chunk_without_id.items() if k != "block_id"}
-    return hashlib.sha256(json.dumps(body, sort_keys=True, ensure_ascii=False).encode()).hexdigest()[:32]
+@dataclass(frozen=True)
+class VectorKind:
+    """What a set of vectors belongs to, and where it is kept."""
+
+    label: str
+    id_key: str
+    folder: str  # below catalog/
+    table_prefix: str
+
+
+VECTOR_KINDS = {
+    "blocks": VectorKind("", "block_id", "vectors", "vectors_"),
+    "cards": VectorKind("card ", "card_id", "card-vectors", "card_vectors_"),
+    "radar": VectorKind("radar ", "radar_id", "radar-vectors", "radar_vectors_"),
+}
+
+
+class DamagedLibrary(MathSkillError):
+    """The stored files or the index are not what they should be."""
+
+
+REBUILD_REPAIRS = "rebuild the index to repair it"
+IMPORT_AGAIN = "import the paper again from your copy"
+PUT_BACK_OR_IMPORT = f"put the original file back in its place, or {IMPORT_AGAIN}"
+# What can be wrong with one file of a library, and what its user can do about it.
+FAULTS = {
+    # A paper with one of these is set aside: it is neither searched nor cited until it is whole again.
+    "record_unreadable": ("the record of the paper cannot be read", REBUILD_REPAIRS),
+    "record_missing": ("the record of the paper is missing", REBUILD_REPAIRS),
+    "source_missing": ("the stored source file is missing", PUT_BACK_OR_IMPORT),
+    "source_changed": ("the stored source file was changed", PUT_BACK_OR_IMPORT),
+    "source_unreadable": ("the stored source file cannot be opened", "allow access to the file"),
+    "source_name": (
+        "an earlier version stored the source file under a name that cannot be used",
+        IMPORT_AGAIN,
+    ),
+    "blocks_missing": ("the text blocks of the paper are missing", REBUILD_REPAIRS),
+    "blocks_unreadable": ("the text blocks of the paper cannot be read", REBUILD_REPAIRS),
+    "blocks_mismatch": ("the text blocks are not those of the paper's record", REBUILD_REPAIRS),
+    # These leave every paper in use.
+    "stray_file": ("the file belongs to no paper of the library and is ignored", "delete it if you do not need it"),
+    "cards_unreadable": (
+        "some method cards cannot be read and are left out",
+        "rebuild the index to drop them (a copy of the file is kept), then extract the method cards again",
+    ),
+    "cards_missing": (
+        "method cards of the paper are missing",
+        "rebuild the index to extract them again; those that the AI wrote cannot be brought back",
+    ),
+    "radar_unreadable": (
+        "some radar entries cannot be read and are left out",
+        "rebuild the index to drop them (a copy of the file is kept), then scan their folder again",
+    ),
+    "radar_missing": (
+        "radar entries are missing",
+        "scan their folder again, or rebuild the index if you do not need them",
+    ),
+    "outline_unreadable": ("the file cannot be read; what it holds is derived again when needed", REBUILD_REPAIRS),
+    "profile_unreadable": (
+        "the embedding profile cannot be read, so its vectors are not used",
+        "save the profile again, or delete the file if you do not need it",
+    ),
+    "vectors_unreadable": ("vectors are missing or cannot be read", REBUILD_REPAIRS),
+    "settings_unreadable": ("the settings of the library cannot be read, so the usual ones are used", REBUILD_REPAIRS),
+    "review_unreadable": (
+        "the review cannot be read and does not count",
+        "rebuild the index to drop it (a copy of the file is kept), then review the block again",
+    ),
+}
+# Only the index tells of what their file has lost: it was emptied or deleted.
+MISSING_ENTRIES = ("cards_missing", "radar_missing")
+# Said instead of each of them if the system does not let the file be opened: it need not be damaged.
+CANNOT_BE_OPENED = ("the file cannot be opened", "allow access to the file")
+
+
+def _fault(problem: str, file: str, document_id: str | None = None, detail: str = "", **more) -> dict:
+    """Describe what is wrong with one file, which is named relative to the library."""
+    said, advice = CANNOT_BE_OPENED if more.get("unreadable") else FAULTS[problem]
+    return {
+        **({"document_id": document_id} if document_id else {}),
+        "file": file,
+        "problem": problem,
+        "message": f"{said} ({detail})" if detail else said,
+        "advice": advice,
+        **more,
+    }
+
+
+def _unreadable(problem: str, file: str, document_id: str | None, refused: MathSkillError) -> dict:
+    """Describe a file that could not be read, and mark it if the system did not even let it be opened."""
+    reason = refused.__cause__ or refused
+    # Arrow reports what is wrong with the content as an OSError without a number.
+    locked = isinstance(reason, OSError) and reason.errno is not None and not isinstance(reason, IsADirectoryError)
+    return _fault(problem, file, document_id, str(reason), **({"unreadable": True} if locked else {}))
+
+
+def _require_opened(faults: Iterable[dict]) -> None:
+    """Refuse a write that would replace a file nobody could open: what it holds would be lost."""
+    for fault in faults:
+        if fault.get("unreadable"):
+            raise MathSkillError(f"Nothing was written, to keep what {fault['file']} holds: {fault['message']}")
+
+
+@dataclass(frozen=True)
+class Faults:
+    """Single files that an examination found unusable; the library works without them."""
+
+    set_aside: list[dict]  # papers that are out of use, each with the file that is the reason
+    problems: list[dict]  # files that are left out as a whole or in part
+
+    @property
+    def paper_ids(self) -> set[str]:
+        return {paper["document_id"] for paper in self.set_aside}
+
+    def names(self) -> set[tuple]:
+        return {(fault.get("document_id"), fault["file"], fault["problem"]) for fault in self.set_aside + self.problems}
+
+    def lacking_cards(self, document_ids: Collection[str]) -> list[dict]:
+        """Return the faults of those of these papers that have lost method cards."""
+        return [f for f in self.problems if f["problem"] == "cards_missing" and f["document_id"] in document_ids]
+
+    def without(self, files: Collection[str]) -> Faults:
+        """Return the faults that are left when these files have been written again."""
+        return Faults(self.set_aside, [fault for fault in self.problems if fault["file"] not in files])
+
+    def may_return(self, kind: str, row: dict) -> bool:
+        """Whether an index row or a vector belongs to something that is left out until it is repaired."""
+        if kind == "radar":
+            return any(fault["problem"] in ("radar_unreadable", "radar_missing") for fault in self.problems)
+        waiting = self.paper_ids
+        if kind == "cards":
+            waiting |= {
+                fault["document_id"] for fault in self.problems if fault["problem"] in ("cards_unreadable", "cards_missing")
+            }
+        return row.get("document_id") in waiting
+
+    def issues(self) -> list[str]:
+        papers = [f"paper set aside: {p['document_id']}: {p['file']}: {p['message']}" for p in self.set_aside]
+        return papers + [f"{p['file']}: {p['message']}" for p in self.problems]
+
+
+NO_FAULTS = Faults([], [])
+
+
+@dataclass(frozen=True)
+class Damage:
+    """What was found wrong with a library, so that not every read has to check it again."""
+
+    reason: str
+    state: dict | None
+    index_only: bool  # the catalog can be read, only the index does not match it
+    free_space: int | None = None  # what was left on the disk if it was too full for a repair
+
+
+@dataclass(frozen=True)
+class Catalog:
+    """Everything of a library that can be used, read once, and what cannot."""
+
+    documents: dict[str, dict]
+    blocks: dict[str, tuple[dict, dict]]  # each block with its document record
+    sections: dict[str, list[dict]]  # by document
+    cards: list[dict]
+    radar: list[dict]
+    owners: dict[str, dict[str, str]]  # the paper of everything that can have a vector, by kind and ID
+    vectors: list[tuple[dict, str, list[dict]]]  # of each profile and kind
+    faults: Faults
+
+    def current(self, kind: str, vectors: list[dict]) -> list[dict]:
+        """Return the vectors of what is there; a change or a missing paper leaves others behind."""
+        owners, id_key = self.owners[kind], VECTOR_KINDS[kind].id_key
+        return [v for v in vectors if owners.get(v[id_key]) == v.get("document_id", "")]
+
+    def block_rows(self) -> list[dict]:
+        by_document: dict[str, list[dict]] = {document_id: [] for document_id in self.documents}
+        for document, block in self.blocks.values():
+            by_document[document["document_id"]].append(block)
+        return [
+            row
+            for document_id, blocks in by_document.items()
+            for row in block_index_rows(self.documents[document_id], self.sections[document_id], blocks)
+        ]
+
+
+class SharedCardId(MathSkillError):
+    """Method cards of different documents have the same ID."""
+
+
+class AlreadyStored(MathSkillError):
+    """The library has a paper with exactly this content."""
+
+    def __init__(self, document: dict):
+        super().__init__(f"The library already has this paper: {document['document_id']}")
+        self.document = document
+
+
+def _content(document: dict) -> tuple[str, ...]:
+    """Return what makes a paper the same as another one, whatever its files are called."""
+    return tuple(sorted(file["sha256"] for file in document["files"]))
+
+
+def own_card_id(card_id: str, document_id: str) -> str:
+    """Return the ID a card gets instead of one that a card of another document already has."""
+    return f"{card_id[:90]}-{hashlib.sha256(document_id.encode('utf-8')).hexdigest()[:8]}"
+
+
+def _reads_library(method: Callable) -> Callable:
+    """Repeat a read that failed with the library locked: another kernel may have changed it meanwhile."""
+
+    @functools.wraps(method)
+    def read(self: KnowledgeBase, *args, **kwargs):
+        try:
+            return method(self, *args, **kwargs)
+        except (DamagedLibrary, InvalidId):
+            raise
+        except Exception:  # LanceDB raises RustPanic, which is none of the usual ones
+            with self.project.lock():
+                try:
+                    return method(self, *args, **kwargs)
+                except Exception as exc:
+                    failure = _index_failure(exc)
+                    if failure is None:
+                        raise
+                    # A table is damaged though nothing says that it changed: have the library
+                    # examined before its next use, so that it says so until it is rebuilt.
+                    self._manifest_state_path().unlink(missing_ok=True)
+                    raise DamagedLibrary(f"catalog/index integrity failed; run verify/rebuild ({failure})") from exc
+
+    return read
+
+
+def _index_failure(exc: Exception) -> str | None:
+    """Return what LanceDB said if it could not read a table, without the source paths of its message."""
+    text = str(exc)
+    if type(exc).__name__ == "RustPanic":
+        return "unreadable index table"
+    if "lance" not in text.lower():
+        return None
+    return f"unreadable index table: {text.split(', /', 1)[0].rsplit(': ', 1)[-1][:120]}"
+
+
+def _is_readable(path: Path) -> bool:
+    """Whether all of a file can be read: one on a failing disk can still be opened."""
+    try:
+        sha256_file(path)
+        return True
+    except OSError:
+        return False
+
+
+def _summarize(items: list[str], limit: int = 5) -> str:
+    """Join the first few items so an error stays readable for a library of thousands."""
+    extra = len(items) - limit
+    return ", ".join(items[:limit]) + (f" and {extra} more" if extra > 0 else "")
+
+
+def _is_record(document) -> bool:
+    """Whether a document record has what every use of it relies on."""
+    return (
+        isinstance(document, dict)
+        and all(isinstance(document.get(key), str) for key in ("document_id", "work_id", "title", "origin_kind"))
+        and type(document.get("block_count")) is int
+        and isinstance(document.get("files"), list)
+        and all(
+            isinstance(record, dict)
+            and all(isinstance(record.get(key), str) for key in ("file_id", "relative_path", "sha256"))
+            and type(record.get("bytes")) is int
+            for record in document["files"]
+        )
+    )
+
+
+def _already_ingested(path: Path, document_id: str) -> dict:
+    return {"source": str(path), "document_id": document_id, "reason": "already_ingested"}
+
+
+def _digests(paths: list[Path], should_stop: Callable[[], bool]) -> Iterator[tuple[Path, str | Exception]]:
+    """Hash files in parallel but yield them in order; end early once should_stop returns true."""
+    pool = ThreadPoolExecutor(max_workers=8)
+    try:
+        for path, digest in [(path, pool.submit(sha256_file, path)) for path in paths]:
+            # A cloud file may first have to be downloaded, which must not delay a cancellation.
+            while not should_stop() and not wait([digest], timeout=0.5).done:
+                pass
+            if should_stop():
+                return
+            error = digest.exception()
+            yield path, digest.result() if error is None else error
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
 
 
 def _table_names(db) -> list[str]:
-    """Return table names across LanceDB 0.25.x (table_names) and 0.41.x (list_tables)."""
-    res = db.list_tables() if hasattr(db, "list_tables") else db.table_names()
-    if hasattr(res, "tables"):
-        return list(res.tables)
-    return list(res)
+    return list(db.table_names(limit=None))  # by default LanceDB 0.25 lists only ten
 
 
 def _create_fts_index(tbl, column: str = "search_tokens") -> None:
@@ -109,7 +437,7 @@ def _create_fts_index(tbl, column: str = "search_tokens") -> None:
     tbl.create_fts_index(
         column,
         use_tantivy=False,
-        with_position=True,
+        with_position=False,
         base_tokenizer="whitespace",
         lower_case=True,
         stem=False,
@@ -123,6 +451,9 @@ class KnowledgeBase:
     def __init__(self, project):
         self.project = project
         self.root = project.root
+        self._damage: Damage | None = None
+        self._examined: tuple[tuple[int, int] | None, Faults] | None = None
+        self._in_doubt = False  # a file cannot be read any more, though nothing says that it changed
 
     def _documents(self):
         return self.project.path("catalog/documents")
@@ -173,16 +504,24 @@ class KnowledgeBase:
         path = self._block_file(document_id)
         if not path.is_file():
             raise MathSkillError(f"missing block catalog for {document_id}")
-        return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+        return self._read_sound_file(lambda: read_jsonl(path))
+
+    def _read_sound_file(self, read: Callable[[], list]) -> list:
+        """Read a file that the last examination found sound, or have the library examined before its next use."""
+        try:
+            return read()
+        except MathSkillError:
+            self._in_doubt = True
+            raise
 
     @staticmethod
     def _write_jsonl_atomic(path: Path, rows: list[dict]) -> None:
-        path.parent.mkdir(parents=True, exist_ok=True)
+        path.parent.mkdir(exist_ok=True)
         fd, temp = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
         try:
             with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
                 for row in rows:
-                    handle.write(json.dumps(row, ensure_ascii=False, sort_keys=True) + "\n")
+                    handle.write(jsonl_line(row))
                 handle.flush()
                 os.fsync(handle.fileno())
             os.replace(temp, path)
@@ -191,32 +530,128 @@ class KnowledgeBase:
                 os.unlink(temp)
 
     def _all(self):
-        documents = self.list_documents()
-        return [(d, b) for d in documents for b in self._read_blocks(d["document_id"])]
+        return list(self._blocks_by_id(self.list_documents()).values())
+
+    def _blocks_by_id(self, documents: list[dict]) -> dict[str, tuple[dict, dict]]:
+        """Return every block of the documents, each with its document record."""
+        return {b["block_id"]: (d, b) for d in documents for b in self._read_blocks(d["document_id"])}
 
     def list_documents(self):
-        if not self._documents().exists():
-            return []
-        documents = []
-        for candidate in sorted(self._documents().glob("*.json")):
-            path = self.project.path("catalog/documents/" + candidate.name, must_exist=True)
-            if path.is_symlink() or not path.is_file():
-                raise MathSkillError("invalid document catalog path")
-            document = read_json(path)
-            if (
-                not isinstance(document, dict)
-                or document.get("schema_version") != 1
-                or document.get("extractor_version") != EXTRACTOR_VERSION
-                or document.get("document_id") != candidate.stem
-            ):
-                raise MathSkillError("unsupported or malformed document catalog; explicit migration required")
-            documents.append(document)
-        return documents
+        """Return the records of the papers in use: not of those that are set aside."""
+        documents, unusable, _ = self._read_records()
+        self._leave_out(unusable)
+        set_aside = self._faults().paper_ids
+        return [d for d in documents if d["document_id"] not in set_aside]
 
+    def _read_records(self) -> tuple[list[dict], list[dict], list[dict]]:
+        """Read catalog/documents: the records, the papers whose record is unusable, and stray files."""
+        documents: list[dict] = []
+        unusable: list[dict] = []
+        strays: list[dict] = []
+        if not self._documents().exists():
+            self.project.require_folder()
+            return documents, unusable, strays
+        for candidate in sorted(self._documents().glob("*.json")):
+            file = "catalog/documents/" + candidate.name
+            try:
+                validate_id(candidate.stem)
+            except MathSkillError:
+                strays.append(_fault("stray_file", file))
+                continue
+            path = self.project.path(file, must_exist=True)
+            if path.is_symlink():
+                raise MathSkillError("invalid document catalog path")
+            try:
+                document = read_json(path)
+            except MathSkillError as exc:
+                unusable.append(_unreadable("record_unreadable", file, candidate.stem, exc))
+                continue
+            keys = ("schema_version", "extractor_version")
+            versions = [document.get(key) for key in keys] if isinstance(document, dict) else [None, None]
+            if None not in versions and versions != [1, EXTRACTOR_VERSION]:
+                raise MathSkillError("unsupported or malformed document catalog; explicit migration required")
+            if None in versions or not _is_record(document):
+                unusable.append(_fault("record_unreadable", file, candidate.stem, "it is incomplete"))
+            elif document["document_id"] != candidate.stem:
+                strays.append(_fault("stray_file", file))
+            else:
+                documents.append(document)
+        return documents, unusable, strays
+
+    def _faults(self) -> Faults:
+        """Return the single files that the last examination of the library found unusable."""
+        saved_state = self._saved_state_version()
+        if self._examined is None or self._examined[0] != saved_state:
+            saved = self._saved_library_state() or {}
+            self._examined = (saved_state, Faults(saved.get("set_aside", []), saved.get("problems", [])))
+        return self._examined[1]
+
+    def _leave_out(self, faults: list[dict]) -> None:
+        """Have the library examined before its next use if no examination has named what a read leaves out."""
+        if faults and not Faults([], faults).names() <= self._faults().names():
+            self._in_doubt = True
+
+    def _note_faults(self, faults: Faults) -> None:
+        """Keep what an examination found until the saved state changes: it cannot always be saved."""
+        self._examined = (self._saved_state_version(), faults)
+
+    def _note_whole(self, *files: Path) -> None:
+        """Note that files were written again as a whole, which ends what was wrong with them."""
+        self._note_faults(self._faults().without({self._relative(file) for file in files}))
+
+    def _saved_state_version(self) -> tuple[int, int] | None:
+        try:
+            saved = self._manifest_state_path().stat()
+        except OSError:
+            return None
+        return (saved.st_mtime_ns, saved.st_size)
+
+    def _relative(self, path: Path) -> str:
+        return path.relative_to(self.root).as_posix()
+
+    def _taken_ids(self) -> set[str]:
+        """Return every ID that names a paper or files of one, whether it is in use or not."""
+        taken: set[str] = set()
+        for folder in ("catalog/documents", "catalog/blocks", "sources"):
+            entries = self.project.path(folder).glob("*")
+            taken.update(entry.name if folder == "sources" else entry.stem for entry in entries)
+        return taken
+
+    def _keep_copy(self, path: Path) -> str:
+        """Copy a damaged file to where such files are kept; return the place of the copy.
+
+        The file itself stays until another takes its place at once, so that a kill in between
+        does not lose what of it can be used. A folder in the place of a file has to make room.
+        """
+        folder = self.project.path("catalog/damaged") / path.parent.relative_to(self.root).name
+        self.project.make_folder(folder)
+        target = folder / path.name
+        number = 1
+        while target.exists():
+            if path.is_file() and target.is_file() and filecmp.cmp(path, target, shallow=False):
+                return self._relative(target)  # of a repair that was cut short
+            number += 1
+            target = folder / f"{path.stem}-{number}{path.suffix}"
+        if path.is_dir():
+            os.replace(path, target)
+            return self._relative(target)
+        fd, temp = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=folder)
+        try:
+            with os.fdopen(fd, "wb") as copy, path.open("rb") as damaged:
+                shutil.copyfileobj(damaged, copy)
+                copy.flush()
+                os.fsync(copy.fileno())
+            os.replace(temp, target)
+        finally:
+            if os.path.exists(temp):
+                os.unlink(temp)
+        return self._relative(target)
+
+    @_reads_library
     def list_blocks(self, document_id=None):
         if document_id is not None:
             validate_id(document_id)
-        self._assert_ready()
+        self._assert_ready(needs_index=False)
         return [
             self._hit(d, b, "catalog")
             for d, b in self._all()
@@ -231,8 +666,11 @@ class KnowledgeBase:
             path = raw.resolve(strict=True)
         else:
             if raw.is_absolute():
+                # self.root is resolved, but the caller may name the project through a link
+                # (on macOS /var and /tmp are links into /private).
+                located = raw if raw.is_relative_to(self.root) else raw.resolve()
                 try:
-                    raw = raw.relative_to(self.root)
+                    raw = located.relative_to(self.root)
                 except ValueError as exc:
                     raise MathSkillError("source is outside project") from exc
             path = self.project.path(raw, must_exist=True)
@@ -252,9 +690,15 @@ class KnowledgeBase:
         if path.is_file():
             if path.suffix.lower() not in SUPPORTED_SOURCE_SUFFIXES:
                 raise MathSkillError("unsupported source file")
+            if not path.stat().st_size:
+                raise MathSkillError("The file is empty")
             return path, [path]
         files = []
-        for parent, dirs, names in os.walk(path, followlinks=False):
+
+        def refuse(exc: OSError) -> None:
+            raise MathSkillError(f"cannot read {exc.filename}: {why_unreadable(exc)}") from exc
+
+        for parent, dirs, names in os.walk(path, followlinks=False, onerror=refuse):
             for name in dirs + names:
                 entry = Path(parent) / name
                 if entry.is_symlink() or (entry.is_dir() and os.path.realpath(entry) != str(entry.absolute())):
@@ -263,7 +707,31 @@ class KnowledgeBase:
             files.extend(Path(parent) / n for n in names if wanted(Path(n)))
         if not files:
             raise MathSkillError("source package has no usable files")
+        for file in files:
+            try:
+                require_readable(file)
+            except MathSkillError as exc:
+                raise MathSkillError(f"cannot read {file}: {exc}") from exc
         return path, sorted(files)
+
+    def content_of(self, source, *, allow_external_source: bool = False) -> tuple[str, ...]:
+        """Return what tells a paper from others; a file that has to be downloaded first takes long."""
+        files = self._input_files(source, allow_external_source=allow_external_source)[1]
+        return tuple(sorted(sha256_file(file) for file in files))
+
+    def place_for(
+        self, source, content: tuple[str, ...], document_id: str | None = None, *, allow_external_source: bool = False
+    ) -> tuple[str, dict | None]:
+        """Return the ID for a paper that is to be imported.
+
+        This is the ID of the paper in use that has exactly this content, with its record, so that
+        nothing is stored twice; otherwise the ID asked for, or one that nothing in the library has.
+        """
+        path, _ = self._input_files(source, allow_external_source=allow_external_source)
+        for document in self.list_documents():
+            if _content(document) == content:
+                return document["document_id"], document
+        return document_id or safe_document_id_for_path(path, self._taken_ids()), None
 
     def ingest(
         self,
@@ -279,7 +747,9 @@ class KnowledgeBase:
         rebuild_index=True,
         allow_external_source: bool = False,
         auto_extract_cards: bool = False,
+        control: TaskControl = TaskControl(),
     ):
+        """Import a file or folder as one document; call refresh_search_index() after the last one."""
         validate_id(document_id)
         if work_id is not None:
             validate_id(work_id)
@@ -302,135 +772,429 @@ class KnowledgeBase:
             raise MathSkillError("invalid origin_kind")
         source_path, files = self._input_files(source, allow_external_source=allow_external_source)
         if source_path.is_file():
-            relpaths = [Path(source_path.name)]
+            relpaths = [portable_relpath(Path(source_path.name))]
         else:
-            relpaths = [f.relative_to(source_path) for f in files]
+            relpaths = [portable_relpath(f.relative_to(source_path)) for f in files]
         manifest = [(rel.as_posix(), sha256_file(f), f.stat().st_size) for rel, f in zip(relpaths, files)]
         if len({row[0].casefold() for row in manifest}) != len(manifest):
             raise MathSkillError("duplicate input paths")
-        with self.project.lock():
-            existing_path = self._doc(document_id)
-            if existing_path.exists():
-                current = read_json(existing_path)
-                old = [
-                    (
-                        Path(f["relative_path"]).relative_to(Path("sources") / document_id).as_posix(),
-                        f["sha256"],
-                        f["bytes"],
-                    )
-                    for f in current["files"]
-                ]
-                if old != manifest:
-                    raise MathSkillError("document_id already identifies different bytes; choose a new version ID")
-                if (
-                    work_id is not None and work_id != current["work_id"]
-                    or version_label is not None and version_label != current["version_label"]
-                    or relations is not None and relations != current.get("relations", [])
-                    or origin_kind != current["origin_kind"]
-                    or title is not None and title != current["title"]
-                    or (doc_role is not None and doc_role != "auto" and doc_role != current.get("doc_role"))
-                ):
-                    raise MathSkillError("document_id already has different metadata")
-                if not self._document_integrity(current):
-                    raise MathSkillError("existing snapshot integrity failed")
-                if auto_extract_cards and not self._card_file(document_id).is_file():
-                    doc_blocks = self._read_blocks(document_id)
-                    secs, _ = self._ensure_sections_and_conventions(current, doc_blocks)
-                    heuristic_cards = extract_section_cards(
-                        current, secs, doc_blocks, project_root=self.project.root
-                    )
-                    if heuristic_cards:
-                        self._write_jsonl_atomic(
-                            self._card_file(document_id),
-                            sorted(heuristic_cards, key=lambda c: c["card_id"]),
-                        )
-                        if rebuild_index:
-                            self._rebuild_locked(deep=False)
-                return current
-            snapshot = self._snapshot(document_id)
-            if snapshot.exists() or snapshot.is_symlink():
-                raise MathSkillError("snapshot path already exists without a catalog record")
-            if self._block_file(document_id).exists() or self._block_file(document_id).is_symlink():
-                raise MathSkillError("block catalog path already exists without a document record")
-            stage = self.project.path("sources/.staging-" + uuid.uuid4().hex)
-            stage.mkdir(parents=True, exist_ok=False)
+        identity = {
+            "work_id": work_id,
+            "version_label": version_label,
+            "relations": relations,
+            "origin_kind": origin_kind,
+            "title": title,
+            "doc_role": None if doc_role == "auto" else doc_role,
+        }
+        existing = control.run_exclusive(lambda: self._existing_import(document_id, manifest, identity))
+        if existing is not None:
+            if auto_extract_cards and not self._card_file(document_id).is_file():
+                self.extract_method_cards(document_id, control=control)
+            return existing
+        with self._staging() as stage:
+            request = self._preparation_request(
+                document_id,
+                stage=stage,
+                files=list(zip(files, manifest)),
+                title=title or source_path.stem,
+                origin_kind=origin_kind,
+                work_id=work_id,
+                version_label=version_label,
+                relations=relations,
+                doc_role=doc_role,
+                extract_cards=auto_extract_cards,
+            )
+            prepared = self._prepare(request, control)
+
+            def publish() -> None:
+                control.raise_if_stopped()
+                with self._writing():
+                    failures = self._publish_locked([(prepared, stage)], update_index=rebuild_index)
+                if failures:
+                    raise failures[document_id]
+
+            control.run_exclusive(publish)
+        return prepared["document"]
+
+    def _existing_import(self, document_id: str, manifest: list[tuple], identity: dict) -> dict | None:
+        """Return the stored document if this exact import was done before; refuse a conflict."""
+        with self._writing():
+            if not self._doc(document_id).exists():
+                self._require_unused_paths(document_id)
+                return None
+            current = read_json(self._doc(document_id))
+            stored = [
+                (
+                    Path(f["relative_path"]).relative_to(Path("sources") / document_id).as_posix(),
+                    f["sha256"],
+                    f["bytes"],
+                )
+                for f in current["files"]
+            ]
+            if stored != manifest:
+                raise MathSkillError("document_id already identifies different bytes; choose a new version ID")
+            if not self._document_integrity(current):
+                return None  # publishing it puts its source files back
+            if any(value is not None and value != current.get(key) for key, value in identity.items()):
+                raise MathSkillError("document_id already has different metadata")
+            return current
+
+    @staticmethod
+    def _prepare(request: dict, control: TaskControl) -> dict:
+        """Prepare one document; PDF parsers get a process of their own, since they can hang."""
+        if not any(item["path"].lower().endswith(".pdf") for item in request["files"]):
+            return prepare_document(request)
+        for _, outcome in run_in_workers({request["document_id"]: request}, control.should_stop):
+            if isinstance(outcome, Exception):
+                raise outcome
+            return outcome
+        raise TaskCancelled("cancelled")
+
+    def _preparation_request(
+        self,
+        document_id: str,
+        *,
+        stage: Path,
+        files: list[tuple[Path, tuple[str, str, int]]],
+        title: str,
+        origin_kind: str,
+        doc_role: str | None,
+        extract_cards: bool,
+        work_id: str | None = None,
+        version_label: str | None = None,
+        relations: list[dict] | None = None,
+    ) -> dict:
+        return {
+            "action": "prepare",
+            "library": str(self.root),
+            "stage": str(stage),
+            "document_id": document_id,
+            "files": [
+                {"source": str(source), "path": name, "sha256": digest, "bytes": size}
+                for source, (name, digest, size) in files
+            ],
+            "title": title,
+            "origin_kind": origin_kind,
+            "work_id": work_id,
+            "version_label": version_label,
+            "relations": relations,
+            "doc_role": doc_role,
+            "extract_cards": extract_cards,
+        }
+
+    @contextmanager
+    def _staging(self) -> Iterator[Path]:
+        """Yield a private directory on the library's volume, so publishing is a rename."""
+        for abandoned in self.project.path("data").glob("staging-*"):
             try:
-                records = []
-                blocks = []
-                for (name, digest, size), source_file, relpath in zip(manifest, files, relpaths):
-                    target = stage / relpath
-                    target.parent.mkdir(parents=True, exist_ok=True)
-                    shutil.copyfile(source_file, target)
-                    if sha256_file(target) != digest or target.stat().st_size != size:
-                        raise MathSkillError("source changed during ingestion")
-                    record = {
-                        "file_id": hashlib.sha256((name + digest).encode()).hexdigest()[:32],
-                        "relative_path": (Path("sources") / document_id / relpath).as_posix(),
-                        "sha256": digest,
-                        "bytes": size,
-                        "role": "source"
-                        if source_file.suffix.lower() in SUPPORTED_SOURCE_SUFFIXES
-                        else "attachment",
-                        "file_version": None,
-                        "availability": "present",
-                    }
-                    records.append(record)
-                    for chunk in extract(target, document_id, record, origin_kind):
-                        chunk["block_id"] = _compute_block_id(chunk)
-                        blocks.append(chunk)
-                document = {
-                    "schema_version": 1,
-                    "extractor_version": EXTRACTOR_VERSION,
-                    "document_id": document_id,
-                    "work_id": work_id or document_id,
-                    "title": title or source_path.stem,
-                    "version_label": version_label,
-                    "relations": relations or [],
-                    "origin_kind": origin_kind,
-                    "files": records,
-                    "block_count": len(blocks),
-                    "external_processing_allowed": False,
-                    "registered_at": datetime.now(timezone.utc).isoformat(),
-                }
-                if doc_role is not None and doc_role != "auto":
-                    document["doc_role"] = doc_role
-                self._blocks().mkdir(parents=True, exist_ok=True)
-                self._documents().mkdir(parents=True, exist_ok=True)
-                # The immutable bytes are committed before any citation-bearing metadata.
-                stage.rename(snapshot)
-                try:
-                    with self._block_file(document_id).open("x", encoding="utf-8") as stream:
-                        for block in blocks:
-                            stream.write(json.dumps(block, ensure_ascii=False, sort_keys=True) + "\n")
-                    atomic_json(existing_path, document)
-                    sections = extract_sections_for_document(self.root, document, blocks, explicit_doc_role=doc_role)
-                    conventions = extract_conventions(document, blocks)
-                    self._write_jsonl_atomic(self._section_file(document_id), sections)
-                    atomic_json(self._convention_file(document_id), conventions)
-                    if auto_extract_cards:
-                        heuristic_cards = extract_section_cards(
-                            document, sections, blocks, project_root=self.project.root
-                        )
-                        if heuristic_cards:
-                            self._write_jsonl_atomic(
-                                self._card_file(document_id),
-                                sorted(heuristic_cards, key=lambda c: c["card_id"]),
-                            )
-                    if rebuild_index:
-                        self._rebuild_locked(deep=False)
-                    return document
-                except Exception:
-                    # Only rollback files created by this transaction; never an existing ID.
-                    existing_path.unlink(missing_ok=True)
-                    self._block_file(document_id).unlink(missing_ok=True)
-                    self._section_file(document_id).unlink(missing_ok=True)
-                    self._convention_file(document_id).unlink(missing_ok=True)
-                    self._card_file(document_id).unlink(missing_ok=True)
-                    shutil.rmtree(snapshot, ignore_errors=True)
-                    raise
+                last_used = abandoned.stat().st_mtime
+            except FileNotFoundError:  # another import has just finished
+                continue
+            if time.time() - last_used > ABANDONED_STAGING_SECONDS:
+                shutil.rmtree(abandoned, ignore_errors=True)
+        stage = self.project.path("data/staging-" + uuid.uuid4().hex[:8])
+        with self._naming_the_folder():
+            self.project.make_folder(stage)
+            try:
+                yield stage
             finally:
-                if stage.exists():
-                    shutil.rmtree(stage, ignore_errors=True)
+                shutil.rmtree(stage, ignore_errors=True)
+
+    def _require_unused_paths(self, document_id: str) -> None:
+        snapshot = self._snapshot(document_id)
+        if snapshot.exists() or snapshot.is_symlink():
+            raise MathSkillError("snapshot path already exists without a catalog record")
+        if self._block_file(document_id).exists() or self._block_file(document_id).is_symlink():
+            raise MathSkillError("block catalog path already exists without a document record")
+
+    def _unfinished_write_file(self) -> Path:
+        return self.project.path("data/unfinished-write.json")
+
+    def _mark_unfinished_write(self, document_ids: Collection[str] = (), *, replaces_tables: bool = False) -> None:
+        """Have the next user of the library finish this write if it is cut short."""
+        self._require_library()
+        note = {"document_ids": list(document_ids), "replaces_tables": replaces_tables}
+        atomic_json(self._unfinished_write_file(), note)
+
+    def _clear_unfinished_write(self) -> None:
+        self._unfinished_write_file().unlink(missing_ok=True)
+
+    def _bring_index_up_to_date(self) -> None:
+        if not self._fast_manifest_matches():
+            self._rebuild_locked()
+
+    @contextmanager
+    def _changing_catalog(self) -> Iterator[None]:
+        """Change catalog files, and the index to match, as one step of an index that was up to date."""
+        self._mark_unfinished_write()
+        yield
+        self._write_manifest_state()
+        self._clear_unfinished_write()
+
+    def _publish_locked(
+        self, prepared: list[tuple[dict, Path]], *, update_index: bool = True
+    ) -> dict[str, Exception]:
+        """Publish prepared documents and their index rows; return the ones left out, and why."""
+        if update_index:
+            self._bring_index_up_to_date()
+        stored = {_content(document): document for document in self.list_documents()}
+        without_source = self._papers_without_source()
+        unreadable = self._papers_that_cannot_be_opened()
+        self._mark_unfinished_write([item["document"]["document_id"] for item, _ in prepared])
+        failures: dict[str, Exception] = {}
+        published: list[dict] = []
+        brought_back = False
+        for item, stage in prepared:
+            try:
+                content = _content(item["document"])
+                if content in unreadable:
+                    raise MathSkillError(unreadable[content])
+                if content in without_source:
+                    self._put_source_back(without_source[content], item, stage)
+                    stored[content] = without_source.pop(content)
+                    brought_back = True
+                if content in stored:  # perhaps by another import since this one began
+                    raise AlreadyStored(stored[content])
+                self._publish_document(item, stage)
+                published.append(item)
+            except Exception as exc:
+                failures[item["document"]["document_id"]] = exc
+        if update_index and brought_back:
+            self._rebuild_locked()
+        elif update_index:
+            try:
+                self._append_rows("blocks", [row for item in published for row in item["block_rows"]])
+                self._append_rows("method_cards", [row for item in published for row in item["card_rows"]])
+            except Exception:
+                for item in published:
+                    self._remove_document_files(item["document"]["document_id"])
+                raise
+            self._write_manifest_state()
+        self._clear_unfinished_write()
+        return failures
+
+    def _papers_that_cannot_be_opened(self) -> dict[tuple[str, ...], str]:
+        """Return by their content what to say of papers that would be stored twice as soon as their files open again."""
+        return {
+            _content(read_json(self._doc(paper["document_id"]))): f"The library has this paper as {paper['document_id']}: "
+            f"{paper['message']}; {paper['advice']}"
+            for paper in self._faults().set_aside
+            if paper["problem"] in ("source_unreadable", "blocks_unreadable") and paper.get("unreadable")
+        }
+
+    def _papers_without_source(self) -> dict[tuple[str, ...], dict]:
+        """Return the papers that are set aside because a source file is missing or changed, by their content."""
+        records = [
+            read_json(self._doc(paper["document_id"]))
+            for paper in self._faults().set_aside
+            if paper["problem"] in ("source_missing", "source_changed")
+        ]
+        return {_content(document): document for document in records}
+
+    def bring_back(self, content: Collection[str], control: TaskControl = TaskControl()) -> bool:
+        """Repair the papers that are set aside if one of them has such a file, which would be stored twice."""
+
+        def index() -> set[str]:
+            with self._writing():
+                self._bring_index_up_to_date()  # which also notices what has been damaged since
+            return self._files_of_broken_papers()
+
+        if control.run_exclusive(index).isdisjoint(content):
+            return False
+        self._repair_papers([], control)
+        control.run_exclusive(index)
+        return True
+
+    def _files_of_broken_papers(self) -> set[str]:
+        """Return the digests of the files of papers that are set aside though a rebuild can repair them."""
+        digests: set[str] = set()
+        for paper in self._faults().set_aside:
+            if paper["problem"].startswith(("record_", "blocks_")) and not paper.get("unreadable"):
+                for file in self._snapshot(paper["document_id"]).rglob("*"):
+                    if file.is_file() and not file.name.startswith("."):
+                        with suppress(OSError):
+                            digests.add(sha256_file(file))
+        return digests
+
+    def _put_source_back(self, document: dict, prepared: dict, stage: Path) -> None:
+        """Give a paper that is set aside its source files again, from an import of the same files."""
+        staged: dict[str, list[Path]] = {}
+        for file in prepared["document"]["files"]:
+            staged.setdefault(file["sha256"], []).append(stage / prepared["staged_files"][file["relative_path"]])
+        for file in document["files"]:
+            target = self.project.path(file["relative_path"])
+            if target.exists():
+                if target.is_file() and sha256_file(target) == file["sha256"]:
+                    continue
+                self._keep_copy(target)
+            self.project.make_folder(target.parent)
+            os.replace(staged[file["sha256"]].pop(), target)
+
+    def _publish_document(self, prepared: dict, stage: Path) -> None:
+        document = prepared["document"]
+        document_id = document["document_id"]
+        if self._doc(document_id).exists():
+            raise MathSkillError("document_id was taken by another import")
+        self._require_unused_paths(document_id)
+        try:
+            # The immutable bytes are committed before any citation-bearing metadata, and the
+            # document record last: a document that is listed is complete.
+            for relative_path, staged_name in prepared["staged_files"].items():
+                target = self.project.path(relative_path)
+                self.project.make_folder(target.parent)
+                (stage / staged_name).rename(target)
+            self._write_jsonl_atomic(self._block_file(document_id), prepared["blocks"])
+            self._write_jsonl_atomic(self._section_file(document_id), prepared["sections"])
+            atomic_json(self._convention_file(document_id), prepared["conventions"])
+            if prepared["cards"]:
+                self._write_jsonl_atomic(self._card_file(document_id), prepared["cards"])
+            atomic_json(self._doc(document_id), document)
+            if self._damaged_documents([document]):
+                raise MathSkillError("document could not be read back after import")
+        except Exception:
+            self._remove_document_files(document_id)
+            raise
+
+    def _remove_document_files(self, document_id: str) -> None:
+        """Undo one unfinished import; never call this for a document that was listed before."""
+        try:
+            for path in (
+                self._doc(document_id),
+                self._block_file(document_id),
+                self._section_file(document_id),
+                self._convention_file(document_id),
+                self._card_file(document_id),
+            ):
+                path.unlink(missing_ok=True)
+        finally:
+            shutil.rmtree(self._snapshot(document_id), ignore_errors=True)
+
+    @contextmanager
+    def _writing(self) -> Iterator[None]:
+        """Hold the library lock, after finishing a write that was cut short before."""
+        with self._naming_the_folder(), self.project.lock():
+            if self._undo_unfinished_imports():
+                self._rebuild_locked()
+            yield
+
+    @contextmanager
+    def _naming_the_folder(self) -> Iterator[None]:
+        """Say in a sentence, with its folder, that the library could not be written, or is not there."""
+        try:
+            yield
+            self._require_library()
+        except Exception as exc:
+            self._require_library()
+            if not isinstance(exc, (OSError, RuntimeError)):
+                raise
+            text = str(exc)
+            # LanceDB reports the system's refusal as text, between the paths of its sources.
+            in_library = isinstance(exc, OSError) and str(exc.filename or "").startswith(str(self.root))
+            is_full = getattr(exc, "errno", None) == errno.ENOSPC  # which names no file if it is open already
+            if not in_library and not is_full and "lance" not in text.lower():
+                raise
+            if is_full or "No space left on device" in text:
+                reason = "No space left on device"
+            elif isinstance(exc, PermissionError) or "Permission denied" in text or "Read-only file system" in text:
+                reason = "Permission denied"
+            elif "Operation not supported" in text:  # what LanceDB needs of a disk, ExFAT does not have
+                reason = "Operation not supported"
+            else:
+                raise
+            raise self.project.cannot_write(reason) from exc
+
+    def _require_library(self) -> None:
+        """Refuse to go on if the folder was moved away, so that the library does not come back empty."""
+        if self.project.path("mathskill.json").exists() or self.project.path("catalog").exists():
+            return
+        index = self._index()
+        if index.exists():
+            # LanceDB makes every folder that it writes to; this is what it made at the old place.
+            shutil.rmtree(index, ignore_errors=True)
+            for folder in (index.parent, self.root):
+                with suppress(OSError):  # there is something else in it
+                    folder.rmdir()
+        raise MathSkillError(f"The library folder does not exist: {self.root}")
+
+    def _undo_unfinished_imports(self) -> bool:
+        """Remove papers whose import was cut short; return whether the index needs a rebuild."""
+        unfinished = self._unfinished_write_file()
+        if not unfinished.exists():
+            return False
+        try:
+            write = read_json(unfinished)
+            document_ids = write["document_ids"]
+        except (MathSkillError, KeyError, TypeError):
+            # The marker itself is damaged: the rebuild names what an import left behind.
+            write, document_ids = {}, []
+        for document_id in document_ids:
+            if not self._doc(document_id).exists():
+                self._remove_document_files(document_id)
+        if not write.get("replaces_tables", True) and self._fast_manifest_matches():
+            self._clear_unfinished_write()  # it had not changed anything yet, or all of it is undone
+            return False
+        return True
+
+    def _append_rows(self, table_name: str, rows: list[dict]) -> None:
+        db = self._db()
+        if table_name not in _table_names(db):
+            self._write_projection(table_name, rows)
+        elif rows:
+            db.open_table(table_name).add(rows)
+
+    def _write_projection(self, table_name: str, rows: list[dict]) -> None:
+        """Replace one rebuildable table and its full-text index."""
+        with self._replacing_index(table_name):
+            if rows:
+                table = self._replace_table(table_name, rows)
+                _create_fts_index(table, "search_tokens")
+                self._optimize(table)
+            else:
+                self._delete_table(table_name)
+
+    def _replace_table(self, table_name: str, rows: list[dict]):
+        try:
+            return self._db().create_table(table_name, data=rows, mode="overwrite")
+        except Exception:
+            # LanceDB reads a table before it overwrites it, and cannot if the table is damaged.
+            self._delete_table(table_name)
+            return self._db().create_table(table_name, data=rows)
+
+    def _delete_table(self, table_name: str) -> None:
+        folder = self._index() / f"{table_name}.lance"
+        if folder.exists():
+            shutil.rmtree(folder)
+
+    def refresh_search_index(self, should_stop: Callable[[], bool] = lambda: False) -> None:
+        """Merge the papers added since the last time into the full-text index.
+
+        They are found without this, but LanceDB ranks them too high until then. It takes seconds in
+        a large library; others can read it and add papers meanwhile.
+        """
+        for table_name in ("blocks", "method_cards"):
+            if should_stop() or table_name not in _table_names(self._db()):
+                continue
+            with self._naming_the_folder(), self._replacing_index(table_name):
+                try:
+                    table = self._db().open_table(table_name)
+                    index = table.index_stats("search_tokens_idx")
+                    if index is not None and index.num_unindexed_rows:
+                        self._optimize(table)
+                except Exception as exc:  # a damaged table; reading it says so
+                    print(f"could not refresh {table_name}: {exc}", file=sys.stderr)
+
+    def _replacing_index(self, table_name: str) -> AbstractContextManager[None]:
+        """Keep a table from being merged and replaced at once; adding rows meanwhile is safe."""
+        self._require_library()
+        return self.project.lock(f"data/.{table_name}.lock")
+
+    @staticmethod
+    def _optimize(table) -> None:
+        """Merge added rows into the index of a table, and delete its superseded versions."""
+        try:
+            table.optimize(cleanup_older_than=timedelta(0))
+        except Exception as exc:  # the rows are stored; only ranking and disk space suffer
+            print(f"could not optimize {table.name}: {exc}", file=sys.stderr)
 
     def batch_ingest(
         self,
@@ -440,122 +1204,224 @@ class KnowledgeBase:
         origin_kind: str = "literature",
         allow_external_source: bool = True,
         auto_extract_cards: bool = True,
+        control: TaskControl = TaskControl(),
     ) -> dict:
-        """Idempotently ingest multiple files or literature folders with automatic card extraction."""
+        """Import files or folders, skipping papers the library already has.
+
+        Papers are extracted in parallel and published in groups, so an import that is cancelled
+        or cut short keeps what it has finished, and running it again continues from there.
+        """
         if not isinstance(sources, list) or not sources:
             raise MathSkillError("sources must be a non-empty list of file or directory paths")
+        if origin_kind not in {"literature", "user_derivation", "ai_draft"}:
+            raise MathSkillError("invalid origin_kind")
+        if doc_role not in DOC_ROLES:
+            raise MathSkillError(f"doc_role must be one of {sorted(DOC_ROLES)}")
 
-        discovered: list[Path] = []
-        failed: list[dict] = []
-        seen_paths: set[str] = set()
-
-        for raw_src in sources:
-            try:
-                p = Path(str(raw_src)).expanduser()
-                if not p.exists() or p.is_symlink():
-                    failed.append({"source": str(raw_src), "error": "Source does not exist or is a symbolic link"})
-                    continue
-                resolved = p.resolve(strict=True)
-                if resolved.is_file():
-                    if resolved.suffix.lower() not in SUPPORTED_SOURCE_SUFFIXES:
-                        failed.append({"source": str(raw_src), "error": f"Unsupported file type: {resolved.suffix}"})
-                        continue
-                    key = str(resolved).casefold()
-                    if key not in seen_paths:
-                        seen_paths.add(key)
-                        discovered.append(resolved)
-                elif resolved.is_dir():
-                    for parent, dirs, names in os.walk(resolved, followlinks=False):
-                        dirs[:] = sorted(
-                            d
-                            for d in dirs
-                            if not d.startswith(".")
-                            and d not in IGNORED_BATCH_DIRS
-                            and not (Path(parent) / d).is_symlink()
-                        )
-                        for name in sorted(names):
-                            if name.startswith("."):
-                                continue
-                            fp = Path(parent) / name
-                            if fp.is_symlink() or fp.suffix.lower() not in SUPPORTED_SOURCE_SUFFIXES:
-                                continue
-                            key = str(fp.resolve()).casefold()
-                            if key not in seen_paths:
-                                seen_paths.add(key)
-                                discovered.append(fp)
-            except Exception as exc:
-                failed.append({"source": str(raw_src), "error": str(exc)})
-
-        existing_docs = self.list_documents()
-        existing_ids = {d["document_id"] for d in existing_docs}
-        existing_sha_to_doc: dict[str, str] = {}
-        for d in existing_docs:
-            files = d.get("files") or []
-            if len(files) == 1 and files[0].get("sha256"):
-                existing_sha_to_doc[files[0]["sha256"]] = d["document_id"]
-
+        discovered, failed, left_out = self._discover_sources(sources)
         ingested: list[dict] = []
         skipped: list[dict] = []
-        blocks_added = 0
-        cards_created = 0
+        duplicates: list[dict] = []
+        progress = {"phase": "scanning", "total": len(discovered), "done": 0}
 
-        for file_path in discovered:
-            try:
-                digest = sha256_file(file_path)
-                if digest in existing_sha_to_doc:
-                    skipped.append(
+        def report() -> None:
+            control.on_progress(
+                {**progress, "ingested": len(ingested), "skipped": len(skipped), "failed": len(failed)}
+            )
+
+        def ids_by_digest() -> dict[str, str]:
+            documents = self.list_documents()
+            return {d["files"][0]["sha256"]: d["document_id"] for d in documents if len(d.get("files") or []) == 1}
+
+        with self._writing():
+            # Also how a stale index gets repaired: import the same folder again.
+            self._bring_index_up_to_date()
+            id_by_digest = ids_by_digest()
+            used_ids = self._taken_ids()
+        broken = self._files_of_broken_papers()
+        with self._staging() as staging:
+            # Name every paper first: they finish in any order, and their IDs must not depend on it.
+            requests: dict[str, dict] = {}
+            paths_by_id: dict[str, list[Path]] = {}
+            stages: dict[str, Path] = {}
+            for path, digest in _digests(discovered, control.should_stop):
+                try:
+                    if isinstance(digest, Exception):
+                        raise digest
+                    self._input_files(path, allow_external_source=allow_external_source)
+                    if digest in broken and self.bring_back([digest], control):
+                        broken = set()
+                        id_by_digest = ids_by_digest() | id_by_digest
+                    document_id = id_by_digest.get(digest)
+                    if document_id in paths_by_id:
+                        paths_by_id[document_id].append(path)
+                    elif document_id is not None:
+                        skipped.append(_already_ingested(path, document_id))
+                        progress["done"] += 1
+                    else:
+                        document_id = safe_document_id_for_path(path, used_ids, content_sha256=digest)
+                        name = portable_relpath(Path(path.name)).as_posix()
+                        stages[document_id] = staging / str(len(stages))
+                        requests[document_id] = self._preparation_request(
+                            document_id,
+                            stage=stages[document_id],
+                            files=[(path, (name, digest, path.stat().st_size))],
+                            title=path.stem,
+                            origin_kind=origin_kind,
+                            doc_role=doc_role,
+                            extract_cards=auto_extract_cards,
+                        )
+                        used_ids.add(document_id)
+                        id_by_digest[digest] = document_id
+                        paths_by_id[document_id] = [path]
+                except Exception as exc:
+                    failed.append({"source": str(path), "error": why_unreadable(exc)})
+                    progress["done"] += 1
+                report()
+
+            def settle(document_id: str, outcome: dict | Exception) -> None:
+                """Record what became of a paper and of the copies of it in this import."""
+                first, *copies = paths_by_id[document_id]
+                if isinstance(outcome, AlreadyStored):
+                    stored_id = outcome.document["document_id"]
+                    skipped.extend(_already_ingested(path, stored_id) for path in (first, *copies))
+                elif isinstance(outcome, Exception):
+                    failed.extend({"source": str(path), "error": str(outcome)} for path in (first, *copies))
+                else:
+                    ingested.append(
                         {
-                            "source": str(file_path),
-                            "document_id": existing_sha_to_doc[digest],
-                            "reason": "already_ingested",
+                            "document_id": document_id,
+                            "title": outcome["document"]["title"],
+                            "block_count": outcome["document"]["block_count"],
+                            "cards_created": len(outcome["cards"]),
+                            "source": str(first),
                         }
                     )
-                    continue
-                doc_id = safe_document_id_for_path(file_path, existing_ids, content_sha256=digest)
-                doc = self.ingest(
-                    str(file_path),
-                    doc_id,
-                    title=file_path.stem,
-                    origin_kind=origin_kind,
-                    doc_role=doc_role,
-                    rebuild_index=False,
-                    allow_external_source=allow_external_source,
-                    auto_extract_cards=auto_extract_cards,
-                )
-                existing_ids.add(doc_id)
-                existing_sha_to_doc[digest] = doc_id
-                doc_cards = 0
-                card_path = self._card_file(doc_id)
-                if card_path.is_file():
-                    doc_cards = sum(1 for ln in card_path.read_text(encoding="utf-8").splitlines() if ln.strip())
-                blocks_added += int(doc.get("block_count", 0))
-                cards_created += doc_cards
-                ingested.append(
-                    {
-                        "document_id": doc_id,
-                        "title": doc["title"],
-                        "block_count": doc.get("block_count", 0),
-                        "cards_created": doc_cards,
-                        "source": str(file_path),
-                    }
-                )
-            except Exception as exc:
-                failed.append({"source": str(file_path), "error": str(exc)})
+                    duplicates.extend(
+                        {"source": str(path), "document_id": document_id, "duplicate_of": str(first)}
+                        for path in copies
+                    )
+                progress["done"] += 1 + len(copies)
+                shutil.rmtree(stages[document_id], ignore_errors=True)
 
-        if ingested:
-            with self.project.lock():
-                self._rebuild_locked(deep=False)
+            def publish(ready: dict[str, dict]) -> None:
+                def locked() -> dict[str, Exception]:
+                    with self._writing():
+                        return self._publish_locked([(item, stages[key]) for key, item in ready.items()])
 
+                failures = control.run_exclusive(locked)
+                for document_id, prepared in ready.items():
+                    settle(document_id, failures.get(document_id, prepared))
+
+            progress["phase"] = "extracting"
+            report()
+            ready: dict[str, dict] = {}
+            last_publish = time.monotonic()
+            for document_id, outcome in run_in_workers(requests, control.should_stop):
+                if isinstance(outcome, Exception):
+                    self._require_library()
+                    settle(document_id, outcome)
+                else:
+                    ready[document_id] = outcome
+                if len(ready) >= COMMIT_DOCUMENTS or (
+                    ready and time.monotonic() - last_publish >= COMMIT_INTERVAL_SECONDS
+                ):
+                    publish(ready)
+                    ready = {}
+                    last_publish = time.monotonic()
+                report()
+            if ready:
+                publish(ready)
+                report()
+
+        cancelled = progress["done"] < progress["total"]
+        if not cancelled:
+            progress["phase"] = "indexing"
+            report()
+            self.refresh_search_index(control.should_stop)
         return {
             "ingested": ingested,
             "skipped": skipped,
+            "duplicates": duplicates,
             "failed": failed,
+            "left_out": [
+                {"kind": kind, "count": count}
+                for kind, count in sorted(left_out.items(), key=lambda item: (-item[1], item[0]))
+            ],
             "ingested_count": len(ingested),
             "skipped_count": len(skipped),
+            "duplicate_count": len(duplicates),
             "failed_count": len(failed),
-            "blocks_added": blocks_added,
-            "cards_created": cards_created,
+            "left_out_count": left_out.total(),
+            "blocks_added": sum(item["block_count"] for item in ingested),
+            "cards_created": sum(item["cards_created"] for item in ingested),
+            "cancelled": cancelled,
         }
+
+    @staticmethod
+    def _discover_sources(sources: list[str | Path]) -> tuple[list[Path], list[dict], Counter[str]]:
+        """List the importable files below the given paths, and the paths that cannot be used.
+
+        Also count, by extension or as "symlink", what the folders hold besides: other types and links.
+        """
+        discovered: list[Path] = []
+        failed: list[dict] = []
+        left_out: Counter[str] = Counter()
+        seen_paths: set[str] = set()
+
+        def fail(path: str | Path, exc: Exception) -> None:
+            failed.append({"source": str(path), "error": why_unreadable(exc)})
+
+        def add(path: Path) -> None:
+            key = str(path.resolve()).casefold()
+            if key in seen_paths:
+                return
+            seen_paths.add(key)
+            try:
+                require_readable(path)
+                if not path.stat().st_size:
+                    raise MathSkillError("The file is empty")
+                discovered.append(path)
+            except (MathSkillError, OSError) as exc:
+                fail(path, exc)
+
+        for raw_source in sources:
+            try:
+                path = Path(str(raw_source)).expanduser()
+                if not path.exists() or path.is_symlink():
+                    failed.append(
+                        {"source": str(raw_source), "error": "Source does not exist or is a symbolic link"}
+                    )
+                    continue
+                resolved = path.resolve(strict=True)
+                if not resolved.is_dir():
+                    if resolved.suffix.lower() not in SUPPORTED_SOURCE_SUFFIXES:
+                        failed.append(
+                            {"source": str(raw_source), "error": f"Unsupported file type: {resolved.suffix}"}
+                        )
+                        continue
+                    add(resolved)
+                else:
+                    for parent, dirs, names in os.walk(
+                        resolved, followlinks=False, onerror=lambda exc: fail(exc.filename, exc)
+                    ):
+                        visible = sorted(d for d in dirs if not d.startswith(".") and d not in IGNORED_BATCH_DIRS)
+                        dirs[:] = [d for d in visible if not (Path(parent) / d).is_symlink()]
+                        if len(dirs) < len(visible):
+                            left_out["symlink"] += len(visible) - len(dirs)
+                        for name in sorted(names):
+                            file_path = Path(parent) / name
+                            if name.startswith("."):
+                                continue
+                            if file_path.is_symlink():
+                                left_out["symlink"] += 1
+                            elif file_path.suffix.lower() not in SUPPORTED_SOURCE_SUFFIXES:
+                                left_out[file_path.suffix.lower()] += 1
+                            else:
+                                add(file_path)
+            except Exception as exc:
+                fail(raw_source, exc)
+        return discovered, failed, left_out
 
     def _document_integrity(self, document):
         for record in document["files"]:
@@ -572,234 +1438,463 @@ class KnowledgeBase:
                 return False
         return True
 
-    def _fast_block_catalog_integrity(self, document):
-        """Verify block self-hashes, file hashes, and counts without re-running PDF/TeX parsers."""
+    @staticmethod
+    def _blocks_match(document: dict, blocks: list) -> bool:
+        """Check block self-hashes, file hashes, and counts without re-running PDF/TeX parsers."""
         try:
-            actual = self._read_blocks(document["document_id"])
-            if len(actual) != document["block_count"]:
+            if len(blocks) != document["block_count"]:
                 return False
             file_map = {f["file_id"]: f for f in document["files"]}
-            for block in actual:
+            for block in blocks:
                 fid = block.get("file_id")
                 if (
                     fid not in file_map
                     or block.get("document_id") != document["document_id"]
                     or block.get("relative_path") != file_map[fid]["relative_path"]
                     or block.get("file_sha256") != file_map[fid]["sha256"]
-                    or block.get("block_id") != _compute_block_id(block)
+                    or block.get("block_id") != compute_block_id(block)
                 ):
                     return False
             return True
-        except (OSError, ValueError, KeyError, MathSkillError):
+        except (AttributeError, TypeError, KeyError):
             return False
 
-    def _catalog_integrity(self, document):
-        """Deep verification: re-extracts from immutable source bytes to detect any catalog forgery."""
+    def _examine_document(self, document: dict) -> tuple[dict | None, list[dict]]:
+        """Compare a paper with its record; return what is wrong with it, or else its blocks."""
+        document_id = document["document_id"]
+        for record in document["files"]:
+            file = record["relative_path"]
+            try:
+                path = self.project.path(file)
+            except MathSkillError:
+                return _fault("source_name", file, document_id), []
+            try:
+                if path.is_symlink() or not path.is_file():
+                    return _fault("source_missing", file, document_id), []
+                if path.stat().st_size != record["bytes"] or sha256_file(path) != record["sha256"]:
+                    return _fault("source_changed", file, document_id), []
+            except OSError as exc:
+                return _fault("source_unreadable", file, document_id, why_unreadable(exc), unreadable=True), []
+        path = self._block_file(document_id)
+        file = self._relative(path)
         try:
-            actual = self._read_blocks(document["document_id"])
-            expected = []
-            for record in document["files"]:
-                path = self.project.path(record["relative_path"], must_exist=True)
-                for chunk in extract(path, document["document_id"], record, document["origin_kind"]):
-                    chunk["block_id"] = _compute_block_id(chunk)
-                    expected.append(chunk)
-            return actual == expected and len(actual) == document["block_count"]
-        except (OSError, ValueError, KeyError):
-            return False
+            if not path.is_file():
+                return _fault("blocks_missing", file, document_id), []
+            blocks, unreadable = read_jsonl_lines(path)
+        except OSError as exc:  # its folder is closed
+            return _fault("blocks_unreadable", file, document_id, why_unreadable(exc), unreadable=True), []
+        except MathSkillError as exc:
+            return _unreadable("blocks_unreadable", file, document_id, exc), []
+        if unreadable:
+            number, reason = unreadable[0]
+            return _fault("blocks_unreadable", file, document_id, f"line {number}: {reason}"), []
+        if not self._blocks_match(document, blocks):
+            return _fault("blocks_mismatch", file, document_id), []
+        return None, blocks
+
+    def _examine_papers(self) -> tuple[dict[str, tuple[dict, list[dict]]], list[dict], list[dict]]:
+        """Compare every paper with its record.
+
+        Return the sound papers, each with its blocks, the papers to set aside, and the stray files.
+        """
+        documents, set_aside, strays = self._read_records()
+        sound: dict[str, tuple[dict, list[dict]]] = {}
+        for document in documents:
+            fault, blocks = self._examine_document(document)
+            if fault is None:
+                sound[document["document_id"]] = (document, blocks)
+            else:
+                set_aside.append(fault)
+        recorded = set(sound) | {paper["document_id"] for paper in set_aside}
+        # Blocks or sources without a record are a paper whose record is lost, other files are not.
+        for folder in ("catalog/blocks", "sources", "catalog/sections", "catalog/conventions", "catalog/method-cards"):
+            for path in sorted(self.project.path(folder).glob("*")):
+                name = path.name if folder == "sources" else path.stem
+                if name in recorded or path.name.startswith("."):
+                    continue
+                is_paper = folder == "catalog/blocks" or (folder == "sources" and path.is_dir())
+                try:
+                    validate_id(name)
+                except MathSkillError:
+                    is_paper = False
+                if is_paper:
+                    set_aside.append(_fault("record_missing", f"catalog/documents/{name}.json", name))
+                    recorded.add(name)
+                else:
+                    strays.append(_fault("stray_file", f"{folder}/{path.name}"))
+        return sound, sorted(set_aside, key=operator.itemgetter("document_id")), strays
+
+    def _load_catalog(self) -> Catalog:
+        """Read everything of the library that can be used, and note what cannot."""
+        self._in_doubt = False
+        sound, set_aside, problems = self._examine_papers()
+        sections: dict[str, list[dict]] = {}
+        for document_id, (document, document_blocks) in sound.items():
+            problems.extend(self._stored_outline(document_id)[2])
+            sections[document_id] = self._ensure_sections_and_conventions(document, document_blocks)[0]
+        documents = {document_id: document for document_id, (document, _) in sound.items()}
+        blocks = {b["block_id"]: (d, b) for d, document_blocks in sound.values() for b in document_blocks}
+        cards, card_faults = self._read_cards(documents, {block_id: b for block_id, (_, b) in blocks.items()})
+        radar, radar_faults = self._read_radar()
+        profiles, profile_faults = self._read_profiles()
+        owners = {
+            "blocks": {block_id: b["document_id"] for block_id, (_, b) in blocks.items()},
+            "cards": {c["card_id"]: c["document_id"] for c in cards},
+            "radar": {r["radar_id"]: "" for r in radar},
+        }
+        incomplete = card_faults + radar_faults
+        files = {fault["file"] for fault in incomplete}
+        missing = [fault for fault in self._missing_entries(documents, owners) if fault["file"] not in files]
+        problems += incomplete + missing + profile_faults
+        vectors = []
+        for profile in profiles:
+            for kind in VECTOR_KINDS:
+                rows, vector_faults = self._read_vectors(profile, kind, owners[kind])
+                vectors.append((profile, kind, rows))
+                problems += vector_faults
+        return Catalog(documents, blocks, sections, cards, radar, owners, vectors, Faults(set_aside, problems))
+
+    def _missing_entries(self, documents: dict[str, dict], owners: dict[str, dict[str, str]]) -> list[dict]:
+        """Return the faults of the card files and the radar file that lack what the index has of them."""
+        if self._unfinished_write_file().exists():
+            return []  # it is the index that is not up to date
+        try:
+            db = self._db()
+            indexed = self._table_rows(db, "method_cards", ["card_id", "document_id"])
+            lacking = Counter(row["document_id"] for row in indexed if row["card_id"] not in owners["cards"])
+            entries = sum(row["radar_id"] not in owners["radar"] for row in self._table_rows(db, "radar", ["radar_id"]))
+        except (OSError, RuntimeError, ValueError):
+            return []  # a damaged table is said of the index
+        faults = {
+            self._relative(self._card_file(did)): self._missing_cards(did, count)
+            for did, count in sorted(lacking.items())
+            if did in documents
+        }
+        if entries:
+            file = self._relative(self._radar_file())
+            faults[file] = _fault("radar_missing", file, None, str(entries), missing=entries)
+        # A rebuild makes the index forget them; they are missing for as long as their file is as it was.
+        for noted in self._faults().problems:
+            if noted["problem"] in MISSING_ENTRIES and noted["file"] not in faults and self._is_unchanged(noted["file"]):
+                faults[noted["file"]] = noted
+        return list(faults.values())
+
+    def _missing_cards(self, document_id: str, count: int) -> dict:
+        return _fault("cards_missing", self._relative(self._card_file(document_id)), document_id, str(count), missing=count)
+
+    def _is_unchanged(self, file: str) -> bool:
+        """Whether a tracked file is as it was when the state of the library was saved."""
+        saved = (self._saved_library_state() or {}).get("files", {}).get(file)
+        try:
+            now = (self.root / file).stat()
+        except FileNotFoundError:
+            return saved is None
+        return saved == [now.st_size, now.st_mtime_ns]
 
     def _db(self):
-        self._index().mkdir(parents=True, exist_ok=True)
+        self._require_library()
+        self.project.make_folder(self._index())
         return lancedb.connect(str(self._index()))
-
-    def _rows(self):
-        rows = []
-        for d in self.list_documents():
-            did = d["document_id"]
-            d_blocks = self._read_blocks(did)
-            secs, _ = self._ensure_sections_and_conventions(d, d_blocks)
-            sec_title_by_block: dict[str, str] = {}
-            for sec in secs:
-                stitle = sec.get("section_title", "")
-                for bid in sec.get("child_block_ids", []):
-                    sec_title_by_block.setdefault(bid, stitle)
-            for b in d_blocks:
-                stitle = sec_title_by_block.get(b["block_id"], "")
-                header = f"{d['title']}\n{stitle}" if stitle and stitle != d["title"] else d["title"]
-                rows.append(
-                    {
-                        "block_id": b["block_id"],
-                        "document_id": b["document_id"],
-                        "work_id": d["work_id"],
-                        "title": d["title"],
-                        "text": b["text"],
-                        "search_tokens": tokenize_for_fts(f"{header}\n{b['text']}"),
-                    }
-                )
-        return rows
 
     # --- Sections & Conventions ---
 
+    def _stored_outline(self, document_id: str) -> tuple[list[dict] | None, dict | None, list[dict]]:
+        """Return the stored sections and conventions of a document, None for what there is none of, and the faults."""
+        sections = conventions = None
+        faults: list[dict] = []
+        path = self._section_file(document_id)
+        if path.exists():
+            try:
+                sections, unreadable = read_jsonl_lines(path)
+                detail = f"line {unreadable[0][0]}: {unreadable[0][1]}" if unreadable else "it is empty"
+                if unreadable or not sections:
+                    sections = None
+                    faults.append(_fault("outline_unreadable", self._relative(path), document_id, detail))
+            except MathSkillError as exc:
+                faults.append(_unreadable("outline_unreadable", self._relative(path), document_id, exc))
+        path = self._convention_file(document_id)
+        if path.exists():
+            try:
+                conventions = read_json(path)
+            except MathSkillError as exc:
+                faults.append(_unreadable("outline_unreadable", self._relative(path), document_id, exc))
+        return sections, conventions, faults
+
     def _ensure_sections_and_conventions(self, document: dict, blocks: list[dict] | None = None) -> tuple[list[dict], dict]:
+        """Return the sections and conventions of a document; what is not stored, or unreadable, is derived."""
         doc_id = document["document_id"]
-        sec_path = self._section_file(doc_id)
-        conv_path = self._convention_file(doc_id)
-        if sec_path.is_file() and conv_path.is_file():
-            sections = [json.loads(ln) for ln in sec_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
-            conventions = read_json(conv_path)
-            return sections, conventions
-        if blocks is None:
-            blocks = self._read_blocks(doc_id)
-        sections = extract_sections_for_document(self.root, document, blocks, explicit_doc_role=document.get("doc_role"))
-        conventions = extract_conventions(document, blocks)
+        sections, conventions, _ = self._stored_outline(doc_id)
+        if sections is None or conventions is None:
+            if blocks is None:
+                blocks = self._read_blocks(doc_id)
+            if sections is None:
+                sections = extract_sections_for_document(
+                    self.project.path, document, blocks, explicit_doc_role=document.get("doc_role")
+                )
+            if conventions is None:
+                conventions = extract_conventions(document, blocks)
+        return sections, conventions
+
+    @_reads_library
+    def read_outlines(self, document_ids: Collection[str] | None = None) -> tuple[list[dict], dict[str, dict]]:
+        """Return the sections, and the conventions of each document by its ID."""
+        wanted_ids = None if document_ids is None else {validate_id(document_id) for document_id in document_ids}
+        self._assert_ready(needs_index=False)
+        sections: list[dict] = []
+        conventions: dict[str, dict] = {}
+        for d in self.list_documents():
+            if wanted_ids is None or d["document_id"] in wanted_ids:
+                document_sections, conventions[d["document_id"]] = self._ensure_sections_and_conventions(d)
+                sections.extend(document_sections)
         return sections, conventions
 
     def list_sections(self, document_id: str | None = None) -> list[dict]:
-        if document_id is not None:
-            validate_id(document_id)
-        self._assert_ready()
-        out: list[dict] = []
-        for d in self.list_documents():
-            if document_id is not None and d["document_id"] != document_id:
-                continue
-            secs, _ = self._ensure_sections_and_conventions(d)
-            out.extend(secs)
-        return out
+        return self.read_outlines(None if document_id is None else [document_id])[0]
 
     def get_conventions(self, document_id: str) -> dict:
-        validate_id(document_id)
-        self._assert_ready()
-        for d in self.list_documents():
-            if d["document_id"] == document_id:
-                _, conv = self._ensure_sections_and_conventions(d)
-                return conv
-        raise MathSkillError(f"Unknown document_id: {document_id}")
+        conventions = self.read_outlines([document_id])[1]
+        if document_id not in conventions:
+            raise MathSkillError(f"Unknown document_id: {document_id}")
+        return conventions[document_id]
 
     # --- Objective Method Cards ---
 
     def _read_all_cards_raw(self, valid_docs: dict[str, dict], valid_blocks: dict[str, dict]) -> list[dict]:
-        if not self._cards_dir().exists():
-            return []
-        cards: list[dict] = []
-        seen_ids: set[str] = set()
-        for candidate in sorted(self._cards_dir().glob("*.jsonl")):
-            path = self.project.path("catalog/method-cards/" + candidate.name, must_exist=True)
-            if path.is_symlink() or not path.is_file():
-                raise MathSkillError("Invalid method-card catalog path")
-            doc_id = candidate.stem
-            if doc_id not in valid_docs:
-                raise MathSkillError(f"Orphan method-card catalog for unknown document: {doc_id}")
-            for line in path.read_text(encoding="utf-8").splitlines():
-                if not line.strip():
-                    continue
-                raw_card = json.loads(line)
-                validated = validate_method_card(raw_card, valid_docs, valid_blocks)
-                if validated["document_id"] != doc_id or validated["card_id"] in seen_ids:
-                    raise MathSkillError(f"Duplicate or mismatched method card ID: {validated['card_id']}")
-                seen_ids.add(validated["card_id"])
-                cards.append(validated)
+        cards, faults = self._read_cards(valid_docs, valid_blocks)
+        self._leave_out(faults)
         return cards
 
-    def _card_rows(self, cards: list[dict]) -> list[dict]:
-        return [
-            {
-                "card_id": c["card_id"],
-                "document_id": c["document_id"],
-                "work_id": c["work_id"],
-                "section_id": c["section_id"] or "",
-                "section_title": c["section_title"],
-                "doc_role": c["doc_role"],
-                "structural_text": card_structural_text(c),
-                "search_tokens": tokenize_for_fts(card_structural_text(c) + "\n" + c["section_title"]),
-            }
-            for c in cards
-        ]
+    def _read_cards(self, valid_docs: dict[str, dict], valid_blocks: dict[str, dict]) -> tuple[list[dict], list[dict]]:
+        """Return the method cards that can be used, and the card files that are left out in part."""
+        cards: list[dict] = []
+        faults: list[dict] = []
+        if not self._cards_dir().exists():
+            return cards, faults
+        seen_ids: set[str] = set()
+        for candidate in sorted(self._cards_dir().glob("*.jsonl")):
+            doc_id = candidate.stem
+            if doc_id not in valid_docs:
+                continue  # of a paper that is set aside, or a stray file; the examination names both
+            file = "catalog/method-cards/" + candidate.name
+            path = self.project.path(file, must_exist=True)
+            if path.is_symlink():
+                raise MathSkillError("Invalid method-card catalog path")
+            try:
+                raw_cards, unreadable = read_jsonl_lines(path)
+            except MathSkillError as exc:
+                faults.append(_unreadable("cards_unreadable", file, doc_id, exc))
+                continue
+            reasons = [f"line {number}: {reason}" for number, reason in unreadable]
+            for raw_card in raw_cards:
+                try:
+                    validated = validate_method_card(raw_card, valid_docs, valid_blocks)
+                    if validated["document_id"] != doc_id:
+                        raise MathSkillError(f"card {validated['card_id']} names another document")
+                except MathSkillError as exc:
+                    reasons.append(str(exc))
+                    continue
+                if validated["card_id"] in seen_ids:
+                    raise SharedCardId(f"Duplicate method card ID {validated['card_id']} in document {doc_id}")
+                seen_ids.add(validated["card_id"])
+                cards.append(validated)
+            if reasons:
+                faults.append(_fault("cards_unreadable", file, doc_id, _summarize(reasons, 2)))
+        return cards, faults
 
+    def _derived_cards(self, document: dict, blocks: dict[str, dict]) -> list[dict]:
+        """Extract the method cards of a stored paper again."""
+        sections, _ = self._ensure_sections_and_conventions(document)
+        request = {"library": str(self.root), "document_id": document["document_id"], "sections": sections}
+        documents = {document["document_id"]: document}
+        return [validate_method_card(card, documents, blocks) for card in rederive_cards(request)["cards"]]
+
+    def _separate_shared_card_ids(self) -> None:
+        """Give a card its own ID if an earlier version stored it under the ID of another paper's card.
+
+        The card that has vectors keeps the ID, or else the one of the first paper.
+        """
+        owners = self._vector_owners("cards")
+        for path in sorted(self._cards_dir().glob("*.jsonl")):
+            cards, unreadable = read_jsonl_lines(path)
+            cards = [card for card in cards if isinstance(card, dict) and isinstance(card.get("card_id"), str)]
+            shared = [card for card in cards if owners.setdefault(card["card_id"], path.stem) != path.stem]
+            for card in shared:
+                card["card_id"] = own_card_id(card["card_id"], path.stem)
+            if shared:
+                if unreadable:
+                    self._keep_copy(path)
+                self._write_jsonl_atomic(path, sorted(cards, key=lambda card: card["card_id"]))
+
+    @_reads_library
     def list_method_cards(self, document_id: str | None = None) -> list[dict]:
         if document_id is not None:
             validate_id(document_id)
-        self._assert_ready()
-        docs = {d["document_id"]: d for d in self.list_documents()}
-        blocks = {b["block_id"]: b for _, b in self._all()}
-        cards = self._read_all_cards_raw(docs, blocks)
+        self._assert_ready(needs_index=False)
+        cards = self._read_all_cards_raw(*self._catalog())
         if document_id is not None:
             cards = [c for c in cards if c["document_id"] == document_id]
         return cards
 
-    def extract_method_cards(self, document_id: str | None = None) -> list[dict]:
+    def extract_method_cards(
+        self, document_id: str | None = None, *, control: TaskControl = TaskControl()
+    ) -> list[dict]:
         """Extract deterministic section-level 4-tuple MethodCards while preserving AI-authored cards."""
         if document_id is not None:
             validate_id(document_id)
-        with self.project.lock():
-            docs = self.list_documents()
-            if document_id is not None and not any(d["document_id"] == document_id for d in docs):
-                raise MathSkillError(f"Unknown document_id: {document_id}")
-            all_docs_map = {d["document_id"]: d for d in docs}
-            all_blocks_map = {b["block_id"]: b for _, b in self._all()}
-            created: list[dict] = []
-            for d in docs:
-                did = d["document_id"]
-                if document_id is not None and did != document_id:
-                    continue
-                if not self._document_integrity(d) or not self._fast_block_catalog_integrity(d):
-                    raise MathSkillError(f"Integrity failed before extracting method cards for {did}")
-                doc_blocks = self._read_blocks(did)
-                sections, conventions = self._ensure_sections_and_conventions(d, doc_blocks)
-                self._write_jsonl_atomic(self._section_file(did), sections)
-                atomic_json(self._convention_file(did), conventions)
 
-                heuristic_cards = extract_section_cards(
-                    d, sections, doc_blocks, project_root=self.project.root
-                )
-                # Preserve any explicitly curated ai_draft cards on the same document
-                card_path = self._card_file(did)
-                existing_ai: dict[str, dict] = {}
-                if card_path.is_file():
-                    for ln in card_path.read_text(encoding="utf-8").splitlines():
-                        if ln.strip():
-                            c = validate_method_card(json.loads(ln), all_docs_map, all_blocks_map)
-                            if c["origin_kind"] == "ai_draft":
-                                existing_ai[c["card_id"]] = c
-                merged = {c["card_id"]: c for c in heuristic_cards}
-                merged.update(existing_ai)
-                final_doc_cards = sorted(merged.values(), key=lambda c: c["card_id"])
-                self._write_jsonl_atomic(card_path, final_doc_cards)
-                created.extend(final_doc_cards)
-            self._rebuild_locked(deep=False)
+        def requests_for_stored_documents() -> tuple[dict[str, dict], dict[str, dict]]:
+            documents = self.list_documents()
+            if document_id is not None:
+                documents = [d for d in documents if d["document_id"] == document_id]
+                if not documents:
+                    raise MathSkillError(f"Unknown document_id: {document_id}")
+            damaged = self._damaged_documents(documents)
+            if damaged:
+                raise MathSkillError(f"Integrity failed before extracting method cards for {_summarize(damaged)}")
+            requests = {}
+            conventions = {}
+            for d in documents:
+                sections, conventions[d["document_id"]] = self._ensure_sections_and_conventions(d)
+                requests[d["document_id"]] = {
+                    "action": "rederive_cards",
+                    "library": str(self.root),
+                    "document_id": d["document_id"],
+                    "sections": sections,
+                }
+            return requests, conventions
+
+        requests, conventions = control.run_exclusive(requests_for_stored_documents)
+        cards_by_document: dict[str, list[dict]] = {}
+        for did, outcome in self._run_for_documents(requests, "extracting", control):
+            if isinstance(outcome, Exception):
+                raise MathSkillError(f"could not extract method cards for {did}: {outcome}") from outcome
+            cards_by_document[did] = outcome["cards"]
+
+        def store() -> list[dict]:
+            created: list[dict] = []
+            outdated: set[str] = set()
+            with self._writing():
+                self._bring_index_up_to_date()
+                docs, blocks = self._catalog()
+                stored, damaged = self._read_cards({did: docs[did] for did in cards_by_document}, blocks)
+                outlines = [fault for did in cards_by_document for fault in self._stored_outline(did)[2]]
+                _require_opened(damaged + outlines)
+                outdated |= self._unreadable_cards(damaged + self._faults().lacking_cards(cards_by_document), stored)
+                previous: dict[str, list[dict]] = {did: [] for did in cards_by_document}
+                for card in stored:
+                    previous[card["document_id"]].append(card)
+                final_cards: dict[str, list[dict]] = {}
+                for did, cards in cards_by_document.items():
+                    merged = {c["card_id"]: c for c in cards}
+                    # Preserve any explicitly curated ai_draft cards on the same document
+                    merged.update({c["card_id"]: c for c in previous[did] if c["origin_kind"] == "ai_draft"})
+                    final_cards[did] = sorted(merged.values(), key=lambda c: c["card_id"])
+                    outdated |= self._outdated_cards(previous[did], final_cards[did])
+                with self._changing_catalog():
+                    for fault in damaged + outlines:
+                        self._keep_copy(self.project.path(fault["file"]))
+                    # First, so that a write that is cut short leaves no vector of a text that is gone.
+                    self._drop_vectors("cards", outdated)
+                    for did, final_doc_cards in final_cards.items():
+                        self._write_jsonl_atomic(self._section_file(did), requests[did]["sections"])
+                        atomic_json(self._convention_file(did), conventions[did])
+                        self._write_jsonl_atomic(self._card_file(did), final_doc_cards)
+                        self._note_whole(self._section_file(did), self._convention_file(did), self._card_file(did))
+                        created.extend(final_doc_cards)
+                    self._write_projection("method_cards", card_index_rows(self._read_all_cards_raw(docs, blocks)))
             return created
 
+        control.on_progress({"phase": "indexing", "total": len(requests), "done": len(requests)})
+        return control.run_exclusive(store)
+
+    @staticmethod
+    def _run_for_documents(
+        requests: dict[str, dict], phase: str, control: TaskControl
+    ) -> Iterator[tuple[str, dict | Exception]]:
+        """Run one request per document, report progress, and raise TaskCancelled when stopped."""
+        done = 0
+        control.on_progress({"phase": phase, "total": len(requests), "done": done})
+        for document_id, outcome in run_in_workers(requests, control.should_stop):
+            yield document_id, outcome
+            done += 1
+            control.on_progress({"phase": phase, "total": len(requests), "done": done})
+        if done < len(requests):
+            raise TaskCancelled("cancelled")
+
+    def _catalog(self) -> tuple[dict[str, dict], dict[str, dict]]:
+        """Return all documents and all blocks by their IDs."""
+        documents = self.list_documents()
+        blocks = {block_id: block for block_id, (_, block) in self._blocks_by_id(documents).items()}
+        return {d["document_id"]: d for d in documents}, blocks
+
     def save_method_card(self, payload: dict) -> dict:
-        with self.project.lock():
-            docs = {d["document_id"]: d for d in self.list_documents()}
-            blocks = {b["block_id"]: b for _, b in self._all()}
-            validated = validate_method_card(payload, docs, blocks)
-            doc_id = validated["document_id"]
-            card_path = self._card_file(doc_id)
-            current: dict[str, dict] = {}
-            if card_path.is_file():
-                for ln in card_path.read_text(encoding="utf-8").splitlines():
-                    if ln.strip():
-                        c = validate_method_card(json.loads(ln), docs, blocks)
-                        current[c["card_id"]] = c
-            current[validated["card_id"]] = validated
-            self._write_jsonl_atomic(card_path, sorted(current.values(), key=lambda c: c["card_id"]))
-            self._rebuild_locked(deep=False)
-            return validated
+        with self._writing():
+            self._bring_index_up_to_date()
+            return self._save_card_locked(payload, *self._catalog())
+
+    def _save_card_locked(self, payload: dict, docs: dict[str, dict], blocks: dict[str, dict]) -> dict:
+        validated = validate_method_card(payload, docs, blocks)
+        doc_id = validated["document_id"]
+        usable, faults = self._read_cards(docs, blocks)
+        damaged = [fault for fault in faults if fault["document_id"] == doc_id]
+        _require_opened(damaged)
+        lacking = self._faults().lacking_cards([doc_id])
+        cards = {c["card_id"]: c for c in (self._derived_cards(docs[doc_id], blocks) if lacking else [])}
+        cards.update({c["card_id"]: c for c in usable})
+        self._require_own_card_id(validated["card_id"], doc_id, cards)
+        outdated = self._outdated_cards([cards.get(validated["card_id"], validated)], [validated])
+        outdated |= self._unreadable_cards(damaged + lacking, list(cards.values()))
+        cards[validated["card_id"]] = validated
+        own = sorted((c for c in cards.values() if c["document_id"] == doc_id), key=lambda c: c["card_id"])
+        with self._changing_catalog():
+            # First, so that a write that is cut short leaves no vector of a text that is gone.
+            self._drop_vectors("cards", outdated)
+            if damaged:
+                self._keep_copy(self._card_file(doc_id))
+            self._write_jsonl_atomic(self._card_file(doc_id), own)
+            self._note_whole(self._card_file(doc_id))
+            self._write_projection("method_cards", card_index_rows(list(cards.values())))
+        return validated
+
+    @staticmethod
+    def _outdated_cards(before: list[dict], after: list[dict]) -> set[str]:
+        """Return the IDs of the cards that are gone or whose text changed."""
+        texts = {c["card_id"]: card_structural_text(c) for c in after}
+        return {c["card_id"] for c in before if card_structural_text(c) != texts.get(c["card_id"])}
+
+    def _unreadable_cards(self, damaged: list[dict], usable: list[dict]) -> set[str]:
+        """Return the IDs of the cards that only their vectors still tell of, in the damaged files."""
+        vectors = self._vector_owners("cards") if damaged else {}
+        documents = {fault["document_id"] for fault in damaged}
+        return {card_id for card_id, owner in vectors.items() if owner in documents} - {c["card_id"] for c in usable}
+
+    @staticmethod
+    def _require_own_card_id(card_id: str, document_id: str, cards: dict[str, dict]) -> None:
+        owner = cards[card_id]["document_id"] if card_id in cards else document_id
+        if owner != document_id:
+            raise MathSkillError(
+                f"Method card ID {card_id} already belongs to document {owner}. To change that card, pass its "
+                "document_id and anchor_block_ids; for a new card, leave card_id out or choose another one"
+            )
 
     def save_distilled_card(self, payload: dict) -> dict:
         """Save an ai_draft 4-tuple MethodCard, auto-creating an immutable derivation note when unanchored."""
         if not isinstance(payload, dict):
             raise MathSkillError("Method card must be a JSON object")
-        docs = {d["document_id"]: d for d in self.list_documents()}
-        blocks = {b["block_id"]: b for _, b in self._all()}
+        with self._writing():
+            self._bring_index_up_to_date()
+            return self._save_distilled_card_locked(payload, *self._catalog())
 
+    def _save_distilled_card_locked(self, payload: dict, docs: dict[str, dict], blocks: dict[str, dict]) -> dict:
+        card_id = payload.get("card_id")
+        if not isinstance(card_id, str) or not card_id.strip():
+            card_id = None
         doc_id = payload.get("document_id")
         anchors = payload.get("anchor_block_ids") if isinstance(payload.get("anchor_block_ids"), list) else []
-        valid_anchors = [
-            bid for bid in anchors if isinstance(bid, str) and bid in blocks and (not doc_id or blocks[bid]["document_id"] == doc_id)
-        ]
-        if valid_anchors and not doc_id:
-            doc_id = blocks[valid_anchors[0]]["document_id"]
-
+        known = [bid for bid in anchors if isinstance(bid, str) and bid in blocks]
+        if known and all(blocks[bid]["document_id"] != doc_id for bid in known):
+            doc_id = blocks[known[0]]["document_id"]  # its pages say which paper a card is of
+        valid_anchors = [bid for bid in known if blocks[bid]["document_id"] == doc_id]
         if not (isinstance(doc_id, str) and doc_id in docs and valid_anchors):
             # Preserve immutable provenance: snapshot the distilled note as a real ai_draft document
             title = str(payload.get("title") or payload.get("section_title") or "Distilled Scientific Method").strip()
@@ -830,29 +1925,34 @@ class KnowledgeBase:
             note_body = "\n".join(note_lines) + "\n"
             digest = hashlib.sha256(note_body.encode("utf-8")).hexdigest()
             note_doc_id = f"note-{digest[:12]}"
+            if card_id is not None:
+                cards = {c["card_id"]: c for c in self._read_all_cards_raw(docs, blocks)}
+                self._require_own_card_id(card_id, note_doc_id, cards)
             if note_doc_id not in docs:
                 with tempfile.TemporaryDirectory(prefix="tsunami-note-") as tmp_dir:
                     note_path = Path(tmp_dir) / f"{note_doc_id}.md"
                     note_path.write_text(note_body, encoding="utf-8")
-                    self.ingest(
-                        str(note_path),
-                        note_doc_id,
-                        title=title,
-                        origin_kind="ai_draft",
-                        doc_role="derivation_note",
-                        rebuild_index=False,
-                        allow_external_source=True,
-                        auto_extract_cards=False,
-                    )
+                    try:
+                        self.ingest(
+                            str(note_path),
+                            note_doc_id,
+                            title=title,
+                            origin_kind="ai_draft",
+                            doc_role="derivation_note",
+                            allow_external_source=True,
+                            auto_extract_cards=False,
+                        )
+                    except AlreadyStored as held:  # the user imported the note that an earlier card made
+                        note_doc_id = held.document["document_id"]
             doc_id = note_doc_id
-            valid_anchors = [b["block_id"] for b in self._read_blocks(doc_id)][:3]
+            docs[doc_id] = read_json(self._doc(doc_id))
+            note_blocks = self._read_blocks(doc_id)
+            blocks.update({b["block_id"]: b for b in note_blocks})
+            valid_anchors = [b["block_id"] for b in note_blocks][:3]
 
         seed = hashlib.sha256(
             f"{doc_id}|{payload.get('mathematical_form', '')}|{payload.get('core_obstacle', '')}".encode("utf-8")
         ).hexdigest()[:12]
-        card_id = payload.get("card_id")
-        if not isinstance(card_id, str) or not card_id.strip():
-            card_id = f"mc_{seed}"
         context_domains = payload.get("context_domains")
         if not isinstance(context_domains, list) or not [x for x in context_domains if isinstance(x, str) and x.strip()]:
             context_domains = ["general_physics_mathematics"]
@@ -865,7 +1965,7 @@ class KnowledgeBase:
 
         normalized_payload = {
             **payload,
-            "card_id": card_id,
+            "card_id": card_id or f"mc_{seed}",
             "document_id": doc_id,
             "section_title": str(payload.get("section_title") or payload.get("title") or doc_id).strip(),
             "origin_kind": payload.get("origin_kind") if payload.get("origin_kind") in {"ai_draft", "heuristic_index"} else "ai_draft",
@@ -875,28 +1975,28 @@ class KnowledgeBase:
             "math_branches": math_branches,
             "techniques": techniques,
         }
-        return self.save_method_card(normalized_payload)
+        return self._save_card_locked(normalized_payload, docs, blocks)
 
+    @_reads_library
     def stats(self) -> dict:
         """Compute lightweight Knowledge Base growth metrics for UI & diagnostics."""
+        index_damage = None
+        try:
+            self._assert_ready()
+        except DamagedLibrary:
+            if self._damage is None or not self._damage.index_only:
+                raise  # the catalog itself cannot be read, so there is nothing to count
+            index_damage = self._damage.reason
         docs = self.list_documents()
         blocks_count = sum(int(d.get("block_count", 0)) for d in docs)
-        cards: list[dict] = []
-        if docs:
-            try:
-                cards = self.list_method_cards()
-            except Exception:
-                cards = []
-        try:
-            radar = self._read_radar_raw()
-        except Exception:
-            radar = []
-        pdir = self.project.path("catalog/embedding-profiles")
-        profiles = [p.stem for p in sorted(pdir.glob("*.json"))] if pdir.is_dir() else []
+        cards = self._read_all_cards_raw(*self._catalog()) if docs else []
+        radar = self._read_radar_raw()
+        faults = self._with_others(self._faults())
+        profiles = [profile["profile_id"] for profile in self.list_profiles()]
         embedded_blocks = 0
         for pid in profiles:
             try:
-                embedded_blocks = max(embedded_blocks, len(self._vector_rows(pid)))
+                embedded_blocks = max(embedded_blocks, len(self.stored_vector_ids(pid, "blocks")))
             except Exception:
                 pass
         domains = sorted({dom for c in cards for dom in c.get("context_domains", []) if isinstance(dom, str) and dom})
@@ -914,28 +2014,48 @@ class KnowledgeBase:
             "techniques_count": len(techniques),
             "profiles": profiles,
             "embedded_blocks": embedded_blocks,
+            "set_aside": faults.set_aside[:MAX_LISTED_FAULTS],
+            "set_aside_count": len(faults.set_aside),
+            "problems": faults.problems[:MAX_LISTED_FAULTS],
+            "problems_count": len(faults.problems),
+            "index_damage": index_damage,
         }
 
     # --- L0 Read-Only Discovery Radar ---
 
     def _read_radar_raw(self) -> list[dict]:
+        entries, faults = self._read_radar()
+        self._leave_out(faults)
+        return entries
+
+    def _read_radar(self) -> tuple[list[dict], list[dict]]:
+        """Return the radar entries that can be used, and the fault of the radar file if some cannot."""
         path = self._radar_file()
         if not path.exists():
-            return []
-        if path.is_symlink() or not path.is_file():
+            return [], []
+        if path.is_symlink():
             raise MathSkillError("Invalid radar catalog path")
+        file = self._relative(path)
+        try:
+            rows, unreadable = read_jsonl_lines(path)
+        except MathSkillError as exc:
+            return [], [_unreadable("radar_unreadable", file, None, exc)]
+        reasons = [f"line {number}: {reason}" for number, reason in unreadable]
         entries = []
         seen: set[str] = set()
-        for ln in path.read_text(encoding="utf-8").splitlines():
-            if not ln.strip():
+        shown = ("radar_id", "batch_id", "relative_source_path", "title", "doc_role", "parse_quality")
+        for row in rows:
+            if (
+                not isinstance(row, dict)
+                or not all(isinstance(row.get(key), str) for key in shown)
+                or row["radar_id"] in seen
+                or row.get("citable_as_evidence") is not False
+            ):
+                reasons.append("malformed entry")
                 continue
-            row = json.loads(ln)
-            rid = row.get("radar_id")
-            if not isinstance(rid, str) or rid in seen or row.get("citable_as_evidence") is not False:
-                raise MathSkillError("Malformed radar catalog entry")
-            seen.add(rid)
+            seen.add(row["radar_id"])
             entries.append(row)
-        return entries
+        return entries, [_fault("radar_unreadable", file, detail=_summarize(reasons, 2))] if reasons else []
 
     def _radar_rows(self, entries: list[dict]) -> list[dict]:
         return [
@@ -959,22 +2079,60 @@ class KnowledgeBase:
         batch_id: str = "default",
         *,
         allowed_external_roots: list[str | Path] | None = None,
+        control: TaskControl = TaskControl(),
     ) -> dict:
         validate_id(batch_id)
-        candidates, display_root = collect_radar_candidates(
+        candidates, display_root, failed, links = collect_radar_candidates(
             self.project, source, allowed_external_roots=allowed_external_roots
         )
-        scanned = [
-            scan_file_envelope(self.root, path, batch_id, display_root=display_root)
+        requests = {
+            str(path): {
+                "action": "scan",
+                "library": str(self.root),
+                "path": str(path),
+                "batch_id": batch_id,
+                "display_root": str(display_root),
+            }
             for path in candidates
-        ]
-        with self.project.lock():
-            existing = {r["relative_source_path"]: r for r in self._read_radar_raw()}
-            for item in scanned:
-                existing[item["relative_source_path"]] = item
-            merged = sorted(existing.values(), key=lambda r: r["relative_source_path"])
-            self._write_jsonl_atomic(self._radar_file(), merged)
-            self._rebuild_locked(deep=False)
+        }
+        scanned: list[dict] = []
+        done = 0
+        for path, outcome in run_in_workers(requests, control.should_stop):
+            if isinstance(outcome, Exception):
+                failed.append({"source": path, "error": str(outcome)})
+            else:
+                scanned.append(outcome)
+            done += 1
+            control.on_progress(
+                {"phase": "extracting", "total": len(requests), "done": done, "failed": len(failed)}
+            )
+
+        def store() -> int:
+            with self._writing():
+                self._bring_index_up_to_date()
+                stored, damaged = self._read_radar()
+                _require_opened(damaged)
+                places = {(item["source_root"], item["relative_source_path"]) for item in scanned}
+                paths = {path for _, path in places}
+
+                def is_scanned_again(entry: dict) -> bool:
+                    path = entry["relative_source_path"]
+                    # Entries of earlier versions do not tell which folder they are from.
+                    return (entry["source_root"], path) in places if "source_root" in entry else path in paths
+
+                entries = {r["radar_id"]: r for r in stored if not is_scanned_again(r)}
+                entries.update({item["radar_id"]: item for item in scanned})
+                merged = sorted(entries.values(), key=lambda r: r["relative_source_path"])
+                with self._changing_catalog():
+                    self._drop_vectors("radar", self._vector_owners("radar").keys() - {r["radar_id"] for r in merged})
+                    if damaged:
+                        self._keep_copy(self._radar_file())
+                    self._write_jsonl_atomic(self._radar_file(), merged)
+                    self._note_whole(self._radar_file())
+                    self._write_projection("radar", self._radar_rows(merged))
+                return len(merged)
+
+        total_entries = control.run_exclusive(store)
         qualities: dict[str, int] = {}
         for item in scanned:
             q = item["parse_quality"]
@@ -982,48 +2140,37 @@ class KnowledgeBase:
         return {
             "batch_id": batch_id,
             "scanned_files": len(scanned),
-            "total_radar_entries": len(merged),
+            "total_radar_entries": total_entries,
             "parse_quality_counts": qualities,
             "snapshots_copied": 0,
+            "failed": failed,
+            "left_out": [{"kind": "symlink", "count": links}] if links else [],
+            "left_out_count": links,
+            "cancelled": done < len(requests),
         }
 
+    @_reads_library
     def list_radar(self, batch_id: str | None = None) -> list[dict]:
         if batch_id is not None:
             validate_id(batch_id)
-        self._assert_ready()
+        self._assert_ready(needs_index=False)
         entries = self._read_radar_raw()
         if batch_id is not None:
             entries = [e for e in entries if e["batch_id"] == batch_id]
         return entries
 
-    # --- Vectors (Blocks & Method Cards) ---
+    # --- Vectors (Blocks, Method Cards & Radar) ---
 
-    def _vector_path(self, profile_id):
+    def _vector_path(self, profile_id: str, kind: str, suffix: str) -> Path:
         validate_id(profile_id)
-        return self.project.path("catalog/vectors/" + profile_id + ".jsonl")
-
-    def _vector_parquet_path(self, profile_id):
-        validate_id(profile_id)
-        return self.project.path("catalog/vectors/" + profile_id + ".parquet")
-
-    def _card_vector_path(self, profile_id):
-        validate_id(profile_id)
-        return self.project.path("catalog/card-vectors/" + profile_id + ".jsonl")
-
-    def _card_vector_parquet_path(self, profile_id):
-        validate_id(profile_id)
-        return self.project.path("catalog/card-vectors/" + profile_id + ".parquet")
-
-    def _radar_vector_parquet_path(self, profile_id):
-        validate_id(profile_id)
-        return self.project.path("catalog/radar-vectors/" + profile_id + ".parquet")
+        return self.project.path(f"catalog/{VECTOR_KINDS[kind].folder}/{profile_id}{suffix}")
 
     def _manifest_state_path(self):
         return self.project.path("catalog/.manifest-state.json")
 
     @staticmethod
     def _write_vectors_parquet_atomic(path: Path, rows: list[dict], key_col: str, dimension: int) -> None:
-        path.parent.mkdir(parents=True, exist_ok=True)
+        path.parent.mkdir(exist_ok=True)
         schema = pa.schema(
             [
                 pa.field(key_col, pa.string()),
@@ -1043,40 +2190,171 @@ class KnowledgeBase:
         os.close(fd)
         try:
             pq.write_table(table, temp, compression="zstd")
+            with open(temp, "r+b") as handle:
+                os.fsync(handle.fileno())
             os.replace(temp, path)
         finally:
             if os.path.exists(temp):
                 os.unlink(temp)
 
-    @staticmethod
-    def _read_vectors_parquet(path: Path) -> list[dict]:
-        tbl = pq.read_table(path)
-        return tbl.to_pylist()
-
-    def _vector_rows(self, profile_id):
-        jpath = self._vector_path(profile_id)
-        ppath = self._vector_parquet_path(profile_id)
-        if not jpath.exists() and not ppath.exists():
-            raise MathSkillError("missing durable vector catalog")
+    def _vector_catalog(self, profile_id: str, kind: str) -> Path | None:
+        jpath = self._vector_path(profile_id, kind, ".jsonl")
+        ppath = self._vector_path(profile_id, kind, ".parquet")
         # Prefer Parquet unless legacy JSONL exists and was modified more recently (e.g. manual edit/tamper)
         if ppath.exists() and (not jpath.exists() or ppath.stat().st_mtime_ns >= jpath.stat().st_mtime_ns):
-            return self._read_vectors_parquet(ppath)
-        return [json.loads(line) for line in jpath.read_text(encoding="utf-8").splitlines() if line.strip()]
+            return ppath
+        return jpath if jpath.exists() else None
 
-    def _card_vector_rows(self, profile_id):
-        jpath = self._card_vector_path(profile_id)
-        ppath = self._card_vector_parquet_path(profile_id)
-        if ppath.exists() and (not jpath.exists() or ppath.stat().st_mtime_ns >= jpath.stat().st_mtime_ns):
-            return self._read_vectors_parquet(ppath)
-        if not jpath.exists():
-            return []
-        return [json.loads(line) for line in jpath.read_text(encoding="utf-8").splitlines() if line.strip()]
+    def _vector_rows(self, profile_id: str, kind: str, columns: list[str] | None = None) -> list[dict]:
+        """Return the stored vectors. Their table has the same ones, and stands in for a damaged file."""
+        if self._vector_fault(profile_id, kind) is not None:
+            return self._table_rows(self._db(), self._vector_table(profile_id, kind), columns)
+        return self._read_sound_file(lambda: self._read_vector_file(profile_id, kind, columns))
 
-    def _radar_vector_rows(self, profile_id):
-        ppath = self._radar_vector_parquet_path(profile_id)
-        if not ppath.exists():
+    def _vector_fault(self, profile_id: str, kind: str) -> dict | None:
+        files = {self._relative(self._vector_path(profile_id, kind, suffix)) for suffix in (".parquet", ".jsonl")}
+        return next((fault for fault in self._faults().problems if fault["file"] in files), None)
+
+    def _read_vector_file(self, profile_id: str, kind: str, columns: list[str] | None = None) -> list[dict]:
+        path = self._vector_catalog(profile_id, kind)
+        if path is None:
+            if kind == "blocks":  # exists from the moment a profile is saved
+                raise MathSkillError("missing durable vector catalog")
             return []
-        return self._read_vectors_parquet(ppath)
+        if path.suffix == ".jsonl":
+            return read_jsonl(path)
+        try:
+            if path.is_dir():  # which Arrow would read as a set of files
+                raise IsADirectoryError(errno.EISDIR, os.strerror(errno.EISDIR))
+            return pq.read_table(path, columns=columns).to_pylist()
+        except (OSError, pa.ArrowException) as exc:
+            raise MathSkillError(f"Cannot read {path}: {exc}") from exc
+
+    def _read_vectors(self, profile: dict, kind: str, owners: dict[str, str]) -> tuple[list[dict], list[dict]]:
+        """Return the vectors of a profile, and the fault of their file if it cannot be read or lacks some.
+
+        What it lacks of the things that are there (owners) is taken from the table of the index.
+        """
+        profile_id, id_key = profile["profile_id"], VECTOR_KINDS[kind].id_key
+        refused = None
+        try:
+            vectors = self._read_vector_file(profile_id, kind)
+            if not self._are_vectors(vectors, id_key, profile["dimension"]):
+                raise MathSkillError("it holds something other than the vectors of the profile")
+        except MathSkillError as exc:
+            vectors, refused = [], exc
+        held = {vector[id_key] for vector in vectors}
+        lacking: set[str] = set()
+        try:
+            indexed = self._table_rows(self._db(), self._vector_table(profile_id, kind), [id_key, "document_id"])
+            lacking = {row[id_key] for row in indexed if owners.get(row[id_key]) == row["document_id"]} - held
+            if lacking:
+                rows = self._table_rows(self._db(), self._vector_table(profile_id, kind))
+                vectors += [row for row in rows if row[id_key] in lacking and len(row["vector"]) == profile["dimension"]]
+        except (OSError, RuntimeError, ValueError):
+            pass  # the table is damaged as well, which is said of the index
+        if refused is None and not lacking:
+            return vectors, []
+        path = self._vector_catalog(profile_id, kind) or self._vector_path(profile_id, kind, ".parquet")
+        refused = refused or MathSkillError(f"{len(lacking)} of them are missing")
+        return vectors, [_unreadable("vectors_unreadable", self._relative(path), None, refused)]
+
+    @staticmethod
+    def _are_vectors(rows: list, id_key: str, dimension: int) -> bool:
+        """Whether each row is a finite float32 vector of this dimension under an ID of its own."""
+        layout = struct.Struct(f"<{dimension}f")
+        try:
+            return len({row[id_key] for row in rows}) == len(rows) and all(
+                list(layout.unpack(layout.pack(*row["vector"]))) == row["vector"] and math.isfinite(sum(row["vector"]))
+                for row in rows
+            )
+        except (KeyError, TypeError, OverflowError, struct.error):
+            return False
+
+    def read_reviews(self) -> tuple[list[dict], list[dict]]:
+        """Return the reviews in the order they were recorded, and the faults of those that cannot be read."""
+        reviews: dict[str, dict] = {}  # a copy of a file under another name is the same review
+        faults: list[dict] = []
+        for path in sorted(self.project.path("catalog/reviews").glob("*.json")):
+            if path.name.startswith("."):
+                continue
+            file = "catalog/reviews/" + path.name
+            try:
+                review = read_json(self.project.path(file, must_exist=True))
+                check_review(review)
+                if review.get("schema_version") != 1 or not all(
+                    isinstance(review.get(key), str) for key in ("review_id", "recorded_at", "file_sha256")
+                ):
+                    raise MathSkillError("Unsupported review schema")
+            except MathSkillError as exc:
+                fault = _unreadable("review_unreadable", file, None, exc)
+                with suppress(OSError):
+                    if told := re.search(rb'"block_id"\s*:\s*"([\w.-]+)"', path.read_bytes()):
+                        fault["block_id"] = told[1].decode()
+                faults.append(fault)
+                continue
+            reviews[review["review_id"]] = review
+        return sorted(reviews.values(), key=lambda r: (r["recorded_at"], r["review_id"])), faults
+
+    def _with_others(self, faults: Faults) -> Faults:
+        """Add the faults of the reviews and of the settings.
+
+        The index does not depend on them, so an examination leaves them out.
+        """
+        others = self.read_reviews()[1]
+        try:
+            self.project.read_settings()
+        except MathSkillError as exc:
+            others.append(_unreadable("settings_unreadable", "mathskill.json", None, exc))
+        return Faults(faults.set_aside, faults.problems + others)
+
+    def stored_vector_ids(self, profile_id: str, kind: str) -> set[str]:
+        """Return the IDs of the blocks, cards or radar entries that have a vector in the profile."""
+        id_key = VECTOR_KINDS[kind].id_key
+        return {row[id_key] for row in self._vector_rows(profile_id, kind, [id_key])}
+
+    def _vector_owners(self, kind: str) -> dict[str, str]:
+        """Return the paper of everything that has a vector in any profile, by its ID."""
+        id_key = VECTOR_KINDS[kind].id_key
+        return {
+            row[id_key]: row.get("document_id", "")
+            for profile in self.list_profiles()
+            for row in self._vector_rows(profile["profile_id"], kind, [id_key, "document_id"])
+        }
+
+    def _write_vector_catalog(self, profile: dict, kind: str, rows: list[dict]) -> None:
+        profile_id = profile["profile_id"]
+        damaged = self._vector_fault(profile_id, kind)
+        if damaged is not None:
+            _require_opened([damaged])
+            if (path := self.project.path(damaged["file"])).exists():
+                self._keep_copy(path)
+        self._write_vectors_parquet_atomic(
+            self._vector_path(profile_id, kind, ".parquet"), rows, VECTOR_KINDS[kind].id_key, profile["dimension"]
+        )
+        if len(rows) <= JSONL_COMPAT_ROW_LIMIT:
+            self._write_jsonl_atomic(self._vector_path(profile_id, kind, ".jsonl"), rows)
+        else:
+            self._vector_path(profile_id, kind, ".jsonl").unlink(missing_ok=True)
+        self._note_whole(*(self._vector_path(profile_id, kind, suffix) for suffix in (".parquet", ".jsonl")))
+
+    def _write_vector_table(self, profile: dict, kind: str, rows: list[dict]) -> None:
+        table_name = self._vector_table(profile["profile_id"], kind)
+        if rows:
+            table = self._replace_table(table_name, rows)
+            self._maybe_build_ann_index(table, profile["metric"])
+            self._optimize(table)
+        else:
+            self._delete_table(table_name)
+
+    def _drop_vectors(self, kind: str, ids: set[str]) -> None:
+        """Remove the vectors of things that are gone or have a new text."""
+        id_key = VECTOR_KINDS[kind].id_key
+        for profile in self.list_profiles() if ids else ():
+            if ids & self.stored_vector_ids(profile["profile_id"], kind):
+                rows = [row for row in self._vector_rows(profile["profile_id"], kind) if row[id_key] not in ids]
+                self._write_vector_catalog(profile, kind, rows)
+                self._write_vector_table(profile, kind, rows)
 
     def _maybe_build_ann_index(self, table, metric: str) -> None:
         try:
@@ -1118,272 +2396,535 @@ class KnowledgeBase:
                     st = fp.stat()
                     rel = fp.relative_to(self.root).as_posix()
                     files[rel] = [int(st.st_size), int(st.st_mtime_ns)]
+                    if not st.st_mode & 0o444 and not os.access(fp, os.R_OK):
+                        files[rel].append("unreadable")  # neither of the others changes with the permissions
         db = self._db()
-        tables: dict[str, int] = {}
+        tables: dict[str, int | None] = {}
         for tname in sorted(_table_names(db)):
-            tables[tname] = int(db.open_table(tname).count_rows())
+            try:
+                tables[tname] = int(db.open_table(tname).count_rows())
+            except Exception:
+                tables[tname] = None  # damaged
         return {"schema_version": 1, "files": files, "tables": tables}
 
-    def _write_manifest_state(self) -> None:
+    def _write_manifest_state(self, faults: Faults | None = None) -> None:
+        """Note that the index matches the papers in use; faults replace those noted before."""
+        if faults is None:
+            faults = self._faults()
         try:
             fp = self._compute_manifest_fingerprint()
+            # Only a library with faults differs from what the first release wrote and compares.
+            if faults.set_aside:
+                fp["set_aside"] = faults.set_aside
+            if faults.problems:
+                fp["problems"] = faults.problems
             atomic_json(self._manifest_state_path(), fp)
         except Exception:
             pass
+        self._note_faults(faults)
+
+    def _library_state(self) -> dict | None:
+        """Return the fingerprint of all tracked files and tables, or None if they are unreadable."""
+        try:
+            return self._compute_manifest_fingerprint()
+        except Exception:
+            return None
+
+    def _saved_library_state(self) -> dict | None:
+        """Return the fingerprint written when the index last matched the catalog."""
+        try:
+            saved = read_json(self._manifest_state_path())
+        except Exception:
+            return None
+        return saved if isinstance(saved, dict) and saved.get("schema_version") == 1 else None
 
     def _fast_manifest_matches(self) -> bool:
-        mpath = self._manifest_state_path()
-        if not mpath.is_file():
+        saved = self._saved_library_state()
+        if saved is None or self._in_doubt:
             return False
-        try:
-            saved = read_json(mpath)
-            if not isinstance(saved, dict) or saved.get("schema_version") != 1:
-                return False
-            current = self._compute_manifest_fingerprint()
-            return saved == current
-        except Exception:
+        faults = [*saved.pop("set_aside", []), *saved.pop("problems", [])]
+        if saved != self._library_state():
             return False
+        # Nothing in the state tells when a disk or a network can read a file again.
+        return not any(fault.get("unreadable") and _is_readable(self.root / fault["file"]) for fault in faults)
 
     @staticmethod
-    def _table_rows(db, name):
-        return db.open_table(name).to_arrow().to_pylist() if name in _table_names(db) else []
+    def _table_rows(db, name, columns: list[str] | None = None):
+        if name not in _table_names(db):
+            return []
+        table = db.open_table(name)
+        if columns is None:
+            return table.to_arrow().to_pylist()
+        return table.search().select(columns).limit(table.count_rows()).to_arrow().to_pylist()
 
-    def _rebuild_locked(self, *, deep: bool = True):
-        documents = self.list_documents()
-        if deep:
-            ok = all(self._document_integrity(d) and self._catalog_integrity(d) for d in documents)
-        else:
-            ok = all(self._document_integrity(d) and self._fast_block_catalog_integrity(d) for d in documents)
-        if not ok:
-            raise MathSkillError("source snapshot or block catalog integrity failed")
+    def _rebuild_locked(self, *, repair: bool = False):
+        """Rebuild the index of everything that can be used.
 
-        rows = self._rows()
-        valid_docs = {d["document_id"]: d for d in documents}
-        valid_blocks = {b["block_id"]: b for _, b in self._all()}
+        With repair, files that are unreadable in part are also written again without that part.
+        """
+        try:
+            catalog = self._load_catalog()
+        except SharedCardId:
+            self._mark_unfinished_write()
+            self._separate_shared_card_ids()
+            catalog = self._load_catalog()
+        repaired = self._extract_missing_cards(catalog)
+        self._note_faults(catalog.faults)
+        if repair:
+            repaired += self._rewrite_faulty_files(catalog)
 
-        # Validate method cards & radar before touching any current LanceDB projection
-        cards = self._read_all_cards_raw(valid_docs, valid_blocks)
-        valid_cards = {c["card_id"]: c for c in cards}
-        card_rows = self._card_rows(cards)
-
-        radar_entries = self._read_radar_raw()
-        radar_rows = self._radar_rows(radar_entries)
-
-        vector_sets = []
-        card_vector_sets = []
-        for path in sorted(self.project.path("catalog/embedding-profiles").glob("*.json")):
-            profile = read_json(self.project.path("catalog/embedding-profiles/" + path.name, must_exist=True))
-            self._validate_profile(profile)
-            profile_id = profile["profile_id"]
-            if path.stem != profile_id:
-                raise MathSkillError("vector profile filename/ID mismatch")
-            vectors = self._vector_rows(profile_id)
-            seen = set()
-            for row in vectors:
-                bid = row.get("block_id")
-                if (
-                    bid in seen
-                    or bid not in valid_blocks
-                    or row.get("document_id") != valid_blocks[bid]["document_id"]
-                    or row.get("vector") != self._validated_vector(row.get("vector"), profile["dimension"])
-                ):
-                    raise MathSkillError("invalid durable vector catalog")
-                seen.add(bid)
-            vector_sets.append((profile_id, vectors))
-
-            c_vectors = self._card_vector_rows(profile_id)
-            seen_cards = set()
-            for row in c_vectors:
-                cid = row.get("card_id")
-                if (
-                    cid in seen_cards
-                    or cid not in valid_cards
-                    or row.get("document_id") != valid_cards[cid]["document_id"]
-                    or row.get("vector") != self._validated_vector(row.get("vector"), profile["dimension"])
-                ):
-                    raise MathSkillError("invalid durable card vector catalog")
-                seen_cards.add(cid)
-            card_vector_sets.append((profile_id, c_vectors))
+        rows = catalog.block_rows()
+        card_rows = card_index_rows(catalog.cards)
+        radar_rows = self._radar_rows(catalog.radar)
 
         # Ensure section/convention caches exist for any legacy v0.1 documents
-        for d in documents:
-            did = d["document_id"]
-            if not self._section_file(did).is_file() or not self._convention_file(did).is_file():
+        for did, d in catalog.documents.items():
+            lacking = [path for path in (self._section_file(did), self._convention_file(did)) if not path.exists()]
+            if lacking:
                 secs, conv = self._ensure_sections_and_conventions(d)
-                self._write_jsonl_atomic(self._section_file(did), secs)
-                atomic_json(self._convention_file(did), conv)
+                if self._section_file(did) in lacking:
+                    self._write_jsonl_atomic(self._section_file(did), secs)
+                if self._convention_file(did) in lacking:
+                    atomic_json(self._convention_file(did), conv)
 
-        db = self._db()
-        existing_tables = set(_table_names(db))
-
-        if rows:
-            tbl = db.create_table("blocks", data=rows, mode="overwrite")
-            _create_fts_index(tbl, "search_tokens")
-        elif "blocks" in existing_tables:
-            db.drop_table("blocks")
-
-        if card_rows:
-            ctbl = db.create_table("method_cards", data=card_rows, mode="overwrite")
-            _create_fts_index(ctbl, "search_tokens")
-        elif "method_cards" in existing_tables:
-            db.drop_table("method_cards")
-
-        if radar_rows:
-            rtbl = db.create_table("radar", data=radar_rows, mode="overwrite")
-            _create_fts_index(rtbl, "search_tokens")
-        elif "radar" in existing_tables:
-            db.drop_table("radar")
-
-        for profile_id, vectors in vector_sets:
-            tname = self._vector_table(profile_id)
-            if vectors:
-                vtbl = db.create_table(tname, data=vectors, mode="overwrite")
-                self._maybe_build_ann_index(vtbl, self.get_profile(profile_id)["metric"])
-            elif tname in existing_tables:
-                db.drop_table(tname)
-
-        for profile_id, c_vectors in card_vector_sets:
-            ctname = self._card_vector_table(profile_id)
-            if c_vectors:
-                ctbl_v = db.create_table(ctname, data=c_vectors, mode="overwrite")
-                self._maybe_build_ann_index(ctbl_v, self.get_profile(profile_id)["metric"])
-            elif ctname in existing_tables:
-                db.drop_table(ctname)
+        self._mark_unfinished_write(replaces_tables=True)
+        self._write_projection("blocks", rows)
+        self._write_projection("method_cards", card_rows)
+        self._write_projection("radar", radar_rows)
+        for profile, kind, vectors in catalog.vectors:
+            id_key = VECTOR_KINDS[kind].id_key
+            current = catalog.current(kind, vectors)
+            current_ids = {v[id_key] for v in current}
+            # The vectors of what is only left out until it is repaired stay in the catalog.
+            waiting = [v for v in vectors if v[id_key] not in current_ids and self._faults().may_return(kind, v)]
+            kept = current + waiting
+            damaged = self._vector_fault(profile["profile_id"], kind)
+            if len(kept) < len(vectors) or (repair and damaged and not damaged.get("unreadable")):
+                self._write_vector_catalog(profile, kind, kept)
+                if damaged:
+                    repaired.append({"file": damaged["file"]})
+            self._write_vector_table(profile, kind, current)
+        # A table of a profile that was never saved, or one LanceDB could not finish, serves nobody.
+        wanted = {"blocks", "method_cards", "radar"}
+        wanted.update(self._vector_table(profile["profile_id"], kind) for profile, kind, _ in catalog.vectors)
+        for table_name in set(_table_names(self._db())) - wanted:
+            self._delete_table(table_name)
 
         self._write_manifest_state()
-
+        self._clear_unfinished_write()
+        faults = self._with_others(self._faults())
+        # The index does not tell any more of what is still missing, so this is the last time that it is said.
+        lost = [fault for fault in catalog.faults.problems if repair and fault["problem"] in MISSING_ENTRIES]
         return {
             "ok": True,
-            "documents": len(documents),
+            "documents": len(catalog.documents),
             "blocks": len(rows),
             "method_cards": len(card_rows),
             "radar_entries": len(radar_rows),
+            "repaired": repaired,
+            "set_aside": faults.set_aside,
+            "problems": lost + faults.problems,
         }
 
-    def rebuild(self):
-        with self.project.lock():
-            return self._rebuild_locked(deep=True)
+    def _extract_missing_cards(self, catalog: Catalog) -> list[dict]:
+        """Write the card files that have lost cards again with what can be extracted from the paper."""
+        repaired: list[dict] = []
+        blocks = {block_id: block for block_id, (_, block) in catalog.blocks.items()}
+        for fault in catalog.faults.lacking_cards(catalog.documents):
+            document_id = fault["document_id"]
+            own = [card for card in catalog.cards if card["document_id"] == document_id]
+            derived = self._derived_cards(catalog.documents[document_id], blocks)
+            found = [card for card in derived if card["card_id"] not in catalog.owners["cards"]]
+            if not found:
+                continue
+            self._write_jsonl_atomic(self._card_file(document_id), sorted(own + found, key=lambda card: card["card_id"]))
+            catalog.cards.extend(found)
+            catalog.owners["cards"].update({card["card_id"]: document_id for card in found})
+            catalog.faults.problems.remove(fault)
+            if fault["missing"] > len(found):
+                catalog.faults.problems.append(self._missing_cards(document_id, fault["missing"] - len(found)))
+            repaired.append({"document_id": document_id, "file": fault["file"]})
+        return repaired
 
-    def _collect_integrity_issues(self, *, deep: bool) -> list[str]:
-        issues = []
+    def _rewrite_faulty_files(self, catalog: Catalog) -> list[dict]:
+        """Write the files again that are unreadable in part, with what of them can be used.
+
+        Method cards, radar entries and reviews cannot be made again, so the damaged file is kept.
+        """
+        repaired: list[dict] = []
+        for fault in self._with_others(catalog.faults).problems:
+            if fault.get("unreadable") or fault["problem"] in ("stray_file", "profile_unreadable", "vectors_unreadable"):
+                continue
+            path = self.project.path(fault["file"])
+            fix = {key: fault[key] for key in ("document_id", "file") if key in fault}
+            if fault["problem"] == "cards_unreadable":
+                own = [card for card in catalog.cards if card["document_id"] == fault["document_id"]]
+                fix["kept"] = self._keep_copy(path)
+                if own:
+                    self._write_jsonl_atomic(path, sorted(own, key=lambda card: card["card_id"]))
+                else:
+                    path.unlink(missing_ok=True)
+            elif fault["problem"] == "radar_unreadable":
+                fix["kept"] = self._keep_copy(path)
+                self._write_jsonl_atomic(path, sorted(catalog.radar, key=lambda r: r["relative_source_path"]))
+            elif fault["problem"] == "review_unreadable":
+                fix["kept"] = self._keep_copy(path)
+                path.unlink(missing_ok=True)
+            elif fault["problem"] == "settings_unreadable":
+                fix["kept"] = self._keep_copy(path)
+                atomic_json(path, SETTINGS)
+            elif fault["problem"] in MISSING_ENTRIES:
+                self._note_whole(path)
+                continue
+            else:
+                document = catalog.documents[fault["document_id"]]
+                sections, conventions = self._ensure_sections_and_conventions(document)
+                self._keep_copy(path)
+                if path == self._section_file(fault["document_id"]):
+                    self._write_jsonl_atomic(path, sections)
+                else:
+                    atomic_json(path, conventions)
+            self._note_whole(path)
+            repaired.append(fix)
+        return repaired
+
+    def rebuild(self, *, control: TaskControl = TaskControl()):
+        """Check every stored document against its source, repair what can be made again from what
+        is stored, then rebuild the whole index.
+
+        No single paper stops this: the result names the papers that stay set aside, and those
+        whose text blocks are not what their source reads as (altered) or could not be compared.
+        """
+        altered, unchecked = self._compare_with_sources(control)
+        repaired, failures = self._repair_papers(altered, control)
+        control.on_progress({"phase": "indexing"})
+        with self._naming_the_folder(), self.project.lock():
+            self._undo_unfinished_imports()
+            result = self._rebuild_locked(repair=True)
+        mended = {fix["document_id"] for fix in repaired}
+        set_aside = [
+            {**paper, "not_repaired": failures[paper["document_id"]], "advice": IMPORT_AGAIN}
+            if paper["document_id"] in failures
+            else paper
+            for paper in result["set_aside"]
+        ]
+        named = mended | {paper["document_id"] for paper in set_aside}
+        return {
+            **result,
+            "repaired": repaired + result["repaired"],
+            "set_aside": set_aside,
+            "altered": [document_id for document_id in altered if document_id not in mended],
+            "unchecked": [reason for document_id, reason in unchecked.items() if document_id not in named],
+        }
+
+    def _repair_papers(self, altered: list[str], control: TaskControl) -> tuple[list[dict], dict[str, str]]:
+        """Make again what papers lack that are set aside, or whose text blocks are altered.
+
+        Return what was repaired, and why the other papers that were tried could not be.
+        """
+        repaired: list[dict] = []
+        failures: dict[str, str] = {}
+        files: dict[str, str] = {}
+
+        def rewrite_records() -> dict[str, dict]:
+            with self.project.lock():
+                self._undo_unfinished_imports()
+                papers = [paper for paper in self._examine_papers()[1] if not paper.get("unreadable")]
+                for paper in papers:
+                    document_id = paper["document_id"]
+                    files[document_id] = paper["file"]
+                    if paper["problem"] in ("record_unreadable", "record_missing"):
+                        failure = self._rewrite_record(document_id)
+                        if failure is None:
+                            repaired.append({"document_id": document_id, "file": paper["file"]})
+                        else:
+                            failures[document_id] = failure
+            lacking_blocks = [paper["document_id"] for paper in papers if paper["problem"].startswith("blocks_")]
+            files.update({document_id: f"catalog/blocks/{document_id}.jsonl" for document_id in altered})
+            return {
+                document_id: {"action": "extract", "library": str(self.root), "document_id": document_id}
+                for document_id in [*lacking_blocks, *altered]
+            }
+
+        requests = control.run_exclusive(rewrite_records)
+        if not requests:
+            return repaired, failures
+        for document_id, outcome in self._run_for_documents(requests, "checking", control):
+            if isinstance(outcome, Exception):
+                failure: str | None = str(outcome)
+            else:
+                failure = control.run_exclusive(
+                    functools.partial(self._store_blocks_again, document_id, outcome["blocks"])
+                )
+            if failure is None:
+                repaired.append({"document_id": document_id, "file": files[document_id]})
+            else:
+                failures[document_id] = failure
+        return repaired, failures
+
+    def _rewrite_record(self, document_id: str) -> str | None:
+        """Write the lost record of a paper again from its stored files; return why that cannot be done."""
+        snapshot = self._snapshot(document_id)
+        stored = sorted(path for path in snapshot.rglob("*") if path.is_file() and not path.name.startswith("."))
+        if not stored:
+            return "its source files are missing as well"
         try:
-            documents = self.list_documents()
-            for d in documents:
-                if d.get("schema_version") != 1 or not self._document_integrity(d):
-                    issues.append(f"source integrity: {d['document_id']}")
-                elif deep and not self._catalog_integrity(d):
-                    issues.append(f"block catalog integrity: {d['document_id']}")
-                elif not deep and not self._fast_block_catalog_integrity(d):
-                    issues.append(f"block catalog integrity: {d['document_id']}")
+            blocks = self._read_blocks(document_id)
+        except MathSkillError:
+            return "its text blocks cannot be read either"
+        records = []
+        for path in stored:
+            name = path.relative_to(snapshot).as_posix()
+            digest = sha256_file(path)
+            records.append(
+                {
+                    "file_id": hashlib.sha256((name + digest).encode()).hexdigest()[:32],
+                    "relative_path": f"sources/{document_id}/{name}",
+                    "sha256": digest,
+                    "bytes": path.stat().st_size,
+                    "role": "source" if path.suffix.lower() in TEXT_EXTENSIONS else "attachment",
+                    "file_version": None,
+                    "availability": "present",
+                }
+            )
+        # A copy that the Finder made of a source file belongs to none of the blocks.
+        read = {block.get("file_id") for block in blocks}
+        originals = {record["sha256"] for record in records if record["file_id"] in read}
+        records = [record for record in records if record["file_id"] in read or record["sha256"] not in originals]
+        record_file = self._doc(document_id)
+        damaged = record_file.read_text(encoding="utf-8", errors="replace") if record_file.is_file() else ""
 
-            rows = self._rows()
+        def salvaged(key: str) -> str | None:
+            """Return a text of the damaged record that can still be read."""
+            match = re.search(rf'"{key}": ("(?:[^"\\]|\\.)*")', damaged)
+            try:
+                return json.loads(match.group(1)) if match else None
+            except ValueError:
+                return None
+
+        written = datetime.fromtimestamp(self._block_file(document_id).stat().st_mtime, timezone.utc)
+        document = {
+            "schema_version": 1,
+            "extractor_version": EXTRACTOR_VERSION,
+            "document_id": document_id,
+            "work_id": salvaged("work_id") or document_id,
+            "title": salvaged("title") or (Path(records[0]["relative_path"]).stem if len(records) == 1 else document_id),
+            "version_label": salvaged("version_label"),
+            "relations": [],
+            "origin_kind": blocks[0]["origin_kind"] if blocks else salvaged("origin_kind") or "literature",
+            "files": records,
+            "block_count": len(blocks),
+            "external_processing_allowed": False,
+            "registered_at": salvaged("registered_at") or written.isoformat(),
+        }
+        if salvaged("doc_role") in DOC_ROLES - {"auto"}:
+            document["doc_role"] = salvaged("doc_role")
+        if not self._blocks_match(document, blocks):
+            return "its text blocks are not those of its source files"
+        if record_file.exists():
+            self._keep_copy(record_file)
+        atomic_json(record_file, document)
+        return None
+
+    def _store_blocks_again(self, document_id: str, blocks: list[dict]) -> str | None:
+        """Store the blocks extracted again from the source of a paper; return why they cannot be used."""
+        with self.project.lock():
+            document = read_json(self._doc(document_id))
+            sections = self._stored_outline(document_id)[0] or []
+            block_ids = {block["block_id"] for block in blocks}
+            # Method cards, reviews and vectors name blocks by their IDs.
+            if len(blocks) != document["block_count"] or not block_ids.issuperset(
+                block_id for section in sections for block_id in section.get("child_block_ids", [])
+            ):
+                return "its source file reads differently now from when it was imported"
+            path = self._block_file(document_id)
+            if path.exists():
+                self._keep_copy(path)
+            self._write_jsonl_atomic(path, blocks)
+        return None
+
+    def _compare_with_sources(self, control: TaskControl) -> tuple[list[str], dict[str, str]]:
+        """Extract every source again; return the documents whose block catalog differs, and why others failed."""
+        requests = {
+            d["document_id"]: {"action": "verify", "library": str(self.root), "document_id": d["document_id"]}
+            for d in control.run_exclusive(self.list_documents)
+        }
+        altered: list[str] = []
+        unchecked: dict[str, str] = {}
+        for document_id, outcome in self._run_for_documents(requests, "checking", control):
+            if isinstance(outcome, Exception):
+                unchecked[document_id] = f"could not check {document_id}: {outcome}"
+            elif not outcome["unaltered"]:
+                altered.append(document_id)
+        return sorted(altered), dict(sorted(unchecked.items()))
+
+    def _damaged_documents(self, documents: list[dict]) -> list[str]:
+        """Return the IDs whose source snapshot or block catalog no longer matches its record."""
+        return [d["document_id"] for d in documents if self._examine_document(d)[0] is not None]
+
+    def _inspect(self, altered: Collection[str] = ()) -> tuple[Faults | None, list[str]]:
+        """Examine the library: return the single files that cannot be used, and what else is wrong."""
+        issues: list[str] = []
+        faults = None
+        try:
+            catalog = self._load_catalog()
+            faults = catalog.faults
+            issues.extend(f"block catalog integrity: {d}" for d in sorted(altered) if d in catalog.documents)
+
+            def stale(kind: str, expected: list[dict], indexed: list[dict]) -> bool:
+                """Whether a table lacks rows, or has others than those of what may come back."""
+                id_key = VECTOR_KINDS[kind].id_key
+                others = {row[id_key]: row for row in indexed}
+                if len(others) < len(indexed) or any(others.pop(row[id_key], None) != row for row in expected):
+                    return True
+                return not all(faults.may_return(kind, row) for row in others.values())
+
             db = self._db()
-            indexed = self._table_rows(db, "blocks")
-            if sorted(rows, key=lambda r: r["block_id"]) != sorted(indexed, key=lambda r: r["block_id"]):
+            if stale("blocks", catalog.block_rows(), self._table_rows(db, "blocks")):
                 issues.append("stale block index")
-
-            all_pairs = self._all()
-            for d, b in all_pairs:
-                if not any(
-                    b["relative_path"] == f["relative_path"]
-                    and b["file_sha256"] == f["sha256"]
-                    and b["file_id"] == f["file_id"]
-                    for f in d["files"]
-                ):
-                    issues.append(f"block source mismatch: {b['block_id']}")
-
-            valid_docs = {d["document_id"]: d for d in documents}
-            valid_blocks = {b["block_id"]: b for _, b in all_pairs}
-
-            cards = self._read_all_cards_raw(valid_docs, valid_blocks)
-            valid_cards = {c["card_id"]: c for c in cards}
-            expected_cards = self._card_rows(cards)
-            indexed_cards = self._table_rows(db, "method_cards")
-            if sorted(expected_cards, key=lambda r: r["card_id"]) != sorted(indexed_cards, key=lambda r: r["card_id"]):
+            if stale("cards", card_index_rows(catalog.cards), self._table_rows(db, "method_cards")):
                 issues.append("stale method_cards index")
-
-            radar_entries = self._read_radar_raw()
-            expected_radar = self._radar_rows(radar_entries)
-            indexed_radar = self._table_rows(db, "radar")
-            if sorted(expected_radar, key=lambda r: r["radar_id"]) != sorted(indexed_radar, key=lambda r: r["radar_id"]):
+            if stale("radar", self._radar_rows(catalog.radar), self._table_rows(db, "radar")):
                 issues.append("stale radar index")
 
-            for path in sorted(self.project.path("catalog/embedding-profiles").glob("*.json")):
-                profile = read_json(path)
-                pid = profile["profile_id"]
-                vector_rows = self._vector_rows(pid)
-                table_rows = self._table_rows(db, self._vector_table(pid))
-                if any(
-                    v.get("block_id") not in valid_blocks
-                    or v.get("document_id") != valid_blocks[v["block_id"]]["document_id"]
-                    or len(v.get("vector", [])) != profile["dimension"]
-                    for v in vector_rows
-                ):
-                    issues.append(f"invalid vector catalog: {pid}")
-                if sorted(vector_rows, key=lambda r: r["block_id"]) != sorted(table_rows, key=lambda r: r["block_id"]):
-                    issues.append(f"stale vector index: {pid}")
+            for profile, kind, vectors in catalog.vectors:
+                table = self._table_rows(db, self._vector_table(profile["profile_id"], kind))
+                if stale(kind, catalog.current(kind, vectors), table):
+                    issues.append(f"stale {VECTOR_KINDS[kind].label}vector index: {profile['profile_id']}")
 
-                c_vector_rows = self._card_vector_rows(pid)
-                c_table_rows = self._table_rows(db, self._card_vector_table(pid))
-                if any(
-                    v.get("card_id") not in valid_cards
-                    or v.get("document_id") != valid_cards[v["card_id"]]["document_id"]
-                    or len(v.get("vector", [])) != profile["dimension"]
-                    for v in c_vector_rows
-                ):
-                    issues.append(f"invalid card vector catalog: {pid}")
-                if sorted(c_vector_rows, key=lambda r: r["card_id"]) != sorted(c_table_rows, key=lambda r: r["card_id"]):
-                    issues.append(f"stale card vector index: {pid}")
+            for table_name in {"blocks", "method_cards", "radar"}.intersection(_table_names(db)):
+                try:
+                    db.open_table(table_name).search("photon", query_type="fts").limit(1).to_list()
+                except Exception as exc:
+                    issues.append(f"unusable search index: {table_name} ({exc})")
         except (OSError, ValueError, KeyError, RuntimeError, MathSkillError) as exc:
-            issues.append(f"catalog/index error: {exc}")
-        return issues
+            issues.append(_index_failure(exc) or f"catalog/index error: {exc}")
+        return faults, issues
 
-    def verify(self):
-        issues = self._collect_integrity_issues(deep=True)
-        return {"ok": not issues, "issues": issues}
+    def verify(self, *, control: TaskControl = TaskControl()):
+        """Compare every stored document with its source, and the index with the catalog."""
+        try:
+            altered, unchecked = self._compare_with_sources(control)
+        except TaskCancelled:
+            raise
+        except (OSError, ValueError, KeyError):
+            altered, unchecked = [], {}  # the checks below say why the catalog cannot be read
+        control.on_progress({"phase": "indexing"})
+        # This runs beside other requests and other kernels, and half of a write can look like
+        # damage: only what is still wrong when nobody is writing is real.
+        faults, issues = self._inspect(altered)
+        if issues or faults != NO_FAULTS:
+            with self.project.lock():
+                try:
+                    if self._undo_unfinished_imports():
+                        self._rebuild_locked()
+                except (OSError, ValueError, KeyError, RuntimeError):
+                    pass  # the checks say what is wrong
+                faults, issues = self._inspect(altered)
+        faults = self._with_others(faults or NO_FAULTS)
+        issues = faults.issues() + issues
+        damaged = " ".join(issues)
+        issues.extend(reason for document_id, reason in unchecked.items() if document_id not in damaged)
+        return {
+            "ok": not issues,
+            "issues": issues,
+            **({"set_aside": faults.set_aside} if faults.set_aside else {}),
+            **({"problems": faults.problems} if faults.problems else {}),
+        }
 
-    def _assert_ready(self):
-        if self._fast_manifest_matches():
+    def _assert_ready(self, *, needs_index: bool = True) -> None:
+        """Refuse to read a damaged library, after finishing a write that was cut short before.
+
+        Single files that cannot be used do not make a library damaged: it is read without them.
+        A read of the catalog alone does not need the index either.
+        """
+        if self._is_current():
             return
-        issues = self._collect_integrity_issues(deep=False)
-        if issues:
-            raise MathSkillError("catalog/index integrity failed; run verify/rebuild")
-        self._write_manifest_state()
+        if self._damage is None or not self._damage_persists(self._damage):
+            with self.project.lock():  # another kernel may have been writing until now
+                self._damage = self._find_damage()
+        if self._damage is not None and (needs_index or not self._damage.index_only):
+            raise DamagedLibrary(f"catalog/index integrity failed; run verify/rebuild ({self._damage.reason})")
+
+    def _is_current(self) -> bool:
+        return not self._unfinished_write_file().exists() and self._fast_manifest_matches()
+
+    def _find_damage(self) -> Damage | None:
+        faults = free_space = None
+        try:
+            with self._naming_the_folder():
+                if self._undo_unfinished_imports():
+                    self._rebuild_locked()
+                if self._is_current():
+                    return None
+                faults, issues = self._inspect()
+                if issues and faults is not None and faults.names() < self._faults().names():
+                    # Something that was left out is whole again, and the index does not have it yet.
+                    self._rebuild_locked()
+                    return None
+        except (OSError, ValueError, KeyError, RuntimeError) as exc:
+            self._require_library()
+            issues = [str(exc)]
+            if "No space left on device" in issues[0]:
+                free_space = self._free_space()
+            if faults is None:
+                faults, _ = self._inspect()
+        if not issues:
+            self._write_manifest_state(faults)
+            return None
+        if faults is not None:
+            self._note_faults(faults)
+        return Damage(_summarize(issues), self._library_state(), faults is not None, free_space)
+
+    def _damage_persists(self, damage: Damage) -> bool:
+        if damage.state is None or damage.state != self._library_state():
+            return False
+        # A repair takes half a minute in a large library: try it again when there is clearly more space.
+        return damage.free_space is None or self._free_space() < 1.1 * damage.free_space + 1_000_000
+
+    def _free_space(self) -> int:
+        return shutil.disk_usage(self.root).free
 
     def _hit(self, document, block, match_type, **extra):
         return {**block, "work_id": document["work_id"], "title": document["title"], "match_type": match_type, **extra}
 
+    @_reads_library
     def search(self, query, limit=5, document_id=None):
         if document_id is not None:
             validate_id(document_id)
         if not isinstance(query, str) or not query.strip() or limit < 1:
             raise MathSkillError("nonempty query and positive limit required")
         self._assert_ready()
+        return self._literal_hits(self._blocks_by_id(self.list_documents()), query, limit, document_id)
+
+    def _literal_hits(self, blocks, query, limit, document_id=None) -> list[dict]:
+        """Return the blocks with the words of the query, and then those with its English translation as a phrase."""
         # Prefer exact substrings; AND over whitespace terms is lexical only.
-        needle = query.casefold().strip()
-        terms = needle.split()
-        indexed = self._table_rows(self._db(), "blocks")
-        ranks = {}
+        needles = [query.casefold().strip()]
+        if translated_terms(query):
+            needles.append(in_english(query).casefold())
+        ranked = []
 
         def contains_term(text, term):
-            if re.fullmatch(r"[a-z0-9_]+", term):
+            if term in text and re.fullmatch(r"[a-z0-9_]+", term):
                 return re.search(r"(?<![a-z0-9_])" + re.escape(term) + r"(?![a-z0-9_])", text) is not None
             return term in text
 
-        for row in indexed:
-            if document_id is not None and row["document_id"] != document_id:
+        for d, b in blocks.values():
+            if document_id is not None and d["document_id"] != document_id:
                 continue
-            text = row["text"].casefold()
-            if needle in text or (len(terms) > 1 and all(contains_term(text, term) for term in terms)):
-                ranks[row["block_id"]] = (needle not in text, -sum(text.count(term) for term in terms))
-        hits = [
-            self._hit(d, b, "lexical")
-            for d, b in self._all()
-            if b["block_id"] in ranks and (document_id is None or d["document_id"] == document_id)
-        ]
-        hits.sort(key=lambda hit: ranks[hit["block_id"]])
-        return hits[:limit]
+            text = b["text"].casefold()
+            for translated, needle in enumerate(needles):
+                terms = needle.split()
+                if needle in text or (
+                    len(terms) > 1 and not translated and all(contains_term(text, term) for term in terms)
+                ):
+                    ranked.append(((translated, needle not in text, -sum(text.count(term) for term in terms)), d, b))
+                    break
+        ranked.sort(key=lambda item: item[0])
+        return [self._hit(d, b, "lexical") for _, d, b in ranked[:limit]]
 
+    @_reads_library
     def fts_search(self, query: str, limit: int = 5, document_id: str | None = None) -> list[dict]:
         """BM25 Full-Text Search over normalized search_tokens while returning verbatim source quotes."""
         if document_id is not None:
@@ -1391,37 +2932,192 @@ class KnowledgeBase:
         if not isinstance(query, str) or not query.strip() or limit < 1:
             raise MathSkillError("nonempty query and positive limit required")
         self._assert_ready()
+        return self._fts_hits(self._blocks_by_id(self.list_documents()), query, limit, document_id)
+
+    def _fts_hits(self, blocks, query: str, limit: int, document_id: str | None = None) -> list[dict]:
+        """Return the best blocks for a query: those that print its formulas, and those that have its words."""
+        formulas, rest = formulas_in(query)
+        word_hits = self._word_hits(blocks, query, limit, document_id)
+        asked = Question(with_english(rest, all_names=True))
+        if not formulas or asked.is_instruction:
+            return word_hits
+        formula_hits = self._formula_hits(blocks, formulas, asked, limit, document_id)
+        # The words of a formula are only letters and numbers, so a page that prints it comes first.
+        rankings = [(formula_hits, 0.6), (word_hits, 0.4)]
+        by_id = {hit["block_id"]: hit for ranking, _ in rankings for hit in ranking}
+        fused = rrf_fuse([([hit["block_id"] for hit in ranking], weight) for ranking, weight in rankings])
+        return [{**by_id[block_id], "rrf_score": round(score, 6)} for block_id, score in fused[:limit]]
+
+    def _formula_hits(
+        self, blocks, formulas: list[re.Pattern[str]], asked: Question, limit: int, document_id: str | None
+    ) -> list[dict]:
+        """Return the blocks that print all formulas, the most often first, if they are about what else is asked."""
+
+        def count(text: str) -> int:
+            times = [len(formula.findall(text)) for formula in formulas]
+            return sum(times) if all(times) else 0
+
+        found = [
+            (times, d, b)
+            for d, b in blocks.values()
+            if document_id in (None, d["document_id"]) and (times := count(b["text"]))
+        ]
+        found.sort(key=lambda item: -item[0])
+        about = (
+            self._hit(d, b, "lexical")
+            for _, d, b in found
+            if document_id is not None or count(main_text(b)) and (not asked.has_subject or asked.is_about(b))
+        )
+        return list(itertools.islice(about, limit))
+
+    def _word_hits(self, blocks, query: str, limit: int, document_id: str | None = None) -> list[dict]:
+        """Return the best blocks for a query, searched in English as well if it has Chinese terms."""
+        if not translated_terms(query):
+            return self._bm25_hits(blocks, query, limit, document_id)
+        # A term counts more the more names it has, so the ranking by first names leads.
+        rankings = [
+            self._bm25_hits(
+                blocks, with_english(query, all_names=all_names), limit * 2, document_id, with_references=True
+            )
+            for all_names in (False, True)
+        ]
+        by_id = {hit["block_id"]: hit for ranking in reversed(rankings) for hit in ranking}
+        fused = rrf_fuse(
+            [([hit["block_id"] for hit in ranking], weight) for ranking, weight in zip(rankings, (0.7, 0.3))]
+        )
+        question = Question(with_english(query, all_names=True))
+        hits: dict[str, dict] = {}
+        for block_id, score in fused:
+            hit = by_id[block_id]
+            if document_id is None and not question.is_about(hit):
+                # What a paper cites tells its subject, but the paper must have something to say about it.
+                document = blocks[block_id][0]
+                page = question.own_page([b for d, b in blocks.values() if d is document])
+                if page is not None:
+                    hit = self._hit(document, page, "fts_bm25", bm25_score=hit["bm25_score"])
+                elif not question.is_name_of(document):
+                    continue
+            hits.setdefault(hit["block_id"], {**hit, "rrf_score": round(score, 6)})
+        return list(hits.values())[:limit]
+
+    @staticmethod
+    def _only_about(query: str, hits: list[dict]) -> list[dict]:
+        question = Question(with_english(query))
+        return [hit for hit in hits if question.is_about(hit)]
+
+    def _bm25_hits(
+        self, blocks, query: str, limit: int, document_id: str | None = None, *, with_references: bool = False
+    ) -> list[dict]:
         db = self._db()
         if "blocks" not in _table_names(db):
             return []
-        q_tokens = tokenize_for_fts(query, is_query=True)
+        q_tokens = " ".join(query_tokens(query))
         if not q_tokens:
             return []
         tbl = db.open_table("blocks")
-        q_builder = tbl.search(q_tokens, query_type="fts")
-        if document_id is not None:
-            q_builder = q_builder.where(f"document_id = '{document_id}'")
-        fts_rows = q_builder.limit(max(limit * 4, 20)).to_list()
-        blocks_map = {b["block_id"]: (d, b) for d, b in self._all()}
+        total = tbl.count_rows()
+        candidates = max(limit * 8, 40) if document_id is None else total
+        question = Question(query)
         out = []
-        for row in fts_rows:
-            bid = row["block_id"]
-            if bid in blocks_map and (document_id is None or row["document_id"] == document_id):
-                d, b = blocks_map[bid]
-                out.append(self._hit(d, b, "fts_bm25", bm25_score=float(row.get("_score", 0.0))))
-                if len(out) >= limit:
-                    break
-        return out
+        checked: set[str] = set()
+        # For each paper of which a page was left out: its record and score if its name answers.
+        named: dict[str, tuple[dict, float] | None] = {}
+
+        def with_named() -> list[dict]:
+            shown = {hit["document_id"] for hit in out}
+            more = [found for paper, found in named.items() if found and paper not in shown][: limit - len(out)]
+            first_pages: dict[str, dict] = {}
+            for d, b in blocks.values() if more else ():
+                first_pages.setdefault(d["document_id"], b)
+            return out + [self._hit(d, first_pages[d["document_id"]], "fts_bm25", bm25_score=score) for d, score in more]
+
+        while True:
+            q_builder = tbl.search(q_tokens, query_type="fts").select(
+                ["block_id", "document_id", "search_tokens", "_score"]
+            )
+            if document_id is not None:
+                # LanceDB misses matches when it filters before searching.
+                q_builder = q_builder.where(f"document_id = '{document_id}'", prefilter=False)
+            fts_rows = q_builder.limit(candidates).to_list()
+            for row in fts_rows:
+                bid = row["block_id"]
+                if bid in checked:
+                    continue
+                checked.add(bid)
+                if bid in blocks and (document_id is None or row["document_id"] == document_id):
+                    d, b = blocks[bid]
+                    # The words of the index tell it without reading the page when not even they answer.
+                    if document_id is None and not (
+                        question.is_matched_by(row["search_tokens"].split())
+                        and question.is_about(b, with_references=with_references)
+                    ):
+                        if d["document_id"] not in named:
+                            score = float(row.get("_score", 0.0))
+                            named[d["document_id"]] = (d, score) if question.is_name_of(d) else None
+                        continue
+                    out.append(self._hit(d, b, "fts_bm25", bm25_score=float(row.get("_score", 0.0))))
+                    if len(out) >= limit:
+                        return out
+            if len(fts_rows) < candidates or candidates >= total:
+                return with_named()
+            # A name is cited on hundreds of pages of references, which rank before the pages about it.
+            candidates *= 4
+
+    @_reads_library
+    def find_blocks(self, block_ids: Collection[str]) -> list[dict]:
+        """Return the blocks of this library among block_ids, each backed by an intact source."""
+        for block_id in block_ids:
+            validate_id(block_id)
+        self._assert_ready(needs_index=False)
+        blocks = self._blocks_by_id(self.list_documents())
+        found = [blocks[block_id] for block_id in block_ids if block_id in blocks]
+        cited = {d["document_id"]: d for d, _ in found}
+        changed = [document_id for document_id, d in cited.items() if not self._document_integrity(d)]
+        if changed:
+            raise MathSkillError(f"source snapshot integrity failed: {_summarize(changed)}")
+        return [self._hit(d, b, "catalog") for d, b in found]
+
+    @_reads_library
+    def has_blocks(self, block_ids: list) -> bool:
+        """Tell whether one of these is a block of this library."""
+        self._assert_ready(needs_index=False)
+        blocks = self._blocks_by_id(self.list_documents())
+        return any(isinstance(block_id, str) and block_id in blocks for block_id in block_ids)
 
     def get_block(self, block_id):
-        validate_id(block_id)
-        self._assert_ready()
-        for d, b in self._all():
-            if b["block_id"] == block_id:
-                if not self._document_integrity(d):
-                    raise MathSkillError("source snapshot integrity failed")
-                return self._hit(d, b, "catalog")
-        raise MathSkillError(f"block not found: {block_id}")
+        found = self.find_blocks([block_id])
+        if not found:
+            raise MathSkillError(f"block not found: {block_id}")
+        return found[0]
+
+    def list_profiles(self) -> list[dict]:
+        """Return the embedding profiles that can be used."""
+        return self._read_profiles()[0]
+
+    def _read_profiles(self) -> tuple[list[dict], list[dict]]:
+        """Return the embedding profiles that can be used, and what is wrong with the other files."""
+        profiles: list[dict] = []
+        faults: list[dict] = []
+        for path in sorted(self.project.path("catalog/embedding-profiles").glob("*.json")):
+            if path.name.startswith("."):
+                continue
+            file = "catalog/embedding-profiles/" + path.name
+            try:
+                validate_id(path.stem)
+            except MathSkillError:
+                faults.append(_fault("stray_file", file))
+                continue
+            try:
+                profile = read_json(self.project.path(file, must_exist=True))
+                self._validate_profile(profile)
+            except MathSkillError as exc:
+                faults.append(_unreadable("profile_unreadable", file, None, exc))
+                continue
+            if profile["profile_id"] == path.stem:
+                profiles.append(profile)
+            else:
+                faults.append(_fault("stray_file", file))
+        return profiles, faults
 
     def _profile_path(self, profile_id):
         validate_id(profile_id)
@@ -1431,33 +3127,46 @@ class KnowledgeBase:
         path = self._profile_path(profile_id)
         if not path.is_file():
             raise MathSkillError("unknown vector profile")
-        return read_json(path)
+        profile = read_json(path)
+        self._validate_profile(profile)
+        return profile
 
     def save_profile(self, profile):
         self._validate_profile(profile)
-        with self.project.lock():
-            path = self._profile_path(profile["profile_id"])
-            if path.exists():
-                if read_json(path) != profile:
-                    raise MathSkillError("vector profile ID has changed configuration")
-                return read_json(path)
-            catalog = self._vector_path(profile["profile_id"])
-            catalog.parent.mkdir(parents=True, exist_ok=True)
-            catalog.touch(exist_ok=False)
-            atomic_json(path, profile)
+        with self._writing():
+            if not self._has_profile(profile):
+                self._bring_index_up_to_date()
+                with self._changing_catalog():
+                    self._create_profile(profile)
             return profile
 
-    def _vector_table(self, profile_id):
-        validate_id(profile_id)
-        return "vectors_" + hashlib.sha256(profile_id.encode()).hexdigest()[:32]
+    def _has_profile(self, profile: dict) -> bool:
+        """Whether the profile is stored; a damaged file of it counts as none."""
+        profiles, faults = self._read_profiles()
+        file = self._relative(self._profile_path(profile["profile_id"]))
+        _require_opened(fault for fault in faults if fault["file"] == file)
+        stored = [p for p in profiles if p["profile_id"] == profile["profile_id"]]
+        if stored and stored != [profile]:
+            raise MathSkillError("vector profile ID has changed configuration")
+        return bool(stored)
 
-    def _card_vector_table(self, profile_id):
-        validate_id(profile_id)
-        return "card_vectors_" + hashlib.sha256(profile_id.encode()).hexdigest()[:32]
+    def _create_profile(self, profile: dict) -> None:
+        path = self._profile_path(profile["profile_id"])
+        if path.exists():  # damaged: its vectors are used again
+            self._keep_copy(path)
+            atomic_json(path, profile)
+            self._rebuild_locked()
+            return
+        # Without a profile, vectors under its ID are what a write that was cut short left behind.
+        for kind in VECTOR_KINDS:
+            for suffix in (".parquet", ".jsonl"):
+                self._vector_path(profile["profile_id"], kind, suffix).unlink(missing_ok=True)
+        self._write_jsonl_atomic(self._vector_path(profile["profile_id"], "blocks", ".jsonl"), [])
+        atomic_json(path, profile)
 
-    def _radar_vector_table(self, profile_id):
+    def _vector_table(self, profile_id: str, kind: str = "blocks") -> str:
         validate_id(profile_id)
-        return "radar_vectors_" + hashlib.sha256(profile_id.encode()).hexdigest()[:32]
+        return VECTOR_KINDS[kind].table_prefix + hashlib.sha256(profile_id.encode()).hexdigest()[:32]
 
     @staticmethod
     def _distance_to_similarity(distance: float, profile: dict) -> float:
@@ -1533,147 +3242,65 @@ class KnowledgeBase:
         return values
 
     def add_vectors(self, profile, records):
-        self._validate_profile(profile)
-        profile_id = profile["profile_id"]
-        self._assert_ready()
-        valid = {b["block_id"]: b for _, b in self._all()}
-        rows = []
-        for record in records:
-            bid = record["block_id"]
-            if bid not in valid:
-                raise MathSkillError(f"unknown block_id: {bid}")
-            values = self._normalize_vec_for_profile(
-                self._validated_vector(record["vector"], profile["dimension"]), profile
-            )
-            rows.append({"block_id": bid, "document_id": valid[bid]["document_id"], "vector": values})
-        if not rows:
-            raise MathSkillError("no vector records")
-        with self.project.lock():
-            path = self._profile_path(profile_id)
-            if path.exists() and read_json(path) != profile:
-                raise MathSkillError("vector profile ID has changed configuration")
-            path.parent.mkdir(parents=True, exist_ok=True)
-            db = self._db()
-            table = self._vector_table(profile_id)
-            if table in _table_names(db):
-                tbl = db.open_table(table)
-                tbl.merge_insert("block_id").when_matched_update_all().when_not_matched_insert_all().execute(rows)
-                all_rows = tbl.to_arrow().to_pylist()
-            else:
-                tbl = db.create_table(table, data=rows, mode="overwrite")
-                all_rows = rows
-            self._maybe_build_ann_index(tbl, profile["metric"])
-            self._write_vectors_parquet_atomic(
-                self._vector_parquet_path(profile_id), all_rows, "block_id", profile["dimension"]
-            )
-            if len(all_rows) <= JSONL_COMPAT_ROW_LIMIT:
-                self._write_jsonl_atomic(self._vector_path(profile_id), all_rows)
-            elif self._vector_path(profile_id).exists():
-                self._vector_path(profile_id).unlink()
-            if not path.exists():
-                atomic_json(path, profile)
-            self._write_manifest_state()
-            return {"profile_id": profile_id, "count": len(all_rows)}
+        """Store vectors of text blocks."""
+        return {"profile_id": profile["profile_id"], "count": self._store_vectors(profile, "blocks", records)}
 
     def add_card_vectors(self, profile, records):
-        """Store Track-2 de-jargonized method-card vectors in a dedicated profile table."""
-        self._validate_profile(profile)
-        profile_id = profile["profile_id"]
-        self._assert_ready()
-        docs = {d["document_id"]: d for d in self.list_documents()}
-        blocks = {b["block_id"]: b for _, b in self._all()}
-        valid_cards = {c["card_id"]: c for c in self._read_all_cards_raw(docs, blocks)}
-        rows = []
-        for record in records:
-            cid = record["card_id"]
-            if cid not in valid_cards:
-                raise MathSkillError(f"unknown card_id: {cid}")
-            values = self._normalize_vec_for_profile(
-                self._validated_vector(record["vector"], profile["dimension"]), profile
-            )
-            rows.append({"card_id": cid, "document_id": valid_cards[cid]["document_id"], "vector": values})
-        if not rows:
-            raise MathSkillError("no card vector records")
-        with self.project.lock():
-            path = self._profile_path(profile_id)
-            if path.exists() and read_json(path) != profile:
-                raise MathSkillError("vector profile ID has changed configuration")
-            if not path.exists():
-                self._vector_path(profile_id).parent.mkdir(parents=True, exist_ok=True)
-                self._vector_path(profile_id).touch(exist_ok=True)
-                atomic_json(path, profile)
-            db = self._db()
-            table = self._card_vector_table(profile_id)
-            if table in _table_names(db):
-                tbl = db.open_table(table)
-                tbl.merge_insert("card_id").when_matched_update_all().when_not_matched_insert_all().execute(rows)
-                all_rows = tbl.to_arrow().to_pylist()
-            else:
-                tbl = db.create_table(table, data=rows, mode="overwrite")
-                all_rows = rows
-            self._maybe_build_ann_index(tbl, profile["metric"])
-            self._write_vectors_parquet_atomic(
-                self._card_vector_parquet_path(profile_id), all_rows, "card_id", profile["dimension"]
-            )
-            if len(all_rows) <= JSONL_COMPAT_ROW_LIMIT:
-                self._write_jsonl_atomic(self._card_vector_path(profile_id), all_rows)
-            elif self._card_vector_path(profile_id).exists():
-                self._card_vector_path(profile_id).unlink()
-            self._write_manifest_state()
-            return {"profile_id": profile_id, "card_vectors": len(all_rows)}
+        """Store Track-2 de-jargonized method-card vectors."""
+        return {"profile_id": profile["profile_id"], "card_vectors": self._store_vectors(profile, "cards", records)}
 
     def add_radar_vectors(self, profile, records):
-        """Store Track-0 L0 discovery radar vectors in a dedicated profile table (non-citable)."""
-        self._validate_profile(profile)
-        profile_id = profile["profile_id"]
-        self._assert_ready()
-        valid_radar = {r["radar_id"]: r for r in self._read_radar_raw()}
-        rows = []
-        for record in records:
-            rid = record["radar_id"]
-            if rid not in valid_radar:
-                raise MathSkillError(f"unknown radar_id: {rid}")
-            values = self._normalize_vec_for_profile(
-                self._validated_vector(record["vector"], profile["dimension"]), profile
-            )
-            rows.append({"radar_id": rid, "document_id": "", "vector": values})
-        if not rows:
-            raise MathSkillError("no radar vector records")
-        with self.project.lock():
-            path = self._profile_path(profile_id)
-            if path.exists() and read_json(path) != profile:
-                raise MathSkillError("vector profile ID has changed configuration")
-            if not path.exists():
-                self._vector_path(profile_id).parent.mkdir(parents=True, exist_ok=True)
-                self._vector_path(profile_id).touch(exist_ok=True)
-                atomic_json(path, profile)
-            db = self._db()
-            table = self._radar_vector_table(profile_id)
-            if table in _table_names(db):
-                tbl = db.open_table(table)
-                tbl.merge_insert("radar_id").when_matched_update_all().when_not_matched_insert_all().execute(rows)
-                all_rows = tbl.to_arrow().to_pylist()
-            else:
-                tbl = db.create_table(table, data=rows, mode="overwrite")
-                all_rows = rows
-            self._maybe_build_ann_index(tbl, profile["metric"])
-            self._write_vectors_parquet_atomic(
-                self._radar_vector_parquet_path(profile_id), all_rows, "radar_id", profile["dimension"]
-            )
-            self._write_manifest_state()
-            return {"profile_id": profile_id, "radar_vectors": len(all_rows)}
+        """Store Track-0 L0 discovery radar vectors (non-citable)."""
+        return {"profile_id": profile["profile_id"], "radar_vectors": self._store_vectors(profile, "radar", records)}
 
+    def _store_vectors(self, profile: dict, kind: str, records: list[dict]) -> int:
+        """Add or replace vectors of a profile and return how many of this kind it then has."""
+        self._validate_profile(profile)
+        with self._writing():
+            id_key = VECTOR_KINDS[kind].id_key
+            if kind == "blocks":
+                documents_by_id = {b["block_id"]: b["document_id"] for b in self.list_blocks()}
+            elif kind == "cards":
+                documents_by_id = {c["card_id"]: c["document_id"] for c in self.list_method_cards()}
+            else:
+                documents_by_id = {r["radar_id"]: "" for r in self.list_radar()}
+            added: dict[str, dict] = {}
+            for record in records:
+                item_id = record[id_key]
+                if item_id not in documents_by_id:
+                    raise MathSkillError(f"unknown {id_key}: {item_id}")
+                values = self._normalize_vec_for_profile(
+                    self._validated_vector(record["vector"], profile["dimension"]), profile
+                )
+                added[item_id] = {id_key: item_id, "document_id": documents_by_id[item_id], "vector": values}
+            if not added:
+                raise MathSkillError(f"no {VECTOR_KINDS[kind].label}vector records")
+            is_new = not self._has_profile(profile)
+            self._bring_index_up_to_date()
+            with self._changing_catalog():
+                if is_new:
+                    self._create_profile(profile)
+                rows = {row[id_key]: row for row in self._vector_rows(profile["profile_id"], kind)}
+                rows.update(added)
+                self._write_vector_catalog(profile, kind, list(rows.values()))
+                self._write_vector_table(profile, kind, list(rows.values()))
+            return len(rows)
+
+    @_reads_library
     def vector_search(self, vector, profile_id, limit=5, document_id=None):
         if document_id is not None:
             validate_id(document_id)
         if limit < 1:
             raise MathSkillError("positive limit required")
+        self._assert_ready()
+        return self._vector_hits(self._blocks_by_id(self.list_documents()), vector, profile_id, limit, document_id)
+
+    def _vector_hits(self, blocks, vector, profile_id, limit, document_id=None):
         profile_path = self._profile_path(profile_id)
         if not profile_path.exists():
             raise MathSkillError("unknown vector profile")
         profile = read_json(profile_path)
         query = self._normalize_vec_for_profile(self._validated_vector(vector, profile["dimension"]), profile)
-        self._assert_ready()
         db = self._db()
         table_name = self._vector_table(profile_id)
         if table_name not in _table_names(db):
@@ -1683,13 +3310,13 @@ class KnowledgeBase:
         if document_id is not None:
             q_builder = q_builder.where(f"document_id = '{document_id}'", prefilter=True)
         indexed = q_builder.limit(limit).to_list()
-        blocks = {b["block_id"]: (d, b) for d, b in self._all()}
         return [
             self._hit(*blocks[row["block_id"]], "vector", profile_id=profile_id, distance=row["_distance"])
             for row in indexed
             if row["block_id"] in blocks and (document_id is None or row["document_id"] == document_id)
         ][:limit]
 
+    @_reads_library
     def hybrid_search(
         self,
         query: str,
@@ -1700,14 +3327,23 @@ class KnowledgeBase:
         lex_weight: float = 0.5,
     ) -> list[dict]:
         """Fuse exact lexical, BM25 FTS, and dense vector ranks via Reciprocal Rank Fusion."""
+        if document_id is not None:
+            validate_id(document_id)
         if not isinstance(query, str) or not query.strip() or limit < 1:
             raise MathSkillError("nonempty query and positive limit required")
+        self._assert_ready()
+        return self._hybrid_hits(self._blocks_by_id(self.list_documents()), query, vector, profile_id, limit, document_id, lex_weight)
+
+    def _hybrid_hits(self, blocks, query, vector, profile_id, limit, document_id=None, lex_weight=0.5) -> list[dict]:
         lw = max(0.0, min(1.0, float(lex_weight)))
         vw = 1.0 - lw
         pool_k = max(limit * 4, 20)
-        vec_hits = self.vector_search(vector, profile_id, limit=pool_k, document_id=document_id)
-        fts_hits = self.fts_search(query, limit=pool_k, document_id=document_id)
-        lex_hits = self.search(query, limit=pool_k, document_id=document_id)
+        vec_hits = self._vector_hits(blocks, vector, profile_id, pool_k, document_id)
+        fts_hits = self._fts_hits(blocks, query, pool_k, document_id)
+        lex_hits = self._literal_hits(blocks, query, pool_k, document_id)
+        if document_id is None:
+            vec_hits = [hit for hit in vec_hits if main_text(hit).strip()]
+            lex_hits = self._only_about(query, lex_hits)
 
         fused = rrf_fuse(
             [
@@ -1716,7 +3352,6 @@ class KnowledgeBase:
                 ([h["block_id"] for h in vec_hits], vw),
             ]
         )
-        blocks = {b["block_id"]: (d, b) for d, b in self._all()}
         dist_map = {h["block_id"]: h["distance"] for h in vec_hits}
         out = []
         for bid, score in fused[:limit]:
@@ -1728,6 +3363,20 @@ class KnowledgeBase:
                 out.append(self._hit(d, b, "hybrid_rrf", **extra))
         return out
 
+    def _find_in_documents(self, tokens: set[str]) -> dict[str, set[str]]:
+        """Return which of the tokens the block index holds for each document."""
+        found: dict[str, set[str]] = {}
+        db = self._db()
+        if "blocks" not in _table_names(db):
+            return found
+        table = db.open_table("blocks")
+        columns = table.search().select(["document_id", "search_tokens"]).limit(table.count_rows())
+        for batch in columns.to_batches():
+            for document_id, text in zip(batch["document_id"].to_pylist(), batch["search_tokens"].to_pylist()):
+                found.setdefault(document_id, set()).update(tokens.intersection(text.split()))
+        return found
+
+    @_reads_library
     def route_search(
         self,
         raw_query: str,
@@ -1751,32 +3400,28 @@ class KnowledgeBase:
         self._assert_ready()
         slot_a, slot_m, slot_b = slots
 
-        # Build lookup maps for sections, conventions, documents, and raw text
-        docs = self.list_documents()
-        doc_map = {d["document_id"]: d for d in docs}
-        all_pairs = self._all()
-        valid_blocks = {b["block_id"]: b for _, b in all_pairs}
-        raw_text_by_doc: dict[str, str] = {}
-        section_by_block: dict[str, dict] = {}
-        conventions_by_doc: dict[str, dict] = {}
+        documents = self.list_documents()
+        doc_map = {d["document_id"]: d for d in documents}
+        blocks = self._blocks_by_id(documents)
 
-        for d in docs:
-            did = d["document_id"]
-            d_blocks = [b for doc, b in all_pairs if doc["document_id"] == did]
-            raw_text_by_doc[did] = "\n".join(b["text"] for b in d_blocks)
-            secs, conv = self._ensure_sections_and_conventions(d, d_blocks)
-            conventions_by_doc[did] = conv
-            for sec in secs:
-                for bid in sec.get("child_block_ids", []):
-                    section_by_block.setdefault(bid, sec)
+        @functools.cache
+        def outline(document_id: str) -> tuple[dict[str, dict], dict]:
+            """Return the section of each block, and the conventions, of one document."""
+            sections, conventions = self._ensure_sections_and_conventions(doc_map[document_id])
+            section_by_block: dict[str, dict] = {}
+            for section in sections:
+                for block_id in section.get("child_block_ids", []):
+                    section_by_block.setdefault(block_id, section)
+            return section_by_block, conventions
 
         # Channel A: Direct Relevance over raw blocks
         pool_a = max(slot_a * 4, 12)
+        terms = translated_terms(raw_query)
         if profile_id and raw_vector is not None:
-            raw_a = self.hybrid_search(raw_query, raw_vector, profile_id, limit=pool_a)
+            raw_a = self._hybrid_hits(blocks, raw_query, raw_vector, profile_id, pool_a)
         else:
-            lex_a = self.search(raw_query, limit=pool_a)
-            fts_a = self.fts_search(raw_query, limit=pool_a)
+            lex_a = self._only_about(raw_query, self._literal_hits(blocks, raw_query, pool_a))
+            fts_a = self._fts_hits(blocks, raw_query, pool_a)
             fused_a = rrf_fuse([([h["block_id"] for h in lex_a], 0.55), ([h["block_id"] for h in fts_a], 0.45)])
             hit_lookup = {h["block_id"]: h for h in fts_a + lex_a}
             raw_a = []
@@ -1784,10 +3429,17 @@ class KnowledgeBase:
                 if bid in hit_lookup:
                     raw_a.append({**hit_lookup[bid], "rrf_score": round(rrf_s, 6)})
 
+        if terms:
+            # Papers match a translated question on many pages, so show the best page of each.
+            best_pages: dict[str, dict] = {}
+            for hit in raw_a:
+                best_pages.setdefault(hit["document_id"], hit)
+            raw_a = list(best_pages.values())
+
         channel_a = []
         for h in raw_a[: max(slot_a, 1)]:
-            bid = h["block_id"]
-            sec = section_by_block.get(bid)
+            section_by_block, conventions = outline(h["document_id"])
+            sec = section_by_block.get(h["block_id"])
             channel_a.append(
                 {
                     **h,
@@ -1801,18 +3453,16 @@ class KnowledgeBase:
                     }
                     if sec
                     else None,
-                    "conventions": conventions_by_doc.get(h["document_id"]),
+                    "conventions": conventions,
                 }
             )
 
         # Gather Method Cards (auto-synthesizing in-memory fallback if card-extract wasn't run yet)
-        persisted_cards = self._read_all_cards_raw(doc_map, valid_blocks)
-        covered_docs = {c["document_id"] for c in persisted_cards}
-        cards = list(persisted_cards)
-        for d in docs:
-            did = d["document_id"]
+        cards = self._read_all_cards_raw(doc_map, {bid: b for bid, (_, b) in blocks.items()})
+        covered_docs = {c["document_id"] for c in cards}
+        for did, d in doc_map.items():
             if did not in covered_docs:
-                d_blocks = [b for doc, b in all_pairs if doc["document_id"] == did]
+                d_blocks = self._read_blocks(did)
                 secs, _ = self._ensure_sections_and_conventions(d, d_blocks)
                 cards.extend(
                     extract_section_cards(
@@ -1825,7 +3475,7 @@ class KnowledgeBase:
         fts_card_ranks: dict[str, int] = {}
         eff_abs = (abstract_query or "").strip() or raw_query
         if "method_cards" in _table_names(db):
-            q_tok = tokenize_for_fts(eff_abs, is_query=True)
+            q_tok = tokenize_for_fts(with_english(eff_abs), is_query=True)
             if q_tok:
                 c_fts = db.open_table("method_cards").search(q_tok, query_type="fts").limit(50).to_list()
                 for rank_idx, row in enumerate(c_fts, 1):
@@ -1837,14 +3487,14 @@ class KnowledgeBase:
             q_vec = self._normalize_vec_for_profile(
                 self._validated_vector(abstract_vector, profile["dimension"]), profile
             )
-            ctname = self._card_vector_table(profile_id)
+            ctname = self._vector_table(profile_id, "cards")
             if ctname in _table_names(db):
                 c_vec_rows = db.open_table(ctname).search(q_vec).metric(profile["metric"]).limit(50).to_list()
                 for row in c_vec_rows:
                     dist = float(row.get("_distance", 1.0))
                     vec_card_sims[row["card_id"]] = self._distance_to_similarity(dist, profile)
             if include_radar:
-                rtname = self._radar_vector_table(profile_id)
+                rtname = self._vector_table(profile_id, "radar")
                 if rtname in _table_names(db):
                     r_vec_rows = db.open_table(rtname).search(q_vec).metric(profile["metric"]).limit(50).to_list()
                     for row in r_vec_rows:
@@ -1853,19 +3503,21 @@ class KnowledgeBase:
 
         radar_entries = self._read_radar_raw() if include_radar else None
 
-        return score_router_channels(
-            raw_query=raw_query,
-            abstract_query=abstract_query,
+        routed = score_router_channels(
+            raw_query=with_english(raw_query),
+            abstract_query=abstract_query and with_english(abstract_query),
             current_domain=current_domain,
             lambda_inspire=lambda_inspire,
             mmr_diversity=mmr_diversity,
             slots=(slot_a, slot_m, slot_b),
             channel_a_hits=channel_a,
             cards=cards,
-            raw_text_by_doc=raw_text_by_doc,
-            conventions_by_doc=conventions_by_doc,
+            find_in_documents=self._find_in_documents,
+            conventions_of=lambda document_id: outline(document_id)[1],
             fts_card_ranks=fts_card_ranks,
             vec_card_sims=vec_card_sims,
             radar_entries=radar_entries,
             exclude_same_context=exclude_same_context,
         )
+        routed["query_plan"].update(raw_query=raw_query, translated_terms=terms)
+        return routed

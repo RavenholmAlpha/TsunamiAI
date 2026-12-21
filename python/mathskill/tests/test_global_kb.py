@@ -2,15 +2,22 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+import shutil
+import threading
 
-from mathskill.core import Project
+import pytest
+
+from mathskill import knowledge
+from mathskill.core import MathSkillError, Project
 from mathskill.knowledge import KnowledgeBase
 from mathskill.sidecar import handle_rpc
 
 
 def test_external_and_batch_ingest_with_cjk_filenames_and_auto_cards(tmp_path: Path):
     global_kb = tmp_path / "global-kb"
+    global_kb.mkdir()
     papers_dir = tmp_path / "external-papers"
     papers_dir.mkdir(parents=True)
 
@@ -44,7 +51,7 @@ def test_external_and_batch_ingest_with_cjk_filenames_and_auto_cards(tmp_path: P
     )
     assert res1["kb_scope"] == "global"
     assert res1["ingested_count"] == 2
-    assert res1["skipped_count"] == 1
+    assert (res1["skipped_count"], res1["duplicate_count"]) == (0, 1)
     assert res1["failed_count"] == 0
     assert res1["blocks_added"] >= 2
     assert res1["cards_created"] >= 2
@@ -77,6 +84,7 @@ def test_external_and_batch_ingest_with_cjk_filenames_and_auto_cards(tmp_path: P
 
 def test_federated_global_and_project_routing_show_and_promote(tmp_path: Path):
     global_kb = tmp_path / "global-kb"
+    global_kb.mkdir()
     project_a = tmp_path / "project-a"
     project_b = tmp_path / "project-b"
     project_a.mkdir()
@@ -196,6 +204,7 @@ def test_federated_global_and_project_routing_show_and_promote(tmp_path: Path):
 
 def test_distilled_method_card_compounding_into_global_kb(tmp_path: Path):
     global_kb = tmp_path / "global-kb"
+    global_kb.mkdir()
     project_b = tmp_path / "project-b"
     project_b.mkdir()
 
@@ -255,3 +264,260 @@ def test_distilled_method_card_compounding_into_global_kb(tmp_path: Path):
     cards_b = routed_cross["channels"]["channel_b_inspiration"]
     assert any(c["card_id"] == saved["card_id"] for c in cards_b)
     assert all(c["kb_scope"] == "global" for c in cards_b)
+
+
+def library_with_global_paper(tmp_path: Path) -> tuple[dict, str]:
+    """Return the request parameters of a project with a global library, and a block ID from the latter."""
+    (tmp_path / "paper.md").write_text("# Paper\n\nHankel transforms decouple integrals.\n", encoding="utf-8")
+    params = {
+        "project_root": str(tmp_path / "project"),
+        "global_kb_root": str(tmp_path / "global"),
+        "auto_init": True,
+    }
+    (tmp_path / "global").mkdir()
+    handle_rpc("init", params)
+    handle_rpc("ingest", {**params, "scope": "global", "source": str(tmp_path / "paper.md"), "document_id": "paper"})
+    return params, handle_rpc("search", {**params, "query": "Hankel"})["results"][0]["block_id"]
+
+
+def test_computations_can_cite_papers_from_the_global_library(tmp_path: Path):
+    params, block_id = library_with_global_paper(tmp_path)
+    simplify = {
+        "schema_version": 1,
+        "operation": "simplify",
+        "expression": "x + x",
+        "symbols": {"x": {"real": True}},
+        "source_blocks": [block_id],
+    }
+
+    computed = handle_rpc("compute", {**params, "task": simplify})
+    script = handle_rpc("run_script", {**params, "code": "print(1)", "source_blocks": [block_id]})
+
+    for run in (computed, script):
+        assert run["status"] == "success", run
+        evidence = handle_rpc("run_read", {**params, "run_id": run["run_id"]})["evidence"]
+        assert [(e["block_id"], e["kb_scope"]) for e in evidence] == [(block_id, "global")]
+
+
+def test_computation_citing_an_unknown_source_is_rejected(tmp_path: Path):
+    params, block_id = library_with_global_paper(tmp_path)
+    task = {"schema_version": 1, "operation": "simplify", "expression": "x", "symbols": {"x": {"real": True}}}
+
+    run = handle_rpc("compute", {**params, "task": {**task, "source_blocks": [block_id, "0" * 32]}})
+
+    assert run["status"] == "error"
+    assert "0" * 32 in run["error"]["message"]
+
+
+def test_review_of_a_global_paper_is_kept_and_shown_with_it(tmp_path: Path):
+    params, block_id = library_with_global_paper(tmp_path)
+    review = {
+        "block_id": block_id,
+        "kind": "transcription",
+        "status": "checked",
+        "reviewer": "human",
+        "scope": "whole block",
+        "evidence": "compared with the printed page",
+    }
+
+    handle_rpc("review_add", {**params, "review": review})
+
+    assert handle_rpc("show", {**params, "block_id": block_id})["transcription_status"] == "checked"
+    assert [r["block_id"] for r in handle_rpc("reviews_list", params)["reviews"]] == [block_id]
+
+
+PAPER = (
+    "# Cylindrical Acoustic Wave Scattering\n\n"
+    "## Graf Addition Expansion\n"
+    "Applying the Graf addition theorem separates off-axis Hankel and Bessel functions.\n"
+)
+
+
+def counts(library: Path) -> tuple[int, int, int]:
+    stats = handle_rpc("kb_stats", {"global_kb_root": str(library)})["global"]
+    return stats["documents"], stats["blocks"], stats["method_cards"]
+
+
+def test_single_import_of_a_paper_the_library_has_answers_with_that_paper(tmp_path: Path):
+    library = tmp_path / "library"
+    library.mkdir()
+    paper = tmp_path / "inbox" / "graf optics.md"
+    renamed = tmp_path / "elsewhere" / "the same paper.md"
+    for path in (paper, renamed):
+        path.parent.mkdir()
+        path.write_text(PAPER, encoding="utf-8")
+    request = {"global_kb_root": str(library), "scope": "global", "source": str(paper)}
+
+    first = handle_rpc("ingest", request)
+    held = counts(library)
+    again = handle_rpc("ingest", request)
+    under_another_name = handle_rpc("ingest", {**request, "source": str(renamed)})
+    under_an_id = [handle_rpc("ingest", {**request, "document_id": chosen}) for chosen in ("my-paper", first["document_id"])]
+
+    assert "already_ingested" not in first
+    for answer in (again, under_another_name, *under_an_id):
+        assert (answer["document_id"], answer["already_ingested"], answer["cards_created"]) == (
+            first["document_id"],
+            True,
+            0,
+        )
+    assert counts(library) == held == (1, first["block_count"], first["cards_created"])
+
+    # Another paper in a file of the same name is not that paper.
+    paper.write_text(PAPER.replace("Acoustic", "Elastic"), encoding="utf-8")
+    other = handle_rpc("ingest", request)
+    assert (other["document_id"], "already_ingested" in other) == (first["document_id"] + "-2", False)
+    assert counts(library)[0] == 2
+
+
+@pytest.mark.parametrize("names", [("graf.md", "graf.md"), ("graf.md", "a copy.md")])
+def test_paper_that_is_imported_twice_at_the_same_moment_is_stored_once(tmp_path: Path, monkeypatch, names):
+    library = tmp_path / "library"
+    library.mkdir()
+    for name in names:
+        (tmp_path / name).write_text(PAPER, encoding="utf-8")
+    both_are_ready = threading.Barrier(2, timeout=60)
+    prepare = KnowledgeBase._prepare
+
+    def prepare_together(*args):
+        prepared = prepare(*args)
+        both_are_ready.wait()
+        return prepared
+
+    def ingest(name: str) -> dict:
+        return handle_rpc("ingest", {"global_kb_root": str(library), "scope": "global", "source": str(tmp_path / name)})
+
+    monkeypatch.setattr(KnowledgeBase, "_prepare", staticmethod(prepare_together))
+    with ThreadPoolExecutor(2) as pool:
+        answers = list(pool.map(ingest, names))
+
+    assert len({answer["document_id"] for answer in answers}) == 1
+    assert sorted("already_ingested" in answer for answer in answers) == [False, True]
+    assert counts(library)[0] == 1
+
+
+def test_folder_import_skips_a_paper_that_another_import_stores_meanwhile(tmp_path: Path, monkeypatch):
+    library = tmp_path / "library"
+    papers = tmp_path / "papers"
+    for folder in (library, papers):
+        folder.mkdir()
+    (papers / "graf.md").write_text(PAPER, encoding="utf-8")
+    (papers / "elastic.md").write_text(PAPER.replace("Acoustic", "Elastic"), encoding="utf-8")
+    (tmp_path / "mine.md").write_text(PAPER, encoding="utf-8")
+    where = {"global_kb_root": str(library), "scope": "global"}
+    extract = knowledge.run_in_workers
+
+    def extract_while_another_imports(*args):
+        yield from extract(*args)
+        handle_rpc("ingest", {**where, "source": str(tmp_path / "mine.md")})
+
+    monkeypatch.setattr(knowledge, "run_in_workers", extract_while_another_imports)
+    result = handle_rpc("batch_ingest", {**where, "sources": [str(papers)]})
+
+    assert [paper["document_id"] for paper in result["ingested"]] == ["elastic"]
+    assert [(Path(paper["source"]).name, paper["document_id"]) for paper in result["skipped"]] == [("graf.md", "mine")]
+    assert result["failed"] == []
+    assert counts(library)[0] == 2
+
+
+def test_promoting_a_paper_the_global_library_has_stores_nothing_twice(tmp_path: Path):
+    library = tmp_path / "library"
+    project = tmp_path / "project"
+    for folder in (library, project):
+        folder.mkdir()
+    (project / "note.md").write_text(PAPER, encoding="utf-8")
+    both = {"global_kb_root": str(library), "project_root": str(project)}
+    handle_rpc("ingest", {**both, "scope": "project", "source": "note.md", "document_id": "note-v1"})
+    (tmp_path / "graf.md").write_text(PAPER, encoding="utf-8")
+    held = handle_rpc("ingest", {"global_kb_root": str(library), "scope": "global", "source": str(tmp_path / "graf.md")})
+
+    promoted = [handle_rpc("promote_doc_to_global", {**both, "document_id": "note-v1"}) for _ in range(2)]
+
+    assert [answer["document"]["document_id"] for answer in promoted] == [held["document_id"]] * 2
+    assert [answer["already_ingested"] for answer in promoted] == [True, True]
+    assert counts(library)[0] == 1
+
+
+@pytest.mark.parametrize("content", [b"", b" \r\n\t\n", b"\xef\xbb\xbf"])
+def test_single_import_of_an_empty_file_says_that_it_is_empty(tmp_path: Path, content: bytes):
+    library = tmp_path / "library"
+    library.mkdir()
+    (tmp_path / "empty.md").write_bytes(content)
+
+    with pytest.raises(MathSkillError, match="^The file is empty"):
+        handle_rpc("ingest", {"global_kb_root": str(library), "scope": "global", "source": str(tmp_path / "empty.md")})
+
+    assert counts(library) == (0, 0, 0)
+
+
+def test_library_folder_that_is_gone_is_refused_by_name_and_not_made_again(tmp_path: Path):
+    library = tmp_path / "volume" / "library"
+    library.mkdir(parents=True)
+    project = tmp_path / "project"
+    project.mkdir()
+    (tmp_path / "paper.md").write_text(PAPER, encoding="utf-8")
+    (project / "note.md").write_text(PAPER, encoding="utf-8")
+    request = {"global_kb_root": str(library), "scope": "global"}
+    in_project = {"global_kb_root": str(library), "project_root": str(project), "scope": "project"}
+    handle_rpc("ingest", {**request, "source": str(tmp_path / "paper.md")})
+    handle_rpc("ingest", {**in_project, "source": "note.md", "document_id": "note-v1"})
+    assert counts(library)[0] == 1
+
+    shutil.rmtree(tmp_path / "volume")  # as when the disk of the library is disconnected
+    shutil.rmtree(project)
+
+    for folder, target, requests in (
+        (
+            library,
+            request,
+            [
+                ("kb_stats", {}),
+                ("documents", {}),
+                ("cards", {}),
+                ("ingest", {"source": str(tmp_path / "paper.md")}),
+                ("batch_ingest", {"sources": [str(tmp_path / "paper.md")]}),
+                ("rebuild", {}),
+            ],
+        ),
+        (project, in_project, [("ingest", {"source": "note.md", "document_id": "note-v2"}), ("rebuild", {})]),
+    ):
+        for method, params in requests:
+            with pytest.raises(MathSkillError) as refusal:
+                handle_rpc(method, {**target, **params})
+            assert str(refusal.value) == f"The library folder does not exist: {folder}", method
+    assert not (tmp_path / "volume").exists() and not project.exists()
+
+    # A library is made where the user asks for one.
+    handle_rpc("init", {"project_root": str(library)})
+    assert counts(library) == (0, 0, 0)
+
+
+
+def test_doctor_checks_the_kernel_also_when_the_library_folder_is_gone(tmp_path: Path):
+    gone = tmp_path / "gone"
+    report = handle_rpc("doctor", {"global_kb_root": str(gone)})
+    assert report["status"] == "success"
+    assert report["versions"]["sympy"]
+    assert report["global_kb_stats"] is None
+    assert report["global_kb_error"] == f"The library folder does not exist: {gone}"
+    assert not gone.exists()
+
+    here = tmp_path / "here"
+    here.mkdir()
+    report = handle_rpc("doctor", {"global_kb_root": str(here)})
+    assert report["global_kb_stats"]["documents"] == 0
+    assert report["global_kb_error"] is None
+
+
+def test_show_says_that_a_library_could_not_look_rather_than_that_the_block_is_unknown(tmp_path: Path):
+    params, block_id = library_with_global_paper(tmp_path)
+    (tmp_path / "project" / "note.md").write_text("# Note\n\nGraf addition theorem.\n", encoding="utf-8")
+    handle_rpc("ingest", {**params, "scope": "project", "source": "note.md", "document_id": "note"})
+    record = tmp_path / "global" / "catalog" / "documents" / "paper.json"
+    record.write_text(record.read_text(encoding="utf-8").replace('"schema_version": 1', '"schema_version": 7'))
+
+    for hint in ("global", "project", None):
+        with pytest.raises(MathSkillError, match="explicit migration required"):
+            handle_rpc("show", {**params, "block_id": block_id, **({"kb_scope": hint} if hint else {})})
+    with pytest.raises(MathSkillError, match="explicit migration required"):
+        handle_rpc("show", {**params, "block_id": "0" * 32})

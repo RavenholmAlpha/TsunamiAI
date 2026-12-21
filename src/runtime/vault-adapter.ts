@@ -298,23 +298,6 @@ export function findVaultEntrypoint(
         "dist-electron",
         "vault-bundle.cjs",
       ),
-      path.resolve(
-        resourcesPath,
-        "upstream",
-        "vault",
-        "dist",
-        "src",
-        "core",
-        "index.js",
-      ),
-      path.resolve(
-        resourcesPath,
-        "upstream",
-        "vault",
-        "src",
-        "core",
-        "index.js",
-      ),
     );
   }
   // Prefer the installer-owned bundle whenever Electron exposes a resources

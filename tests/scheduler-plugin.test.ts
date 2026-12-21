@@ -34,7 +34,7 @@ describe("scheduler and plugin lifecycle", () => {
         missedPolicy: "catch-up-once",
       });
       const now = new Date();
-      const past = new Date(now.getTime() - 5_000);
+      const past = new Date(now.getTime() - 5 * 60_000);
       store.db
         .prepare("UPDATE schedules SET next_run_at = ? WHERE id IN (?, ?)")
         .run(past.toISOString(), skip.id, catchUp.id);

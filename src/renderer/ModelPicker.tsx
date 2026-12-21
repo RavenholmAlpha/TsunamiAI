@@ -55,6 +55,7 @@ export function ModelPicker({
   const rootRef = useRef<HTMLDivElement>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
   const popoverRef = useRef<HTMLDivElement>(null);
+  const searchRef = useRef<HTMLInputElement>(null);
   const composingRef = useRef(false);
   const optionRefs = useRef(new Map<string, HTMLButtonElement>());
   const enabled = useMemo(
@@ -101,6 +102,12 @@ export function ModelPicker({
   useLayoutEffect(() => {
     if (open) place();
   }, [open, place]);
+
+  // The popover is hidden until it is placed, and a hidden field takes no focus.
+  const placed = placement !== undefined;
+  useEffect(() => {
+    if (placed) searchRef.current?.focus();
+  }, [placed]);
 
   useEffect(() => {
     if (!open) {
@@ -221,8 +228,8 @@ export function ModelPicker({
       <div className="model-picker-search">
         <AppIcon name="search" size={13} />
         <input
+          ref={searchRef}
           type="search"
-          autoFocus
           onCompositionStart={() => {
             composingRef.current = true;
           }}

@@ -226,11 +226,14 @@ export class InteractionService {
     actor: string,
   ): PlanVersion {
     const plan = this.getPlan(id);
+    // An approval can be withdrawn until the plan is carried out.
+    const open =
+      plan?.status === "proposed" || (plan?.status === "approved" && !approved);
     if (
       !plan ||
       plan.version !== version ||
       plan.digest !== digest ||
-      plan.status !== "proposed" ||
+      !open ||
       !actor.trim()
     )
       throw new Error(
@@ -254,6 +257,19 @@ export class InteractionService {
     version: number,
     digest: string,
   ): PlanVersion {
+    const plan = this.approvedPlan(id, sessionId, version, digest);
+    plan.status = "consumed";
+    this.store.saveDocument("plan", id, plan);
+    return plan;
+  }
+
+  /** The plan that the user has approved in this version; anything else is refused. */
+  approvedPlan(
+    id: string,
+    sessionId: string,
+    version: number,
+    digest: string,
+  ): PlanVersion {
     const plan = this.getPlan(id);
     if (
       !plan ||
@@ -263,8 +279,6 @@ export class InteractionService {
       plan.status !== "approved"
     )
       throw new Error("PLAN_NOT_APPROVED: current version must be approved");
-    plan.status = "consumed";
-    this.store.saveDocument("plan", id, plan);
     return plan;
   }
 }

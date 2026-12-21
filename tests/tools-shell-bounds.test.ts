@@ -6,7 +6,12 @@ it("scrubs credentials and bounds run_command output", async () => {
   const controller = new AbortController();
   const result = await executeTool(
     "run_command",
-    { command: "Write-Output ('x' * 1200000)" },
+    {
+      command:
+        process.platform === "win32"
+          ? "Write-Output ('x' * 1200000)"
+          : "head -c 1200000 /dev/zero | tr '\\0' x",
+    },
     {
       cwd: process.cwd(),
       permissionMode: "auto",

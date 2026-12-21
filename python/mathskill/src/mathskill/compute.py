@@ -13,10 +13,10 @@ Supports:
 
 from __future__ import annotations
 
+from collections.abc import Callable
 import json
 import math
 import subprocess
-import sys
 import warnings
 
 import numpy as np
@@ -38,6 +38,7 @@ from .sci_ops import (
     execute_solve_equation,
     expr_to_latex,
 )
+from .workers import python_command, run_process
 from .transforms import (
     execute_integral_transform,
     execute_series_sum,
@@ -778,7 +779,7 @@ def execute_task(task: dict) -> dict:
     return response
 
 
-def run_task(task: dict, timeout: float = 30) -> dict:
+def run_task(task: dict, timeout: float = 30, should_stop: Callable[[], bool] = lambda: False) -> dict:
     """Execute arbitrary tasks in a subprocess, with a wall-clock deadline."""
     if not isinstance(timeout, (int, float)) or isinstance(timeout, bool) or not math.isfinite(timeout) or timeout <= 0:
         raise ValueError("timeout must be finite and positive")
@@ -789,13 +790,11 @@ def run_task(task: dict, timeout: float = 30) -> dict:
     if len(payload) > MAX_TASK_BYTES:
         return {"status": "error", "error": {"type": "ValueError", "message": "task is too large"}}
     try:
-        child = subprocess.run(
-            [sys.executable, "-m", "mathskill.compute_worker"],
-            input=payload,
-            text=True,
-            capture_output=True,
+        child = run_process(
+            python_command("mathskill.compute_worker"),
+            input=payload.encode("ascii"),
             timeout=timeout,
-            check=False,
+            should_stop=should_stop,
         )
     except subprocess.TimeoutExpired:
         return {"status": "error", "error": {"type": "TimeoutError", "message": "task timed out"}}

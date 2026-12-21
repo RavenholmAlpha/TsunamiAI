@@ -154,6 +154,33 @@ describe("UI readability repair", { timeout: 20000 }, () => {
             ? "可信本机，无系统隔离"
             : "Trusted local, no OS isolation",
         );
+        // Both rows stay on one line, so the words must also fit in it.
+        for (const row of [current, next])
+          expect(
+            await row.evaluate((element) => {
+              const line = element
+                .querySelector(".policy-summary")!
+                .getBoundingClientRect();
+              const walker = document.createTreeWalker(
+                element.querySelector(".policy-summary")!,
+                NodeFilter.SHOW_TEXT,
+                (node) =>
+                  /无系统隔离|no OS isolation/.test(node.textContent ?? "")
+                    ? NodeFilter.FILTER_ACCEPT
+                    : NodeFilter.FILTER_SKIP,
+              );
+              const text = walker.nextNode()!;
+              const range = document.createRange();
+              range.selectNodeContents(text);
+              const words = range.getBoundingClientRect();
+              const box = text.parentElement!;
+              return (
+                box.scrollWidth <= box.clientWidth &&
+                words.left >= line.left &&
+                words.right <= line.right
+              );
+            }),
+          ).toBe(true);
         expect(await current.innerText()).toContain(
           language === "zh-CN" ? "Token上限" : "Token limit",
         );

@@ -38,9 +38,16 @@ import {
   isContextMode,
   isRunnableContextMode,
   normalizeThinkingLevel,
+  PRODUCT,
 } from "../shared/contracts.js";
+import { explainProviderError } from "../shared/provider-error.js";
 import { providerRevision } from "../shared/provider-revision.js";
 import type { SciSolveReportListItem } from "../shared/sci-report-contracts.js";
+import {
+  reportOfSession,
+  reportStatusLabel,
+  reportStatusMark,
+} from "../shared/sci-report-labels.js";
 import {
   type AppearanceConfig,
   AppearanceSettingsView,
@@ -84,6 +91,7 @@ import { ExecutionPolicyBar } from "./ExecutionPolicyBar";
 import { formatDuration, formatTokens } from "./format";
 import { GoalPanel, type GoalPanelCopy } from "./GoalPanel";
 import { parseGitStatus } from "./gitUtils";
+import { HostStatusBanner, useHostInterruption } from "./HostStatusBanner";
 import { MaintenanceSettings } from "./MaintenanceSettings";
 import { MarkdownMessage } from "./MarkdownMessage";
 import { McpSettings, type McpSettingsCopy } from "./McpSettings";
@@ -93,16 +101,18 @@ import { MessageContentReader } from "./MessageContentReader";
 import { MessageQueuePanel } from "./MessageQueuePanel";
 import { ModelManagement } from "./ModelManagement";
 import { ModelPicker } from "./ModelPicker";
-import { applyMention, parseMentionQuery, rankMentions } from "./mentions";
+import { applyMention, parseMentionQuery } from "./mentions";
 import {
   createLockedMessageSubmission,
   type MessageSubmission,
   readMessageSubmissions,
   removeMessageSubmission,
+  UnconfirmedSubmissionError,
 } from "./messageSubmissions";
 import { INITIAL_WINDOW, WINDOW_PAGE, windowMessages } from "./messageWindow";
 import { PluginAvailabilityControls } from "./PluginAvailabilityControls.js";
 import { RightDock } from "./RightDock";
+import { type RewindResult, rewindQuestion } from "./rewind";
 import {
   DOCK_MIN_WIDTH,
   type DockPanelId,
@@ -115,11 +125,16 @@ import {
   InlineSciToolResult,
   parseInlineSciResult,
 } from "./sci/InlineSciToolResult";
+import { LoadFailure } from "./sci/LoadFailure";
+import { useLoaded } from "./sci/libraryData";
+import { markTaskEnded } from "./sci/libraryTasks";
+import { Tex } from "./sci/ReportPanel";
 import { SciKernelSettings } from "./sci/SciKernelSettings";
 import { useSessionDrafts } from "./sessionDrafts";
 import {
   completeSlashInput,
   filterSlashCommands,
+  parseModePrompt,
   parseSlashQuery,
   type SlashCommand,
 } from "./slashCommands";
@@ -144,10 +159,18 @@ import {
 } from "./ui";
 import { ContextMenu, type ContextMenuItem } from "./ui/ContextMenu";
 import {
+  type OperationState,
+  type RequestFailure,
+  RequestFailureBanner,
+} from "./ui/RequestFailureBanner";
+import {
+  describeFailure,
+  failureOutcome,
+  failureReason,
   operationMetadata,
   TechnicalErrorDetails,
-  userFacingError,
 } from "./ui/TechnicalErrorDetails";
+import { useMentions } from "./useMentions";
 import { type HistoryRequest, useSessionHistory } from "./useSessionHistory";
 import type { VaultGraphPanelCopy } from "./VaultGraphPanel";
 import type { WorkstationPanelCopy } from "./WorkstationPanel";
@@ -1164,9 +1187,15 @@ function requestDockHost(
 
 export default function App() {
   const [snapshot, setSnapshot] = useState<AppSnapshot | undefined>();
-  const [language, setLanguage] = useState<Language>("zh-CN");
+  // The settings are not known before the background service answers.
+  const [language, setLanguage] = useState<Language>(() =>
+    localStorage.getItem("tsunami_language") === "en-US" ? "en-US" : "zh-CN",
+  );
   const languageRef = useRef(language);
   languageRef.current = language;
+  useEffect(() => {
+    localStorage.setItem("tsunami_language", language);
+  }, [language]);
   const [theme, setTheme] = useState<ThemeMode>("system");
   const [appearanceConfig, setAppearanceConfig] = useState<AppearanceConfig>(
     () => {
@@ -1359,9 +1388,47 @@ export default function App() {
     DockFocusHint | undefined
   >();
   const [reportExpanded, setReportExpanded] = useState(false);
-  const [projectReports, setProjectReports] = useState<
-    SciSolveReportListItem[]
-  >([]);
+  const projectReports = useLoaded(
+    useCallback(async () => {
+      const res = await window.tsunami.request("sciReportsList", {
+        projectId: selectedProject,
+      });
+      const list = (res as { reports?: SciSolveReportListItem[] })?.reports;
+      return Array.isArray(list) ? list : [];
+    }, [selectedProject]),
+    Boolean(selectedProject),
+  );
+  const { data: reports = [], reload: reloadReports } = projectReports;
+  useEffect(
+    () =>
+      subscribeHostEvents((event) => {
+        if (
+          selectedProject &&
+          event.type === "sci.report.updated" &&
+          event.projectId === selectedProject
+        )
+          void reloadReports();
+      }),
+    [selectedProject, reloadReports],
+  );
+  const sessionReport = reportOfSession(reports, workspaceSelection.sessionId);
+  const [chosenReportId, setChosenReportId] = useState<string>();
+  useEffect(
+    () => setChosenReportId(undefined),
+    [workspaceSelection.projectId, workspaceSelection.sessionId],
+  );
+  /** The report in the panel: the one of the conversation, unless the user chose another. */
+  const openReportId = (
+    reports.find((report) => report.reportId === chosenReportId) ??
+    sessionReport
+  )?.reportId;
+  const chooseReport = useCallback(
+    (reportId: string) =>
+      setChosenReportId(
+        reportId === sessionReport?.reportId ? undefined : reportId,
+      ),
+    [sessionReport?.reportId],
+  );
   const [dockRevealToast, setDockRevealToast] = useState<
     { panel: DockPanelId; text: string } | undefined
   >();
@@ -1389,7 +1456,6 @@ export default function App() {
       focus?: {
         runId?: string;
         blockId?: string;
-        reportId?: string;
         browserUrl?: string;
         preferredWidth?: number;
       },
@@ -1401,16 +1467,10 @@ export default function App() {
         delete next[panel];
         return next;
       });
-      if (
-        focus?.runId ||
-        focus?.blockId ||
-        focus?.reportId ||
-        focus?.browserUrl
-      ) {
+      if (focus?.runId || focus?.blockId || focus?.browserUrl) {
         setDockFocusHint((prev) => ({
           runId: focus.runId ?? prev?.runId,
           blockId: focus.blockId ?? prev?.blockId,
-          reportId: focus.reportId ?? prev?.reportId,
           browserUrl: focus.browserUrl ?? prev?.browserUrl,
           seq: (prev?.seq ?? 0) + 1,
         }));
@@ -1451,35 +1511,15 @@ export default function App() {
   );
 
   const openSolveReport = useCallback(
-    (reportId?: string, expand = false) => {
+    (reportId: string, expand = false) => {
       setMode("solve");
       setView("workspace");
-      openDockTarget("report", { reportId, preferredWidth: 580 });
+      chooseReport(reportId);
+      openDockTarget("report", { preferredWidth: 580 });
       if (expand) setReportExpanded(true);
     },
-    [openDockTarget],
+    [chooseReport, openDockTarget],
   );
-
-  useEffect(() => {
-    if (!selectedProject) {
-      setProjectReports([]);
-      return;
-    }
-    let alive = true;
-    void window.tsunami
-      .request("sciReportsList", { projectId: selectedProject })
-      .then((res) => {
-        if (!alive) return;
-        const list = (res as { reports?: SciSolveReportListItem[] })?.reports;
-        setProjectReports(Array.isArray(list) ? list : []);
-      })
-      .catch(() => {
-        if (alive) setProjectReports([]);
-      });
-    return () => {
-      alive = false;
-    };
-  }, [selectedProject]);
 
   const handleManualPanelChange = useCallback(
     (panel: DockPanelId | undefined) => {
@@ -1553,7 +1593,14 @@ export default function App() {
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [windowSize, setWindowSize] = useState(INITIAL_WINDOW);
   const { confirm, dialog: confirmDialog } = useConfirm();
-  const [error, setError] = useState<string>();
+  const [failure, setFailure] = useState<RequestFailure>();
+  const setError = useCallback(
+    (reason: string | undefined) =>
+      setFailure(reason === undefined ? undefined : { reason }),
+    [],
+  );
+  /** Why the state of the Host could not be read; gone as soon as it can. */
+  const [refreshError, setRefreshError] = useState<string>();
   const [approvalQueue, setApprovalQueue] = useState<readonly RunEvent[]>([]);
   const refreshBuffers = useRef(new Set<RunEvent[]>());
   const refreshVersion = useRef(0);
@@ -1654,7 +1701,7 @@ export default function App() {
     }
   }, [rightPanel, rightDockWidth]);
 
-  const refresh = useCallback(async () => {
+  const refreshInBackground = useCallback(async () => {
     const version = ++refreshVersion.current;
     const buffer: RunEvent[] = [];
     refreshBuffers.current.add(buffer);
@@ -1758,16 +1805,23 @@ export default function App() {
         );
       });
       setThinkingLevel(normalizeThinkingLevel(value.settings.thinkingLevel));
-      setError(undefined);
+      setRefreshError(undefined);
     } catch (reason) {
       if (version === refreshVersion.current) {
         setConnection("offline");
-        setError(reason instanceof Error ? reason.message : String(reason));
+        setRefreshError(
+          reason instanceof Error ? reason.message : String(reason),
+        );
       }
     } finally {
       refreshBuffers.current.delete(buffer);
     }
   }, [acceptSubmission]);
+  /** After something the user did has worked, an older failure is no longer of interest. */
+  const refresh = useCallback(() => {
+    setFailure(undefined);
+    return refreshInBackground();
+  }, [refreshInBackground]);
   useEffect(() => {
     void window.tsunami?.isWindowMaximized?.().then((max) => {
       if (typeof max === "boolean") setIsMaximized(max);
@@ -1807,6 +1861,12 @@ export default function App() {
     return () => window.removeEventListener("keydown", handleKeyDown);
   }, []);
 
+  useEffect(
+    () => window.tsunami.onOpenSettings?.(() => setView("settings")),
+    [],
+  );
+  const hostInterruption = useHostInterruption(refreshInBackground);
+
   useEffect(() => {
     if (!isNarrow || !sidebarOpen) return;
     const closeOnEscape = (event: KeyboardEvent) => {
@@ -1834,6 +1894,8 @@ export default function App() {
       if (isBufferedEvent(event))
         setEvents((current) => [...current.slice(-199), event]);
       setApprovalQueue((current) => reduceApprovals(current, event));
+      if (event.type === "sci.task.finished" && !event.payload.lost)
+        markTaskEnded(String(event.payload.jobId));
       const dockDecision = resolveDockReveal(event, {
         activeProjectId: selectionRef.current.projectId,
         activeSessionId: selectionRef.current.sessionId,
@@ -1851,29 +1913,14 @@ export default function App() {
         if (
           dockDecision.focusRunId ||
           dockDecision.focusBlockId ||
-          dockDecision.focusReportId ||
           dockDecision.browserUrl
         ) {
           setDockFocusHint((prev) => ({
             runId: dockDecision.focusRunId ?? prev?.runId,
             blockId: dockDecision.focusBlockId ?? prev?.blockId,
-            reportId: dockDecision.focusReportId ?? prev?.reportId,
             browserUrl: dockDecision.browserUrl ?? prev?.browserUrl,
             seq: (prev?.seq ?? 0) + 1,
           }));
-        }
-        if (event.type === "sci.report.updated") {
-          const pid = event.projectId ?? selectionRef.current.projectId;
-          if (pid) {
-            void window.tsunami
-              .request("sciReportsList", { projectId: pid })
-              .then((res) => {
-                const list = (res as { reports?: SciSolveReportListItem[] })
-                  ?.reports;
-                if (Array.isArray(list)) setProjectReports(list);
-              })
-              .catch(() => undefined);
-          }
         }
         if (event.type === "sci.kb.grounded") {
           const sid = event.sessionId ?? selectionRef.current.sessionId;
@@ -1916,7 +1963,6 @@ export default function App() {
           openDockTarget(dockDecision.panel, {
             runId: dockDecision.focusRunId,
             blockId: dockDecision.focusBlockId,
-            reportId: dockDecision.focusReportId,
             browserUrl: dockDecision.browserUrl,
             preferredWidth: dockDecision.preferredWidth,
           });
@@ -1951,8 +1997,16 @@ export default function App() {
         event.type === "replay.gap" ||
         event.type === "approval.created"
       )
-        void refresh();
-      notifyIfBackground(event);
+        void refreshInBackground();
+      // One window speaks for the app; session windows get the same events.
+      if (!standaloneSessionId)
+        notifyIfBackground(event, () => {
+          void window.tsunami.showWindow?.();
+          if (!event.sessionId) return;
+          setView("workspace");
+          if (event.projectId) setSelectedProject(event.projectId);
+          setSelectedSession(event.sessionId);
+        });
       if (
         [
           "run.finished",
@@ -1970,7 +2024,7 @@ export default function App() {
         if (event.sessionId) {
           setRunningSessionIds((prev) => new Set(prev).add(event.sessionId!));
         }
-        void refresh();
+        void refreshInBackground();
       }
       if (
         [
@@ -1986,6 +2040,8 @@ export default function App() {
           "provider.updated",
           "goal.updated",
           "message.queue.updated",
+          "schedule.failed",
+          "schedule.needs_configuration",
         ].includes(event.type)
       ) {
         if (
@@ -2004,13 +2060,14 @@ export default function App() {
             return next;
           });
         }
-        void refresh();
+        void refreshInBackground();
       }
       if (
         event.type === "oauth.auth_url" &&
         typeof event.payload.url === "string"
       ) {
-        void window.tsunami.openExternal(event.payload.url);
+        if (!standaloneSessionId)
+          void window.tsunami.openExternal(event.payload.url);
         setError(copy[languageRef.current].oauthStarted);
       }
       if (event.type === "oauth.device_code") {
@@ -2022,7 +2079,8 @@ export default function App() {
             userCode: event.payload.userCode,
             verificationUri: event.payload.verificationUri,
           });
-          void window.tsunami.openExternal(event.payload.verificationUri);
+          if (!standaloneSessionId)
+            void window.tsunami.openExternal(event.payload.verificationUri);
         }
       }
       if (
@@ -2044,8 +2102,8 @@ export default function App() {
         });
       }
     });
-    void refresh();
-    const reconnect = () => void refresh();
+    const reconnect = () => void refreshInBackground();
+    reconnect();
     window.addEventListener("online", reconnect);
     window.addEventListener("focus", reconnect);
     const timer = window.setInterval(reconnect, 15000);
@@ -2055,7 +2113,13 @@ export default function App() {
       window.removeEventListener("focus", reconnect);
       window.clearInterval(timer);
     };
-  }, [refresh, applyOAuthStatus, openDockTarget, showRevealToast]);
+  }, [
+    refresh,
+    applyOAuthStatus,
+    openDockTarget,
+    showRevealToast,
+    standaloneSessionId,
+  ]);
   useEffect(() => {
     const isDark =
       theme === "dark" ||
@@ -2198,10 +2262,10 @@ export default function App() {
         });
         setActiveDiffContent(typeof diff === "string" ? diff : "");
       } catch (e) {
-        setActiveDiffContent(e instanceof Error ? e.message : String(e));
+        setActiveDiffContent(describeFailure(e, language));
       }
     },
-    [project?.id],
+    [project?.id, language],
   );
   const sessions = useMemo(
     () =>
@@ -2211,6 +2275,19 @@ export default function App() {
   const session = sessions.find(
     (item) => item.id === workspaceSelection.sessionId,
   );
+  const sessionTitle =
+    session &&
+    getSessionDisplayTitle(
+      session,
+      snapshot?.messages,
+      language === "zh-CN" ? "新会话" : "New session",
+    );
+  // The Window menu and the task switchers list windows by their titles.
+  useEffect(() => {
+    document.title = sessionTitle
+      ? `${sessionTitle} — ${PRODUCT.name}`
+      : PRODUCT.name;
+  }, [sessionTitle]);
   useEffect(() => {
     if (!project || !session || standaloneSessionId) return;
     const params = new URLSearchParams(window.location.hash.slice(1));
@@ -2600,26 +2677,45 @@ export default function App() {
     standaloneSessionId,
   ]);
   const rewindRun = useCallback(
-    async (runId: string) => {
+    async (runId: string, undo?: string) => {
       const zh = language === "zh-CN";
-      if (
-        !(await confirm({
-          title: zh ? "回退项目文件？" : "Rewind project files?",
-          description: zh
-            ? "将项目文件恢复到这次运行开始前的状态。之后新建的文件会被删除，被忽略的文件不受影响。"
-            : "Restore project files to how they were before this run. Files created since then are deleted; ignored files are untouched.",
-          danger: true,
-          confirmLabel: zh ? "回退" : "Rewind",
-          cancelLabel: zh ? "取消" : "Cancel",
-        }))
-      )
-        return;
+      const target = { runId, ...(undo ? { undo } : {}) };
       try {
-        const result = (await window.tsunami.request("rewindRun", {
-          runId,
-        })) as { ok?: boolean; message?: string };
-        if (!result?.ok) setError(result?.message ?? "Rewind failed");
-        void refresh();
+        const changes = (await window.tsunami.request("rewindRun", {
+          ...target,
+          preview: true,
+        })) as RewindResult;
+        if (!changes.ok) {
+          setError(changes.message);
+          return;
+        }
+        const label = undo
+          ? zh
+            ? "撤销回退"
+            : "Undo rewind"
+          : zh
+            ? "回退"
+            : "Rewind";
+        if (
+          !(await confirm({
+            title: undo
+              ? `${label}${zh ? "？" : "?"}`
+              : zh
+                ? "把项目文件回退到这次运行开始前？"
+                : "Rewind project files to before this run?",
+            description: rewindQuestion(changes, language),
+            danger: true,
+            confirmLabel: label,
+            cancelLabel: zh ? "取消" : "Cancel",
+          }))
+        )
+          return;
+        const result = (await window.tsunami.request(
+          "rewindRun",
+          target,
+        )) as RewindResult;
+        if (!result.ok) setError(result.message);
+        void refreshInBackground();
       } catch (reason) {
         setError(reason instanceof Error ? reason.message : String(reason));
       }
@@ -2658,19 +2754,46 @@ export default function App() {
 
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const scrollContainerRef = useRef<HTMLElement>(null);
+  const showPlan = () => {
+    const plan = scrollContainerRef.current?.querySelector<HTMLDetailsElement>(
+      ".collaboration-plan",
+    );
+    if (!plan) return;
+    plan.open = true;
+    plan
+      .querySelector(".collaboration-plan-actions")
+      ?.scrollIntoView({ block: "center" });
+  };
 
   // Follow new output only while the user is at the bottom; scrolling up to
   // read history stops the view from being pulled back down.
   const stickToBottomRef = useRef(true);
+  const [scrollView, setScrollView] = useState<HTMLElement | null>(null);
+  const holdScrollView = useCallback((view: HTMLElement | null) => {
+    scrollContainerRef.current = view;
+    setScrollView(view);
+  }, []);
   useEffect(() => {
-    const el = scrollContainerRef.current;
-    if (!el) return;
+    if (!scrollView) return;
+    let top = scrollView.scrollTop;
     const onScroll = () => {
-      stickToBottomRef.current = isNearBottom(el);
+      const isUp = scrollView.scrollTop < top;
+      top = scrollView.scrollTop;
+      // The end also gets out of view when something below the conversation takes its room.
+      if (isUp || isNearBottom(scrollView))
+        stickToBottomRef.current = isNearBottom(scrollView);
     };
-    el.addEventListener("scroll", onScroll, { passive: true });
-    return () => el.removeEventListener("scroll", onScroll);
-  });
+    const onResize = new ResizeObserver(() => {
+      if (stickToBottomRef.current)
+        scrollView.scrollTop = scrollView.scrollHeight;
+    });
+    scrollView.addEventListener("scroll", onScroll, { passive: true });
+    onResize.observe(scrollView);
+    return () => {
+      scrollView.removeEventListener("scroll", onScroll);
+      onResize.disconnect();
+    };
+  }, [scrollView]);
   useEffect(() => {
     if (!stickToBottomRef.current) return;
     const el = scrollContainerRef.current;
@@ -2680,6 +2803,8 @@ export default function App() {
     sessionEvents.length,
     currentRun?.id,
     streamingText?.text.length,
+    // The questions below the conversation take some of its height.
+    approvalQueue.length,
   ]);
 
   const windowed = useMemo(
@@ -2690,6 +2815,11 @@ export default function App() {
   useEffect(() => {
     setWindowSize(INITIAL_WINDOW);
   }, [selectedSession]);
+  // Opening a session continues in its mode, until the user chooses another one. A goal is
+  // continued from its own panel.
+  useEffect(() => {
+    if (session) setMode(session.mode === "goal" ? "execute" : session.mode);
+  }, [session?.id]);
 
   // Immediate jump to bottom when switching session
   useEffect(() => {
@@ -2699,37 +2829,6 @@ export default function App() {
         scrollContainerRef.current.scrollHeight;
     }
   }, [selectedSession]);
-
-  // A pending approval is a blocking question, but the transcript keeps pinning
-  // itself to the newest output. Reveal the approval card once per request so it
-  // cannot arrive off-screen.
-  const approvalRevealRef = useRef<string | undefined>(undefined);
-  useEffect(() => {
-    const first = approvalQueue[0];
-    const id = first ? String(first.payload.approvalId ?? "") : "";
-    if (!id) {
-      approvalRevealRef.current = undefined;
-      return;
-    }
-    if (approvalRevealRef.current === id) return;
-    approvalRevealRef.current = id;
-    stickToBottomRef.current = false;
-    let timer: number | undefined;
-    const raf = requestAnimationFrame(() => {
-      scrollContainerRef.current?.scrollTo({ top: 0, behavior: "smooth" });
-      // The transcript grows underneath as history lands and scroll anchoring
-      // can pull the view back down; re-assert once the layout settles.
-      timer = window.setTimeout(() => {
-        stickToBottomRef.current = false;
-        if (scrollContainerRef.current)
-          scrollContainerRef.current.scrollTop = 0;
-      }, 320);
-    });
-    return () => {
-      cancelAnimationFrame(raf);
-      if (timer !== undefined) window.clearTimeout(timer);
-    };
-  }, [approvalQueue]);
 
   async function addProject(): Promise<void> {
     const rootPath = await window.tsunami.pickProject();
@@ -2816,6 +2915,12 @@ export default function App() {
 
   async function send(): Promise<void> {
     if ((!input.trim() && attachedFiles.length === 0) || !session) return;
+    const command = parseModePrompt(input);
+    if ((command?.mode ?? mode) === "goal") {
+      if (command) setInput(command.prompt);
+      setShowGoal(true);
+      return;
+    }
     if (attachedFiles.some((file) => file.id.startsWith("pending_"))) {
       setError(
         language === "zh-CN"
@@ -2824,22 +2929,70 @@ export default function App() {
       );
       return;
     }
-    const prompt =
+    const typed =
       input.trim() ||
       (language === "zh-CN"
         ? "请查看附带的图片。"
         : "Please inspect the attached image.");
     const attachmentIds = attachedFiles.map((file) => file.id);
-    rememberPrompt(prompt);
-    await dispatchPrompt(session.id, prompt, attachmentIds);
+    rememberPrompt(typed);
+    if (command) {
+      handleModeChange(command.mode);
+      setInput(command.prompt);
+    }
+    await dispatchPrompt(session.id, command?.prompt ?? typed, {
+      attachmentIds,
+      promptMode: command?.mode,
+    });
+  }
+
+  function forgetSubmission(submission: MessageSubmission): void {
+    removeMessageSubmission(window.localStorage, submission);
+    setUnconfirmedSubmissions(readMessageSubmissions(window.localStorage));
+  }
+
+  /** Once the Host has answered, it either has a message or will never get it. */
+  async function settleSubmission(
+    submission: MessageSubmission,
+  ): Promise<"succeeded" | "not_started"> {
+    if (
+      await window.tsunami.request("getQueuedMessage", { id: submission.id })
+    ) {
+      void refreshInBackground();
+      return "succeeded";
+    }
+    forgetSubmission(submission);
+    return "not_started";
+  }
+
+  async function queryFailure(
+    { submission }: RequestFailure,
+    operationId: string,
+  ): Promise<OperationState> {
+    const operation = (await window.tsunami.request("getOperation", {
+      operationId,
+    })) as OperationState;
+    if (operation.outcome === "pending") return operation;
+    if (submission)
+      return { ...operation, outcome: await settleSubmission(submission) };
+    if (operation.outcome === "succeeded") void refreshInBackground();
+    return operation;
   }
 
   async function dispatchPrompt(
     sessionId: string,
     prompt: string,
-    attachmentIds: string[] = [],
-    clearInput = true,
-    original?: MessageSubmission,
+    {
+      attachmentIds = [],
+      promptMode = mode,
+      clearInput = true,
+      original,
+    }: {
+      attachmentIds?: string[];
+      promptMode?: AgentMode;
+      clearInput?: boolean;
+      original?: MessageSubmission;
+    },
   ): Promise<boolean> {
     if (inFlightSubmissions.current.has(sessionId)) return false;
     const target = snapshot?.sessions.find((item) => item.id === sessionId);
@@ -2853,36 +3006,56 @@ export default function App() {
     }
     inFlightSubmissions.current.add(sessionId);
     setIsSending(true);
+    setFailure(undefined);
+    const saved = readMessageSubmissions(window.localStorage);
+    let submission = original;
     try {
       const provider = snapshot?.providers.find(
         (item) => item.id === activeProviderId,
       );
-      const submission =
-        original ??
-        (await createLockedMessageSubmission({
-          sessionId,
-          projectId: target.projectId,
-          prompt,
-          mode,
-          permissionMode: permission,
-          executionMode,
-          providerId: activeProviderId,
-          providerVersion: provider ? providerRevision(provider) : undefined,
-          attachmentIds,
-          clearInput,
-        }));
+      submission ??= await createLockedMessageSubmission({
+        sessionId,
+        projectId: target.projectId,
+        prompt,
+        mode: promptMode,
+        permissionMode: permission,
+        executionMode,
+        providerId: activeProviderId,
+        providerVersion: provider ? providerRevision(provider) : undefined,
+        attachmentIds,
+        clearInput,
+      });
       setUnconfirmedSubmissions(readMessageSubmissions(window.localStorage));
       const accepted = await window.tsunami.request("enqueueMessage", {
         ...submission,
       });
       if ((accepted as { status?: string })?.status !== "cancelled")
         acceptSubmission(submission);
-      removeMessageSubmission(window.localStorage, submission);
-      setUnconfirmedSubmissions(readMessageSubmissions(window.localStorage));
+      forgetSubmission(submission);
+      // The panel follows the problem that the user has asked now.
+      if (submission.mode === "solve") setChosenReportId(undefined);
       await refresh();
       return true;
     } catch (reason) {
-      setError(reason instanceof Error ? reason.message : String(reason));
+      let outcome = failureOutcome(reason);
+      if (submission && outcome === "not_started" && !saved[submission.id])
+        forgetSubmission(submission);
+      else if (submission && outcome && outcome !== "unanswered")
+        outcome = await settleSubmission(submission).catch(() => outcome);
+      setFailure({
+        reason:
+          language === "zh-CN" && reason instanceof UnconfirmedSubmissionError
+            ? "上一条消息是否已发送还没有确认。请先在输入框上方重试或取消它，再发送新的消息。"
+            : reason instanceof Error
+              ? reason.message
+              : String(reason),
+        outcome,
+        submission,
+        ...(clearInput &&
+        (parseModePrompt(input)?.prompt ?? input.trim()) === prompt
+          ? { draftSessionId: sessionId }
+          : {}),
+      });
       return false;
     } finally {
       inFlightSubmissions.current.delete(sessionId);
@@ -2891,7 +3064,7 @@ export default function App() {
   }
   async function sendDockPrompt(prompt: string): Promise<boolean> {
     if (!session) return false;
-    return dispatchPrompt(session.id, prompt, [], false);
+    return dispatchPrompt(session.id, prompt, { clearInput: false });
   }
   async function saveProvider(data: Record<string, unknown>): Promise<void> {
     try {
@@ -2981,7 +3154,12 @@ export default function App() {
         setError(undefined);
         return false;
       }
-      setError(result.error ?? "ChatGPT login did not complete");
+      setError(
+        result.error ??
+          (language === "zh-CN"
+            ? "ChatGPT 登录没有完成"
+            : "ChatGPT login did not complete"),
+      );
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : String(reason));
     }
@@ -2999,7 +3177,13 @@ export default function App() {
         status: OAuthStatus;
       };
       applyOAuthStatus(credentialRef, result.status);
-      if (!result.ok) setError(result.error ?? "ChatGPT logout failed");
+      if (!result.ok)
+        setError(
+          result.error ??
+            (language === "zh-CN"
+              ? "ChatGPT 退出登录失败"
+              : "ChatGPT logout failed"),
+        );
       else setError(undefined);
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : String(reason));
@@ -3374,9 +3558,16 @@ export default function App() {
   }
   async function diagnoseSkill(id: string): Promise<void> {
     try {
-      const result = await window.tsunami.request("skillDiagnostics", { id });
+      const problems = (await window.tsunami.request("skillDiagnostics", {
+        id,
+      })) as Array<{ message: string; path?: string }>;
       setError(
-        typeof result === "string" ? result : JSON.stringify(result, null, 2),
+        problems
+          .map(({ message, path }) => (path ? `${path}: ${message}` : message))
+          .join("\n") ||
+          (language === "zh-CN"
+            ? "没有发现技能的问题。"
+            : "No problems with the skills were found."),
       );
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : String(reason));
@@ -3450,13 +3641,22 @@ export default function App() {
       .catch(() => {});
   }
 
-  if (!snapshot && !error)
+  if (!snapshot && !refreshError)
     return (
       <div className="loading-screen">
         <span className="wordmark">TSUNAMI</span>
         <span className="loading-dot" />
+        {hostInterruption && (
+          <HostStatusBanner
+            interruption={hostInterruption}
+            language={language}
+            starting
+          />
+        )}
       </div>
     );
+  // The last snapshot says "ready" also while the Host no longer answers.
+  const hostAnswers = snapshot?.host.status === "ready" && !hostInterruption;
   const workflowNav = (
     <TaskWorkflowNav
       language={language}
@@ -3525,9 +3725,9 @@ export default function App() {
           />
           <span className="titlebar-brand">TSUNAMI</span>
           <span
-            className={`host-dot ${snapshot?.host.status === "ready" ? "ready" : ""}`}
+            className={`host-dot ${hostAnswers ? "ready" : ""}`}
             title={
-              snapshot?.host.status === "ready"
+              snapshot && hostAnswers
                 ? snapshot.host.securityWarnings?.length
                   ? `${t.hostReady}\n${snapshot.host.securityWarnings.join("\n")}`
                   : t.hostReady
@@ -3549,15 +3749,7 @@ export default function App() {
             <AppIcon name="search" size={12} />
             <span className="titlebar-title-text">
               {project
-                ? `${project.name}${
-                    session
-                      ? ` — ${getSessionDisplayTitle(
-                          session,
-                          snapshot?.messages,
-                          language === "zh-CN" ? "新会话" : "New session",
-                        )}`
-                      : ""
-                  }`
+                ? `${project.name}${sessionTitle ? ` — ${sessionTitle}` : ""}`
                 : language === "zh-CN"
                   ? "搜索命令或会话…"
                   : "Search commands or sessions…"}
@@ -4079,7 +4271,8 @@ export default function App() {
                             </div>
                           );
                         })}
-                        {projectReports.length > 0 && (
+                        {(reports.length > 0 ||
+                          projectReports.error !== undefined) && (
                           <div className="sidebar-reports-section">
                             <div className="sidebar-reports-label">
                               <span>
@@ -4087,29 +4280,43 @@ export default function App() {
                                   ? "归档报告 · REPORTS"
                                   : "REPORTS ARCHIVE"}
                               </span>
-                              <small>{projectReports.length}</small>
+                              <small>{projectReports.data?.length}</small>
                             </div>
-                            {projectReports.slice(0, 6).map((rep) => (
+                            <LoadFailure
+                              loaded={projectReports}
+                              what={
+                                language === "zh-CN"
+                                  ? "解题报告列表"
+                                  : "The list of solve reports"
+                              }
+                              language={language}
+                            />
+                            {reports.slice(0, 6).map((rep) => (
                               <button
                                 key={rep.reportId}
                                 type="button"
-                                className={`sidebar-report-item${dockFocusHint?.reportId === rep.reportId && rightPanel === "report" ? " active" : ""}`}
+                                className={`sidebar-report-item${openReportId === rep.reportId && rightPanel === "report" ? " active" : ""}`}
                                 onClick={() =>
                                   openSolveReport(rep.reportId, false)
                                 }
                                 title={rep.title}
                               >
                                 <span
-                                  className={`sidebar-report-dot ${rep.status === "completed" ? "done" : "live"}`}
+                                  className={`sidebar-report-dot ${reportStatusMark(rep.status)}`}
                                   aria-hidden="true"
                                 />
                                 <span className="sidebar-report-title">
-                                  {rep.title}
+                                  <Tex text={rep.title} />
                                 </span>
                                 <span className="sidebar-report-meta">
-                                  {language === "zh-CN"
-                                    ? `${rep.stepCount} 步`
-                                    : `${rep.stepCount}st`}
+                                  {rep.status !== "completed"
+                                    ? reportStatusLabel(
+                                        rep.status,
+                                        language === "zh-CN",
+                                      )
+                                    : language === "zh-CN"
+                                      ? `${rep.stepCount} 步`
+                                      : `${rep.stepCount}st`}
                                 </span>
                               </button>
                             ))}
@@ -4420,7 +4627,13 @@ export default function App() {
               }
             />
           )}
-          {connection !== "ready" && (
+          {hostInterruption && (
+            <HostStatusBanner
+              interruption={hostInterruption}
+              language={language}
+            />
+          )}
+          {connection !== "ready" && !hostInterruption && (
             <div className="error-banner" role="status">
               {language === "zh-CN"
                 ? connection === "offline"
@@ -4432,45 +4645,32 @@ export default function App() {
                   ? "Runtime unavailable; execution outcomes may be unknown."
                   : connection === "unsupported"
                     ? "Runtime does not support reliable recovery. Approval disabled."
-                    : "Connecting to runtime…"}
-              <button onClick={() => void refresh()}>{t.refresh}</button>
+                    : "Connecting to runtime…"}{" "}
+              {refreshError && (
+                <>
+                  {failureReason(refreshError)}
+                  <TechnicalErrorDetails
+                    value={refreshError}
+                    language={language}
+                  />
+                </>
+              )}
+              <button onClick={() => void refreshInBackground()}>
+                {t.refresh}
+              </button>
             </div>
           )}
-          {error && (
-            <div className="error-banner" role="alert">
-              <span>!</span>
-              <span>{userFacingError(error, language)}</span>
-              {operationMetadata(error)?.operationId && (
-                <button
-                  onClick={() => {
-                    const operationId = operationMetadata(error)!.operationId!;
-                    void window.tsunami
-                      .request("getOperation", { operationId })
-                      .then((value) => {
-                        const outcome = (value as { outcome: string }).outcome;
-                        setError(
-                          (language === "zh-CN"
-                            ? "查询到操作状态："
-                            : "Operation status: ") + outcome,
-                        );
-                      })
-                      .catch(() =>
-                        setError(
-                          language === "zh-CN"
-                            ? "无法查询操作状态，可能仍未知。"
-                            : "Could not query operation status; it may remain unknown.",
-                        ),
-                      );
-                  }}
-                >
-                  {language === "zh-CN"
-                    ? "查询操作状态"
-                    : "Query operation status"}
-                </button>
-              )}
-              <TechnicalErrorDetails value={error} language={language} />
-              <button onClick={() => void refresh()}>{t.refresh}</button>
-            </div>
+          {failure && (
+            <RequestFailureBanner
+              failure={failure}
+              draftKept={
+                failure.draftSessionId !== undefined &&
+                failure.draftSessionId === session?.id
+              }
+              language={language}
+              onQuery={(operationId) => queryFailure(failure, operationId)}
+              onDismiss={() => setFailure(undefined)}
+            />
           )}
           {confirmDialog}
           {sessionMenu &&
@@ -4663,25 +4863,34 @@ export default function App() {
               }}
               onRunSchedule={async (scheduleId) => {
                 try {
-                  await window.tsunami.request("runSchedule", { scheduleId });
+                  const { error } = (await window.tsunami.request(
+                    "runSchedule",
+                    { scheduleId },
+                  )) as { error?: string };
+                  if (error) throw new Error(error);
+                } finally {
                   await refresh();
-                } catch (reason) {
-                  setError(
-                    reason instanceof Error ? reason.message : String(reason),
-                  );
                 }
               }}
             />
           ) : (
             <div className="workspace-body">
               <div className="conversation-column">
-                {!project ? (
+                {!snapshot ? (
+                  <div className="welcome">
+                    <p>
+                      {language === "zh-CN"
+                        ? "后台服务恢复后，这里会显示你的项目。"
+                        : "Your projects appear here once the background service is back."}
+                    </p>
+                  </div>
+                ) : !project ? (
                   <Welcome
                     t={t}
                     onAdd={addProject}
                     onProvider={() => setShowProvider(true)}
                     hasProvider={Boolean(snapshot?.providers.length)}
-                    hostStatus={snapshot?.host.status}
+                    hostStatus={hostAnswers ? "ready" : undefined}
                   />
                 ) : (
                   <>
@@ -4776,7 +4985,12 @@ export default function App() {
                                 output?: string;
                               };
                               if (r && r.success === false)
-                                setError(r.output || "git apply failed");
+                                setError(
+                                  r.output ||
+                                    (language === "zh-CN"
+                                      ? "无法应用这处更改"
+                                      : "git apply failed"),
+                                );
                               void refreshGitStatus();
                               void handleSelectDiffFile(
                                 activeDiffFile,
@@ -4815,7 +5029,7 @@ export default function App() {
                         <div className="conversation-scroll-wrapper">
                           <section
                             className="conversation-scroll"
-                            ref={scrollContainerRef}
+                            ref={holdScrollView}
                           >
                             <div className="conversation-content">
                               {session && (
@@ -4847,7 +5061,23 @@ export default function App() {
                                   }}
                                 />
                               )}
-                              {history.phase !== "ready" && (
+                              {!session && (
+                                <div className="empty-session">
+                                  <h2>
+                                    {language === "zh-CN"
+                                      ? "这个项目还没有会话"
+                                      : "This project has no session yet"}
+                                  </h2>
+                                  <button
+                                    type="button"
+                                    className="primary-button"
+                                    onClick={() => void newSession()}
+                                  >
+                                    {t.newSession}
+                                  </button>
+                                </div>
+                              )}
+                              {session && history.phase !== "ready" && (
                                 <div
                                   className={
                                     "history-status" +
@@ -4862,10 +5092,11 @@ export default function App() {
                                     />
                                   )}
                                   <span>
-                                    {history.error ??
-                                      (language === "zh-CN"
+                                    {history.error
+                                      ? describeFailure(history.error, language)
+                                      : language === "zh-CN"
                                         ? "正在加载会话记录…"
-                                        : "Loading session history…")}
+                                        : "Loading session history…"}
                                   </span>
                                   {history.error && (
                                     <button
@@ -5089,7 +5320,7 @@ export default function App() {
                                   onRewind={rewindRun}
                                 />
                               ))}
-                              {streamingText && (
+                              {streamingText?.text && (
                                 <article
                                   className="message-row assistant streaming"
                                   data-role="assistant"
@@ -5113,7 +5344,21 @@ export default function App() {
                               {currentRun && (
                                 <div className="working-row">
                                   <span className="spinner" />
-                                  <span>{t.running}</span>
+                                  {streamingText?.retrying === undefined ? (
+                                    <span>{t.running}</span>
+                                  ) : (
+                                    <span title={streamingText.retrying}>
+                                      {
+                                        explainProviderError(
+                                          streamingText.retrying,
+                                          language,
+                                        ).what
+                                      }
+                                      {language === "zh-CN"
+                                        ? "正在重新请求…"
+                                        : " Asking again…"}
+                                    </span>
+                                  )}
                                   <button
                                     type="button"
                                     onClick={() =>
@@ -5138,9 +5383,6 @@ export default function App() {
                               )}
                               {session &&
                                 (() => {
-                                  const sessionReport = projectReports.find(
-                                    (r) => r.sessionId === session.id,
-                                  );
                                   if (!sessionReport) return null;
                                   return (
                                     <div
@@ -5150,18 +5392,21 @@ export default function App() {
                                       <div className="sci-inline-report-top">
                                         <strong style={{ fontSize: 12 }}>
                                           {language === "zh-CN"
-                                            ? `结构化解题报告 · ${sessionReport.title}`
-                                            : `Solve Report · ${sessionReport.title}`}
+                                            ? "结构化解题报告"
+                                            : "Solve Report"}
+                                          {" · "}
+                                          <Tex text={sessionReport.title} />
                                         </strong>
                                         <span className="sci-meta-tag accent">
-                                          {sessionReport.stepCount} STEPS ·{" "}
-                                          {sessionReport.figureCount} FIGS
+                                          {language === "zh-CN"
+                                            ? `${sessionReport.stepCount} 个步骤 · ${sessionReport.figureCount} 张图`
+                                            : `Steps: ${sessionReport.stepCount} · Figures: ${sessionReport.figureCount}`}
                                         </span>
                                       </div>
                                       <div className="sci-inline-report-meta">
                                         {language === "zh-CN"
-                                          ? `知识库命中 ${sessionReport.kbHits} 项 · 状态 ${sessionReport.status.toUpperCase()} · 包含推导步骤、公式校验与可复现脚本`
-                                          : `KB hits: ${sessionReport.kbHits} · Status: ${sessionReport.status.toUpperCase()}`}
+                                          ? `知识库命中 ${sessionReport.kbHits} 项 · ${reportStatusLabel(sessionReport.status, true)}`
+                                          : `KB hits: ${sessionReport.kbHits} · ${reportStatusLabel(sessionReport.status, false)}`}
                                       </div>
                                       <div className="sci-inline-report-actions">
                                         <button
@@ -5203,19 +5448,27 @@ export default function App() {
                                               window.tsunami
                                                 ?.exportReportHtmlDialog
                                             ) {
-                                              void window.tsunami.exportReportHtmlDialog(
-                                                project.id,
-                                                sessionReport.reportId,
-                                              );
+                                              void window.tsunami
+                                                .exportReportHtmlDialog(
+                                                  project.id,
+                                                  sessionReport.reportId,
+                                                )
+                                                .catch((reason) =>
+                                                  setError(String(reason)),
+                                                );
                                             } else {
-                                              void window.tsunami.request(
-                                                "sciReportExportHtml",
-                                                {
-                                                  projectId: project.id,
-                                                  reportId:
-                                                    sessionReport.reportId,
-                                                },
-                                              );
+                                              void window.tsunami
+                                                .request(
+                                                  "sciReportExportHtml",
+                                                  {
+                                                    projectId: project.id,
+                                                    reportId:
+                                                      sessionReport.reportId,
+                                                  },
+                                                )
+                                                .catch((reason) =>
+                                                  setError(String(reason)),
+                                                );
                                             }
                                           }}
                                         >
@@ -5232,10 +5485,14 @@ export default function App() {
                                               project?.id &&
                                               window.tsunami?.exportReportPdf
                                             ) {
-                                              void window.tsunami.exportReportPdf(
-                                                project.id,
-                                                sessionReport.reportId,
-                                              );
+                                              void window.tsunami
+                                                .exportReportPdf(
+                                                  project.id,
+                                                  sessionReport.reportId,
+                                                )
+                                                .catch((reason) =>
+                                                  setError(String(reason)),
+                                                );
                                             }
                                           }}
                                         >
@@ -5459,6 +5716,7 @@ export default function App() {
                             await window.tsunami.request(method, { id });
                             await refresh();
                           }}
+                          onShowPlan={showPlan}
                         />
                         <UnconfirmedSubmissionPanel
                           submission={
@@ -5475,9 +5733,10 @@ export default function App() {
                             await dispatchPrompt(
                               submission.sessionId,
                               submission.prompt,
-                              submission.attachmentIds,
-                              submission.clearInput,
-                              submission,
+                              {
+                                clearInput: submission.clearInput,
+                                original: submission,
+                              },
                             );
                           }}
                           onCancel={async (submission) => {
@@ -5485,13 +5744,7 @@ export default function App() {
                               "cancelQueuedMessage",
                               { ...submission },
                             );
-                            removeMessageSubmission(
-                              window.localStorage,
-                              submission,
-                            );
-                            setUnconfirmedSubmissions(
-                              readMessageSubmissions(window.localStorage),
-                            );
+                            forgetSubmission(submission);
                             await refresh();
                           }}
                         />
@@ -5578,6 +5831,9 @@ export default function App() {
                   }
                   focusHint={dockFocusHint}
                   onPendingReviewsChange={setPendingReviewCount}
+                  reports={projectReports}
+                  reportId={openReportId}
+                  onReportChange={chooseReport}
                   reportExpanded={reportExpanded}
                   onReportExpandedChange={setReportExpanded}
                   onOpenSourceBlock={(blockId) => {
@@ -5595,6 +5851,7 @@ export default function App() {
         {showProvider && (
           <ProviderDialog
             t={t}
+            language={language}
             existing={editingProvider}
             source={addingToProvider}
             configuredModels={snapshot?.providers ?? []}
@@ -6113,8 +6370,8 @@ const QUICK_STARTS = [
     id: "simulation",
     icon: "⚙",
     titleZh: "可控数值仿真脚本",
-    titleEn: "Sandboxed numeric simulation",
-    descZh: "内置 NumPy/SciPy 沙箱运行并归档误差分析",
+    titleEn: "Numeric simulation script",
+    descZh: "用内置 NumPy/SciPy 运行脚本并归档误差分析",
     descEn: "Run NumPy/SciPy simulations with archived convergence analysis",
     promptZh:
       "使用 sci_run_script 编写一个带误差棒的蒙特卡洛与高斯求积收敛速率对比仿真，并输出双对数收敛图。",
@@ -6125,7 +6382,7 @@ const QUICK_STARTS = [
 
 /* ─── Tool cards ─── */
 /** One row per tool call: the call and its result share a single disclosure. */
-function ToolStepCard({
+export function ToolStepCard({
   call,
   result,
   zh,
@@ -6136,7 +6393,14 @@ function ToolStepCard({
 }) {
   const parsed = parseToolCall(call.text, call.toolName);
   const failed = result?.toolState === "failed";
-  const state = !result ? "running" : failed ? "failed" : "done";
+  const cancelled = result?.toolState === "cancelled";
+  const state = !result
+    ? "running"
+    : failed
+      ? "failed"
+      : cancelled
+        ? "cancelled"
+        : "done";
   const output = result?.text ?? "";
   const lineCount = output ? output.split("\n").length : 0;
   const duration = result
@@ -6168,6 +6432,11 @@ function ToolStepCard({
             {duration && <span className="tool-card-duration">{duration}</span>}
             {failed && (
               <span className="tool-card-state">{zh ? "失败" : "Failed"}</span>
+            )}
+            {cancelled && (
+              <span className="tool-card-state cancelled">
+                {toolStateLabel("cancelled", zh)}
+              </span>
             )}
           </span>
         </summary>
@@ -6291,7 +6560,7 @@ export function formatToolDuration(ms: number): string | null {
 }
 
 /** Desktop notification for events worth attention while TSUNAMI is unfocused. */
-function notifyIfBackground(event: RunEvent): void {
+function notifyIfBackground(event: RunEvent, onClick: () => void): void {
   if (document.hasFocus() || typeof Notification === "undefined") return;
   const zh = document.documentElement.lang.startsWith("zh");
   const body =
@@ -6309,7 +6578,10 @@ function notifyIfBackground(event: RunEvent): void {
             : "Run failed"
           : undefined;
   if (!body) return;
-  const show = () => new Notification("TSUNAMI", { body, silent: false });
+  const show = () => {
+    const notification = new Notification("TSUNAMI", { body, silent: false });
+    notification.onclick = onClick;
+  };
   if (Notification.permission === "granted") show();
   else if (Notification.permission !== "denied")
     void Notification.requestPermission().then((result) => {
@@ -6385,7 +6657,7 @@ function EventRow({
 }: {
   event: RunEvent;
   t: Copy;
-  onRewind?: (runId: string) => void;
+  onRewind?: (runId: string, undo?: string) => void;
 }) {
   if (event.type === "run.finished" && isRecord(event.payload.usage)) {
     const usage = event.payload.usage as Record<string, unknown>;
@@ -6418,6 +6690,7 @@ function EventRow({
     event.type === "checkpoint.restored"
   ) {
     const restored = event.type === "checkpoint.restored";
+    const { undo, ok, backup } = event.payload;
     const zh = t.you === "你";
     return (
       <div className={`event-row ${event.type}`}>
@@ -6426,9 +6699,17 @@ function EventRow({
         </span>
         <span>
           {restored
-            ? zh
-              ? "已回退到本次运行前的文件状态"
-              : "Files rewound to before this run"
+            ? ok === false
+              ? zh
+                ? "回退没有完成，部分文件已改变"
+                : "The rewind did not finish; some files have changed"
+              : undo
+                ? zh
+                  ? "已撤销回退"
+                  : "Rewind undone"
+                : zh
+                  ? "已回退到本次运行前的文件状态"
+                  : "Files rewound to before this run"
             : zh
               ? "已在运行前创建检查点"
               : "Checkpoint saved before this run"}
@@ -6440,6 +6721,15 @@ function EventRow({
             onClick={() => onRewind(event.runId!)}
           >
             {zh ? "回退文件" : "Rewind files"}
+          </button>
+        )}
+        {!undo && typeof backup === "string" && event.runId && onRewind && (
+          <button
+            type="button"
+            className="event-action"
+            onClick={() => onRewind(event.runId!, backup)}
+          >
+            {zh ? "撤销回退" : "Undo rewind"}
           </button>
         )}
       </div>
@@ -6633,6 +6923,9 @@ function LargeDraftEditor({
 }
 
 /* ─── Composer ─── */
+const scrollToNearest = (element: HTMLElement | null) =>
+  element?.scrollIntoView({ block: "nearest" });
+
 function Composer({
   input,
   setInput,
@@ -6704,92 +6997,19 @@ function Composer({
   const largeEditorActivated = useRef(false);
   if (input.length > 64 * 1024) largeEditorActivated.current = true;
   const useLargeEditor = largeEditorActivated.current;
-  const [projectFiles, setProjectFiles] = useState<{
-    projectId?: string;
-    files: readonly string[];
-    sciAnchors: readonly string[];
-  }>();
   const [mentionIndex, setMentionIndex] = useState(0);
-  const mention = parseMentionQuery(input, caret);
-  useEffect(() => {
-    if (!mention || projectFiles?.projectId === projectId) return;
-    let cancelled = false;
-    void Promise.all([
-      window.tsunami
-        .request("listProjectFiles", projectId ? { projectId } : {})
-        .catch(() => []),
-      projectId
-        ? window.tsunami
-            .request("sciDocuments", { projectId })
-            .catch(() => ({ documents: [] }))
-        : Promise.resolve({ documents: [] }),
-      projectId
-        ? window.tsunami
-            .request("sciCards", { projectId })
-            .catch(() => ({ cards: [] }))
-        : Promise.resolve({ cards: [] }),
-      projectId
-        ? window.tsunami
-            .request("sciRuns", { projectId, limit: 25 })
-            .catch(() => ({ runs: [] }))
-        : Promise.resolve({ runs: [] }),
-    ]).then(([files, docsRes, cardsRes, runsRes]) => {
-      if (cancelled) return;
-      const docAnchors = (
-        (docsRes as { documents?: Array<{ document_id?: string }> })
-          ?.documents ?? []
-      )
-        .map((d) => d.document_id)
-        .filter((id): id is string => Boolean(id))
-        .map((id) => `doc:${id}`);
-      const cardAnchors = (
-        (
-          cardsRes as {
-            cards?: Array<{ card_id?: string; anchor_block_ids?: string[] }>;
-          }
-        )?.cards ?? []
-      ).flatMap((c) => [
-        ...(c.card_id ? [`card:${c.card_id}`] : []),
-        ...(c.anchor_block_ids ?? []).slice(0, 2).map((b) => `block:${b}`),
-      ]);
-      const runAnchors = (
-        (runsRes as { runs?: Array<{ run_id?: string }> })?.runs ?? []
-      )
-        .map((r) => r.run_id)
-        .filter((id): id is string => Boolean(id))
-        .map((id) => `run:${id}`);
-      setProjectFiles({
-        projectId,
-        files: Array.isArray(files)
-          ? files.filter((f): f is string => typeof f === "string")
-          : [],
-        sciAnchors: [
-          ...new Set([...docAnchors, ...runAnchors, ...cardAnchors]),
-        ],
-      });
-    });
-    return () => {
-      cancelled = true;
-    };
-  }, [mention !== undefined, projectId, projectFiles?.projectId]);
-  const mentionMatches = useMemo(
-    () =>
-      mention && projectFiles
-        ? rankMentions(
-            projectFiles.files,
-            projectFiles.sciAnchors,
-            mention.query,
-          )
-        : [],
-    [mention?.query, mention !== undefined, projectFiles],
-  );
-  const mentionOpen = mentionMatches.length > 0;
+  const [mentionDismissed, setMentionDismissed] = useState(false);
+  const mention = mentionDismissed
+    ? undefined
+    : parseMentionQuery(input, caret);
+  const { mentions, error: mentionError } = useMentions(mention, projectId);
+  const mentionOpen = mentions.length > 0 || mentionError !== undefined;
   const activeMention =
-    mentionMatches[Math.min(mentionIndex, mentionMatches.length - 1)];
+    mentions[Math.min(mentionIndex, mentions.length - 1)]?.target;
   useEffect(() => setMentionIndex(0), [mention?.query]);
-  const pickMention = (file: string) => {
+  const pickMention = (target: string) => {
     if (!mention) return;
-    const next = applyMention(input, mention, file);
+    const next = applyMention(input, mention, target);
     setInput(next.text);
     setCaret(next.caret);
     requestAnimationFrame(() => {
@@ -6894,26 +7114,47 @@ function Composer({
         </div>
       )}
       {mentionOpen && (
-        <div
-          className="slash-menu mention-menu"
-          role="listbox"
-          aria-label={language === "zh-CN" ? "引用文件" : "Mention a file"}
-        >
-          {mentionMatches.map((file) => (
-            <button
-              key={file}
-              type="button"
-              role="option"
-              aria-selected={file === activeMention}
-              className={file === activeMention ? "active" : ""}
-              onMouseDown={(event) => {
-                event.preventDefault();
-                pickMention(file);
-              }}
-            >
-              <code>{file}</code>
-            </button>
-          ))}
+        <div className="slash-menu mention-menu">
+          {mentionError !== undefined && (
+            <p className="mention-menu-note" role="status">
+              {language === "zh-CN"
+                ? "文献库搜索失败："
+                : "The library could not be searched: "}
+              {describeFailure(mentionError, language)}
+            </p>
+          )}
+          <div
+            role="listbox"
+            aria-label={
+              language === "zh-CN"
+                ? "引用文件、文献或计算"
+                : "Mention a file, paper or run"
+            }
+          >
+            {mentions.map(({ target, title }) => (
+              <button
+                key={target}
+                ref={target === activeMention ? scrollToNearest : undefined}
+                type="button"
+                role="option"
+                aria-selected={target === activeMention}
+                className={
+                  target === activeMention ? "slash-item active" : "slash-item"
+                }
+                onMouseDown={(event) => {
+                  event.preventDefault();
+                  pickMention(target);
+                }}
+              >
+                <code className="slash-item-name">{target}</code>
+                {title && (
+                  <span className="slash-item-label" title={title}>
+                    {title}
+                  </span>
+                )}
+              </button>
+            ))}
+          </div>
         </div>
       )}
       {slashOpen && (
@@ -7020,20 +7261,25 @@ function Composer({
             onChange={(event) => {
               // Typing again re-opens the menu that a previous pick closed.
               setSlashDismissed(false);
+              setMentionDismissed(false);
               setHistoryIndex(undefined);
               setInput(event.target.value);
               setCaret(event.target.selectionStart);
             }}
             onSelect={(event) => setCaret(event.currentTarget.selectionStart)}
             onKeyDown={(event) => {
-              if (mentionOpen && activeMention) {
+              if (mentionOpen && event.key === "Escape") {
+                event.preventDefault();
+                setMentionDismissed(true);
+                return;
+              }
+              if (activeMention) {
                 if (event.key === "ArrowDown" || event.key === "ArrowUp") {
                   event.preventDefault();
                   const delta = event.key === "ArrowDown" ? 1 : -1;
                   setMentionIndex(
                     (current) =>
-                      (current + delta + mentionMatches.length) %
-                      mentionMatches.length,
+                      (current + delta + mentions.length) % mentions.length,
                   );
                   return;
                 }
@@ -7043,11 +7289,6 @@ function Composer({
                 ) {
                   event.preventDefault();
                   pickMention(activeMention);
-                  return;
-                }
-                if (event.key === "Escape") {
-                  event.preventDefault();
-                  setCaret(-1);
                   return;
                 }
               }
@@ -7135,7 +7376,7 @@ function Composer({
                 )
                   return;
                 setHistoryIndex(undefined);
-                void (mode === "goal" ? onGoal() : send());
+                void send();
               }
             }}
             onPaste={(event) => {
@@ -7159,7 +7400,7 @@ function Composer({
                 ? language === "zh-CN"
                   ? `${t.running}… 可继续输入，发送后排队`
                   : `${t.running}… type to queue a follow-up`
-                : disabled
+                : providers.length === 0
                   ? t.noProviderBody
                   : t.inputPlaceholder
             }
@@ -7184,7 +7425,7 @@ function Composer({
                 )
                   return;
                 setHistoryIndex(undefined);
-                void (mode === "goal" ? onGoal() : send());
+                void send();
               }}
               language={language}
             />
@@ -7297,7 +7538,7 @@ function Composer({
               />
               <button
                 className={`send-button ${isAgentRunning ? "running-lock" : ""}`}
-                onClick={() => void (mode === "goal" ? onGoal() : send())}
+                onClick={() => void send()}
                 disabled={
                   isComposerSendDisabled(
                     input,
@@ -7350,6 +7591,7 @@ function Composer({
                     const nextCaret = before.length + prefix.length;
                     setInput(next);
                     setCaret(nextCaret);
+                    setMentionDismissed(false);
                     requestAnimationFrame(() => {
                       textareaRef.current?.focus();
                       textareaRef.current?.setSelectionRange(
@@ -8128,8 +8370,7 @@ function AuxiliaryView({
           <div className="error-banner" role="alert">
             <span>!</span>
             <span>
-              {t.statsUnavailable}
-              {statsError ? `: ${statsError}` : ""}
+              {t.statsUnavailable}: {describeFailure(statsError, language)}
             </span>
             <button type="button" onClick={() => void loadStats()}>
               {t.refresh}
@@ -8859,12 +9100,12 @@ function AuxiliaryView({
           )}
           <p className="field-hint">
             {language === "zh-CN"
-              ? "新任务保存后默认停用。模型和权限沿用项目设置，启用前请确认。"
-              : "New automations are saved disabled. They inherit the project's model and permissions; review them before enabling."}
+              ? "新任务保存后默认停用。模型和权限沿用项目设置，启用前请确认。启用后，关闭窗口也会按时运行；电脑睡眠或后台任务已停止时，跳过这一次。"
+              : "New automations are saved disabled. They inherit the project's model and permissions; review them before enabling. Enabled ones also run while the window is closed; a time is skipped if the computer is asleep or background work was stopped."}
           </p>
           {scheduleError && (
             <div className="field-error" role="alert">
-              {scheduleError}
+              {describeFailure(scheduleError, language)}
             </div>
           )}
         </section>
@@ -8975,6 +9216,7 @@ function contextWindowValue(input: string): number | undefined {
 
 function ProviderDialog({
   t,
+  language,
   existing,
   source,
   configuredModels,
@@ -8987,6 +9229,7 @@ function ProviderDialog({
   oauthDeviceCode,
 }: {
   t: Copy;
+  language: Language;
   existing?: ProviderConfig;
   source?: ProviderConfig;
   configuredModels: ProviderConfig[];
@@ -9095,7 +9338,7 @@ function ProviderDialog({
         setModelsError(t.modelsFetchFailed);
       }
     } catch (reason) {
-      setModelsError(reason instanceof Error ? reason.message : String(reason));
+      setModelsError(describeFailure(reason, language));
     } finally {
       setModelsLoading(false);
     }

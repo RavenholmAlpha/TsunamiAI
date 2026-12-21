@@ -167,6 +167,10 @@
   background: var(--shell-bg);
 }
 
+.app-shell .main-area {
+  background: var(--canvas-bg);
+}
+
 /* Desktop inset canvas: softens the entire app into shell + floating rounded workspace */
 @media (min-width: 801px) {
   .app-shell {
@@ -177,7 +181,6 @@
   .app-shell .main-area {
     margin: 2px 0 0 2px;
     border-radius: var(--radius-lg);
-    background: var(--canvas-bg);
     box-shadow: var(--shadow-canvas);
     overflow: hidden;
   }
@@ -385,7 +388,11 @@
 
 .sidebar-pane .session-search:focus {
   background: var(--surface);
-  border-color: color-mix(in srgb, var(--focus-ring, var(--accent)) 72%, transparent);
+  border-color: color-mix(
+    in srgb,
+    var(--focus-ring, var(--accent)) 72%,
+    transparent
+  );
   box-shadow: 0 0 0 3px var(--focus-halo);
   outline: none;
 }
@@ -518,6 +525,11 @@
   box-shadow: var(--shadow-canvas);
   overflow: hidden;
   animation: ui-reveal-down var(--motion-fast) var(--ease-out);
+}
+
+/* Above its backdrop: otherwise every click into the open panel closes it. */
+.right-dock.narrow {
+  z-index: 120;
 }
 
 .right-dock.narrow .right-dock-panel {
@@ -705,7 +717,7 @@
   padding-right: 4px;
 }
 
-.app-shell .execution-policy.compact .policy-disclosure>summary {
+.app-shell .execution-policy.compact .policy-disclosure > summary {
   padding: 2px 8px;
   border: 0;
   border-radius: var(--radius-xs);
@@ -716,12 +728,12 @@
     color var(--motion-fast) var(--ease-out);
 }
 
-.app-shell .execution-policy.compact .policy-disclosure>summary:hover {
+.app-shell .execution-policy.compact .policy-disclosure > summary:hover {
   background: var(--recessed-hover);
   color: var(--text);
 }
 
-.app-shell .execution-policy.compact .policy-disclosure[open]>summary {
+.app-shell .execution-policy.compact .policy-disclosure[open] > summary {
   background: var(--accent-soft);
   color: var(--accent-strong);
 }
@@ -736,7 +748,7 @@
 }
 
 /* Soften alert/error banners */
-.main-area>.error-banner {
+.main-area > .error-banner {
   border: 1px solid color-mix(in srgb, var(--danger) 24%, transparent);
   border-radius: var(--radius-md);
   background: color-mix(in srgb, var(--danger) 7%, var(--surface-elevated));
@@ -846,28 +858,36 @@
 }
 
 /* Soften all bare inputs and selects */
-:where(input:not([type="checkbox"],
-    [type="radio"],
-    [type="range"],
-    [type="color"],
-    [type="file"],
-    [type="hidden"]),
-  select,
-  textarea),
+:where(
+    input:not(
+        [type="checkbox"],
+        [type="radio"],
+        [type="range"],
+        [type="color"],
+        [type="file"],
+        [type="hidden"]
+      ),
+    select,
+    textarea
+  ),
 .ui-select {
   border-color: var(--hairline-strong);
   border-radius: var(--radius-sm);
   background: var(--surface-elevated);
 }
 
-:where(input:not([type="checkbox"],
-    [type="radio"],
-    [type="range"],
-    [type="color"],
-    [type="file"],
-    [type="hidden"]),
-  select,
-  textarea):hover,
+:where(
+    input:not(
+        [type="checkbox"],
+        [type="radio"],
+        [type="range"],
+        [type="color"],
+        [type="file"],
+        [type="hidden"]
+      ),
+    select,
+    textarea
+  ):hover,
 .ui-select:hover:not(:disabled) {
   border-color: var(--hairline-hover);
 }
@@ -1007,7 +1027,10 @@ input[type="checkbox"]:active:not(:disabled) {
   background: var(--recessed-bg);
 }
 
-.app-shell .conversation-header-modes .mode-segment.ui-segmented button.selected {
+.app-shell
+  .conversation-header-modes
+  .mode-segment.ui-segmented
+  button.selected {
   background: transparent;
   box-shadow: none;
   color: var(--accent-strong);
@@ -1125,21 +1148,25 @@ input[type="checkbox"]:active:not(:disabled) {
   padding: 0;
   border: 0;
   border-radius: 999px;
-  background: linear-gradient(to right,
-      var(--accent) 0%,
-      var(--accent) var(--slider-pct, 50%),
-      var(--hairline-strong) var(--slider-pct, 50%),
-      var(--hairline-strong) 100%);
+  background: linear-gradient(
+    to right,
+    var(--accent) 0%,
+    var(--accent) var(--slider-pct, 50%),
+    var(--hairline-strong) var(--slider-pct, 50%),
+    var(--hairline-strong) 100%
+  );
   cursor: pointer;
   outline: none;
 }
 
 .ui-slider-input:hover {
-  background: linear-gradient(to right,
-      var(--accent-strong) 0%,
-      var(--accent-strong) var(--slider-pct, 50%),
-      var(--hairline-hover) var(--slider-pct, 50%),
-      var(--hairline-hover) 100%);
+  background: linear-gradient(
+    to right,
+    var(--accent-strong) 0%,
+    var(--accent-strong) var(--slider-pct, 50%),
+    var(--hairline-hover) var(--slider-pct, 50%),
+    var(--hairline-hover) 100%
+  );
 }
 
 .ui-slider-input::-webkit-slider-thumb {
@@ -1291,7 +1318,7 @@ input[type="checkbox"]:active:not(:disabled) {
   gap: 12px;
 }
 
-.app-shell .general-settings-grid>.settings-card,
+.app-shell .general-settings-grid > .settings-card,
 .appearance-custom-card,
 .appearance-advanced-card,
 .appearance-advanced-toolbar {
@@ -1301,11 +1328,11 @@ input[type="checkbox"]:active:not(:disabled) {
   box-shadow: var(--shadow-sm);
 }
 
-.app-shell .general-settings-grid>.settings-card {
+.app-shell .general-settings-grid > .settings-card {
   padding: 16px 18px;
 }
 
-.app-shell .general-settings-grid>.settings-card .choice-row {
+.app-shell .general-settings-grid > .settings-card .choice-row {
   margin-top: auto;
   padding-top: 6px;
 }
@@ -1374,12 +1401,12 @@ input[type="checkbox"]:active:not(:disabled) {
   border-radius: var(--radius-lg);
 }
 
-.appearance-advanced-card>summary {
+.appearance-advanced-card > summary {
   border-radius: var(--radius-lg);
   transition: background-color var(--motion-fast) var(--ease-out);
 }
 
-.appearance-advanced-card[open]>summary {
+.appearance-advanced-card[open] > summary {
   border-radius: var(--radius-lg) var(--radius-lg) 0 0;
 }
 
@@ -1495,7 +1522,7 @@ input[type="checkbox"]:active:not(:disabled) {
   padding: 12px 14px;
 }
 
-.app-shell .palette-group+.palette-group {
+.app-shell .palette-group + .palette-group {
   border-top: 1px solid var(--hairline);
 }
 
@@ -1600,7 +1627,11 @@ input[type="checkbox"]:active:not(:disabled) {
 }
 
 .model-picker-search:focus-within {
-  border-color: color-mix(in srgb, var(--focus-ring, var(--accent)) 72%, transparent);
+  border-color: color-mix(
+    in srgb,
+    var(--focus-ring, var(--accent)) 72%,
+    transparent
+  );
   background: var(--surface);
   box-shadow: 0 0 0 3px var(--focus-halo);
 }
@@ -1784,10 +1815,10 @@ input[type="checkbox"]:active:not(:disabled) {
 }
 
 /* Smooth reveal for opened <details> disclosures */
-.turn-activity[open]>.turn-activity-body,
-.tool-card.tool-step[open]>.tool-step-body,
-.appearance-advanced-card[open]>*:not(summary),
-.collaboration-plan[open]>*:not(summary) {
+.turn-activity[open] > .turn-activity-body,
+.tool-card.tool-step[open] > .tool-step-body,
+.appearance-advanced-card[open] > *:not(summary),
+.collaboration-plan[open] > *:not(summary) {
   animation: ui-reveal-down var(--motion-fast) var(--ease-out);
 }
 
@@ -1983,7 +2014,11 @@ input[type="checkbox"]:active:not(:disabled) {
 
 .sc-filter-bar:focus-within {
   background: var(--surface-elevated);
-  border-color: color-mix(in srgb, var(--focus-ring, var(--accent)) 72%, transparent);
+  border-color: color-mix(
+    in srgb,
+    var(--focus-ring, var(--accent)) 72%,
+    transparent
+  );
   box-shadow: 0 0 0 2px var(--focus-halo);
 }
 
@@ -2042,7 +2077,11 @@ input[type="checkbox"]:active:not(:disabled) {
 }
 
 .sc-branch-picker-search-bar:focus-within {
-  border-color: color-mix(in srgb, var(--focus-ring, var(--accent)) 72%, transparent);
+  border-color: color-mix(
+    in srgb,
+    var(--focus-ring, var(--accent)) 72%,
+    transparent
+  );
   background: var(--surface);
   box-shadow: 0 0 0 2px var(--focus-halo);
 }
@@ -2174,7 +2213,11 @@ input[type="checkbox"]:active:not(:disabled) {
 }
 
 .sc-commit-input-wrapper:focus-within {
-  border-color: color-mix(in srgb, var(--focus-ring, var(--accent)) 72%, transparent);
+  border-color: color-mix(
+    in srgb,
+    var(--focus-ring, var(--accent)) 72%,
+    transparent
+  );
   box-shadow:
     var(--shadow-sm),
     0 0 0 3px var(--focus-halo);
@@ -3123,12 +3166,12 @@ input[type="checkbox"]:active:not(:disabled) {
   min-height: 22px;
 }
 
-.diff-split-row>.diff-line-num {
+.diff-split-row > .diff-line-num {
   padding-top: 1px;
   padding-bottom: 1px;
 }
 
-.diff-split-row>.diff-line-num:nth-child(3) {
+.diff-split-row > .diff-line-num:nth-child(3) {
   border-left: 1px solid var(--hairline-strong);
 }
 
@@ -3162,34 +3205,44 @@ input[type="checkbox"]:active:not(:disabled) {
  *    .sc-commit-input-wrapper, search pills, address bars) NEVER render their
  *    own border, radius, or outline — the parent card owns `:focus-within`.
  */
-.app-shell input:not([type="checkbox"],
+.app-shell
+input:not(
+  [type="checkbox"],
   [type="radio"],
   [type="range"],
   [type="color"],
   [type="file"],
-  [type="hidden"]):focus-visible,
+  [type="hidden"]
+):focus-visible,
 .app-shell select:focus-visible,
 .app-shell textarea:focus-visible,
-.ui-dialog input:not([type="checkbox"],
-  [type="radio"],
-  [type="range"],
-  [type="color"],
-  [type="file"],
-  [type="hidden"]):focus-visible,
+.ui-dialog
+  input:not(
+    [type="checkbox"],
+    [type="radio"],
+    [type="range"],
+    [type="color"],
+    [type="file"],
+    [type="hidden"]
+  ):focus-visible,
 .ui-dialog select:focus-visible,
 .ui-dialog textarea:focus-visible,
-.modal input:not([type="checkbox"],
-  [type="radio"],
-  [type="range"],
-  [type="color"],
-  [type="file"],
-  [type="hidden"]):focus-visible,
+.modal
+  input:not(
+    [type="checkbox"],
+    [type="radio"],
+    [type="range"],
+    [type="color"],
+    [type="file"],
+    [type="hidden"]
+  ):focus-visible,
 .modal select:focus-visible,
 .modal textarea:focus-visible {
   border-color: var(--focus-ring, var(--accent));
   outline: none;
   box-shadow:
-    0 0 0 1px color-mix(in srgb, var(--focus-ring, var(--accent)) 36%, transparent),
+    0 0 0 1px
+    color-mix(in srgb, var(--focus-ring, var(--accent)) 36%, transparent),
     0 0 0 3px var(--focus-halo);
 }
 
@@ -3467,7 +3520,11 @@ input[type="checkbox"]:active:not(:disabled) {
 .memory-dashboard .memdash-search input:focus,
 .memory-dashboard .memdash-search input:focus-visible {
   background: var(--surface);
-  border-color: color-mix(in srgb, var(--focus-ring, var(--accent)) 72%, transparent);
+  border-color: color-mix(
+    in srgb,
+    var(--focus-ring, var(--accent)) 72%,
+    transparent
+  );
   box-shadow: 0 0 0 3px var(--focus-halo);
   outline: none;
 }
@@ -3510,7 +3567,11 @@ input[type="checkbox"]:active:not(:disabled) {
 
 .app-shell .browser-panel .browser-panel-address:focus-within,
 .app-shell .browser-panel .browser-native-address:focus-within {
-  border-color: color-mix(in srgb, var(--focus-ring, var(--accent)) 72%, transparent);
+  border-color: color-mix(
+    in srgb,
+    var(--focus-ring, var(--accent)) 72%,
+    transparent
+  );
   box-shadow: 0 0 0 3px var(--focus-halo);
 }
 
@@ -3533,7 +3594,11 @@ input[type="checkbox"]:active:not(:disabled) {
 
 .right-dock .dock-chat-composer textarea:focus,
 .right-dock .dock-chat-composer textarea:focus-visible {
-  border-color: color-mix(in srgb, var(--focus-ring, var(--accent)) 72%, transparent);
+  border-color: color-mix(
+    in srgb,
+    var(--focus-ring, var(--accent)) 72%,
+    transparent
+  );
   background: var(--surface);
   outline: none;
   box-shadow: 0 0 0 3px var(--focus-halo);
@@ -3557,7 +3622,11 @@ input[type="checkbox"]:active:not(:disabled) {
 .right-dock .pr-panel .pr-field input:not([type="checkbox"]):focus-visible,
 .right-dock .pr-panel .pr-field textarea:focus,
 .right-dock .pr-panel .pr-field textarea:focus-visible {
-  border-color: color-mix(in srgb, var(--focus-ring, var(--accent)) 72%, transparent);
+  border-color: color-mix(
+    in srgb,
+    var(--focus-ring, var(--accent)) 72%,
+    transparent
+  );
   background: var(--surface);
   outline: none;
   box-shadow: 0 0 0 3px var(--focus-halo);
@@ -3574,7 +3643,11 @@ input[type="checkbox"]:active:not(:disabled) {
 }
 
 .right-dock .file-explorer .file-explorer-search:focus-within {
-  border-color: color-mix(in srgb, var(--focus-ring, var(--accent)) 72%, transparent);
+  border-color: color-mix(
+    in srgb,
+    var(--focus-ring, var(--accent)) 72%,
+    transparent
+  );
   background: var(--surface);
   box-shadow: 0 0 0 3px var(--focus-halo);
 }
@@ -3591,7 +3664,6 @@ input[type="checkbox"]:active:not(:disabled) {
 
 /* ─── 17. Reduced / Disabled Motion Compliance ────────────────────────────── */
 @media (prefers-reduced-motion: reduce) {
-
   .ui-segmented-indicator,
   .task-workflow-indicator,
   .ui-switch-thumb,

@@ -10,6 +10,8 @@ import {
   useState,
 } from "react";
 import type { Workstation, WorkstationBoard } from "../runtime/workstations.js";
+import type { Language } from "../shared/contracts";
+import { describeFailure } from "./ui/TechnicalErrorDetails";
 import {
   applyCardOffsets,
   buildWorkstationCanvas,
@@ -136,11 +138,13 @@ type Gesture =
  * dragging the background, zooms with the wheel, and cards can be dragged.
  */
 export function WorkstationPanel({
+  language,
   copy,
   projectId,
   request,
   onOpenSession,
 }: {
+  language: Language;
   copy: WorkstationPanelCopy;
   projectId?: string;
   request: WorkstationRequest;
@@ -376,7 +380,9 @@ export function WorkstationPanel({
         </div>
       </div>
 
-      {error && <p className="workstations-error">{error}</p>}
+      {error && (
+        <p className="workstations-error">{describeFailure(error, language)}</p>
+      )}
       {!error && !board.available && board.reason && (
         <p className="workstations-warning">
           {copy.unavailable}: {board.reason}

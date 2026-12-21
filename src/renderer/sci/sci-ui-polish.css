@@ -3,19 +3,23 @@
 /* ── 1. Docked Approval Center (Pinned Directly Above Composer, Zero Cascade Conflicts) ── */
 .conversation-column {
   min-height: 0;
-  overflow: hidden;
 }
 
 .conversation-content {
   padding-bottom: 36px;
 }
 
+/* Gives way until only the buttons and a few lines are left: what does not fit into the
+   column ends up behind the composer. */
 .approval-dock {
-  flex: 0 0 auto;
+  display: flex;
+  flex: 0 1 auto;
+  flex-direction: column;
   width: 100%;
   max-width: 840px;
   margin: 0 auto;
   padding: 6px 20px 6px;
+  min-height: 140px;
   max-height: min(330px, 44vh);
   overflow: visible;
   z-index: 20;
@@ -90,12 +94,16 @@
   margin: 0;
 }
 
+/* The decision stays in view when a narrow column makes the card higher than the dock. */
 .approval-dock .approval-banner .approval-actions {
+  position: sticky;
+  bottom: 0;
   justify-content: space-between;
   flex-wrap: wrap;
   gap: 6px;
   padding-top: 7px;
   border-top: 1px solid color-mix(in srgb, var(--line) 75%, transparent);
+  background: inherit;
   flex-shrink: 0;
 }
 
@@ -134,7 +142,7 @@
 
 @media (max-height: 660px) {
   .conversation-column:has(.approval-dock) .conversation-scroll-wrapper {
-    min-height: 88px;
+    min-height: 0;
   }
   .approval-dock {
     max-height: min(190px, 34vh);
@@ -1129,7 +1137,13 @@
   gap: 5px;
 }
 
-.app-shell .topbar .breadcrumbs .breadcrumb-btn,
+.app-shell .topbar .breadcrumbs .breadcrumb-btn {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.app-shell .topbar .breadcrumbs .sidebar-expand-hint-btn,
 .app-shell .topbar .breadcrumbs .topbar-back-btn,
 .app-shell .topbar .breadcrumbs .slash {
   white-space: nowrap;
@@ -1249,6 +1263,19 @@
   min-width: 0;
 }
 
+/* In a very narrow column the modes scroll sideways instead of being cut. */
+.app-shell .conversation-header-modes,
+.app-shell .header-mode-group,
+.app-shell .conversation-header-modes .mode-segment {
+  min-width: 0;
+  max-width: 100%;
+}
+
+.app-shell .conversation-header-modes .mode-segment {
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
 .conversation-header-path {
   margin: 0;
   font-family: var(--font-mono, monospace);
@@ -1288,8 +1315,8 @@
 .app-shell .execution-policy.compact .next-request-policy {
   display: flex;
   align-items: center;
-  flex-wrap: nowrap;
-  gap: 6px;
+  flex-wrap: wrap;
+  gap: 0 6px;
   padding: 2px 0;
   min-height: 26px;
   overflow: visible;
@@ -1306,11 +1333,15 @@
 .app-shell .execution-policy.compact .policy-summary {
   display: inline-flex;
   align-items: center;
-  flex-wrap: nowrap;
-  gap: 5px;
+  flex-wrap: wrap;
+  gap: 0 5px;
   min-width: 0;
-  flex: 1 1 auto;
-  overflow: hidden;
+  flex: 1 1 290px;
+}
+
+.app-shell .execution-policy.compact .policy-disclosures {
+  flex-wrap: wrap;
+  flex-shrink: 1;
 }
 
 .app-shell .execution-policy.compact .policy-chip {
@@ -1325,19 +1356,9 @@
   flex-shrink: 0;
 }
 
-.app-shell
-  .execution-policy.compact
-  .next-request-policy
-  .policy-chip:first-child {
+.app-shell .execution-policy.compact .next-request-policy .policy-chip {
   flex: 0 1 auto;
   min-width: 64px;
-}
-
-.workspace-body:has(.right-dock.open)
-  .execution-policy.compact
-  .next-request-policy
-  > h3 {
-  display: none;
 }
 
 .app-shell .execution-policy.compact .policy-chip-key {
@@ -1353,8 +1374,18 @@
   white-space: nowrap;
 }
 
-.app-shell .execution-policy.compact .policy-chip-select {
-  flex-shrink: 0;
+/* The execution mode says whether a run is isolated from this computer. */
+.app-shell .execution-policy.compact .policy-chip.policy-chip-whole,
+.app-shell .execution-policy.compact .policy-chip.policy-chip-select {
+  flex-shrink: 1;
+  max-width: none;
+}
+
+.app-shell
+  .execution-policy.compact
+  .policy-chip.policy-chip-whole
+  .policy-chip-value {
+  max-width: none;
 }
 
 .app-shell .execution-policy.compact .policy-capability-details {
@@ -1366,9 +1397,6 @@
 @media (max-width: 1120px) {
   .app-shell .execution-policy.compact {
     padding: 3px 14px;
-  }
-  .app-shell .execution-policy.compact .next-request-policy > h3 {
-    display: none;
   }
   .app-shell .execution-policy.compact .policy-chip-value {
     max-width: 110px;
@@ -1387,7 +1415,7 @@
 
 .composer-toolbar .toolbar-left,
 .composer-toolbar .toolbar-right {
-  flex-wrap: nowrap;
+  flex-wrap: wrap;
   gap: 5px;
   min-width: 0;
   align-items: center;

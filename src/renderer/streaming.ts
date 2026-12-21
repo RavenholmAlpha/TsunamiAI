@@ -6,6 +6,10 @@ export type StreamingText = Readonly<Record<string, StreamingEntry>>;
 export interface StreamingEntry {
   sessionId: string;
   text: string;
+  /** Where the answer that is being written starts: after the last tool call. */
+  start?: number;
+  /** The error for which the model is being asked again. */
+  retrying?: string;
 }
 
 const TERMINAL = new Set([
@@ -20,7 +24,8 @@ const TERMINAL = new Set([
 /**
  * Fold one Host event into the streaming buffer. Deltas append; the final
  * answer or any terminal run event drops the entry, because the persisted
- * message from the next snapshot replaces the partial text.
+ * message from the next snapshot replaces the partial text. An answer that
+ * broke off is written again from its start.
  */
 export function reduceStreaming(
   state: StreamingText,
@@ -37,10 +42,27 @@ export function reduceStreaming(
       [runId]: {
         sessionId: event.sessionId,
         text: (previous?.text ?? "") + text,
+        start: previous?.start,
       },
     };
   }
-  if (TERMINAL.has(event.type) && runId in state) {
+  const entry = state[runId];
+  if (event.type === "run.retrying" && event.sessionId)
+    return {
+      ...state,
+      [runId]: {
+        sessionId: event.sessionId,
+        text: entry?.text.slice(0, entry.start ?? 0) ?? "",
+        start: entry?.start,
+        retrying: String(event.payload.error ?? ""),
+      },
+    };
+  if (!entry) return state;
+  if (event.type === "tool.prepared" && entry.text) {
+    const text = `${entry.text.trimEnd()}\n\n`;
+    return { ...state, [runId]: { ...entry, text, start: text.length } };
+  }
+  if (TERMINAL.has(event.type)) {
     const { [runId]: _dropped, ...rest } = state;
     return rest;
   }
@@ -51,10 +73,10 @@ export function reduceStreaming(
 export function streamingForSession(
   state: StreamingText,
   sessionId: string | undefined,
-): { runId: string; text: string } | undefined {
+): { runId: string; text: string; retrying?: string } | undefined {
   if (!sessionId) return undefined;
-  for (const [runId, entry] of Object.entries(state))
-    if (entry.sessionId === sessionId) return { runId, text: entry.text };
+  for (const [runId, { text, retrying, ...entry }] of Object.entries(state))
+    if (entry.sessionId === sessionId) return { runId, text, retrying };
   return undefined;
 }
 

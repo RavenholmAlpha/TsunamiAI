@@ -30,3 +30,8 @@ export function escapeHtml(value: string): string {
     .replace(/"/g, "&quot;")
     .replace(/'/g, "&#39;");
 }
+
+/** The HTML of a link's label without the links in it: one link holds no other. */
+export function withoutLinks(label: string): string {
+  return label.replace(/<\/?a\b[^>]*>/g, "");
+}

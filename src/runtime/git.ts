@@ -1,5 +1,6 @@
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { existsSync } from "node:fs";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -19,7 +20,31 @@ export function buildGitEnvironment(
     if (!/^GIT_/i.test(key) || key.toUpperCase() === "GIT_INDEX_FILE")
       result[key] = value;
   }
+  // Some answers are recognized by their English text.
+  result.LANGUAGE = "en";
   return result;
+}
+
+let developerGit = "";
+
+/**
+ * Apple's /usr/bin/git only starts the Git of the developer tools, which
+ * doubles the time of a call. Without these tools it opens an installation
+ * dialog instead, and the Host calls Git for every message.
+ */
+async function gitCommand(): Promise<string> {
+  if (process.platform === "win32") return "git.exe";
+  if (process.platform !== "darwin") return "git";
+  const first = (process.env.PATH ?? "")
+    .split(path.delimiter)
+    .map((directory) => path.join(directory, "git"))
+    .find((file) => existsSync(file));
+  if (first !== "/usr/bin/git") return "git";
+  if (!existsSync(developerGit)) {
+    const tools = await execFileAsync("/usr/bin/xcode-select", ["-p"]);
+    developerGit = path.join(tools.stdout.trim(), "usr/bin/git");
+  }
+  return developerGit;
 }
 
 export interface GitResult {
@@ -35,6 +60,30 @@ export interface WorktreeInfo {
   createdAt: string;
 }
 
+/** What a restore did, or would do, to the files of a project. */
+export interface SnapshotRestore {
+  ok: boolean;
+  message: string;
+  removed: string[];
+  restored: string[];
+}
+
+const unchanged = (message: string): SnapshotRestore => ({
+  ok: false,
+  message,
+  removed: [],
+  restored: [],
+});
+
+/** The library of a project, its run records and its reports stay as they are. */
+const restorable = (cwd: string): string[] => [
+  ".",
+  ...(existsSync(path.join(cwd, "mathskill.json"))
+    ? ["mathskill.json", "catalog", "sources", "data/lancedb", "runs"]
+    : ["runs/reports"]
+  ).map((name) => `:(exclude)${name}`),
+];
+
 export class GitService {
   async run(
     cwd: string,
@@ -44,7 +93,7 @@ export class GitService {
   ): Promise<GitResult> {
     try {
       const result = await execFileAsync(
-        process.platform === "win32" ? "git.exe" : "git",
+        await gitCommand(),
         [
           "--no-pager",
           "-c",
@@ -53,6 +102,9 @@ export class GitService {
           "core.pager=cat",
           "-c",
           "diff.external=",
+          // Otherwise a Chinese file name comes as a row of octal codes.
+          "-c",
+          "core.quotePath=false",
           ...args,
         ],
         {
@@ -76,11 +128,15 @@ export class GitService {
         code?: number | string;
         message?: string;
       };
+      const answered = typeof value.code === "number";
       return {
         ok: false,
         stdout: value.stdout ?? "",
-        stderr: value.stderr ?? value.message ?? String(error),
-        exitCode: typeof value.code === "number" ? value.code : 1,
+        // Git may fail silently; a Git that did not start leaves only a message.
+        stderr: answered
+          ? (value.stderr ?? "")
+          : value.stderr || value.message || String(error),
+        exitCode: answered ? Number(value.code) : 1,
       };
     }
   }
@@ -276,56 +332,39 @@ export class GitService {
       : undefined;
   }
 
+  /** The files of the project that restoreSnapshot would delete and rewrite. */
+  async previewRestore(cwd: string, ref: string): Promise<SnapshotRestore> {
+    const present = await this.worktreeTree(cwd);
+    if (!present) return unchanged("Cannot read working tree");
+    return this.snapshotChanges(cwd, ref, present);
+  }
+
   /**
-   * Restore the working tree to a snapshot: files are rewritten to their
-   * snapshot content, and files created after the snapshot are removed.
-   * Ignored files are never touched, because they were never captured.
+   * Restore the files of the project to a snapshot: files are rewritten to
+   * their snapshot content, and files created after the snapshot are removed.
+   * The present files are saved as another snapshot before, because they can
+   * be the user's own work. Ignored files are never touched, because they were
+   * never captured, nor is the rest of the repository around the project.
    */
   async restoreSnapshot(
     cwd: string,
     ref: string,
-  ): Promise<{ ok: boolean; message: string; removed: string[] }> {
-    if (!ref.startsWith("refs/tsunami/checkpoints/"))
-      return {
-        ok: false,
-        message: "Not a TSUNAMI checkpoint ref",
-        removed: [],
-      };
+    backupLabel: string,
+  ): Promise<SnapshotRestore & { backup?: string }> {
     const filters = await this.snapshotFilterOverrides(cwd);
     if (!filters)
-      return {
-        ok: false,
-        message: "Cannot safely inspect Git filters for checkpoint restore",
-        removed: [],
-      };
-    const target = await this.run(cwd, [
-      "rev-parse",
-      "--verify",
-      "-q",
-      `${ref}^{tree}`,
-    ]);
-    if (!target.ok)
-      return { ok: false, message: "Checkpoint not found", removed: [] };
-    const current = await this.worktreeTree(cwd, filters);
-    if (!current)
-      return { ok: false, message: "Cannot read working tree", removed: [] };
-    const added = await this.run(cwd, [
-      "diff-tree",
-      "-r",
-      "-z",
-      "--name-only",
-      "--diff-filter=A",
-      target.stdout.trim(),
-      current,
-    ]);
-    if (!added.ok) return { ok: false, message: added.stderr, removed: [] };
-    const removed = added.stdout.split("\0").filter(Boolean);
-    const root = path.resolve(cwd);
-    for (const file of removed) {
-      const absolute = path.resolve(root, file);
-      if (!absolute.startsWith(`${root}${path.sep}`)) continue;
-      await fs.rm(absolute, { force: true });
-    }
+      return unchanged(
+        "Cannot safely inspect Git filters for checkpoint restore",
+      );
+    const backup = await this.snapshot(cwd, backupLabel);
+    if (!backup)
+      return unchanged(
+        "Cannot save the present files first, so nothing was changed",
+      );
+    const changes = await this.snapshotChanges(cwd, ref, backup.commit);
+    if (!changes.ok) return changes;
+    for (const file of changes.removed)
+      await fs.rm(path.join(cwd, file), { force: true });
     const restore = await this.run(cwd, [
       ...filters,
       ...RAW_BYTES,
@@ -333,12 +372,49 @@ export class GitService {
       `--source=${ref}`,
       "--worktree",
       "--",
-      ":/",
+      ...restorable(cwd),
     ]);
     // An empty snapshot tree has nothing to restore; that is not a failure.
     if (!restore.ok && !/did not match any file/.test(restore.stderr))
-      return { ok: false, message: restore.stderr, removed };
-    return { ok: true, message: "Checkpoint restored", removed };
+      return {
+        ...changes,
+        ok: false,
+        message: restore.stderr,
+        backup: backup.ref,
+      };
+    return { ...changes, backup: backup.ref };
+  }
+
+  private async snapshotChanges(
+    cwd: string,
+    ref: string,
+    present: string,
+  ): Promise<SnapshotRestore> {
+    if (!ref.startsWith("refs/tsunami/checkpoints/"))
+      return unchanged("Not a TSUNAMI checkpoint ref");
+    const diff = await this.run(cwd, [
+      "diff-tree",
+      "-r",
+      "-z",
+      "--raw",
+      "--relative",
+      `${ref}^{tree}`,
+      `${present}^{tree}`,
+      "--",
+      ...restorable(cwd),
+    ]);
+    if (!diff.ok) return unchanged(`Checkpoint not found: ${diff.stderr}`);
+    const removed: string[] = [];
+    const restored: string[] = [];
+    const fields = diff.stdout.split("\0");
+    for (let index = 0; index + 1 < fields.length; index += 2) {
+      const [before, after, , , status] = (fields[index] ?? "").split(" ");
+      const file = fields[index + 1] ?? "";
+      // Another repository inside the project is not part of a snapshot.
+      if (before === ":160000" || after === "160000") continue;
+      (status === "A" ? removed : restored).push(file);
+    }
+    return { ok: true, message: "Checkpoint restored", removed, restored };
   }
 
   /** Write the current working tree into a throwaway index and return its tree. */

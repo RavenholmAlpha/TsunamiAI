@@ -38,6 +38,15 @@ describe("durable submission intent", () => {
     expect(createMessageSubmission(storage, input).id).toBe(first.id);
   });
 
+  it.each(["plan", "execute", "solve", "goal"] as const)(
+    "restores an unconfirmed %s-mode submission after a window reload",
+    (mode) => {
+      const storage = storageFixture();
+      const first = createMessageSubmission(storage, { ...input, mode });
+      expect(readMessageSubmissions(storage)[first.id]).toEqual(first);
+    },
+  );
+
   it("requires confirmation before replacing an unknown submission with different settings", () => {
     const storage = storageFixture();
     const first = createMessageSubmission(storage, input);

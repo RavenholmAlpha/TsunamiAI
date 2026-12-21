@@ -72,6 +72,49 @@ export function rankMentions(
   return rankFiles(combined, query, limit);
 }
 
+/** An entry of the `@` menu: a path or an anchor, with the title it stands for. */
+export interface Mention {
+  target: string;
+  title?: string;
+}
+
+const LIBRARY_KINDS = ["doc", "card", "block"] as const;
+export type LibraryKind = (typeof LIBRARY_KINDS)[number];
+
+/** The words to search the library for, and the kinds of anchors that are wanted. */
+export function librarySearch(query: string): {
+  words: string;
+  kinds: readonly LibraryKind[];
+} {
+  const match = /^(doc|card|block|run):(.*)$/i.exec(query);
+  if (!match) return { words: query, kinds: LIBRARY_KINDS };
+  const kind = match[1]!.toLowerCase();
+  return {
+    words: match[2]!,
+    kinds: LIBRARY_KINDS.filter((known) => known === kind),
+  };
+}
+
+/** Fill the menu evenly, so that many matches of one kind do not hide the others. */
+export function mergeMentions(
+  groups: ReadonlyArray<readonly Mention[]>,
+  limit: number,
+): Mention[] {
+  const shares = groups.map(() => 0);
+  let free = limit;
+  let filled = false;
+  while (free > 0 && !filled) {
+    filled = true;
+    groups.forEach((group, index) => {
+      if (free === 0 || shares[index]! >= group.length) return;
+      shares[index]! += 1;
+      free -= 1;
+      filled = false;
+    });
+  }
+  return groups.flatMap((group, index) => group.slice(0, shares[index]));
+}
+
 /** Replace the `@query` token with `@path ` and return the new caret. */
 export function applyMention(
   input: string,

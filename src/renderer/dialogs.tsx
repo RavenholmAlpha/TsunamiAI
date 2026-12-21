@@ -43,7 +43,7 @@ export function GoalDialog({
         },
         {
           name: "steps",
-          label: zh ? "步骤上限" : "Step cap",
+          label: zh ? "运行次数上限" : "Run limit",
           value: "20",
           type: "number",
         },

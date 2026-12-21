@@ -102,6 +102,7 @@ describe("Engine RPC context propagation", () => {
                     parameters: { type: "object", properties: {} },
                   },
                 ],
+                busy: () => false,
               },
             }
           : {}),

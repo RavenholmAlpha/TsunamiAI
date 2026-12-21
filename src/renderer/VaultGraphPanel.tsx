@@ -1,4 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
+import type { Language } from "../shared/contracts";
+import { describeFailure } from "./ui/TechnicalErrorDetails";
 import {
   buildVaultGraphLayout,
   leaseCountdown,
@@ -59,6 +61,7 @@ export const defaultVaultGraphCopy: VaultGraphPanelCopy = {
 };
 
 export interface VaultGraphPanelProps {
+  language: Language;
   projectId?: string;
   onRequest: VaultGraphRequest;
   copy?: Partial<VaultGraphPanelCopy>;
@@ -129,6 +132,7 @@ function clockTime(value?: string): string {
  * only fetches, polls and draws.
  */
 export function VaultGraphPanel({
+  language,
   projectId,
   onRequest,
   copy,
@@ -226,7 +230,9 @@ export function VaultGraphPanel({
         )}
       </div>
 
-      {error && <p className="vault-graph-error">{error}</p>}
+      {error && (
+        <p className="vault-graph-error">{describeFailure(error, language)}</p>
+      )}
       {!error && !layout.available && (
         <p className="vault-graph-empty">
           {labels.unavailable}

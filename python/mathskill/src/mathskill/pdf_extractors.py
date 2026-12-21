@@ -18,7 +18,7 @@ import tempfile
 from typing import Callable
 
 import pypdf
-from pypdf import PdfReader
+from pypdf import PageObject, PdfReader
 
 from .core import MathSkillError
 
@@ -30,10 +30,19 @@ class PdfExtractionResult:
     extractor_version: str
 
 
+def read_page_text(page: PageObject) -> str:
+    """Return the text of a page, with U+FFFD for what is only half of a surrogate pair.
+
+    The fonts of some PDFs map a glyph to one of its halves, which no file in UTF-8 can hold.
+    """
+    text = (page.extract_text() or "").strip()
+    return text.encode("utf-16-le", "surrogatepass").decode("utf-16-le", "replace")
+
+
 def _extract_with_pypdf(path: Path) -> PdfExtractionResult:
     pages: list[tuple[int, str]] = []
     for page_number, page in enumerate(PdfReader(str(path)).pages, 1):
-        text = (page.extract_text() or "").strip()
+        text = read_page_text(page)
         if text:
             pages.append((page_number, text))
     return PdfExtractionResult(

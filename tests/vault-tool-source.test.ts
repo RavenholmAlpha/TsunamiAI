@@ -113,9 +113,9 @@ describe("generated Vault tool extension", () => {
     expect(source).not.toContain("should-be-dropped");
   });
 
-  it("reports a Vault failure as tool output instead of throwing", async () => {
-    // bundlePath does not exist, so the first service call fails. The agent
-    // must receive a readable result rather than crashing the Engine run.
+  it("reports a Vault failure as a failed tool call", async () => {
+    // bundlePath does not exist, so the first service call fails. The Engine
+    // takes a call for failed only if it throws, and gives the model the text.
     const source = buildVaultToolExtension({
       ...baseOptions,
       config: DEFAULT_VAULT_TOOLS_CONFIG,
@@ -123,12 +123,9 @@ describe("generated Vault tool extension", () => {
     const registered = await loadExtension(source);
     const snapshot = registered.find((t) => t.name === "vault_snapshot");
     expect(snapshot).toBeDefined();
-    const result = (await snapshot?.execute("call_1", {})) as {
-      content: Array<{ text: string }>;
-      details?: { failed?: boolean };
-    };
-    expect(result.details?.failed).toBe(true);
-    expect(result.content[0]?.text).toContain("Vault tool failed");
+    await expect(snapshot?.execute("call_1", {})).rejects.toThrow(
+      /^Vault tool failed: .*vault-bundle/s,
+    );
   });
 
   it("calls the real Vault service methods from generated tools", async () => {
@@ -207,9 +204,8 @@ module.exports = {
     });
     const registered = await loadExtension(source);
     const commit = registered.find((t) => t.name === "vault_commit");
-    const result = (await commit?.execute("call_2", { summary: "  " })) as {
-      content: Array<{ text: string }>;
-    };
-    expect(result.content[0]?.text).toContain("summary is required");
+    await expect(commit?.execute("call_2", { summary: "  " })).rejects.toThrow(
+      "Vault tool failed: summary is required",
+    );
   });
 });

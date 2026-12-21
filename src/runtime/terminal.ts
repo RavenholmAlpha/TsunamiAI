@@ -67,7 +67,7 @@ export class TerminalService {
   private readonly running = new Map<string, TerminalSession>();
 
   constructor(
-    private readonly emit: (event: TerminalEvent) => void,
+    private emit: (event: TerminalEvent) => void,
     private readonly createPty: PtyFactory = defaultPtyFactory,
   ) {}
 
@@ -116,8 +116,9 @@ export class TerminalService {
     };
     session.subscriptions.push(pty.onData(forward));
     session.subscriptions.push(
-      pty.onExit((event) => {
-        this.finish(terminalId, event.exitCode, event.signal);
+      pty.onExit(({ exitCode, signal }) => {
+        // node-pty reports a process that was ended by a signal with exit code 0.
+        this.finish(terminalId, signal ? 128 + signal : exitCode, signal);
       }),
     );
     return { terminalId };
@@ -175,6 +176,8 @@ export class TerminalService {
 
   disposeAll(): void {
     for (const id of [...this.running.keys()]) this.kill(id);
+    // The Host closes its store next; how they end is told to nobody.
+    this.emit = () => undefined;
   }
 
   private finish(terminalId: string, exitCode: number, signal?: number) {

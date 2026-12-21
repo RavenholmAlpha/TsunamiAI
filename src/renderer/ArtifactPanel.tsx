@@ -11,6 +11,7 @@ import { MarkdownMessage } from "./MarkdownMessage";
 import { PdfPageViewer } from "./sci/PdfPageViewer";
 import { SciChart } from "./sci/SciChart";
 import { Button, EmptyState } from "./ui/primitives";
+import { describeFailure } from "./ui/TechnicalErrorDetails";
 
 export interface AttachmentRecord {
   id: string;
@@ -202,7 +203,7 @@ export function ArtifactPanel({
       </div>
       {error && (
         <p className="inline-error" role="alert">
-          {text.title}: {error}
+          {text.title}: {describeFailure(error, language)}
         </p>
       )}
       {items.length === 0 ? (
@@ -347,8 +348,16 @@ function ArtifactContentPreview({
       </div>
     );
   }
-  if (!payload || "error" in payload) {
+  if (!payload) {
     return <p className="dock-artifact-hint">{fallbackHint}</p>;
+  }
+  if ("error" in payload) {
+    return (
+      <p className="inline-error" role="alert">
+        {zh ? "无法读取文件内容：" : "Could not read the file: "}
+        {describeFailure(payload.error, language)}
+      </p>
+    );
   }
 
   const ext = item.name.split(".").pop()?.toLowerCase() ?? "";

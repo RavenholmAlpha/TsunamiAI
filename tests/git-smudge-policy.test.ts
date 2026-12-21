@@ -145,7 +145,7 @@ it("suppresses smudge-only filters on snapshot restore with an executable positi
     expect(snapshot?.filtersBypassed).toBe(true);
     if (!snapshot) throw new Error("Snapshot missing");
     await fs.writeFile(path.join(repo, "file.fixture"), "later edit\n");
-    const restored = await git.restoreSnapshot(repo, snapshot.ref);
+    const restored = await git.restoreSnapshot(repo, snapshot.ref, "back");
     expect(restored.ok, restored.message).toBe(true);
     expect(await fs.readFile(path.join(repo, "file.fixture"))).toEqual(before);
     await expect(fs.access(marker)).rejects.toThrow();

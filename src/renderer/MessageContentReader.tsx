@@ -4,7 +4,10 @@ import type {
   Message,
   MessageContentChunk,
 } from "../shared/contracts";
-import { TechnicalErrorDetails } from "./ui/TechnicalErrorDetails";
+import {
+  describeFailure,
+  TechnicalErrorDetails,
+} from "./ui/TechnicalErrorDetails";
 import type { HistoryRequest } from "./useSessionHistory";
 
 export function validateMessageContentChunk(
@@ -267,9 +270,10 @@ export function MessageContentReader({
                 ? zh
                   ? "历史记录缺少完整性标识，无法读取。"
                   : "History lacks an integrity identifier; content cannot be read."
-                : zh
-                  ? "无法读取完整消息。技术详情见展开区域。"
-                  : "Could not read the full message. See expanded technical details."}
+                : (zh
+                    ? "无法读取完整消息："
+                    : "Could not read the full message: ") +
+                  describeFailure(state.message, language)}
           <TechnicalErrorDetails value={state.message} language={language} />
           {!state.canRetry && (
             <button type="button" onClick={() => void reloadMetadata()}>

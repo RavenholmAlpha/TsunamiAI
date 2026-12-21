@@ -3,6 +3,7 @@ import type { ProviderConfig, ScheduleSummary } from "../shared/contracts.js";
 import { formatClock, formatDateTime, formatDuration } from "./format.js";
 import { GoalScheduleFormDialog } from "./GoalScheduleFormDialog.js";
 import { Button, EmptyState, StatusBadge, useConfirm } from "./ui/index.js";
+import { describeFailure } from "./ui/TechnicalErrorDetails.js";
 
 export function getDisabledScheduleActions(): readonly string[] {
   return [];
@@ -20,7 +21,7 @@ function permissionModeLabel(mode: string | undefined, zh: boolean): string {
   return labels[mode]?.[zh ? 0 : 1] ?? (zh ? "权限未知" : "Unknown permission");
 }
 
-/** "20 步 · 100k tokens · 15m · 2 并发" for a set of execution limits. */
+/** "20 次运行 · 100k tokens · 15m · 2 并发" for a set of execution limits. */
 function limitsSummary(
   limits:
     | { steps?: number; tokens?: number; timeMs?: number; concurrency?: number }
@@ -30,7 +31,7 @@ function limitsSummary(
   if (!limits) return zh ? "未声明限制" : "No declared limits";
   const parts: string[] = [];
   if (typeof limits.steps === "number")
-    parts.push(zh ? `${limits.steps} 步` : `${limits.steps} steps`);
+    parts.push(zh ? `${limits.steps} 次运行` : `${limits.steps} runs`);
   if (typeof limits.tokens === "number")
     parts.push(
       `${limits.tokens >= 1000 ? `${Math.round(limits.tokens / 1000)}k` : limits.tokens} tokens`,
@@ -131,6 +132,37 @@ function schedulePlan(
     hint: "",
   };
 }
+
+/** Why a task did not run, and what the user can do about it in this list. */
+function describeScheduleFailure(error: unknown, zh: boolean): string {
+  const reason = describeFailure(error, zh ? "zh-CN" : "en-US");
+  const tokens = /^GOAL_BUDGET_EXCEEDED.+"recommendedTotalTokens":(\d+)/.exec(
+    reason,
+  )?.[1];
+  if (tokens)
+    return zh
+      ? `Token 预算不够：模型的每次调用都要预留它的整个上下文长度。请点“编辑”，把 Token 预算调到 ${tokens} 以上。`
+      : `The token budget is too small: every call of the model reserves its whole context length. Choose “Edit” and raise the token budget to at least ${tokens}.`;
+  const missed = /^SCHEDULE_MISSED (\S+)$/.exec(reason)?.[1];
+  if (missed)
+    return zh
+      ? `计划时间是 ${formatDateTime(missed)}。那时电脑在睡眠，或者后台服务没有运行，所以跳过了这一次。`
+      : `It was planned for ${formatDateTime(missed)}. The computer was asleep then or the background service was not running, so this run was skipped.`;
+  if (reason === "SCHEDULE_SWITCHED_OFF_BY_UPDATE")
+    return zh
+      ? "以前的版本到点并不会运行任务，却把每个任务都记为“已启用”。为了不让它突然自己运行，这次更新把它停用了。需要按计划运行时，请核对设置，然后重新启用。"
+      : "Earlier versions never ran a task at its time, but recorded every task as enabled. This update switched it off, so that it does not start by surprise. Check its settings and enable it again if it is to run on schedule.";
+  if (reason.startsWith("BUDGET_CAPABILITY_UNAVAILABLE"))
+    return zh
+      ? "这个模型不能用于定时任务：它没有填写上下文长度，或者用的是 ChatGPT 登录，因此无法控制 Token 预算。请在模型设置里填写上下文长度，或点“编辑”换一个模型。"
+      : "This model cannot be used for scheduled tasks: its context length is not set, or it uses a ChatGPT login, so a token budget cannot be kept. Set the context length in the model settings, or choose “Edit” and another model.";
+  if (reason.startsWith("NEEDS_CONFIGURATION"))
+    return zh
+      ? "任务所用的模型配置在保存之后有改动，或者已被删除，所以任务停用了。请点“编辑”确认模型并保存，然后重新启用。"
+      : "The model configuration of this task was changed or removed after it was saved, so the task was disabled. Choose “Edit”, check the model and save, then enable the task again.";
+  return reason;
+}
+
 export interface SchedulePanelProps {
   schedules: ScheduleSummary[];
   providers?: ProviderConfig[];
@@ -208,7 +240,7 @@ export function SchedulePanel({
       await action();
       await onChanged?.();
     } catch (error) {
-      setError(String(error));
+      setError(describeScheduleFailure(error, zh));
     } finally {
       setBusy(undefined);
     }
@@ -241,7 +273,11 @@ export function SchedulePanel({
       aria-label={text.ariaLabel}
     >
       {confirmDialog}
-      {error && <div role="alert">{error}</div>}
+      {error && (
+        <div className="field-error" role="alert">
+          {error}
+        </div>
+      )}
       {editing && onRequest && (
         <GoalScheduleFormDialog
           title={text.edit}
@@ -289,7 +325,7 @@ export function SchedulePanel({
                 name,
                 label: (
                   {
-                    steps: zh ? "步骤上限" : "Step cap",
+                    steps: zh ? "运行次数上限" : "Run limit",
                     tokens: zh ? "Token 预算" : "Token budget",
                     timeMs: zh ? "时长上限（毫秒）" : "Time cap (ms)",
                     concurrency: zh ? "并发上限" : "Concurrency cap",
@@ -388,7 +424,7 @@ export function SchedulePanel({
                     <span className="schedule-plan-hint">{plan.hint}</span>
                   )}
                 </p>
-                {schedule.nextRunAt && (
+                {schedule.enabled && schedule.nextRunAt && (
                   <p className="schedule-next">
                     <span>{text.next}</span>
                     <time
@@ -439,6 +475,23 @@ export function SchedulePanel({
                       ? "执行配置未记录，启用前请核对"
                       : "Execution config not recorded; review before enabling"}
                   </p>
+                )}
+                {schedule.lastFailure && (
+                  <>
+                    <p className="schedule-note warning">
+                      {schedule.lastFailure.error ===
+                      "SCHEDULE_SWITCHED_OFF_BY_UPDATE"
+                        ? zh
+                          ? "更新时已停用"
+                          : "Switched off by the update"
+                        : zh
+                          ? `上次没能运行（${formatDateTime(schedule.lastFailure.at)}）`
+                          : `The last run did not start (${formatDateTime(schedule.lastFailure.at)})`}
+                    </p>
+                    <p className="schedule-note">
+                      {describeScheduleFailure(schedule.lastFailure.error, zh)}
+                    </p>
+                  </>
                 )}
               </div>
               <div className="schedule-row-actions">

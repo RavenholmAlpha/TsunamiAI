@@ -23,7 +23,7 @@ afterEach(async () => {
   for (const fn of cleanup.splice(0).reverse()) await fn();
   vi.restoreAllMocks();
 });
-async function fixture(deadline: boolean, expectsFinalizationFailure = false) {
+async function fixture(expectsFinalizationFailure = false) {
   const root = await fs.mkdtemp(
     path.join(os.tmpdir(), "tsunami-shutdown-owner-"),
   );
@@ -70,7 +70,7 @@ async function fixture(deadline: boolean, expectsFinalizationFailure = false) {
     contextWindow: 8192,
   });
   const goal = host.store.createGoal(project.id, "live cancellation", [], {
-    budget: { timeMs: deadline ? 2500 : 60000 },
+    budget: { timeMs: 60000 },
   });
   cleanup.push(async () => {
     client.close();
@@ -103,21 +103,25 @@ it.each([false, true])(
         return original.call(this);
       },
     );
-    const { host, client, run, goal } = await fixture(deadline);
+    const { host, client, run, goal } = await fixture();
     const close = vi.spyOn(host.store, "close");
     const unhandled: unknown[] = [];
     const listener = (error: unknown) => unhandled.push(error);
     process.on("unhandledRejection", listener);
     let cancelled: Promise<unknown> | undefined;
     try {
-      if (deadline)
+      if (deadline) {
+        // Only now: starting the Engine can take longer than a short budget.
+        host.store.db
+          .prepare("UPDATE goals SET budget_json=? WHERE id=?")
+          .run(JSON.stringify({ ...goal.budget, timeMs: 1 }), goal.id);
         await expect
           .poll(
             () => host.store.listGoals().find((g) => g.id === goal.id)?.status,
             { timeout: 5000 },
           )
           .toBe("budget_exceeded");
-      else
+      } else
         cancelled = client.request("abortRun", { runId: run.runId }).then(
           () => undefined,
           (error) => error,
@@ -148,9 +152,14 @@ it.each(["coordinator", "subagent"] as const)(
     const root = await fs.mkdtemp(
       path.join(os.tmpdir(), "tsunami-preparing-owner-"),
     );
+    // Only a Git project gives its workers worktrees.
+    const repository = path.join(root, "project");
+    await fs.mkdir(repository);
+    const git = new GitService();
+    await git.run(repository, ["init", "-q"]);
     const host = new RuntimeHost(path.join(root, "data"));
     await host.start();
-    const project = host.store.createProject({ rootPath: root });
+    const project = host.store.createProject({ rootPath: repository });
     const parent = host.store.createSession(project.id, "parent");
     const entered = deferred();
     const release = deferred();
@@ -219,7 +228,7 @@ it("observes late finalization rejection and closes Store only after all writers
       throw new Error("deliberate late dispose failure");
     },
   );
-  const { host, client, run } = await fixture(false, true);
+  const { host, client, run } = await fixture(true);
   const close = vi.spyOn(host.store, "close");
   const aborted = client.request("abortRun", { runId: run.runId }).then(
     () => undefined,

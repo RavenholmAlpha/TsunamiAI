@@ -1,10 +1,13 @@
 import { useState } from "react";
 import type { Language, QueuedMessage } from "../shared/contracts.js";
+import { waitsForPlan } from "./ui/hostReasons";
+import { describeFailure } from "./ui/TechnicalErrorDetails";
 
 export function MessageQueuePanel({
   messages,
   language,
   onAction,
+  onShowPlan,
 }: {
   messages: QueuedMessage[];
   language: Language;
@@ -12,6 +15,7 @@ export function MessageQueuePanel({
     method: "cancelQueuedMessage" | "retryQueuedMessage",
     id: string,
   ) => Promise<void>;
+  onShowPlan: () => void;
 }) {
   const [busy, setBusy] = useState<string>();
   const [error, setError] = useState<string>();
@@ -26,7 +30,7 @@ export function MessageQueuePanel({
     try {
       await onAction(method, id);
     } catch (reason) {
-      setError(reason instanceof Error ? reason.message : String(reason));
+      setError(describeFailure(reason, language));
     } finally {
       setBusy(undefined);
     }
@@ -52,7 +56,7 @@ export function MessageQueuePanel({
               <span title={message.prompt}>{message.prompt}</span>
               <small role={message.status === "failed" ? "alert" : "status"}>
                 {message.status === "failed"
-                  ? `${zh ? "需要处理" : "Needs attention"}: ${message.error ?? ""}`
+                  ? `${zh ? "需要处理：" : "Needs attention: "}${describeFailure(message.error, language)}`
                   : message.status === "dispatching"
                     ? zh
                       ? "正在发送"
@@ -62,6 +66,11 @@ export function MessageQueuePanel({
                       : "Queued"}
               </small>
             </div>
+            {message.status === "failed" && waitsForPlan(message.error) && (
+              <button type="button" onClick={onShowPlan}>
+                {zh ? "查看计划" : "Show the plan"}
+              </button>
+            )}
             {message.status === "failed" && (
               <button
                 type="button"

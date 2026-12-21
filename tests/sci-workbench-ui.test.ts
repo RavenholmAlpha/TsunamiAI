@@ -270,9 +270,9 @@ function installSciUiFixture(config: {
             derivation_status: "unchecked",
             source_locator_status: "exact",
           };
-        if (method === "sciDocuments") return { documents: [] };
-        if (method === "sciRadarList") return { entries: [] };
-        if (method === "sciCards") return { cards: [] };
+        if (method === "sciDocuments") return { documents: [], total: 0 };
+        if (method === "sciRadarList") return { entries: [], total: 0 };
+        if (method === "sciCards") return { cards: [], total: 0 };
         if (method === "sciProfiles") return { profiles: [] };
         if (method === "sciExternalRoots") return { roots: [] };
         if (method === "sciDoctor") return { status: "ok", sidecarReady: true };

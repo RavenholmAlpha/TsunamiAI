@@ -7,10 +7,13 @@ import {
   buildPermissionExtension,
   READ_ONLY_TOOL_NAMES,
 } from "../src/runtime/engine-adapter.js";
+import { SCI_MUTATION_RISKS } from "../src/runtime/sci/sci-policy.js";
+import { approvalRisk } from "../src/shared/approval-risk.js";
 import type { PermissionMode } from "../src/shared/contracts.js";
 
 interface Decision {
   needsApproval: boolean;
+  risk: string;
   name: string;
   invalid?: string;
 }
@@ -216,6 +219,24 @@ describe("generated permission extension", () => {
     ).toBeUndefined();
   });
 
+  it("names every risk in the language of the user", async () => {
+    const ext = await load("ask");
+    const risks = [
+      { toolName: "write", input: { path: "file.txt" } },
+      { toolName: "write", input: { path: "/elsewhere/file.txt" } },
+      { toolName: "bash", input: { command: "rm -rf build" } },
+      { toolName: "mcp_mail_send", input: {} },
+    ].map((event) => ext.decision(event).risk);
+    expect(new Set(risks).size).toBe(4);
+    for (const risk of [...risks, ...Object.values(SCI_MUTATION_RISKS)]) {
+      expect(approvalRisk(risk, "zh-CN"), risk).toMatch(/^[^a-z]*[一-龥]/);
+      expect(approvalRisk(risk, "en-US")).toBe(risk);
+    }
+    expect(approvalRisk("A risk nobody has translated", "zh-CN")).toBe(
+      "A risk nobody has translated",
+    );
+  });
+
   it("flags destructive commands after separators with whitespace", async () => {
     const ext = await load("auto");
     for (const command of [
@@ -266,8 +287,8 @@ describe("generated permission extension", () => {
     const ext = await load("yolo", true);
     let handler: Handler | undefined;
     ext.default({
-      on: (_name, fn) => {
-        handler = fn;
+      on: (name, fn) => {
+        if (name === "tool_call") handler = fn;
       },
       registerTool: () => undefined,
     });

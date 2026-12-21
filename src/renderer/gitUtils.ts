@@ -9,6 +9,8 @@ export interface ChangedFile {
 
 export interface ParsedGitStatus {
   isGitRepo: boolean;
+  /** Why Git did not answer, unless there is simply no repository yet. */
+  problem?: string;
   branch: string;
   upstream?: string;
   ahead: number;
@@ -89,6 +91,9 @@ export function parseGitStatus(output: string): ParsedGitStatus {
   ) {
     return {
       isGitRepo: false,
+      problem: lower.includes("not a git repo")
+        ? undefined
+        : trimmed.replace(/^fatal:\s*/i, ""),
       branch: "",
       ahead: 0,
       behind: 0,

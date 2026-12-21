@@ -8,8 +8,8 @@ import type {
 } from "../shared/contracts";
 import { Select } from "./ui/index.js";
 import {
+  describeFailure,
   TechnicalErrorDetails,
-  userFacingError,
 } from "./ui/TechnicalErrorDetails";
 import type { HistoryRequest } from "./useSessionHistory";
 
@@ -22,8 +22,8 @@ const permissionLabels: Record<PermissionMode, [string, string]> = {
 function executionLabel(value: string, zh: boolean) {
   return value === "trusted_local"
     ? zh
-      ? "本机执行"
-      : "Local"
+      ? "可信本机，无系统隔离"
+      : "Trusted local, no OS isolation"
     : value === "isolated"
       ? zh
         ? "系统隔离"
@@ -77,7 +77,8 @@ function policyLabel(value: EffectiveExecutionConfig, zh: boolean) {
     model: value.model || (zh ? "模型未知" : "Model unknown"),
     provider: value.providerId || (zh ? "供应方未知" : "Provider unknown"),
     budget: [
-      [zh ? "步骤上限" : "Step limit", value.limits.steps],
+      // Counted in runs of the goal whose budget this is, not in steps of the model.
+      [zh ? "运行次数上限" : "Run limit", value.limits.steps],
       [zh ? "Token上限" : "Token limit", value.limits.tokens],
       [
         zh ? "活跃时间上限" : "Active time limit",
@@ -94,13 +95,19 @@ function Chip({
   label,
   value,
   tone,
+  whole,
 }: {
   label: string;
   value: string;
   tone?: "warning";
+  /** Never shortened, however narrow the row is. */
+  whole?: boolean;
 }) {
   return (
-    <span className="policy-chip" data-tone={tone}>
+    <span
+      className={whole ? "policy-chip policy-chip-whole" : "policy-chip"}
+      data-tone={tone}
+    >
       <span className="policy-chip-key">{label}</span>
       <span className="policy-chip-value" title={value}>
         {value}
@@ -224,13 +231,10 @@ export function ExecutionPolicyBar({
         </div>
         {error && (
           <div className="policy-error" role="alert">
-            {userFacingError(
-              error,
-              language,
-              zh
-                ? "读取隔离能力失败。"
-                : "Could not read isolation capability.",
-            )}
+            {zh
+              ? "读取隔离能力失败："
+              : "Could not read isolation capability: "}
+            {describeFailure(error, language)}
             <TechnicalErrorDetails value={error} language={language} />
           </div>
         )}
@@ -257,20 +261,24 @@ export function ExecutionPolicyBar({
                 aria-label={zh ? "策略摘要" : "Policy summary"}
               >
                 <Chip
+                  label={zh ? "模式" : "Mode"}
+                  value={labels.execution}
+                  whole
+                />
+                <Chip
                   label={zh ? "权限" : "Permission"}
                   value={labels.permission[zh ? 0 : 1]}
                 />
-                <Chip label={zh ? "模式" : "Mode"} value={labels.execution} />
                 <Chip label={zh ? "模型" : "Model"} value={labels.model} />
                 <Chip label={zh ? "来源" : "Source"} value={labels.source} />
-                <Chip
-                  label={zh ? "预算" : "Budget"}
-                  value={
-                    labels.budget
+                {labels.budget.length > 0 && (
+                  <Chip
+                    label={zh ? "预算" : "Budget"}
+                    value={labels.budget
                       .map(([name, value]) => name + ": " + String(value))
-                      .join(" · ") || (zh ? "未提供" : "Not supplied")
-                  }
-                />
+                      .join(" · ")}
+                  />
+                )}
               </div>
             ) : (
               <p className="policy-unknown">

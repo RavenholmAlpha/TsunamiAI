@@ -7,6 +7,7 @@ import type {
   ProviderConfig,
 } from "../shared/contracts.js";
 import App from "./App.js";
+import { installCompositionGuard } from "./composition.js";
 import { ErrorBoundary } from "./ErrorBoundary";
 import { installRendererHostRequests } from "./host-request.js";
 import "katex/dist/katex.min.css";
@@ -20,6 +21,7 @@ if (typeof document !== "undefined" && window.tsunami?.platform) {
 }
 
 installRendererHostRequests();
+installCompositionGuard();
 
 // ── Development Browser Fallback (When running directly in browser without Electron) ──
 if (typeof window !== "undefined" && !window.tsunami) {

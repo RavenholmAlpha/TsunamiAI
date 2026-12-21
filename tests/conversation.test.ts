@@ -81,4 +81,60 @@ describe("transcript grouping", () => {
       changes: [{ path: "a.ts", added: 4, removed: 2 }],
     });
   });
+
+  /** Two calls of one tool in one answer of the model, and what each row then shows. */
+  function rowsOfParallelCalls(results: Partial<Message>[]) {
+    const call = (title: string, toolCallId?: string) =>
+      message({
+        role: "assistant",
+        toolName: "sci_run_script",
+        toolState: "prepared",
+        text: `sci_run_script ${JSON.stringify({ title })}`,
+        toolCallId,
+      });
+    const blocks = groupTranscript([
+      message({ role: "user", text: "run both" }),
+      call("bad script", results[0]?.toolCallId && "call_0"),
+      call("slow script", results[0]?.toolCallId && "call_1"),
+      ...results.map((result) =>
+        message({
+          role: "tool",
+          toolName: "sci_run_script",
+          text: "",
+          ...result,
+        }),
+      ),
+      message({ role: "assistant", text: "One failed." }),
+    ]);
+    const activity = blocks[1];
+    if (activity?.kind !== "activity") throw new Error("expected activity");
+    return activity.calls.map(
+      (pair) =>
+        `${pair.call.text} -> ${pair.result?.toolState}: ${pair.result?.text}`,
+    );
+  }
+
+  it("shows the result of each of two parallel calls of one tool in its own row", () => {
+    expect(
+      rowsOfParallelCalls([
+        { toolState: "failed", text: "ValueError" },
+        { toolState: "succeeded", text: "done after 1 s" },
+      ]),
+    ).toEqual([
+      'sci_run_script {"title":"bad script"} -> failed: ValueError',
+      'sci_run_script {"title":"slow script"} -> succeeded: done after 1 s',
+    ]);
+  });
+
+  it("pairs by the id of the call when the later call ends first", () => {
+    expect(
+      rowsOfParallelCalls([
+        { toolCallId: "call_1", toolState: "succeeded", text: "done at once" },
+        { toolCallId: "call_0", toolState: "failed", text: "ValueError" },
+      ]),
+    ).toEqual([
+      'sci_run_script {"title":"bad script"} -> failed: ValueError',
+      'sci_run_script {"title":"slow script"} -> succeeded: done at once',
+    ]);
+  });
 });

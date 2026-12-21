@@ -17,6 +17,7 @@ import {
   writePrDraft,
 } from "./pullRequestDrafts.js";
 import { Button } from "./ui/primitives";
+import { describeFailure } from "./ui/TechnicalErrorDetails";
 
 interface PullRequest {
   number: number;
@@ -360,7 +361,7 @@ function ProjectPullRequestPanel({
       )}
       {error && (
         <p className="pr-alert" role="alert">
-          {error}
+          {describeFailure(error, language)}
         </p>
       )}
       <div className="pr-section">

@@ -7,11 +7,11 @@ import {
 } from "../src/renderer/rightDockState.js";
 import {
   protectMathInMarkdown,
-  renderLatexHtml,
   restoreMathPlaceholders,
 } from "../src/renderer/sci/mathRender.js";
 import { filterSlashCommands } from "../src/renderer/slashCommands.js";
 import { parseToolCall } from "../src/renderer/toolCards.js";
+import { renderLatexHtml } from "../src/shared/sci-inline-math.js";
 
 describe("TSUNAMI Sci KaTeX and Markdown rendering", () => {
   it("renders inline and display LaTeX safely with copy buttons", () => {
@@ -26,6 +26,18 @@ describe("TSUNAMI Sci KaTeX and Markdown rendering", () => {
     expect(html).toContain("data-raw=");
   });
 
+  it("typesets a number that is written as a formula and leaves amounts of money as text", () => {
+    const html = renderMarkdown(
+      "取 $\\chi_e$=$1$，值为 $0.5$。It costs $5 and $6, or $1,000 to $2,000.",
+    );
+    for (const tex of ["\\chi_e", "1", "0.5"])
+      expect(html).toContain(
+        `<annotation encoding="application/x-tex">${tex}</annotation>`,
+      );
+    expect(html.match(/sci-math-inline/g)).toHaveLength(3);
+    expect(html).toContain("It costs $5 and $6, or $1,000 to $2,000.");
+  });
+
   it("keeps literal dollar signs inside fenced code and inline code untouched", () => {
     const md = [
       "Shell var `$HOME` and inline `$E=mc^2$` stay raw.",
@@ -37,6 +49,53 @@ describe("TSUNAMI Sci KaTeX and Markdown rendering", () => {
     const { markdown, placeholders } = protectMathInMarkdown(md);
     expect(placeholders.size).toBe(0);
     expect(restoreMathPlaceholders(markdown, placeholders)).toBe(md);
+  });
+
+  it.each([
+    [
+      "of a list",
+      "1. Plot:\n\n   ```python\n   ax.set_xlabel(r'$\\omega$')\n\n   x = '$a$'\n   ```",
+    ],
+    [
+      "that is still being written",
+      "See $x$.\n\n```python\nax.set_xlabel(r'$\\omega$')\n\ny = ",
+    ],
+    ["with two backticks", "``r'$\\chi_e$' ` `` is the label"],
+  ])("leaves the code %s as it is", (_, md) => {
+    const { markdown, placeholders } = protectMathInMarkdown(md);
+    expect(markdown.replace(/TSUNAMIMATHTOKEN0END/, "$x$")).toBe(md);
+    expect(placeholders.size).toBe(md.startsWith("See") ? 1 : 0);
+  });
+
+  it.each([
+    "$$ \\chi_e=1 $$",
+    "\\[ \\chi_e=1 \\]",
+    "$\\chi_e=1$",
+    "\\(\\chi_e=1\\)",
+    "\\chi_e=1 \\label{eq:chi}",
+  ])("typesets a formula that the model writes as %s", (latex) => {
+    expect(renderLatexHtml(latex, true)).toBe(
+      renderLatexHtml("\\chi_e=1", true),
+    );
+  });
+
+  it("numbers a formula only as the model does", () => {
+    // KaTeX would count the lines of all formulas in the window.
+    const html = renderLatexHtml(
+      "\\begin{align} a&=b \\tag{7}\\\\ c&=d \\end{align}",
+      true,
+    );
+    expect(html).not.toContain('class="eqn-num"');
+    expect(html).toContain('<span class="mord">7</span>');
+  });
+
+  it("knows the commands of the packages that physicists use", () => {
+    const html = renderMarkdown(
+      "$$\\bar u(\\slashed{p}-m)=0,\\ \\abs{M}^2=\\Tr[\\slashed{k}\\slashed{A}],\\ \\norm{\\vb{k}},\\ \\order{\\alpha},\\ \\dd x,\\ \\mathds{1}=\\mathbbm{1}\\ \\mbox{for } \\tr\\rho=1$$",
+    );
+    // KaTeX shows a command that it does not know in this red.
+    expect(html).not.toContain("#cc0000");
+    expect(html).not.toContain("katex-error");
   });
 
   it("blocks untrusted LaTeX commands and raw HTML XSS", () => {

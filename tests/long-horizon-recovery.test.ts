@@ -25,6 +25,14 @@ describe("run resume", () => {
     const { store, project } = await fixture();
     const session = store.createSession(project.id, "Resume");
     const run = store.createRun(session.id, "fixture", "fixture");
+    // Every run starts with this event; without one its history counts as lost.
+    store.emit({
+      projectId: project.id,
+      sessionId: session.id,
+      runId: run.id,
+      type: "run.queued",
+      payload: {},
+    });
     store.setRunConfig(run.id, { mode: "execute", permissionMode: "auto" });
     store.updateRun(run.id, "running");
     expect(store.recoverStaleRunsDetailed()).toEqual([

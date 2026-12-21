@@ -144,11 +144,16 @@ export function resolveExecutionConfig(
     ? store.listGoals().find((goal) => goal.id === parentGoalId)?.budget
     : undefined;
   const inherited = { ...defaults, ...ceilingBudget };
-  const limits = validateBudget(
-    request.limits === undefined ? {} : request.limits,
-    inherited,
-    ceilingBudget,
-  );
+  // Limits are enforced by the budget of a goal: that of the parent, or the one that a schedule
+  // or a batch creates from its limits. A run that is held to none must not name any.
+  const limits =
+    ceilingBudget || "limits" in request
+      ? validateBudget(
+          request.limits === undefined ? {} : request.limits,
+          inherited,
+          ceilingBudget,
+        )
+      : {};
   return {
     revision: 1,
     projectRoot: project.rootPath,

@@ -8,6 +8,7 @@ artifact capture (PNG/SVG/CSV/JSON + optional SCI_PLOT_SPEC), and immutable prov
 from __future__ import annotations
 
 import base64
+from collections.abc import Callable
 from datetime import datetime, timezone
 import json
 import os
@@ -16,12 +17,18 @@ import subprocess
 import sys
 import uuid
 
-from .core import MathSkillError, Project, atomic_json
-from .runs import versions
+from . import figure_fonts
+from .core import MathSkillError, Project, atomic_json, without_nonfinite
+from .runs import SCIENTIFIC_STATUS, cited_evidence, versions
+from .workers import OWN_PROCESS_GROUP, TaskCancelled, run_process
 
 MAX_SCRIPT_CHARS = 100_000
 MAX_CAPTURE_BYTES = 128 * 1024
 MAX_PREVIEW_IMAGE_BYTES = 2 * 1024 * 1024
+LEFT_BEHIND = {
+    "stopped": "The script left a process running when it ended; that process was stopped, and what it had not written yet is lost.",
+    "running": "The script left a process running that had detached itself; it goes on, and what it writes from now on is lost.",
+}
 
 # Minimal helper preamble injected only via env path, never modifying user script text
 PREAMBLE_HELPER = """
@@ -30,17 +37,22 @@ from pathlib import Path as _SciPath
 
 SCI_ARTIFACT_DIR = _SciPath(_sci_os.environ["TSUNAMI_SCI_ARTIFACT_DIR"])
 SCI_PROJECT_ROOT = _SciPath(_sci_os.environ["TSUNAMI_SCI_PROJECT_ROOT"])
-_SCI_PLOT_SEQ = 0
+_sci_os.chdir(SCI_PROJECT_ROOT)
+
+def _sci_unused(name: str, *suffixes: str) -> str:
+    \"\"\"Return the name, with a number once this run has saved a figure under it: a later one must not replace it.\"\"\"
+    number, unused = 1, name
+    while any((SCI_ARTIFACT_DIR / f"{unused}{suffix}").exists() for suffix in suffixes):
+        number += 1
+        unused = f"{name}_{number}"
+    return unused
 
 def emit_plot_spec(spec: dict, name: str = "plot.sci-plot.json") -> str:
     \"\"\"Save an interactive ECharts SciPlotSpec JSON artifact for inline rendering.\"\"\"
-    global _SCI_PLOT_SEQ
-    _SCI_PLOT_SEQ += 1
-    if name == "plot.sci-plot.json":
-        filename = "plot.sci-plot.json" if _SCI_PLOT_SEQ == 1 else f"plot_{_SCI_PLOT_SEQ}.sci-plot.json"
-    else:
-        filename = name if name.endswith(".sci-plot.json") else f"{name}.sci-plot.json"
-    target = SCI_ARTIFACT_DIR / filename
+    name = _sci_unused(name.removesuffix(".sci-plot.json"), ".sci-plot.json")
+    target = SCI_ARTIFACT_DIR / f"{name}.sci-plot.json"
+    # JSON has no NaN or infinity; a plot shows a gap where a value is null.
+    spec = _sci_json.loads(_sci_json.dumps(spec), parse_constant=lambda _: None)
     target.write_text(_sci_json.dumps(spec, ensure_ascii=False, indent=2), encoding="utf-8")
     return str(target)
 
@@ -48,12 +60,17 @@ def save_figure(fig=None, name: str = "figure", dpi: int = 180) -> dict:
     \"\"\"Save both PNG and SVG publication figures into the run's artifact directory.\"\"\"
     import matplotlib.pyplot as _plt
     target_fig = fig if fig is not None else _plt.gcf()
+    name = _sci_unused(name, ".png", ".svg")
     png = SCI_ARTIFACT_DIR / f"{name}.png"
     svg = SCI_ARTIFACT_DIR / f"{name}.svg"
     target_fig.savefig(png, format="png", dpi=dpi, bbox_inches="tight")
     target_fig.savefig(svg, format="svg", bbox_inches="tight")
     return {"png": str(png), "svg": str(svg)}
 """.strip()
+
+
+def _captured_text(output: bytes) -> str:
+    return output.decode("utf-8", errors="replace").replace("\r\n", "\n")
 
 
 def run_scientific_script(
@@ -63,10 +80,14 @@ def run_scientific_script(
     title: str = "Scientific Python Experiment",
     source_blocks: list[str] | None = None,
     timeout: float = 60.0,
+    libraries=None,
+    should_stop: Callable[[], bool] = lambda: False,
 ) -> dict:
-    """Execute a scientific Python script in an isolated subprocess and save full run provenance."""
+    """Execute a scientific Python script in an isolated subprocess and save full run provenance.
+
+    The libraries are where source_blocks are looked up (see cited_evidence).
+    """
     from .knowledge import KnowledgeBase
-    from .reviews import apply_reviews
 
     if not isinstance(code, str) or not code.strip():
         raise MathSkillError("code must be a non-empty Python script")
@@ -76,16 +97,9 @@ def run_scientific_script(
         raise MathSkillError("timeout must be in (0, 600] seconds")
 
     block_ids = source_blocks or []
-    if not isinstance(block_ids, list) or len(block_ids) > 100 or not all(isinstance(b, str) for b in block_ids):
+    if not isinstance(block_ids, list):
         raise MathSkillError("source_blocks must be a list of at most 100 block IDs")
-
-    evidence = []
-    if block_ids:
-        kb = KnowledgeBase(project)
-        with project.lock():
-            for bid in block_ids:
-                evidence.append(kb.get_block(bid))
-            evidence = apply_reviews(project, evidence)
+    evidence = cited_evidence(libraries or [("project", KnowledgeBase(project))], block_ids)
 
     run_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S") + "-" + uuid.uuid4().hex[:12]
     started = datetime.now(timezone.utc).isoformat()
@@ -96,9 +110,12 @@ def run_scientific_script(
     # Write helper module & user script inside isolated run artifact dir
     helper_path = artifact_dir / "_tsunami_sci_helpers.py"
     script_path = artifact_dir / "experiment.py"
-    helper_path.write_text(PREAMBLE_HELPER + "\n", encoding="utf-8")
+    helpers = PREAMBLE_HELPER + "\n"
+    if "plot" in code:  # also in "matplotlib"; others need not wait while Matplotlib makes its first list of fonts
+        helpers += "\n\n" + Path(figure_fonts.__file__).read_text(encoding="utf-8") + "\n\nuse_chinese_fonts()\n"
+    helper_path.write_text(helpers, encoding="utf-8")
     wrapped_code = (
-        "import sys as _ts_sys\n"
+        f"{OWN_PROCESS_GROUP}; import sys as _ts_sys\n"
         f"_ts_sys.path.insert(0, {str(artifact_dir)!r})\n"
         "from _tsunami_sci_helpers import SCI_ARTIFACT_DIR, SCI_PROJECT_ROOT, emit_plot_spec, save_figure\n"
         "import matplotlib as _ts_mpl\n"
@@ -127,27 +144,30 @@ def run_scientific_script(
         }
     )
 
-    timed_out = False
+    timed_out = cancelled = False
+    left = None
+    exit_code = -1
+    output = errors = b""
+    ending = ""
     try:
-        proc = subprocess.run(
+        finished = run_process(
             [sys.executable, str(script_path)],
-            cwd=str(project.root),
-            env=env,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
             timeout=timeout,
-            check=False,
+            should_stop=should_stop,
+            max_output=MAX_CAPTURE_BYTES,
+            env=env,
         )
-        exit_code = proc.returncode
-        stdout = (proc.stdout or "")[:MAX_CAPTURE_BYTES]
-        stderr = (proc.stderr or "")[:MAX_CAPTURE_BYTES]
+        exit_code, output, errors = finished.returncode, finished.stdout, finished.stderr
+        left = finished.left
     except subprocess.TimeoutExpired as exc:
         timed_out = True
-        exit_code = -1
-        stdout = (exc.stdout.decode("utf-8", errors="replace") if isinstance(exc.stdout, bytes) else (exc.stdout or ""))[:MAX_CAPTURE_BYTES]
-        stderr = ((exc.stderr.decode("utf-8", errors="replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")) + f"\n[TimeoutError] script exceeded {timeout}s")[:MAX_CAPTURE_BYTES]
+        output, errors = exc.output, exc.stderr
+        ending = f"\n[TimeoutError] script exceeded {timeout}s"
+    except TaskCancelled:
+        cancelled = True
+        ending = "\n[Cancelled] script was cancelled before it ended"
+    stdout = _captured_text(output)
+    stderr = _captured_text(errors) + ending
 
     # Collect generated artifacts
     captured_artifacts: list[dict] = []
@@ -162,7 +182,7 @@ def run_scientific_script(
         captured_artifacts.append({"name": entry.name, "relative_path": rel, "bytes": size, "ext": suffix})
         if entry.name.endswith(".sci-plot.json") and size <= 2 * 1024 * 1024:
             try:
-                spec = json.loads(entry.read_text(encoding="utf-8"))
+                spec = without_nonfinite(json.loads(entry.read_text(encoding="utf-8")))
                 if isinstance(spec, dict) and isinstance(spec.get("series"), list):
                     plot_specs.append(spec)
             except Exception:
@@ -177,9 +197,8 @@ def run_scientific_script(
                 }
             )
 
-    ok = (not timed_out) and exit_code == 0
     result = {
-        "status": "success" if ok else "error",
+        "status": "cancelled" if cancelled else "success" if exit_code == 0 else "error",
         "operation": "run_scientific_script",
         "title": title,
         "exit_code": exit_code,
@@ -190,7 +209,8 @@ def run_scientific_script(
         "plot_specs": plot_specs,
         "image_artifacts": [a["relative_path"] for a in captured_artifacts if a["ext"] in {".png", ".svg"}],
         "warnings": [
-            "Numerical Python script output is computed_not_independently_validated; verify convergence, units, and boundary conditions."
+            "Numerical Python script output is computed_not_independently_validated; verify convergence, units, and boundary conditions.",
+            *([LEFT_BEHIND[left]] if left else []),
         ],
     }
     record = {
@@ -202,11 +222,10 @@ def run_scientific_script(
         "result": result,
         "evidence": evidence,
         "environment": versions(),
-        "scientific_status": "computed_not_independently_validated" if ok else "failed",
+        "scientific_status": SCIENTIFIC_STATUS.get(result["status"], "failed"),
     }
     run_rel = f"runs/{run_id}.json"
-    with project.lock():
-        atomic_json(project.path(run_rel), record)
+    atomic_json(project.path(run_rel), record)
 
     return {
         **result,

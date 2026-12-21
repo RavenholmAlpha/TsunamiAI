@@ -26,9 +26,10 @@ import {
   useState,
 } from "react";
 import type { Language } from "../../shared/contracts.js";
+import { escapeHtml } from "../../shared/safe-url.js";
 import type { SciPlotSpec } from "../../shared/sci-contracts.js";
+import { renderLatexHtml } from "../../shared/sci-inline-math.js";
 import { normalizeSciPlotSpec } from "../../shared/sci-plot-normalize.js";
-import { renderLatexHtml } from "./mathRender";
 
 echarts.use([
   LineChart,
@@ -280,7 +281,8 @@ function SciChartInner({
           formatter: (params: { value?: [number, number, number] }) => {
             const v = params.value;
             if (!v) return "";
-            return `${xLabel || "x"}: ${xs[v[0]]}<br/>${yLabel || "y"}: ${ys[v[1]]}<br/>z: ${v[2].toPrecision(6)}`;
+            // The tooltip is HTML, the labels are text of the model.
+            return `${escapeHtml(xLabel || "x")}: ${xs[v[0]]}<br/>${escapeHtml(yLabel || "y")}: ${ys[v[1]]}<br/>z: ${v[2].toPrecision(6)}`;
           },
         },
         grid: { left: 56, right: 64, top: 24, bottom: 44 },

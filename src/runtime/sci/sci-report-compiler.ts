@@ -1,12 +1,30 @@
 import fs from "node:fs";
 import { createRequire } from "node:module";
 import path from "node:path";
-import katex from "katex";
 import { marked } from "marked";
+import { isSafeExternalUrl, withoutLinks } from "../../shared/safe-url.js";
+import {
+  renderInlineMath,
+  renderLatexHtml,
+  replaceFormulas,
+} from "../../shared/sci-inline-math.js";
 import type {
   SciSolveReport,
   SciSolveReportExportResult,
 } from "../../shared/sci-report-contracts.js";
+import {
+  checkStatusLabel,
+  citedRunLabel,
+  citedRunStatus,
+  derivationStatusLabel,
+  emptyRouteText,
+  methodFieldLabel,
+  originKindLabel,
+  reportHeading,
+  reportStatusLabel,
+  routeStatusLabel,
+  runStatusLabel,
+} from "../../shared/sci-report-labels.js";
 import {
   hydrateReportRuns,
   reportDir,
@@ -69,51 +87,49 @@ function safeJsonForScript(value: unknown): string {
     .replace(/&/g, "\\u0026");
 }
 
-function renderKatex(latex: string, displayMode: boolean): string {
-  try {
-    return katex.renderToString(latex, {
-      displayMode,
-      throwOnError: false,
-      strict: false,
-    });
-  } catch {
-    return `<code>${escapeHtml(latex)}</code>`;
-  }
+/** A short text of the model: its formulas rendered, the rest as text. */
+function renderInline(text: string): string {
+  return renderInlineMath(text, (tex) => renderLatexHtml(tex));
 }
 
-/**
- * Renders prose markdown containing display `$$...$$` and inline `$...$`
- * expressions into clean static HTML with pre-rendered KaTeX.
- */
+// The exported file is opened in a browser without the app around it: HTML of
+// the model stays text, only web addresses become links, and no image is fetched:
+// it is shown as the link to it.
+const proseRenderer = new marked.Renderer();
+proseRenderer.html = ({ text }) => escapeHtml(text);
+proseRenderer.link = function ({ href, tokens }) {
+  const label = withoutLinks(this.parser.parseInline(tokens));
+  return isSafeExternalUrl(href)
+    ? `<a href="${escapeHtml(href)}">${label || escapeHtml(href)}</a>`
+    : label;
+};
+proseRenderer.image = function (image) {
+  return this.link({ ...image, type: "link" });
+};
+const proseTable = proseRenderer.table;
+proseRenderer.table = function (token) {
+  return `<div class="table-scroll">${proseTable.call(this, token)}</div>`;
+};
+
+/** Renders the Markdown of the model with its formulas as static HTML. */
 function renderAcademicMarkdown(source: string): string {
   if (!source.trim()) return "";
   const placeholders: string[] = [];
-  const stash = (html: string): string => {
-    const idx = placeholders.length;
-    placeholders.push(html);
-    return `@@SCIMATH_${idx}@@`;
-  };
+  const text = replaceFormulas(source, (tex, displayMode) => {
+    const rendered = renderLatexHtml(tex, displayMode);
+    placeholders.push(
+      displayMode
+        ? `<div class="inline-display-math">${rendered}</div>`
+        : rendered,
+    );
+    return `@@SCIMATH_${placeholders.length - 1}@@`;
+  });
 
-  let text = source.replace(/\$\$([\s\S]+?)\$\$/g, (_m, tex: string) =>
-    stash(
-      `<div class="inline-display-math">${renderKatex(tex.trim(), true)}</div>`,
-    ),
-  );
-  text = text.replace(/\\\[([\s\S]+?)\\\]/g, (_m, tex: string) =>
-    stash(
-      `<div class="inline-display-math">${renderKatex(tex.trim(), true)}</div>`,
-    ),
-  );
-  text = text.replace(
-    /(^|[^\\$])\$([^\n$]+?)\$/g,
-    (_m, prefix: string, tex: string) =>
-      `${prefix}${stash(renderKatex(tex.trim(), false))}`,
-  );
-  text = text.replace(/\\\(([^\n]+?)\\\)/g, (_m, tex: string) =>
-    stash(renderKatex(tex.trim(), false)),
-  );
-
-  const rendered = marked.parse(text, { gfm: true, breaks: false });
+  const rendered = marked.parse(text, {
+    gfm: true,
+    breaks: false,
+    renderer: proseRenderer,
+  });
   let html = typeof rendered === "string" ? rendered : "";
   html = html.replace(/@@SCIMATH_(\d+)@@/g, (_m, idxStr: string) => {
     const idx = Number(idxStr);
@@ -179,36 +195,48 @@ export function compileSolveReportToHtml(
     report.knowledgeRoute.channelM.length +
     report.knowledgeRoute.channelB.length;
 
+  // The header takes whole conventions only: a cut one would lose half of a formula.
+  const inHeader: string[] = [];
+  for (const c of report.goal.conventions) {
+    const item = `${c.name}: ${c.value}`;
+    if (inHeader.length > 0 && [...inHeader, item].join("  ·  ").length > 88)
+      break;
+    inHeader.push(item);
+  }
   const conventionsSummary =
-    report.goal.conventions.length > 0
-      ? report.goal.conventions
-          .map((c) => `${c.name}: ${c.value}`)
-          .join("  ·  ")
-      : "Standard natural / problem-declared units";
+    inHeader.length > 0
+      ? inHeader.join("  ·  ") +
+        (inHeader.length < report.goal.conventions.length ? " …" : "")
+      : "未说明";
+
+  const sourceConventions = (conventions: string | undefined) =>
+    conventions
+      ? `<div class="muted">该文献的约定：${escapeHtml(conventions)}</div>`
+      : "";
 
   // Build § 1 Knowledge Grounding table rows
   const kbRows: string[] = [];
   for (const a of report.knowledgeRoute.channelA) {
     kbRows.push(`<tr>
       <td class="ch-cell">Channel A</td>
-      <td class="mono">${escapeHtml(a.documentId)}</td>
-      <td>${escapeHtml(a.title)} — ${escapeHtml(a.excerpt)}</td>
+      <td class="mono name-cell">${escapeHtml(a.documentId)}</td>
+      <td class="prose-cell">${escapeHtml(a.title)} — ${escapeHtml(a.excerpt)}${sourceConventions(a.conventions)}</td>
       <td class="mono">${a.page ? `p.${a.page}` : escapeHtml(a.blockId.slice(0, 8))}</td>
     </tr>`);
   }
   for (const m of report.knowledgeRoute.channelM) {
     kbRows.push(`<tr>
       <td class="ch-cell">Channel M</td>
-      <td class="mono">${escapeHtml(m.documentId ?? m.cardId ?? "framework")}</td>
-      <td><strong>${escapeHtml(m.title)}</strong>: ${escapeHtml(m.validityRegime)}${m.conventions ? ` <span class="muted">[${escapeHtml(m.conventions)}]</span>` : ""}</td>
+      <td class="mono name-cell">${escapeHtml(m.documentId ?? m.cardId ?? "framework")}</td>
+      <td class="prose-cell"><strong>${escapeHtml(m.title)}</strong>: ${escapeHtml(m.validityRegime)}${sourceConventions(m.conventions)}</td>
       <td class="mono">${m.page ? `p.${m.page}` : "M"}</td>
     </tr>`);
   }
   for (const b of report.knowledgeRoute.channelB) {
     kbRows.push(`<tr>
       <td class="ch-cell">Channel B</td>
-      <td class="mono">${escapeHtml(b.cardId)}</td>
-      <td><strong>${escapeHtml(b.title)}</strong> — ${escapeHtml(b.transformationEffect || b.mathematicalForm)}</td>
+      <td class="mono name-cell">${escapeHtml(b.cardId)}</td>
+      <td class="prose-cell"><strong>${escapeHtml(b.title)}</strong> — ${escapeHtml(b.transformationEffect || b.mathematicalForm)}</td>
       <td class="mono">Card</td>
     </tr>`);
   }
@@ -221,24 +249,24 @@ export function compileSolveReportToHtml(
           eqCounter += 1;
           const label = eq.label?.trim() || `(${eqCounter})`;
           return `<div class="eq-block">
-            <div class="eq-math">${renderKatex(eq.latex, true)}</div>
-            <span class="eq-num">${escapeHtml(label)}</span>
-          </div>`;
+            <div class="eq-math">${renderLatexHtml(eq.latex, true)}</div>
+            <span class="eq-num">${renderInline(label)}</span>
+          </div>${eq.note?.trim() ? `<p class="eq-note">${renderInline(eq.note)}</p>` : ""}`;
         })
         .join("");
 
       const diffHtml = step.reviewDiff
         ? `<div class="diff-grid">
             <div class="diff-col orig">
-              <div class="diff-label">ORIGINAL ${escapeHtml(step.reviewDiff.label ?? "")}</div>
-              <div>${renderKatex(step.reviewDiff.originalLatex, true)}</div>
+              <div class="diff-label">ORIGINAL ${renderInline(step.reviewDiff.label ?? "")}</div>
+              <div>${renderLatexHtml(step.reviewDiff.originalLatex, true)}</div>
             </div>
             <div class="diff-col fixed">
               <div class="diff-label">CORRECTED</div>
-              <div>${renderKatex(step.reviewDiff.correctedLatex, true)}</div>
+              <div>${renderLatexHtml(step.reviewDiff.correctedLatex, true)}</div>
             </div>
           </div>
-          <p class="diff-note">${escapeHtml(step.reviewDiff.note)}</p>`
+          <p class="diff-note">${renderInline(step.reviewDiff.note)}</p>`
         : "";
 
       const fieldRows: string[] = [];
@@ -264,18 +292,18 @@ export function compileSolveReportToHtml(
       }
       if (step.sourceBlockIds && step.sourceBlockIds.length > 0) {
         fieldRows.push(
-          `<tr><td>原文锚点</td><td class="mono">${step.sourceBlockIds.map(escapeHtml).join(", ")}</td></tr>`,
+          `<tr><td>原文锚点</td><td class="mono">${step.sourceBlockIds.map((id) => `${escapeHtml(id)}${report.uncheckedBlockIds?.includes(id) ? "（未核对）" : ""}`).join(", ")}</td></tr>`,
         );
       }
 
       const tablesHtml = (step.tables ?? [])
         .map(
           (tbl) => `<div class="data-table-wrap">
-            <div class="data-table-title">${escapeHtml(tbl.title)}</div>
-            <table class="data-table">
-              <thead><tr>${tbl.headers.map((h) => `<th>${escapeHtml(h)}</th>`).join("")}</tr></thead>
-              <tbody>${tbl.rows.map((r) => `<tr>${r.map((c) => `<td>${escapeHtml(c)}</td>`).join("")}</tr>`).join("")}</tbody>
-            </table>
+            <div class="data-table-title">${renderInline(tbl.title)}</div>
+            <div class="table-scroll"><table class="data-table">
+              <thead><tr>${tbl.headers.map((h) => `<th>${renderInline(h)}</th>`).join("")}</tr></thead>
+              <tbody>${tbl.rows.map((r) => `<tr>${r.map((c) => `<td>${renderInline(c)}</td>`).join("")}</tr>`).join("")}</tbody>
+            </table></div>
           </div>`,
         )
         .join("");
@@ -293,31 +321,36 @@ export function compileSolveReportToHtml(
           }
           const hasInteractive = Boolean(fig.plotSpec);
           const hasStatic = Boolean(staticDataUri);
+          const missing = fig.staticImagePath
+            ? `图像文件无法读取：${fig.staticImagePath}`
+            : "这张图没有可绘制的数据。";
           return `<figure class="fig-frame" id="fig-${figCounter}">
             <div class="fig-head">
-              <div class="fig-title"><span class="sec-num">Fig. ${figCounter}</span> ${escapeHtml(fig.title)}</div>
+              <div class="fig-title"><span class="sec-num">Fig. ${figCounter}</span> ${renderInline(fig.title)}</div>
               <div class="fig-controls no-print">
-                ${hasInteractive ? `<button type="button" class="mini-btn" data-toggle-log="${domId}">Log / Linear</button>` : ""}
+                ${hasInteractive && fig.plotSpec?.chartType !== "heatmap" ? `<button type="button" class="mini-btn" data-toggle-log="${domId}">Log / Linear</button>` : ""}
                 ${hasInteractive ? `<button type="button" class="mini-btn" data-export-csv="${domId}">CSV</button>` : ""}
                 ${hasInteractive && hasStatic ? `<button type="button" class="mini-btn" data-toggle-static="${domId}">HD Static</button>` : ""}
               </div>
             </div>
             ${hasInteractive ? `<div id="${domId}" class="chart-host"></div>` : ""}
             ${hasStatic ? `<div class="static-img-wrap${hasInteractive ? " is-hidden" : ""}" data-static-for="${domId}"><img src="${staticDataUri}" alt="${escapeHtml(fig.title)}" /></div>` : ""}
-            ${fig.caption ? `<figcaption class="fig-cap">${escapeHtml(fig.caption)}${fig.runId ? ` <span class="mono">[${escapeHtml(fig.runId)}]</span>` : ""}</figcaption>` : ""}
+            ${!hasInteractive && !hasStatic ? `<p class="fig-missing muted">${escapeHtml(missing)}</p>` : ""}
+            ${fig.caption || fig.runId ? `<figcaption class="fig-cap">${renderInline(fig.caption ?? "")}${fig.runId ? ` <span class="mono">[${escapeHtml(fig.runId)}]</span>` : ""}</figcaption>` : ""}
           </figure>`;
         })
         .join("");
 
       const runsHtml = (step.hydratedRuns ?? [])
-        .filter((r) => r.code || r.stdout)
+        .filter((r) => r.code || r.stdout || r.error)
         .map(
           (run) => `<details class="code-details">
             <summary>
-              <span>可复现计算记录 · <span class="mono">${escapeHtml(run.runId)}</span> (${escapeHtml(run.operation)} · ${escapeHtml(run.status)})</span>
+              <span>可复现计算记录 · <span class="mono">${escapeHtml(run.runId)}</span> (${escapeHtml(run.operation)} · ${escapeHtml(runStatusLabel(run.status, true))})</span>
               ${run.code ? `<button type="button" class="mini-btn copy-code-btn no-print">复制脚本</button>` : ""}
             </summary>
             ${run.code ? `<pre class="code-pre"><code>${escapeHtml(run.code)}</code></pre>` : ""}
+            ${run.error ? `<pre class="stdout-pre"><code>${escapeHtml(run.error)}</code></pre>` : ""}
             ${run.stdout ? `<pre class="stdout-pre"><code>${escapeHtml(run.stdout)}</code></pre>` : ""}
           </details>`,
         )
@@ -332,11 +365,16 @@ export function compileSolveReportToHtml(
 
       return `<article class="step-card" id="sec-step-${sIdx + 1}">
         <div class="step-head">
-          <div class="step-title"><span class="step-code">${escapeHtml(step.stepId)}</span> ${escapeHtml(step.title)}</div>
+          <div class="step-title"><span class="step-code">${escapeHtml(step.stepId)}</span> ${renderInline(step.title)}</div>
           <div class="step-badges">
-            <span class="meta-tag ${statusClass}">${escapeHtml(step.derivationStatus.toUpperCase())}</span>
-            <span class="meta-tag">${escapeHtml(step.originKind.toUpperCase())}</span>
-            ${(step.runIds ?? []).map((id) => `<span class="meta-tag accent">RUN ${escapeHtml(id.slice(-8))}</span>`).join("")}
+            <span class="meta-tag ${statusClass}">${escapeHtml(derivationStatusLabel(step.derivationStatus, true))}</span>
+            <span class="meta-tag">${escapeHtml(originKindLabel(step.originKind, true))}</span>
+            ${(step.runIds ?? [])
+              .map((id) => {
+                const status = citedRunStatus(step, id);
+                return `<span class="meta-tag ${status === "success" ? "accent" : "warn"}">计算 ${escapeHtml(citedRunLabel(id.slice(-12), status, true))}</span>`;
+              })
+              .join("")}
           </div>
         </div>
         ${step.derivationMarkdown ? `<div class="prose">${renderAcademicMarkdown(step.derivationMarkdown)}</div>` : ""}
@@ -356,14 +394,14 @@ export function compileSolveReportToHtml(
       : "";
 
   const tocItems = [
-    `<a href="#sec-goal" class="toc-link"><span>§ 0 问题目标与约定</span><span class="toc-st">GOAL</span></a>`,
+    `<a href="#sec-goal" class="toc-link"><span>§ 0 问题目标与约定</span></a>`,
     `<a href="#sec-kb" class="toc-link"><span>§ 1 三通道知识库路由</span><span class="toc-st">${kbHits}</span></a>`,
     ...report.steps.map(
       (s, i) =>
-        `<a href="#sec-step-${i + 1}" class="toc-link"><span>§ 2.${i + 1} ${escapeHtml(s.stepId)} ${escapeHtml(s.title.slice(0, 14))}</span><span class="toc-st">${s.derivationStatus === "supported_under_assumptions" ? "PASS" : "STEP"}</span></a>`,
+        `<a href="#sec-step-${i + 1}" class="toc-link"><span class="toc-title">§ 2.${i + 1} ${escapeHtml(s.stepId)} ${renderInline(s.title)}</span><span class="toc-st">${escapeHtml(derivationStatusLabel(s.derivationStatus, true))}</span></a>`,
     ),
-    `<a href="#sec-audit" class="toc-link"><span>§ 3 独立检验与失败路线</span><span class="toc-st">AUDIT</span></a>`,
-    `<a href="#sec-summary" class="toc-link"><span>§ 4 最终解答与方法沉淀</span><span class="toc-st">END</span></a>`,
+    `<a href="#sec-audit" class="toc-link"><span>§ 3 独立检验与失败路线</span></a>`,
+    `<a href="#sec-summary" class="toc-link"><span>§ 4 最终解答与方法沉淀</span></a>`,
   ].join("");
 
   return `<!doctype html>
@@ -441,11 +479,16 @@ export function compileSolveReportToHtml(
     font-size: 12px;
   }
   .toc-link:hover { background: var(--surface); color: var(--text); }
-  .toc-st { font-family: var(--font-mono); font-size: 9.5px; color: var(--muted); }
+  .toc-title { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .toc-st { flex-shrink: 0; font-family: var(--font-mono); font-size: 9.5px; color: var(--muted); }
+  /* Wide content stays in its box: a long word breaks; a table, a display formula and
+     a block of code scroll in a box of their own. */
   .paper {
     background: var(--surface); border: 1px solid var(--line); border-radius: 6px;
-    padding: 28px 34px 36px; min-width: 0;
+    padding: 28px 34px 36px; min-width: 0; overflow-wrap: anywhere;
   }
+  .paper pre { overflow-x: auto; }
+  .paper a { color: var(--accent-strong); }
   .paper-header {
     border-bottom: 1.5px solid var(--text); padding-bottom: 14px; margin-bottom: 20px;
   }
@@ -465,7 +508,7 @@ export function compileSolveReportToHtml(
     display: inline-flex; align-items: center; gap: 5px;
     border: 1px solid var(--line-strong); background: var(--surface); color: var(--text);
     border-radius: 4px; padding: 4px 10px; font-size: 11.5px; font-weight: 500; cursor: pointer;
-    font-family: var(--font-ui);
+    font-family: var(--font-ui); white-space: nowrap;
   }
   .btn.primary { background: var(--accent); border-color: var(--accent-strong); color: #fff; }
   :root[data-theme="dark"] .btn.primary { color: #06181b; }
@@ -491,11 +534,18 @@ export function compileSolveReportToHtml(
   .kb-table, .data-table, .field-table {
     width: 100%; border-collapse: collapse; font-size: 12px; margin-bottom: 10px;
   }
+  /* A table keeps its words whole; only a name and a cell of running text break a word
+     that is too long for their column. */
+  .table-scroll { overflow-x: auto; overflow-wrap: normal; margin-bottom: 10px; }
+  .table-scroll > table { margin-bottom: 0; }
+  .name-cell { max-width: 240px; overflow-wrap: break-word; }
+  .prose-cell { min-width: 120px; overflow-wrap: anywhere; }
   .kb-table th, .data-table th {
     text-align: left; padding: 6px 9px; background: var(--surface-2);
     border-bottom: 1px solid var(--line-strong); font-family: var(--font-mono);
-    font-size: 10.5px; color: var(--muted); text-transform: uppercase;
+    font-size: 10.5px; color: var(--muted);
   }
+  .kb-table th { text-transform: uppercase; }
   .kb-table td, .data-table td { padding: 6px 9px; border-bottom: 1px solid var(--line); vertical-align: top; }
   .ch-cell { font-family: var(--font-mono); font-weight: 700; color: var(--accent-strong); white-space: nowrap; }
 
@@ -512,16 +562,21 @@ export function compileSolveReportToHtml(
   .step-badges { display: flex; flex-wrap: wrap; gap: 5px; }
 
   .eq-block {
-    margin: 10px 0; padding: 11px 48px 11px 16px;
+    margin: 10px 0; padding: 11px 12px 11px 16px;
     background: var(--surface-2); border-top: 1px solid var(--line); border-bottom: 1px solid var(--line);
-    position: relative; overflow-x: auto; text-align: center;
+    display: flex; align-items: center; gap: 10px;
   }
+  /* The formula scrolls beside its label, not below it. */
+  .eq-math { flex: 1; min-width: 0; overflow-x: auto; overflow-y: hidden; text-align: center; }
   .eq-num {
-    position: absolute; right: 12px; top: 50%; transform: translateY(-50%);
+    max-width: 40%; overflow-wrap: break-word;
     font-family: var(--font-serif); font-size: 12.5px; color: var(--muted);
   }
+  .eq-note { margin: -6px 0 10px; overflow-wrap: break-word; font-size: 12px; color: var(--text-2); }
   .inline-display-math { margin: 8px 0; overflow-x: auto; text-align: center; }
 
+  /* Fixed columns: what a cell holds scrolls or breaks inside the cell. */
+  .field-table { table-layout: fixed; }
   .field-table td { padding: 6px 10px; border-top: 1px solid var(--line); vertical-align: top; }
   .field-table td:first-child {
     width: 128px; font-weight: 650; background: var(--surface-2);
@@ -563,7 +618,9 @@ export function compileSolveReportToHtml(
     background: var(--bg); color: var(--text);
   }
 
-  .summary-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+  /* Side by side while the final formula leaves room for both. */
+  .summary-grid { display: flex; flex-wrap: wrap; gap: 14px; }
+  .summary-grid > * { flex: 1 1 300px; max-width: 100%; }
   .panel-warn {
     border: 1px solid var(--line); border-left: 3px solid var(--warning);
     border-radius: 4px; padding: 11px 14px; background: color-mix(in srgb, var(--warning) 5%, var(--surface));
@@ -579,9 +636,18 @@ export function compileSolveReportToHtml(
   }
 
   @media (max-width: 960px) {
-    .layout { grid-template-columns: 1fr; padding: 12px; }
+    .layout { grid-template-columns: minmax(0, 1fr); padding: 12px; }
     .toc { position: static; max-height: none; }
-    .summary-grid, .diff-grid { grid-template-columns: 1fr; }
+    .summary-grid > * { flex-basis: 100%; }
+    .diff-grid { grid-template-columns: 1fr; }
+  }
+  /* In a narrow window the running text of a row stands below its name. */
+  @media screen and (max-width: 640px) {
+    table:has(.prose-cell) thead { display: none; }
+    tr:has(.prose-cell) { display: flex; flex-wrap: wrap; border-bottom: 1px solid var(--line); }
+    tr:has(.prose-cell) td { border-bottom: 0; }
+    .name-cell { flex: 1; min-width: 0; max-width: none; }
+    .prose-cell { order: 1; flex: 0 0 100%; padding-top: 0 !important; }
   }
   @media print {
     body { background: #ffffff !important; color: #102023 !important; }
@@ -589,6 +655,12 @@ export function compileSolveReportToHtml(
     .layout { display: block; max-width: none; padding: 0; }
     .paper { border: 0; padding: 0; }
     .step-card, .fig-frame, .panel-warn, .panel-ans { break-inside: avoid; }
+    /* Paper does not scroll: a display formula wraps at its operators, code wraps, and a
+       table that is wider than the page (.is-wide, see beforeprint) breaks its cells. */
+    .table-scroll, .eq-math, .inline-display-math, .diff-col, .paper pre { overflow: visible; }
+    .paper pre { white-space: pre-wrap; }
+    .katex-display > .katex { white-space: normal; }
+    .table-scroll.is-wide { overflow-wrap: anywhere; }
     @page { size: A4; margin: 14mm 15mm; }
   }
 </style>
@@ -607,32 +679,33 @@ export function compileSolveReportToHtml(
         <span>${escapeHtml(report.reportId)} · ${escapeHtml(report.updatedAt.slice(0, 19).replace("T", " "))} UTC</span>
       </div>
       <div class="paper-title-row">
-        <h1 class="paper-title">${escapeHtml(report.title)}</h1>
+        <h1 class="paper-title">${renderInline(report.title)}</h1>
         <div class="header-actions no-print">
           <button type="button" class="btn" id="themeToggle">切换主题</button>
           <button type="button" class="btn primary" onclick="window.print()">打印 PDF</button>
         </div>
       </div>
       <div class="meta-bar">
-        <span class="meta-tag accent">MODE: ${escapeHtml(report.mode.toUpperCase())}</span>
-        <span class="meta-tag accent">KB: A(${report.knowledgeRoute.channelA.length}) · M(${report.knowledgeRoute.channelM.length}) · B(${report.knowledgeRoute.channelB.length})</span>
-        <span class="meta-tag ok">STEPS: ${report.steps.length}</span>
-        <span class="meta-tag">CONVENTIONS: ${escapeHtml(conventionsSummary.slice(0, 88))}</span>
+        <span class="meta-tag ${report.status === "completed" ? "ok" : "warn"}">${escapeHtml(reportStatusLabel(report.status, true))}</span>
+        ${report.mode === "review" ? `<span class="meta-tag accent">审稿</span>` : ""}
+        <span class="meta-tag accent">知识库 A(${report.knowledgeRoute.channelA.length}) · M(${report.knowledgeRoute.channelM.length}) · B(${report.knowledgeRoute.channelB.length})</span>
+        <span class="meta-tag">${report.steps.length} 个步骤</span>
+        <span class="meta-tag"><span>约定：${renderInline(conventionsSummary)}</span></span>
       </div>
     </header>
 
     <section class="doc-sec" id="sec-goal">
       <div class="sec-h"><h2><span class="sec-num">§ 0</span>问题目标、已知条件与符号约定</h2></div>
       <div class="prose">${renderAcademicMarkdown(report.goal.question)}</div>
-      ${report.goal.targetExpression ? `<div class="eq-block">${renderKatex(report.goal.targetExpression, true)}<span class="eq-num">Target</span></div>` : ""}
+      ${report.goal.targetExpression ? `<div class="eq-block"><div class="eq-math">${renderLatexHtml(report.goal.targetExpression, true)}</div><span class="eq-num">Target</span></div>` : ""}
       ${
         report.goal.knownConditions.length > 0 ||
         report.goal.conventions.length > 0 ||
         report.goal.assumptionsAndScope.length > 0
           ? `<table class="field-table"><tbody>
-              ${report.goal.knownConditions.length > 0 ? `<tr><td>已知条件</td><td>${report.goal.knownConditions.map(escapeHtml).join("；")}</td></tr>` : ""}
-              ${report.goal.conventions.length > 0 ? `<tr><td>单位与符号约定</td><td>${report.goal.conventions.map((c) => `<strong>${escapeHtml(c.name)}</strong>: ${escapeHtml(c.value)}`).join(" · ")}</td></tr>` : ""}
-              ${report.goal.assumptionsAndScope.length > 0 ? `<tr><td>适用范围与假设</td><td>${report.goal.assumptionsAndScope.map(escapeHtml).join("；")}</td></tr>` : ""}
+              ${report.goal.knownConditions.length > 0 ? `<tr><td>已知条件</td><td>${report.goal.knownConditions.map(renderInline).join("；")}</td></tr>` : ""}
+              ${report.goal.conventions.length > 0 ? `<tr><td>单位与符号约定</td><td>${report.goal.conventions.map((c) => `<strong>${renderInline(c.name)}</strong>: ${renderInline(c.value)}`).join(" · ")}</td></tr>` : ""}
+              ${report.goal.assumptionsAndScope.length > 0 ? `<tr><td>适用范围与假设</td><td>${report.goal.assumptionsAndScope.map(renderInline).join("；")}</td></tr>` : ""}
             </tbody></table>`
           : ""
       }
@@ -641,15 +714,15 @@ export function compileSolveReportToHtml(
     <section class="doc-sec" id="sec-kb">
       <div class="sec-h">
         <h2><span class="sec-num">§ 1</span>自动知识库检索依据与方法路由</h2>
-        <span class="mono muted" style="font-size:11px;">${escapeHtml(report.knowledgeRoute.status.toUpperCase())}${report.knowledgeRoute.durationMs ? ` · ${report.knowledgeRoute.durationMs}ms` : ""}</span>
+        <span class="mono muted" style="font-size:11px;">${escapeHtml(routeStatusLabel(report.knowledgeRoute.status, true))}${report.knowledgeRoute.durationMs ? ` · ${report.knowledgeRoute.durationMs}ms` : ""}</span>
       </div>
       ${
         kbRows.length > 0
-          ? `<table class="kb-table">
+          ? `<div class="table-scroll"><table class="kb-table">
               <thead><tr><th>通道</th><th>来源 / 标识</th><th>关键依据、约定边界或变换策略</th><th>定位</th></tr></thead>
               <tbody>${kbRows.join("")}</tbody>
-            </table>`
-          : `<p class="muted">${escapeHtml(report.knowledgeRoute.note ?? "本地知识库未命中直接条目，基于第一性原理与内置符号/数值计算求解。")}</p>`
+            </table></div>`
+          : `<p class="muted">${escapeHtml(emptyRouteText(report.knowledgeRoute, true))}</p>`
       }
     </section>
 
@@ -662,54 +735,60 @@ export function compileSolveReportToHtml(
       <div class="sec-h"><h2><span class="sec-num">§ 3</span>独立交叉检验、失败路线与适用边界</h2></div>
       ${
         report.summary.independentChecks.length > 0
-          ? `<table class="data-table">
+          ? `<div class="table-scroll"><table class="data-table">
               <thead><tr><th>检验类别</th><th>状态</th><th>证据与结果</th></tr></thead>
               <tbody>${report.summary.independentChecks
                 .map(
                   (chk) =>
-                    `<tr><td><strong>${escapeHtml(chk.kind)}</strong></td><td class="mono">${escapeHtml(chk.status.toUpperCase())}</td><td>${escapeHtml(chk.detail)}${chk.runId ? ` <span class="mono muted">[${escapeHtml(chk.runId)}]</span>` : ""}</td></tr>`,
+                    `<tr><td class="name-cell"><strong>${renderInline(chk.kind)}</strong></td><td class="mono" style="white-space:nowrap;">${escapeHtml(checkStatusLabel(chk.status, true))}</td><td class="prose-cell">${renderInline(chk.detail)}${chk.runId ? ` <span class="mono muted">[${escapeHtml(citedRunLabel(chk.runId, chk.runStatus, true))}]</span>` : ""}</td></tr>`,
                 )
                 .join("")}</tbody>
-            </table>`
+            </table></div>`
           : ""
       }
       <div class="summary-grid">
         <div class="panel-warn">
-          <div class="box-kicker" style="color:var(--warning);">FAILED ROUTES &amp; VALIDITY BOUNDARIES</div>
+          <div class="box-kicker" style="color:var(--warning);">${reportHeading("failedRoutes", true)}</div>
           ${
             report.summary.failedRoutes.length > 0 ||
             report.summary.openQuestions.length > 0
               ? `<ul>${[
                   ...report.summary.failedRoutes.map(
                     (f) =>
-                      `<li><strong>已排除路线：</strong>${escapeHtml(f)}</li>`,
+                      `<li><strong>已排除路线：</strong>${renderInline(f)}</li>`,
                   ),
                   ...report.summary.openQuestions.map(
                     (q) =>
-                      `<li><strong>适用限制/疑点：</strong>${escapeHtml(q)}</li>`,
+                      `<li><strong>适用限制/疑点：</strong>${renderInline(q)}</li>`,
                   ),
                 ].join("")}</ul>`
               : `<p class="muted">本次推导未记录失败路线或未决疑点。</p>`
           }
         </div>
         <div class="panel-ans" id="sec-summary">
-          <div class="box-kicker" style="color:var(--accent-strong);">EXECUTIVE SOLUTION SUMMARY</div>
-          ${report.summary.finalFormulaLatex ? `<div class="eq-block" style="margin:6px 0 8px;">${renderKatex(report.summary.finalFormulaLatex, true)}<span class="eq-num">Result</span></div>` : ""}
+          <div class="box-kicker" style="color:var(--accent-strong);">${reportHeading("answer", true)}</div>
+          ${report.summary.finalFormulaLatex ? `<div class="eq-block" style="margin:6px 0 8px;"><div class="eq-math">${renderLatexHtml(report.summary.finalFormulaLatex, true)}</div><span class="eq-num">Result</span></div>` : ""}
           ${
             report.summary.finalAnswerBullets.length > 0
               ? `<ul>${report.summary.finalAnswerBullets.map((b) => `<li>${renderAcademicMarkdown(b)}</li>`).join("")}</ul>`
-              : `<p class="muted">详见上方各推导步骤。</p>`
+              : `<p class="muted">${report.steps.length === 0 ? "还没有解答。" : "详见上方各推导步骤。"}</p>`
           }
         </div>
       </div>
+      ${(report.followUps ?? [])
+        .map(
+          ({ question, answer }) =>
+            `<div class="prose"><strong>追问</strong>${renderAcademicMarkdown(question)}${answer ? `<strong>回答</strong>${renderAcademicMarkdown(answer)}` : ""}</div>`,
+        )
+        .join("")}
       ${
         report.summary.candidateMethodCard
           ? `<div class="mc-box">
-              <div class="box-kicker" style="color:var(--accent-strong);">DISTILLED 4-TUPLE METHODCARD${report.summary.promotedCardId ? ` · PROMOTED (${escapeHtml(report.summary.promotedCardId)})` : ""}</div>
-              <div><strong>Mathematical Form:</strong> ${escapeHtml(report.summary.candidateMethodCard.mathematicalForm)}</div>
-              <div><strong>Core Obstacle:</strong> ${escapeHtml(report.summary.candidateMethodCard.coreObstacle)}</div>
-              <div><strong>Transformation Effect:</strong> ${escapeHtml(report.summary.candidateMethodCard.transformationEffect)}</div>
-              <div><strong>Validity Regime:</strong> ${escapeHtml(report.summary.candidateMethodCard.validityRegime)}</div>
+              <div class="box-kicker" style="color:var(--accent-strong);">${report.summary.promotedCardId ? `${reportHeading("storedCard", true)} · 已写入知识库（${escapeHtml(report.summary.promotedCardId)}）` : reportHeading("candidateCard", true)}</div>
+              <div><strong>${methodFieldLabel("mathematicalForm", true)}</strong> ${renderInline(report.summary.candidateMethodCard.mathematicalForm)}</div>
+              <div><strong>${methodFieldLabel("coreObstacle", true)}</strong> ${renderInline(report.summary.candidateMethodCard.coreObstacle)}</div>
+              <div><strong>${methodFieldLabel("transformationEffect", true)}</strong> ${renderInline(report.summary.candidateMethodCard.transformationEffect)}</div>
+              <div><strong>${methodFieldLabel("validityRegime", true)}</strong> ${renderInline(report.summary.candidateMethodCard.validityRegime)}</div>
             </div>`
           : ""
       }
@@ -731,6 +810,11 @@ ${echartsScriptTag}
     return '10' + String(e).split('').map(function(c){ return map[c] || c; }).join('');
   }
 
+  // A tooltip is HTML, the labels of a plot are text of the model.
+  function asText(value) {
+    return String(value).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  }
+
   function buildOption(spec, isDark, forceLog) {
     var palette = isDark
       ? ['#34d1bf', '#6ea8ff', '#e5b05a', '#f0717a', '#c49bff']
@@ -742,6 +826,36 @@ ${echartsScriptTag}
     var yType = forceLog ? 'log' : 'value';
     var xLabel = [spec.xAxis && spec.xAxis.label, spec.xAxis && spec.xAxis.unit ? '[' + spec.xAxis.unit + ']' : ''].filter(Boolean).join(' ');
     var yLabel = [spec.yAxis && spec.yAxis.label, spec.yAxis && spec.yAxis.unit ? '[' + spec.yAxis.unit + ']' : ''].filter(Boolean).join(' ');
+
+    if (spec.chartType === 'heatmap') {
+      var cells = spec.series[0].data.filter(function(p) { return typeof p[2] === 'number'; });
+      var valuesOf = function(dim) {
+        return Array.from(new Set(cells.map(function(p) { return p[dim]; })))
+          .sort(function(a, b) { return a - b; });
+      };
+      var xs = valuesOf(0), ys = valuesOf(1);
+      var zs = cells.map(function(p) { return p[2]; });
+      var zMin = zs.reduce(function(a, b) { return Math.min(a, b); }, Infinity);
+      var zMax = zs.reduce(function(a, b) { return Math.max(a, b); }, -Infinity);
+      var axis = function(values, label, gap) {
+        return {
+          type: 'category',
+          data: values.map(function(v) { return typeof v === 'number' ? Number(v.toPrecision(4)) : v; }),
+          name: label, nameLocation: 'middle', nameGap: gap,
+          nameTextStyle: { color: labelColor, fontSize: 11 },
+          axisLabel: { color: labelColor, fontSize: 10.5 }
+        };
+      };
+      return {
+        animation: false,
+        tooltip: { formatter: function(p) { return asText(xLabel || 'x') + ': ' + xs[p.value[0]] + '<br/>' + asText(yLabel || 'y') + ': ' + ys[p.value[1]] + '<br/>z: ' + p.value[2].toPrecision(6); } },
+        grid: { left: 68, right: 84, top: 20, bottom: 44 },
+        xAxis: axis(xs, xLabel, 26),
+        yAxis: axis(ys, yLabel, 44),
+        visualMap: { min: zMin, max: zMax === zMin ? zMin + 1 : zMax, calculable: true, right: 4, top: 'center', textStyle: { color: labelColor, fontSize: 10 }, inRange: { color: ['#440154', '#3b528b', '#21918c', '#5ec962', '#fde725'] } },
+        series: [{ name: spec.series[0].name, type: 'heatmap', data: cells.map(function(p) { return [xs.indexOf(p[0]), ys.indexOf(p[1]), p[2]]; }) }]
+      };
+    }
 
     return {
       animation: false,
@@ -767,7 +881,8 @@ ${echartsScriptTag}
         axisLabel: { color: labelColor, fontSize: 10.5, formatter: yType === 'log' ? supFormat : undefined },
         splitLine: { lineStyle: { color: gridColor, type: 'dashed' } }
       },
-      series: (spec.series || []).map(function(s, idx) {
+      series: (spec.series || []).flatMap(function(s, idx) {
+        var color = s.color || palette[idx % palette.length];
         var pts = (s.data || []).map(function(p) {
           var xv = p[0];
           var yv = p[1];
@@ -775,13 +890,35 @@ ${echartsScriptTag}
           if (yType === 'log' && typeof yv === 'number' && yv <= 0) return [xv, null];
           return [xv, yv];
         }).filter(Boolean);
-        return {
+        var parts = [{
           name: s.name,
           type: s.type === 'scatter' ? 'scatter' : s.type === 'bar' ? 'bar' : 'line',
+          z: 3,
           showSymbol: Boolean(s.showSymbol),
+          itemStyle: { color: color },
           lineStyle: { width: 1.9, type: s.lineStyle || (idx === 2 ? 'dashed' : 'solid') },
           data: pts
-        };
+        }];
+        // [x, lower, upper], as in the chart of the report panel.
+        var band = s.confidenceBand || [];
+        if (band.length >= 2) parts.unshift({
+          name: s.name + ' (95% CI)', type: 'custom', silent: true, z: 1, itemStyle: { color: color, opacity: 0.16 }, data: band,
+          renderItem: function(params, api) {
+            if (params.dataIndex !== 0) return null;
+            var edge = function(dim) { return band.map(function(p) { return api.coord([p[0], p[dim]]); }); };
+            return { type: 'polygon', shape: { points: edge(2).concat(edge(1).reverse()) }, style: { fill: color, opacity: 0.16 } };
+          }
+        });
+        if ((s.errorBars || []).length > 0) parts.push({
+          name: s.name + ' (±err)', type: 'custom', silent: true, z: 4, itemStyle: { color: color }, data: s.errorBars,
+          renderItem: function(params, api) {
+            var low = api.coord([api.value(0), api.value(1)]);
+            var high = api.coord([api.value(0), api.value(2)]);
+            var line = function(x1, y1, x2, y2) { return { type: 'line', shape: { x1: x1, y1: y1, x2: x2, y2: y2 }, style: { stroke: color, lineWidth: 1.4, opacity: 0.85 } }; };
+            return { type: 'group', children: [line(low[0], low[1], high[0], high[1]), line(low[0] - 4, low[1], low[0] + 4, low[1]), line(high[0] - 4, high[1], high[0] + 4, high[1])] };
+          }
+        });
+        return parts;
       })
     };
   }
@@ -840,10 +977,11 @@ ${echartsScriptTag}
       var id = btn.getAttribute('data-export-csv');
       var entry = CHARTS.find(function(c) { return c.domId === id; });
       if (!entry || !entry.spec) return;
-      var rows = ['series,x,y'];
+      var heatmap = entry.spec.chartType === 'heatmap';
+      var rows = [heatmap ? 'series,x,y,z' : 'series,x,y'];
       (entry.spec.series || []).forEach(function(s) {
         (s.data || []).forEach(function(p) {
-          rows.push(JSON.stringify(s.name) + ',' + p[0] + ',' + p[1]);
+          rows.push(JSON.stringify(s.name) + ',' + p.slice(0, heatmap ? 3 : 2).join(','));
         });
       });
       var blob = new Blob([rows.join('\\n')], { type: 'text/csv;charset=utf-8' });
@@ -851,6 +989,17 @@ ${echartsScriptTag}
       a.href = URL.createObjectURL(blob);
       a.download = id + '.csv';
       a.click();
+    });
+  });
+
+  // 680: the width of an A4 page inside the margins of @page, in px.
+  window.addEventListener('beforeprint', function() {
+    var tables = Array.prototype.slice.call(document.querySelectorAll('.table-scroll > table'));
+    tables.forEach(function(table) { table.style.width = 'min-content'; });
+    var wide = tables.map(function(table) { return table.offsetWidth > 680; });
+    tables.forEach(function(table, i) {
+      table.style.width = '';
+      table.parentNode.classList.toggle('is-wide', wide[i]);
     });
   });
 
@@ -903,6 +1052,5 @@ export function exportSolveReportHtml(
     absolutePath,
     relativePath: relativePath.startsWith("..") ? absolutePath : relativePath,
     bytes: Buffer.byteLength(html, "utf8"),
-    html,
   };
 }

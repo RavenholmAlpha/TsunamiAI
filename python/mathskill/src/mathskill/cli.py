@@ -134,7 +134,7 @@ def dispatch(args):
     if args.command == "ingest":
         project.path(args.source, must_exist=True)
         relations = read_json(project.path(args.relations, must_exist=True)) if args.relations else None
-        return kb.ingest(
+        document = kb.ingest(
             args.source,
             args.id,
             args.title,
@@ -145,16 +145,16 @@ def dispatch(args):
             doc_role=args.doc_role,
             rebuild_index=not args.defer_index,
         )
+        if not args.defer_index:
+            kb.refresh_search_index()
+        return document
     if args.command == "documents":
         return {"documents": kb.list_documents()}
     if args.command == "sections":
-        secs = kb.list_sections(args.document)
-        convs = (
-            {args.document: kb.get_conventions(args.document)}
-            if args.document
-            else {d["document_id"]: kb.get_conventions(d["document_id"]) for d in kb.list_documents()}
-        )
-        return {"sections": secs, "conventions": convs}
+        sections, conventions = kb.read_outlines([args.document] if args.document else None)
+        if args.document and args.document not in conventions:
+            raise MathSkillError(f"Unknown document_id: {args.document}")
+        return {"sections": sections, "conventions": conventions}
     if args.command == "card-extract":
         cards = kb.extract_method_cards(args.document)
         return {"cards_created": len(cards), "cards": cards}
@@ -226,7 +226,7 @@ def dispatch(args):
     if args.command == "profile-add":
         return kb.save_profile(read_json(project.path(args.json_file, must_exist=True)))
     if args.command == "profiles":
-        return {"profiles": [read_json(p) for p in sorted(project.path("catalog/embedding-profiles").glob("*.json"))]}
+        return {"profiles": kb.list_profiles()}
     if args.command == "vector-add":
         data = read_json(project.path(args.json_file, must_exist=True))
         if not isinstance(data, dict) or not isinstance(data.get("records"), list):

@@ -741,7 +741,10 @@ it.each(
           ),
         ).toBeGreaterThanOrEqual(3);
       await activePage.locator(".large-draft-editor .view-lines").click();
-      await activePage.keyboard.press("Control+End");
+      // Monaco follows each system's own "end of document" key.
+      await activePage.keyboard.press(
+        process.platform === "darwin" ? "Meta+ArrowDown" : "Control+End",
+      );
       await activePage.keyboard.type("追加");
       await expect
         .poll(() =>

@@ -155,8 +155,10 @@ it("lists and searches recursively without eager directory arrays", async () => 
 });
 
 it("bounds files that grow between search stat and open", async () => {
-  const root = await fs.mkdtemp(
-    path.join(os.tmpdir(), "tsunami-search-growth-"),
+  // The tool opens the real path; macOS reaches its temporary folder through
+  // a link.
+  const root = await fs.realpath(
+    await fs.mkdtemp(path.join(os.tmpdir(), "tsunami-search-growth-")),
   );
   const growing = path.join(root, "a-growing.txt");
   const context = {

@@ -1,3 +1,4 @@
+/** Safe to repeat, so a request needs no record of whether it was carried out. */
 const READ_METHODS = new Set([
   "snapshot",
   "sessionContext",
@@ -45,7 +46,9 @@ const READ_METHODS = new Set([
   "sciExternalRoots",
   "sciReviewList",
   "sciProfiles",
-  "sciCheck",
+  "sciReportsList",
+  "sciReportRead",
+  "sciReportFigure",
   "listPlugins",
   "memorySnapshot",
   "recallMemory",
@@ -53,26 +56,27 @@ const READ_METHODS = new Set([
   "listInteractions",
   "getPlan",
   "getGoalBudget",
+  "oauthStatus",
+  "workstationBoard",
+  "vaultProjectGraph",
 ]);
 export function isReadOnlyRequest(method: string): boolean {
   return READ_METHODS.has(method);
 }
+/** The kernel works on these until they are done; longer tasks run in the background instead. */
 const LONG_SCI_METHODS = new Set([
   "sciCompute",
   "sciPlot",
   "sciRunScript",
-  "sciJobSubmit",
   "sciIngest",
-  "sciBatchIngest",
   "sciPromoteDocToGlobal",
-  "sciRadarScan",
-  "sciEmbed",
-  "sciRebuild",
-  "sciCheck",
-  "sciCardExtract",
 ]);
 export function requestTimeoutMs(method: string): number {
-  if (LONG_SCI_METHODS.has(method)) return 180_000;
+  // Hundreds of megabytes to fetch, or a whole library to copy.
+  if (method === "downloadUpdate" || method === "backupData") return 300_000;
+  if (LONG_SCI_METHODS.has(method)) return 300_000;
+  // The kernel may have to start first, or to finish a short step that needs the library alone.
+  if (method.startsWith("sci")) return 60_000;
   return isReadOnlyRequest(method) || method === "abortRun" ? 15_000 : 30_000;
 }
 export interface HostRequestOptions {

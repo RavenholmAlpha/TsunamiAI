@@ -16,7 +16,7 @@ import {
 } from "../src/runtime/goal-budget.js";
 import { RuntimeHost } from "../src/runtime/host.js";
 import { RuntimeStore } from "../src/runtime/store.js";
-import type { Goal } from "../src/shared/contracts.js";
+import type { AppSnapshot, Goal } from "../src/shared/contracts.js";
 
 const cleanup: (() => Promise<void>)[] = [];
 afterEach(async () => {
@@ -425,3 +425,28 @@ it.each([128000, 200000])(
   },
   20000,
 );
+it("leaves no server open after a run whose model the budget refuses", async () => {
+  const { client, project } = await fixture();
+  // Without a context length, nothing can be reserved for a call of the model.
+  await client.request("saveProvider", {
+    id: "p",
+    name: "p",
+    protocol: "openai-chat",
+    baseUrl: "http://127.0.0.1:9/v1",
+    modelId: "fixture",
+    apiKey: "synthetic",
+    tools: true,
+  });
+  const servers = () =>
+    process.getActiveResourcesInfo().filter((name) => name === "TCPServerWrap");
+  const before = servers();
+  await client.request("runMultiAgent", {
+    projectId: project.id,
+    tasks: [{ id: "a", prompt: "one" }],
+  });
+  await vi.waitFor(async () => {
+    const { runs } = (await client.request("snapshot")) as AppSnapshot;
+    expect(runs.map(({ status }) => status)).toEqual(["failed"]);
+  }, 20_000);
+  expect(servers()).toEqual(before);
+});

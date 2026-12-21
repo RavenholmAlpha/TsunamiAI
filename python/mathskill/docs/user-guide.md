@@ -37,7 +37,7 @@
 
 ### 2.2 L1 正式受管快照入库与小节/度规提取
 
-对确认有价值的文献、综述或个人推导稿，执行 `ingest` 建立不可变快照（多篇批量导入可加 `--defer-index` 跳过逐篇建表，最后统一执行一次 `rebuild`）：
+对确认有价值的文献、综述或个人推导稿，执行 `ingest` 建立不可变快照（每次只把新文献追加到索引；逐篇导入很多文献时可加 `--defer-index`，最后统一执行一次 `rebuild`，在此之前检索会拒绝回答）：
 
 ```powershell
 .\scripts\mathskill.ps1 ingest incoming/paper-v1 --id paper-v1 --title "论文标题" --work-id paper --version-label v1 --defer-index
@@ -83,7 +83,7 @@
   --include-radar
 ```
 
-- **通道 A（`channel_a_relevance`）**：全库精确词汇 + LanceDB Tantivy BM25（配置本地向量后自动升级为 RRF 混合检索），优先召回同课题现成公式并附带所属小节与度规约定。
+- **通道 A（`channel_a_relevance`）**：全库精确词汇 + LanceDB 原生 BM25 全文检索（配置本地向量后自动升级为 RRF 混合检索），优先召回同课题现成公式并附带所属小节与度规约定。
 - **通道 M（`channel_m_framework`）**：面向综述与教材小节（`doc_role` 为 `review`/`textbook`），提供近似适用域判据（如 LCFA 与 LMA 切换边界）、正交完备性雷区提示与全局符号约定。
 - **通道 B（`channel_b_inspiration`）**：使用去背景化的 `--abstract-query` 在方法论轨检索，按对比启发分 $\text{Sim}_{\text{method}} - \lambda \cdot \text{Sim}_{\text{surface}}$ 抑制同领域表面行话克隆，并通过基于 `techniques` 的 **MMR 多样性采样**确保返回的槽位覆盖不同的数学工具（如同时给出 *Graf 加法定理* 与 *高维驻相/鞍点法*）。命中后通过 `anchor_block_ids` 执行 `show BLOCK_ID` 回查原件。
 
@@ -187,4 +187,9 @@ LanceDB 已支持保存与查询真实向量；**没有安装或下载嵌入模�
 
 若已有 `.venv` 来自另一台机器，先由使用者移走或重命名它，再运行 bootstrap。安装器不会自动删除未知环境。Linux/macOS 可用 `python -m venv .venv`、`pip install -r requirements.lock` 和 `pip install --no-deps -e .`，但本轮只在 Windows 实测。
 
-`check` 发现源件/片段被改动时不要盲目重建。`rebuild` 只修索引，不能修复篡改原件。索引写入中崩溃时可能需要重建；当前没有整库原子 generation 切换，不支持活动目录网盘同步或多人并发使用。
+`check` 发现源件/片段被改动时不要盲目重建。`rebuild` 只修索引，不能修复篡改原件；受损而无法打开的 LanceDB 表会由 catalog 重新生成。
+
+- 写入中途退出或断电：下次使用时自动完成或撤销这次写入，未写完的文献需要重新导入，已入库的不受影响。
+- `could not check <文献>: <原因>` 表示检查进程本身失败（例如被系统终止），不代表该文献损坏，重新检查即可。
+- 同一台机器上的两个程序可以使用同一个知识库，写入会依次等待；不支持活动目录网盘同步或多台机器同时使用。
+- 方法卡片 ID 全库唯一。旧版本留下的重复 ID 会在重建时自动改名（原 ID 加文献后缀），两张卡片都保留。

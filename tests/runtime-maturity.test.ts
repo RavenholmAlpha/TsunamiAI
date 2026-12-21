@@ -3,7 +3,7 @@ import http from "node:http";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { HostClient } from "../src/desktop/host-client.js";
 import { EngineAdapter } from "../src/runtime/engine-adapter.js";
 import { resolveExecutionConfig } from "../src/runtime/execution-config.js";
@@ -28,6 +28,7 @@ import {
 import { RuntimeHost } from "../src/runtime/host.js";
 import { InteractionService } from "../src/runtime/interactions.js";
 import { RuntimeStore } from "../src/runtime/store.js";
+import type { ProviderProtocol } from "../src/shared/contracts.js";
 import {
   parseHostRequestFailure,
   requestTimeoutMs,
@@ -36,6 +37,7 @@ import {
 const cleanup: (() => Promise<void>)[] = [];
 afterEach(async () => {
   vi.useRealTimers();
+  vi.unstubAllEnvs();
   for (const fn of cleanup.splice(0).reverse()) await fn();
 });
 async function fixture() {
@@ -396,16 +398,14 @@ it("enforces a live deadline despite continuous model output and closes the requ
     "stop continuously streaming output",
     ["deadline"],
   );
-  host.store.db.prepare("UPDATE goals SET budget_json = ? WHERE id = ?").run(
-    JSON.stringify({
-      steps: 10,
-      tokens: 100000,
-      timeMs: 2500,
-      concurrency: 1,
-    }),
-    goal.id,
-  );
-  const startedAt = Date.now();
+  const setBudget = (timeMs: number) =>
+    host.store.db
+      .prepare("UPDATE goals SET budget_json = ? WHERE id = ?")
+      .run(
+        JSON.stringify({ steps: 10, tokens: 100000, timeMs, concurrency: 1 }),
+        goal.id,
+      );
+  setBudget(60_000);
   const run = (await client.request("sendMessage", {
     sessionId: session.id,
     prompt: "stream forever",
@@ -413,16 +413,21 @@ it("enforces a live deadline despite continuous model output and closes the requ
     goalId: goal.id,
     providerId: "live",
   })) as { runId: string };
-  await expect.poll(() => requests, { timeout: 2200 }).toBeGreaterThan(0);
+  // Starting the Engine can take longer than a short budget, so the budget
+  // runs out only while the model is already streaming.
+  await expect.poll(() => requests, { timeout: 30_000 }).toBeGreaterThan(0);
+  expect(closedAt).toBe(0);
+  const deadline = Date.now();
+  setBudget(1);
   await expect
     .poll(() => host.store.listGoals().find((g) => g.id === goal.id)?.status, {
       timeout: 4000,
     })
     .toBe("budget_exceeded");
   await expect.poll(() => closedAt, { timeout: 2000 }).toBeGreaterThan(0);
-  expect(closedAt - startedAt).toBeLessThanOrEqual(4500);
+  expect(closedAt - deadline).toBeLessThanOrEqual(2000);
   expect(host.store.getRun(run.runId)?.status).toBe("cancelled");
-}, 15000);
+}, 60_000);
 it("persists structured questions, validates answers and resolves once", async () => {
   const { store, session } = await fixture();
   const service = new InteractionService(store, () => {});
@@ -603,28 +608,23 @@ it("persists interrupted questions and rejects old approval after process recove
   ).pending.get(request.id)?.({ cancelled: true });
   await waiting;
 });
-it("reports a provider exceeding its declared reservation rather than hiding overshoot", async () => {
+/** Let a goal make one call of a model at this address, as the Engine does. */
+async function callOfGoal(
+  baseUrl: string,
+  protocol: ProviderProtocol = "openai-chat",
+) {
   const { store, project, session } = await fixture();
   const goal = store.createGoal(project.id, "usage");
   new GoalController(store).start(goal.id);
-  const run = store.createRun(session.id);
-  const server = http.createServer((request, response) => {
-    request.resume();
-    response.writeHead(200, { "content-type": "application/json" });
-    response.end(JSON.stringify({ usage: { total_tokens: 18000 } }));
-  });
-  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
-  const address = server.address() as net.AddressInfo;
-  const abort = new AbortController();
   const proxy = await startBudgetProxy(
     store,
     goal.id,
-    run.id,
+    store.createRun(session.id).id,
     {
       id: "fixture",
       name: "fixture",
-      protocol: "openai-chat",
-      baseUrl: "http://127.0.0.1:" + address.port,
+      protocol,
+      baseUrl,
       modelId: "fixture",
       contextWindow: 1024,
       hasCredential: false,
@@ -637,26 +637,126 @@ it("reports a provider exceeding its declared reservation rather than hiding ove
       enabled: true,
       updatedAt: new Date().toISOString(),
     },
-    abort.signal,
+    new AbortController().signal,
   );
   try {
-    const response = await fetch(proxy.baseUrl + "/chat/completions", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ messages: [] }),
-    });
-    await response.text();
-    await expect
-      .poll(() => readBudget(store, goal.id).chargedTokens)
-      .toBe(18000);
-    expect(readBudget(store, goal.id).overshootTokens).toBe(
-      18000 - 1024 - 16384,
+    const response = await fetch(
+      proxy.baseUrl +
+        (protocol === "openai-responses" ? "/responses" : "/chat/completions"),
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ messages: [] }),
+      },
     );
+    const answer = await response.text();
+    await expect
+      .poll(() => readBudget(store, goal.id).calls[0]?.status)
+      .not.toBe("reserved");
+    return { answer, budget: readBudget(store, goal.id) };
   } finally {
-    proxy.dispose();
-    server.closeAllConnections();
-    await new Promise<void>((resolve) => server.close(() => resolve()));
+    await proxy.dispose();
   }
+}
+const listen = async (server: net.Server) => {
+  await new Promise<void>((resolve) =>
+    server.listen(0, "127.0.0.1", () => resolve()),
+  );
+  cleanup.push(async () => {
+    if (server instanceof http.Server) server.closeAllConnections();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  });
+  return (server.address() as net.AddressInfo).port;
+};
+it.each([
+  ["openai-chat", { usage: { total_tokens: 18_000 } }],
+  [
+    "openai-responses",
+    {
+      type: "response.completed",
+      response: { usage: { input_tokens: 17_000, output_tokens: 1_000 } },
+    },
+  ],
+] as const)(
+  "reports a provider (%s) exceeding its declared reservation rather than hiding overshoot",
+  async (protocol, answer) => {
+    const port = await listen(
+      http.createServer((request, response) => {
+        request.resume();
+        response.writeHead(200, { "content-type": "text/event-stream" });
+        response.end(`data: ${JSON.stringify(answer)}\n\n`);
+      }),
+    );
+    const { budget } = await callOfGoal(`http://127.0.0.1:${port}`, protocol);
+    expect(budget.chargedTokens).toBe(18000);
+    expect(budget.overshootTokens).toBe(18000 - 1024 - 16384);
+  },
+);
+describe("a goal behind a proxy", () => {
+  const behind = (proxy: string) => {
+    for (const name of ["http_proxy", "https_proxy", "no_proxy"])
+      for (const spelling of [name, name.toUpperCase()])
+        vi.stubEnv(spelling, spelling === "http_proxy" ? proxy : undefined);
+  };
+  it.each([
+    [
+      "asks for a password",
+      "http",
+      "HTTP/1.1 407 Proxy Authentication Required\r\n\r\n",
+      "Proxy response (407)",
+    ],
+    ["hangs up", "http", "", "Proxy Connection failed"],
+    [
+      "is none for SOCKS",
+      "socks5",
+      "HTTP/1.1 400 Bad Request\r\n\r\n",
+      "SOCKS",
+    ],
+  ])(
+    "is not charged when the proxy %s, and names the reason",
+    async (_, protocol, answer, reason) => {
+      const port = await listen(
+        net.createServer((socket) => {
+          socket.on("error", () => {});
+          socket.once("data", () => socket.end(answer));
+        }),
+      );
+      behind(`${protocol}://127.0.0.1:${port}`);
+      const result = await callOfGoal("http://model.example.test");
+      expect(result.answer).toContain(
+        "GOAL_MODEL_UNREACHABLE: http://model.example.test: ",
+      );
+      expect(result.answer).toContain(reason);
+      expect(result.answer).not.toContain("cancelled");
+      expect(result.budget).toMatchObject({
+        chargedTokens: 0,
+        reservedTokens: 0,
+        calls: [{ status: "released" }],
+      });
+    },
+  );
+  it("is charged for a call that the model got, also without an answer", async () => {
+    const model = await listen(
+      http.createServer((request) => {
+        request.resume().on("end", () => request.socket.destroy());
+      }),
+    );
+    const proxy = http.createServer();
+    proxy.on("connect", (_request, socket) => {
+      const inner = net.connect(model, "127.0.0.1", () => {
+        socket.write("HTTP/1.1 200 Connection Established\r\n\r\n");
+        socket.pipe(inner).pipe(socket);
+      });
+      inner.on("error", () => socket.destroy());
+      socket.on("error", () => inner.destroy());
+    });
+    behind(`http://127.0.0.1:${await listen(proxy)}`);
+    const { budget } = await callOfGoal("http://model.example.test");
+    expect(budget).toMatchObject({
+      chargedTokens: 1024 + 16_384,
+      calls: [{ status: "charged" }],
+    });
+  });
 });
 it("times out and cancels waiting requests without replay, releasing pending slots", async () => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "tsunami-deadline-"));
@@ -698,6 +798,8 @@ it("times out and cancels waiting requests without replay, releasing pending slo
     expect(write).toHaveBeenCalledTimes(2);
     expect(requestTimeoutMs("hostStatus")).toBe(15000);
     expect(requestTimeoutMs("createSession")).toBe(30000);
+    expect(requestTimeoutMs("backupData")).toBe(300000);
+    expect(requestTimeoutMs("downloadUpdate")).toBe(300000);
   } finally {
     write.mockRestore();
   }

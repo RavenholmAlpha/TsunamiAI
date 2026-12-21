@@ -1,6 +1,7 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import type { Language } from "../../shared/contracts.js";
 import type { SciPlotSpec } from "../../shared/sci-contracts.js";
 import {
   cleanPlotLabel,
@@ -16,11 +17,13 @@ import type {
   SciReportChannelMItem,
   SciReportConvention,
   SciReportFigure,
+  SciReportFollowUp,
   SciReportHydratedRun,
   SciReportStep,
   SciSolveReport,
   SciSolveReportListItem,
   SciSolveReportMode,
+  SciSolveReportStatus,
 } from "../../shared/sci-report-contracts.js";
 
 const SAFE_REPORT_ID_RE = /^[a-zA-Z0-9_-]{3,96}$/;
@@ -241,22 +244,32 @@ export function loadHydratedRun(
     const code = rawCode
       ? resolveExecOpenScript(projectRoot, rawCode)
       : undefined;
-    const rawPlots = Array.isArray(result.plot_specs) ? result.plot_specs : [];
+    // A script has its figures beside its status, a computation has them in its result.
+    const places = [result, asRecord(result.result) ?? {}];
     const plotSpecs: SciPlotSpec[] = [];
-    for (let i = 0; i < rawPlots.length; i += 1) {
-      const norm = normalizeSciPlotSpec(
-        rawPlots[i],
-        str(task.title) ?? `Figure ${i + 1}`,
-      );
+    const emptyPlots: string[] = [];
+    for (const raw of places.flatMap((place) => [
+      ...(Array.isArray(place.plot_specs) ? place.plot_specs : []),
+      ...(place.plot_spec ? [place.plot_spec] : []),
+    ])) {
+      const title =
+        str(asRecord(raw)?.title) ??
+        str(task.title) ??
+        `Figure ${plotSpecs.length + emptyPlots.length + 1}`;
+      const norm = normalizeSciPlotSpec(raw, title);
       if (norm) {
         plotSpecs.push({
           ...norm,
           metadata: { ...(norm.metadata ?? {}), runId: runId.trim() },
         });
+      } else {
+        emptyPlots.push(title);
       }
     }
-    const imageArtifacts = strArray(result.image_artifacts);
-    // Also scan result.artifacts for PNG/SVG paths if image_artifacts was empty
+    const imageArtifacts = places.flatMap((place) =>
+      strArray(place.image_artifacts),
+    );
+    // Also scan result.artifacts for images if image_artifacts was empty
     if (imageArtifacts.length === 0 && Array.isArray(result.artifacts)) {
       for (const art of result.artifacts) {
         const rec = asRecord(art);
@@ -280,9 +293,15 @@ export function loadHydratedRun(
         typeof result.stderr === "string" && result.stderr.trim()
           ? result.stderr.slice(0, 4000)
           : undefined,
+      error:
+        result.status === "error"
+          ? (str(asRecord(result.error)?.message) ??
+            (str(result.stderr)?.slice(-1500) || undefined))
+          : undefined,
       scientificStatus: str(raw.scientific_status),
       imageArtifacts,
       plotSpecs,
+      ...(emptyPlots.length > 0 ? { emptyPlots } : {}),
     };
   } catch {
     return undefined;
@@ -312,107 +331,88 @@ function titleFromImagePath(relPath: string, fallback: string): string {
     : fallback;
 }
 
+/** Whether a step says more than its title and why its method was chosen. */
+function hasContent(step: SciReportStep): boolean {
+  return Boolean(
+    step.derivationMarkdown?.trim() ||
+      step.equations?.length ||
+      step.inputPremise ||
+      step.newAssumptions ||
+      step.checksPerformed ||
+      step.sourceBlockIds?.length ||
+      step.runIds?.length ||
+      step.figures?.length ||
+      step.tables?.length ||
+      step.reviewDiff,
+  );
+}
+
+function isChinese(text: string): boolean {
+  return /[\u4e00-\u9fff]/.test(text);
+}
+
 export function hydrateReportRuns(
   projectRoot: string,
   report: SciSolveReport,
 ): SciSolveReport {
-  const seenGlobalStatic = new Set<string>();
-  const seenGlobalPlot = new Set<string>();
+  const shownRuns = new Set<string>();
 
-  const steps = report.steps.map((step) => {
+  const steps = report.steps.filter(hasContent).map((step) => {
     const runIds = Array.from(new Set(step.runIds ?? []));
-    const hydratedRuns: SciReportHydratedRun[] = [];
-    const existingFigures: SciReportFigure[] = [];
-
-    // Preserve unique existing figures (dropping duplicate auto-copies of the exact same
-    // static-only image already rendered in an earlier step).
-    for (const fig of step.figures ?? []) {
-      if (
-        !fig.plotSpec &&
-        fig.staticImagePath &&
-        seenGlobalStatic.has(fig.staticImagePath)
-      ) {
-        continue;
-      }
-      if (fig.staticImagePath) seenGlobalStatic.add(fig.staticImagePath);
-      if (fig.plotSpec?.title) seenGlobalPlot.add(fig.plotSpec.title);
-      existingFigures.push({ ...fig });
-    }
-
-    const seenStepKeys = new Set(
-      existingFigures.map(
-        (f) => f.plotSpec?.title ?? f.staticImagePath ?? f.figureId,
-      ),
+    const hydratedRuns = runIds.flatMap(
+      (runId) => loadHydratedRun(projectRoot, runId) ?? [],
     );
+    // The figures of a run are taken from its archive each time; those of the model stay.
+    const figures = (step.figures ?? [])
+      .filter(
+        (figure) => !hydratedRuns.some((run) => run.runId === figure.runId),
+      )
+      .map((figure) => ({ ...figure }));
 
-    for (const rid of runIds) {
-      const loaded = loadHydratedRun(projectRoot, rid);
-      if (!loaded) continue;
-      hydratedRuns.push(loaded);
-
-      const distinctStatics = selectDistinctStaticImages(loaded.imageArtifacts);
-      const specs = loaded.plotSpecs ?? [];
-
-      if (specs.length > 0) {
-        specs.forEach((spec, idx) => {
-          const key = spec.title || `${rid}-plot-${idx}`;
-          if (seenStepKeys.has(key) || seenGlobalPlot.has(key)) return;
-          seenStepKeys.add(key);
-          seenGlobalPlot.add(key);
-
-          // Upgrade an existing static-only figure from the same run in place when available
-          const upgradeIdx = existingFigures.findIndex(
-            (f) => f.runId === rid && !f.plotSpec,
-          );
-          if (upgradeIdx >= 0) {
-            const prev = existingFigures[upgradeIdx]!;
-            existingFigures[upgradeIdx] = {
-              ...prev,
-              title: spec.title || prev.title,
-              caption: spec.caption ?? prev.caption,
-              plotSpec: spec,
-            };
-            return;
-          }
-
-          const pairedStatic = distinctStatics[idx];
-          if (pairedStatic) seenGlobalStatic.add(pairedStatic);
-          existingFigures.push({
-            figureId: `${step.stepId}-fig-${existingFigures.length + 1}`,
-            title: spec.title,
-            caption: spec.caption,
-            runId: rid,
-            plotSpec: spec,
-            staticImagePath: pairedStatic,
-          });
+    for (const run of hydratedRuns) {
+      if (shownRuns.has(run.runId)) continue;
+      shownRuns.add(run.runId);
+      const add = (figure: Omit<SciReportFigure, "figureId" | "runId">) =>
+        figures.push({
+          figureId: `${step.stepId}-fig-${figures.length + 1}`,
+          runId: run.runId,
+          ...figure,
         });
-      }
-
-      // Include any remaining distinct publication figures (e.g., second Matplotlib PNG)
-      for (const staticPath of distinctStatics) {
-        const alreadyInStep = existingFigures.some(
-          (f) => f.staticImagePath === staticPath,
+      const images = selectDistinctStaticImages(run.imageArtifacts);
+      const specs = run.plotSpecs ?? [];
+      for (let i = 0; i < Math.max(images.length, specs.length); i += 1) {
+        const spec = specs[i];
+        const image = images[i];
+        const given = figures.find(
+          (figure) =>
+            !figure.runId &&
+            ((image && figure.staticImagePath === image) ||
+              (spec && figure.plotSpec?.title === spec.title)),
         );
-        if (alreadyInStep || seenGlobalStatic.has(staticPath)) continue;
-        seenGlobalStatic.add(staticPath);
-        seenStepKeys.add(staticPath);
-        existingFigures.push({
-          figureId: `${step.stepId}-fig-${existingFigures.length + 1}`,
+        if (given) {
+          given.plotSpec ??= spec;
+          given.staticImagePath ??= image;
+          continue;
+        }
+        add({
           title:
-            distinctStatics.length > 1
-              ? titleFromImagePath(staticPath, loaded.title)
-              : loaded.title,
-          runId: rid,
-          staticImagePath: staticPath,
+            spec?.title ??
+            (images.length > 1
+              ? titleFromImagePath(image!, run.title)
+              : run.title),
+          caption: spec?.caption,
+          plotSpec: spec,
+          staticImagePath: image,
         });
       }
+      for (const title of run.emptyPlots ?? []) add({ title });
     }
 
     return {
       ...step,
       runIds,
       hydratedRuns,
-      figures: existingFigures,
+      figures,
     };
   });
 
@@ -433,6 +433,51 @@ export function hydrateReportRuns(
       channelA: cleanChannelA,
     },
     steps,
+    summary: {
+      ...report.summary,
+      independentChecks: report.summary.independentChecks.map((check) =>
+        check.runId
+          ? {
+              ...check,
+              runStatus:
+                loadHydratedRun(projectRoot, check.runId)?.status ?? "missing",
+            }
+          : check,
+      ),
+    },
+  };
+}
+
+/** How much of the plots goes out with a report. */
+const PLOTS_IN_REPORT = 1024 * 1024;
+
+/**
+ * A report as the window reads it. The answers of the Host are limited, so each plot is in it
+ * once, or not at all if there are too many; nor is what a step or an answer was before.
+ */
+export function reportForWindow(report: SciSolveReport): SciSolveReport {
+  let room = PLOTS_IN_REPORT;
+  return {
+    ...report,
+    followUps: report.followUps?.map(({ question, answer, startedAt }) => ({
+      question,
+      answer,
+      startedAt,
+    })),
+    steps: report.steps.map((step) => ({
+      ...step,
+      hydratedRuns: step.hydratedRuns?.map((run) => ({
+        ...run,
+        plotSpecs: undefined,
+      })),
+      figures: step.figures?.map((figure) => {
+        const size = JSON.stringify(figure.plotSpec ?? "").length;
+        if (size > room)
+          return { ...figure, plotSpec: undefined, plotOmitted: true };
+        room -= size;
+        return figure;
+      }),
+    })),
   };
 }
 
@@ -454,10 +499,23 @@ export function saveSciReport(
   return stamped;
 }
 
+const IN_PROGRESS: SciSolveReportStatus[] = [
+  "grounding",
+  "deriving",
+  "computing",
+];
+
+/** Whether a run goes on or is about to. */
+type IsRunActive = (runId: string) => boolean;
+
+/**
+ * Reads a report. The end of a run is missing in its report if the project folder was away then,
+ * so with isRunActive a report in progress whose run is not active counts as ended.
+ */
 export function readSciReport(
   projectRoot: string,
   reportId: string,
-  options: { hydrate?: boolean } = {},
+  options: { hydrate?: boolean; isRunActive?: IsRunActive } = {},
 ): SciSolveReport | undefined {
   let filePath: string;
   try {
@@ -470,6 +528,23 @@ export function readSciReport(
     const parsed = JSON.parse(
       fs.readFileSync(filePath, "utf8"),
     ) as SciSolveReport;
+    if (
+      !parsed.goal ||
+      !parsed.summary ||
+      !parsed.knowledgeRoute ||
+      !Array.isArray(parsed.steps)
+    )
+      return undefined;
+    const { isRunActive } = options;
+    if (
+      isRunActive &&
+      IN_PROGRESS.includes(parsed.status) &&
+      !(parsed.runId && isRunActive(parsed.runId))
+    )
+      parsed.status =
+        parsed.status === "grounding" && parsed.statusBeforeRun === "completed"
+          ? "completed"
+          : "unfinished";
     if (options.hydrate !== false) {
       return hydrateReportRuns(projectRoot, parsed);
     }
@@ -482,6 +557,7 @@ export function readSciReport(
 export function listSciReports(
   projectRoot: string,
   sessionId?: string,
+  isRunActive?: IsRunActive,
 ): SciSolveReportListItem[] {
   let root: string;
   try {
@@ -493,10 +569,14 @@ export function listSciReports(
   const items: SciSolveReportListItem[] = [];
   for (const entry of fs.readdirSync(root, { withFileTypes: true })) {
     if (!entry.isDirectory()) continue;
-    const report = readSciReport(projectRoot, entry.name, { hydrate: false });
+    const report = readSciReport(projectRoot, entry.name, {
+      hydrate: false,
+      isRunActive,
+    });
     if (!report) continue;
     if (sessionId && report.sessionId !== sessionId) continue;
-    const figureCount = report.steps.reduce(
+    const steps = report.steps.filter(hasContent);
+    const figureCount = steps.reduce(
       (acc, step) => acc + (step.figures?.length ?? 0),
       0,
     );
@@ -511,7 +591,7 @@ export function listSciReports(
       title: report.title,
       mode: report.mode,
       status: report.status,
-      stepCount: report.steps.length,
+      stepCount: steps.length,
       figureCount,
       kbHits,
       createdAt: report.createdAt,
@@ -559,18 +639,31 @@ const ABSTRACT_PATTERNS: Array<[RegExp, string]> = [
   ],
 ];
 
+/** What the kernel gets of a message as its concrete query. */
+const MAX_QUERY_CHARS = 260;
+
 /**
  * Formulates MATHSKILL's dual query views (concrete domain query + de-jargonized
- * structural/obstacle query) directly from a user problem prompt.
+ * structural/obstacle query) directly from a user problem prompt. A follow-up is too short to
+ * be found by itself, so it is searched together with the question of its conversation.
  */
-export function extractSolveQueries(prompt: string): {
+export function extractSolveQueries(
+  prompt: string,
+  question = "",
+): {
   rawQuery: string;
   abstractQuery: string;
   titleHint: string;
   inferredMode: SciSolveReportMode;
 } {
-  const compact = prompt.replace(/\s+/g, " ").trim();
-  const rawQuery = compact.slice(0, 260);
+  const oneLine = (text: string) => text.replace(/\s+/g, " ").trim();
+  const message = oneLine(prompt);
+  const context = oneLine(question).slice(
+    0,
+    MAX_QUERY_CHARS - Math.min(message.length, MAX_QUERY_CHARS / 2) - 1,
+  );
+  const compact = [context, message].filter(Boolean).join(" ");
+  const rawQuery = compact.slice(0, MAX_QUERY_CHARS);
   const matchedAbstract: string[] = [];
   for (const [re, desc] of ABSTRACT_PATTERNS) {
     if (re.test(compact)) matchedAbstract.push(desc);
@@ -608,26 +701,21 @@ function summarizeConventions(value: unknown): string | undefined {
   return parts.length > 0 ? parts.join(" · ") : undefined;
 }
 
-export function createGroundedSolveReport(input: {
-  projectRoot: string;
-  projectId: string;
-  sessionId: string;
-  runId?: string;
-  prompt: string;
+/** What the kernel answered to the automatic routing, and how long that took. */
+export interface SciRouteOutcome {
   routeResult?: unknown;
   durationMs?: number;
   routeError?: string;
-}): SciSolveReport {
-  const { rawQuery, abstractQuery, titleHint, inferredMode } =
-    extractSolveQueries(input.prompt);
-  const now = new Date().toISOString();
-  const reportId = generateReportId();
+}
 
+function readRoute(
+  input: SciRouteOutcome,
+  rawQuery: string,
+  abstractQuery: string,
+): SciSolveReport["knowledgeRoute"] {
   const channelA: SciReportChannelAItem[] = [];
   const channelM: SciReportChannelMItem[] = [];
   const channelB: SciReportChannelBItem[] = [];
-  const conventions: SciReportConvention[] = [];
-  const seenConventions = new Set<string>();
 
   const routeRec = asRecord(input.routeResult);
   const channels = asRecord(routeRec?.channels);
@@ -649,6 +737,7 @@ export function createGroundedSolveReport(input: {
         lineStart: typeof item.line_start === "number" ? item.line_start : null,
         excerpt: formatKbExcerpt(str(item.text)),
         originKind: str(item.origin_kind),
+        conventions: summarizeConventions(item.conventions),
         score:
           typeof item.rrf_score === "number"
             ? item.rrf_score
@@ -659,15 +748,6 @@ export function createGroundedSolveReport(input: {
           ? { kbScope: item.kb_scope }
           : {}),
       });
-      const convRec = asRecord(item.conventions);
-      if (convRec) {
-        for (const [k, v] of Object.entries(convRec)) {
-          const val = normalizeConventionValue(k, v);
-          if (!val || seenConventions.has(`${k}:${val}`)) continue;
-          seenConventions.add(`${k}:${val}`);
-          conventions.push({ name: k, value: val, sourceBlockId: blockId });
-        }
-      }
     }
   }
 
@@ -675,7 +755,6 @@ export function createGroundedSolveReport(input: {
     for (const rawItem of channels.channel_m_framework) {
       const item = asRecord(rawItem);
       if (!item) continue;
-      const convSummary = summarizeConventions(item.conventions);
       channelM.push({
         cardId: str(item.card_id),
         blockId: str(item.block_id) ?? strArray(item.anchor_block_ids)[0],
@@ -688,9 +767,8 @@ export function createGroundedSolveReport(input: {
         validityRegime:
           str(item.validity_regime) ??
           str(item.transformation_effect) ??
-          convSummary ??
           "Check domain validity and normalization conventions.",
-        conventions: convSummary,
+        conventions: summarizeConventions(item.conventions),
         page:
           typeof item.page_index_1based === "number"
             ? item.page_index_1based
@@ -699,19 +777,6 @@ export function createGroundedSolveReport(input: {
           ? { kbScope: item.kb_scope }
           : {}),
       });
-      const convRec = asRecord(item.conventions);
-      if (convRec) {
-        for (const [k, v] of Object.entries(convRec)) {
-          const val = normalizeConventionValue(k, v);
-          if (!val || seenConventions.has(`${k}:${val}`)) continue;
-          seenConventions.add(`${k}:${val}`);
-          conventions.push({
-            name: k,
-            value: val,
-            sourceBlockId: strArray(item.anchor_block_ids)[0],
-          });
-        }
-      }
     }
   }
 
@@ -741,13 +806,43 @@ export function createGroundedSolveReport(input: {
   const totalHits = channelA.length + channelM.length + channelB.length;
   const routeStatus = input.routeError
     ? "unavailable"
-    : totalHits > 0
-      ? "grounded"
-      : "empty";
+    : !input.routeResult
+      ? "idle"
+      : totalHits > 0
+        ? "grounded"
+        : "empty";
+
+  return {
+    status: routeStatus,
+    rawQuery,
+    abstractQuery,
+    durationMs: input.durationMs,
+    note: input.routeError,
+    translatedTerms: readTranslatedTerms(routeRec),
+    channelA,
+    channelM,
+    channelB,
+  };
+}
+
+export function createGroundedSolveReport(
+  input: {
+    projectRoot: string;
+    projectId: string;
+    sessionId: string;
+    runId?: string;
+    prompt: string;
+    /** The message of the user, where the prompt is not in its words. */
+    openedBy?: string;
+  } & SciRouteOutcome,
+): SciSolveReport {
+  const { rawQuery, abstractQuery, titleHint, inferredMode } =
+    extractSolveQueries(input.prompt);
+  const now = new Date().toISOString();
 
   const report: SciSolveReport = {
     schemaVersion: 1,
-    reportId,
+    reportId: generateReportId(),
     sessionId: input.sessionId,
     projectId: input.projectId,
     runId: input.runId,
@@ -758,24 +853,12 @@ export function createGroundedSolveReport(input: {
     updatedAt: now,
     goal: {
       question: input.prompt.trim(),
+      openedBy: (input.openedBy ?? input.prompt).trim(),
       knownConditions: [],
-      conventions,
+      conventions: [],
       assumptionsAndScope: [],
     },
-    knowledgeRoute: {
-      status: routeStatus,
-      rawQuery,
-      abstractQuery,
-      durationMs: input.durationMs,
-      note:
-        input.routeError ??
-        (routeStatus === "empty"
-          ? "当前本地知识库未命中直接条目，已自动切入第一性原理推导与符号/数值求解。"
-          : undefined),
-      channelA,
-      channelM,
-      channelB,
-    },
+    knowledgeRoute: readRoute(input, rawQuery, abstractQuery),
     steps: [],
     summary: {
       finalAnswerBullets: [],
@@ -788,10 +871,370 @@ export function createGroundedSolveReport(input: {
   return saveSciReport(input.projectRoot, report);
 }
 
+/** What the conversation says if a solve run has no report, in the place of the report. */
+export function formatNoReportNote(language: Language, error: unknown): string {
+  const reason = error instanceof Error ? error.message : String(error);
+  return language === "zh-CN"
+    ? `（这次没有生成求解报告：报告无法保存到项目文件夹（${reason}）。回答只保留在对话里。请检查项目文件夹里的 runs/reports 是否可以写入，然后重新发送。）`
+    : `(This run has no solve report: it could not be saved in the project folder (${reason}). The answer stays in the conversation only. Check that runs/reports in the project folder can be written, then send the message again.)`;
+}
+
+/** What a run knows of the report that it continues. */
+export interface ContinuedSolveReport {
+  /** The report as it was before the run. */
+  before: SciSolveReport;
+  message: string;
+  /** What the routing found for the message. */
+  knowledgeRoute: SciSolveReport["knowledgeRoute"];
+  /** The steps that the run has written to it already, before it was resumed. */
+  written?: string[];
+  /** The steps that it has taken out of it by then. */
+  removed?: string[];
+}
+
+/**
+ * The report that a conversation works on, or worked on at a time: the one that it opened last,
+ * as its last run has left it.
+ */
+export function latestSessionReport(
+  projectRoot: string,
+  sessionId: string,
+  at?: string,
+): SciSolveReport | undefined {
+  const [latest] = listSciReports(projectRoot, sessionId)
+    .filter(({ createdAt }) => !at || createdAt < at)
+    .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+  return (
+    latest &&
+    readSciReport(projectRoot, latest.reportId, {
+      hydrate: false,
+      isRunActive: () => false,
+    })
+  );
+}
+
+/**
+ * The report that a branch of a conversation starts with: a copy of the one that the
+ * conversation worked on before the first message that the branch has left out, as it was then.
+ * It keeps the time when it was opened, for a branch of the branch.
+ */
+export function branchSessionReport(
+  input: BranchCut & {
+    projectRoot: string;
+    parentSessionId: string;
+    sessionId: string;
+  },
+): SciSolveReport | undefined {
+  const parent = latestSessionReport(
+    input.projectRoot,
+    input.parentSessionId,
+    input.leftOutAt,
+  );
+  return parent && input.asked.length > 0
+    ? copyForBranch(parent, input)
+    : undefined;
+}
+
+/** What a branch has of the conversation that it comes from. */
+interface BranchCut {
+  /** The messages of the user that the branch has from the conversation. */
+  asked: string[];
+  /** When the first message was sent that the branch has left out. */
+  leftOutAt?: string;
+}
+
+type AskedIn = (
+  sessionId: string,
+) => Array<{ createdAt: string; text: string }>;
+
+/** A branch has copies of the messages that it keeps, with the time of each. */
+function branchCut(
+  sessionId: string,
+  parentSessionId: string,
+  askedIn: AskedIn,
+): BranchCut {
+  const times = new Set(askedIn(sessionId).map(({ createdAt }) => createdAt));
+  const messages = askedIn(parentSessionId);
+  return {
+    asked: messages
+      .filter(({ createdAt }) => times.has(createdAt))
+      .map(({ text }) => text),
+    leftOutAt: messages.find(({ createdAt }) => !times.has(createdAt))
+      ?.createdAt,
+  };
+}
+
+/**
+ * The copy that a branch has of a report of the conversation that it comes from; it is made if
+ * the branch has none yet. Nothing for a report of messages that the branch has left out.
+ */
+export function branchCopyOf(
+  original: SciSolveReport,
+  {
+    projectRoot,
+    sessionId,
+    askedIn,
+  }: { projectRoot: string; sessionId: string; askedIn: AskedIn },
+): SciSolveReport | undefined {
+  const cut = branchCut(sessionId, original.sessionId, askedIn);
+  if (cut.leftOutAt && original.createdAt >= cut.leftOutAt) return undefined;
+  // A copy keeps the time when the original was opened, also a copy of a copy.
+  const copy = listSciReports(projectRoot, sessionId).find(
+    ({ createdAt }) => createdAt === original.createdAt,
+  );
+  return (
+    (copy && readSciReport(projectRoot, copy.reportId, { hydrate: false })) ??
+    copyForBranch(original, { ...cut, projectRoot, sessionId })
+  );
+}
+
+function copyForBranch(
+  parent: SciSolveReport,
+  input: BranchCut & { projectRoot: string; sessionId: string },
+): SciSolveReport {
+  const { projectRoot, leftOutAt } = input;
+  const asked = input.asked.map((message) => message.trim());
+  // Earlier versions recorded only the words of a message, and not what its run changed.
+  const isKept = ({ question, startedAt }: SciReportFollowUp) =>
+    startedAt ? !leftOutAt || startedAt < leftOutAt : asked.includes(question);
+  return saveSciReport(projectRoot, {
+    ...withoutFollowUps(parent, isKept),
+    reportId: generateReportId(),
+    sessionId: input.sessionId,
+    exportedHtmlPath: undefined,
+    exportedPdfPath: undefined,
+  });
+}
+
+/**
+ * The report that a conversation works on: its last one, or in a branch that has none yet a copy
+ * of the one that the conversation it comes from had worked on.
+ */
+export function conversationReport(input: {
+  projectRoot: string;
+  sessionId: string;
+  parentOf: (sessionId: string) => string | undefined;
+  /** The messages of the user in a conversation. */
+  askedIn: AskedIn;
+}): SciSolveReport | undefined {
+  const { projectRoot, sessionId, parentOf, askedIn } = input;
+  let latest = latestSessionReport(projectRoot, sessionId);
+  let parentSessionId = parentOf(sessionId);
+  while (!latest && parentSessionId) {
+    latest = branchSessionReport({
+      projectRoot,
+      parentSessionId,
+      sessionId,
+      ...branchCut(sessionId, parentSessionId, askedIn),
+    });
+    parentSessionId = parentOf(parentSessionId);
+  }
+  return latest;
+}
+
+/** A report without the follow-ups that isKept refuses, and without what their runs wrote. */
+function withoutFollowUps(
+  report: SciSolveReport,
+  isKept: (item: SciReportFollowUp) => boolean,
+): SciSolveReport {
+  const leftOut = (report.followUps ?? []).filter((item) => !isKept(item));
+  const written = leftOut.flatMap(({ steps = [] }) => steps);
+  let steps = report.steps.flatMap((step) => {
+    const first = written.find(({ stepId }) => stepId === step.stepId);
+    return first ? (first.before ?? []) : step;
+  });
+  // What they have removed comes back in its place, the last removal first.
+  for (const { stepId, removed, after } of [...written].reverse()) {
+    // What the first message that left it out has found: an older version, or no step at all.
+    const before = written.find((one) => one.stepId === stepId)?.before;
+    if (!removed || !before) continue;
+    steps = steps.filter((step) => step.stepId !== stepId);
+    const at = after ? steps.findIndex((step) => step.stepId === after) + 1 : 0;
+    steps.splice(at || (after ? steps.length : 0), 0, before);
+  }
+  return {
+    ...report,
+    ...leftOut.find(({ before }) => before)?.before,
+    followUps: report.followUps?.filter(isKept),
+    steps,
+  };
+}
+
+/**
+ * What a run continues in the report of its conversation; nothing if it has opened the report.
+ * A run that is resumed has its message there already, and may have written steps for it.
+ */
+export function reportBeforeRun(
+  report: SciSolveReport,
+  runId: string,
+): Pick<ContinuedSolveReport, "before" | "written" | "removed"> | undefined {
+  if (report.runId !== runId) return { before: report };
+  const own = report.followUps?.at(-1);
+  return (
+    own && {
+      before: withoutFollowUps(report, (item) => item !== own),
+      written: own.steps
+        ?.filter(({ removed }) => !removed)
+        .map(({ stepId }) => stepId),
+      removed: own.steps
+        ?.filter(({ removed }) => removed)
+        .map(({ stepId }) => stepId),
+    }
+  );
+}
+
+/**
+ * A report that a run has gone on in, as it is if the run has only taken steps out of it: what it
+ * has written there goes with the problem that gets a report of its own.
+ */
+export function withOnlyRemovals(report: SciSolveReport): SciSolveReport {
+  const last = report.followUps?.at(-1);
+  if (!last) return report;
+  const written = (last.steps ?? []).filter(({ removed }) => !removed);
+  return {
+    ...report,
+    ...last.before,
+    followUps: [
+      ...report.followUps!.slice(0, -1),
+      {
+        ...last,
+        answer: undefined,
+        steps: (last.steps ?? []).filter(({ removed }) => removed),
+      },
+    ],
+    steps: report.steps.flatMap((step) => {
+      const own = written.find(({ stepId }) => stepId === step.stepId);
+      return own ? (own.before ?? []) : step;
+    }),
+  };
+}
+
+/** Records for the last message that its run writes a step, and what the step was before. */
+function recordStep(
+  followUps: SciReportFollowUp[],
+  stepId: string,
+  before?: SciReportStep,
+): SciReportFollowUp[] {
+  const last = followUps.at(-1);
+  const known = last?.steps?.find((step) => step.stepId === stepId);
+  if (!last || (known && !known.removed)) return followUps;
+  const steps = known
+    ? // It was taken out and is written again, which changes it.
+      last.steps!.map((step) =>
+        step === known ? { stepId, before: known.before } : step,
+      )
+    : [
+        ...(last.steps ?? []),
+        { stepId, before: before && { ...before, hydratedRuns: undefined } },
+      ];
+  return [...followUps.slice(0, -1), { ...last, steps }];
+}
+
+/** Whether a report still has the answer that it had before. */
+export function hasSameAnswer(
+  report: Pick<SciSolveReport, "summary">,
+  before: Pick<SciSolveReport, "summary">,
+): boolean {
+  return (
+    JSON.stringify(report.summary.finalAnswerBullets) ===
+    JSON.stringify(before.summary.finalAnswerBullets)
+  );
+}
+
+/**
+ * Continues a report with a later message of its conversation. What the routing found this time
+ * comes first in the report, and is also returned on its own.
+ */
+export function continueSolveReport(
+  before: SciSolveReport,
+  input: {
+    projectRoot: string;
+    runId: string;
+    prompt: string;
+  } & (
+    | ({
+        queries: { rawQuery: string; abstractQuery: string };
+      } & SciRouteOutcome)
+    // A run that goes on in another report than it started in has routed its message already.
+    | { knowledgeRoute: SciSolveReport["knowledgeRoute"] }
+  ),
+): {
+  report: SciSolveReport;
+  knowledgeRoute: SciSolveReport["knowledgeRoute"];
+} {
+  const knowledgeRoute =
+    "knowledgeRoute" in input
+      ? input.knowledgeRoute
+      : readRoute(input, input.queries.rawQuery, input.queries.abstractQuery);
+  const old = before.knowledgeRoute;
+  const merge = <T>(found: T[], kept: T[], id: (item: T) => unknown) => [
+    ...found,
+    ...kept.filter((item) => !found.some((other) => id(other) === id(item))),
+  ];
+  const question = input.prompt.trim();
+  const followUps = before.followUps ?? [];
+  const asked = followUps.at(-1);
+  const isOwn = ({ stepId }: SciReportStep) =>
+    !asked || asked.steps?.some((step) => step.stepId === stepId);
+  // The answer can also stand in a step, or have replaced that of the report.
+  const unanswered =
+    !before.steps.some((step) => step.isChatAnswer && isOwn(step)) &&
+    (asked
+      ? asked.answer === undefined &&
+        (!asked.before || hasSameAnswer(before, asked.before))
+      : before.summary.finalAnswerBullets.length === 0);
+  const changed: Partial<SciSolveReport> = {};
+  // A run that is resumed asks nothing new.
+  if (before.runId !== input.runId) {
+    const { mode, title, status, goal, summary } = before;
+    const startedAt = new Date().toISOString();
+    changed.statusBeforeRun = status;
+    // A message that is sent again because it got no answer takes the place of the first try.
+    // The same words after an answer are another message, such as "go on".
+    if (
+      !unanswered ||
+      question !== (asked?.question ?? goal.openedBy ?? goal.question)
+    )
+      changed.followUps = [
+        ...followUps,
+        {
+          question,
+          startedAt,
+          before: { mode, title, status, goal, summary },
+        },
+      ];
+    else if (asked)
+      changed.followUps = [...followUps.slice(0, -1), { ...asked, startedAt }];
+    else changed.createdAt = startedAt;
+  }
+  const report = saveSciReport(input.projectRoot, {
+    ...before,
+    ...changed,
+    runId: input.runId,
+    // What a run has finalized stays so when it is resumed.
+    status:
+      before.runId === input.runId && !unanswered ? before.status : "grounding",
+    knowledgeRoute: {
+      ...(knowledgeRoute.status === "grounded" || old.status !== "grounded"
+        ? knowledgeRoute
+        : old),
+      channelA: merge(knowledgeRoute.channelA, old.channelA, (a) => a.blockId),
+      channelM: merge(
+        knowledgeRoute.channelM,
+        old.channelM,
+        (m) => m.cardId ?? m.blockId,
+      ),
+      channelB: merge(knowledgeRoute.channelB, old.channelB, (b) => b.cardId),
+    },
+  });
+  return { report, knowledgeRoute };
+}
+
 export function upsertSciReportStep(
   projectRoot: string,
   reportId: string,
   step: SciReportStep,
+  more: Pick<SciSolveReport, "runId" | "uncheckedBlockIds"> = {},
 ): SciSolveReport {
   const existing = readSciReport(projectRoot, reportId, { hydrate: false });
   if (!existing) {
@@ -813,154 +1256,407 @@ export function upsertSciReportStep(
     figures: Array.isArray(step.figures) ? step.figures : [],
     tables: Array.isArray(step.tables) ? step.tables : [],
   };
+  if (!hasContent(normalizedStep))
+    throw new Error(
+      `Nothing was stored. Step ${normalizedStep.stepId} has no content yet: give at least one of derivation_markdown, equations, checks_performed, run_ids, tables, figures.`,
+    );
 
   const nextSteps = [...existing.steps];
   const idx = nextSteps.findIndex((s) => s.stepId === normalizedStep.stepId);
+  // A step that this message has taken out goes back to its place.
+  const removed = existing.followUps
+    ?.at(-1)
+    ?.steps?.find(
+      (step) => step.stepId === normalizedStep.stepId && step.removed,
+    );
+  const after = removed?.after
+    ? nextSteps.findIndex((s) => s.stepId === removed.after)
+    : -1;
   if (idx >= 0) nextSteps[idx] = normalizedStep;
+  else if (removed && (after >= 0 || !removed.after))
+    nextSteps.splice(after + 1, 0, normalizedStep);
   else nextSteps.push(normalizedStep);
 
   const hydrated = hydrateReportRuns(projectRoot, {
     ...existing,
     status: existing.status === "completed" ? "completed" : "deriving",
     steps: nextSteps,
+    followUps:
+      existing.followUps &&
+      recordStep(
+        existing.followUps,
+        normalizedStep.stepId,
+        existing.steps[idx],
+      ),
+    ...more,
   });
   return saveSciReport(projectRoot, hydrated);
 }
 
 /**
- * Safety net invoked when a Solve Mode run completes: if the LLM produced a
- * final textual answer and executed sci_* scripts without calling
- * `sci_report_finalize` (or without populating steps), automatically synthesizes
- * clean steps & summary so the closed loop never stalls in "grounding".
+ * Takes a step out of a report. The message whose run does this keeps what the step was and where
+ * it stood, for a branch without that message.
+ */
+export function removeSciReportStep(
+  projectRoot: string,
+  reportId: string,
+  stepId: string,
+  runId?: string,
+): { report: SciSolveReport; mentionedIn: string[] } {
+  const existing = readSciReport(projectRoot, reportId, { hydrate: false });
+  if (!existing) throw new Error(`Solve report not found: ${reportId}`);
+  const at = existing.steps.findIndex((step) => step.stepId === stepId);
+  const step = existing.steps[at];
+  if (!step)
+    throw new Error(
+      `Nothing was removed. The report has no ${stepId || "step without a step_id"}; it has ${existing.steps.map((one) => one.stepId).join(", ") || "no steps"}.`,
+    );
+  const steps = existing.steps.filter((_, index) => index !== at);
+  const last = existing.followUps?.at(-1);
+  const own = last?.steps?.find((one) => one.stepId === stepId);
+  const others = last?.steps?.filter((one) => one !== own) ?? [];
+  const followUps = last && [
+    ...existing.followUps!.slice(0, -1),
+    {
+      ...last,
+      // A step that the message itself has written leaves nothing behind.
+      steps:
+        own && !own.before
+          ? others
+          : [
+              ...others,
+              {
+                stepId,
+                before: own?.before ?? { ...step, hydratedRuns: undefined },
+                removed: true as const,
+                after: existing.steps[at - 1]?.stepId,
+              },
+            ],
+    },
+  ];
+  const names = new RegExp(`(?<![\\w-])${escapeRegExp(stepId)}(?![\\w-])`);
+  const mentionedIn = [
+    ...steps
+      .filter((one) =>
+        names.test(
+          [
+            one.title,
+            one.inputPremise,
+            one.methodChoiceReason,
+            one.derivationMarkdown,
+            one.checksPerformed,
+          ].join("\n"),
+        ),
+      )
+      .map((one) => one.stepId),
+    ...(names.test(JSON.stringify(existing.summary)) ? ["the summary"] : []),
+  ];
+  const report = saveSciReport(projectRoot, {
+    ...existing,
+    ...(runId && { runId }),
+    status: existing.status === "completed" ? "completed" : "deriving",
+    steps,
+    ...(step.runIds?.length && {
+      removedRunIds: [
+        ...new Set([...(existing.removedRunIds ?? []), ...step.runIds]),
+      ],
+    }),
+    ...(followUps && { followUps }),
+  });
+  return { report, mentionedIn };
+}
+
+const escapeRegExp = (text: string) =>
+  text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+/** The first step_id after the steps of a report that no step has yet. */
+function nextStepId(steps: SciReportStep[]): string {
+  let number = steps.length + 1;
+  const stepId = () => `step-${String(number).padStart(3, "0")}`;
+  while (steps.some((step) => step.stepId === stepId())) number += 1;
+  return stepId();
+}
+
+/**
+ * Brings the report in line with a run that has ended: it gets the final answer and the
+ * computations that the model has not put there itself, and is "completed" only if the model
+ * has finalized it. A run that goes on with another problem has no final answer yet.
  */
 export function reconcileSolveReportAfterRun(
   projectRoot: string,
   reportId: string,
   input: {
-    finalText: string;
+    finalText?: string;
     executedRunIds: string[];
+    /** The report that the run continued, as it was before. */
+    before?: SciSolveReport;
   },
 ): SciSolveReport | undefined {
   const existing = readSciReport(projectRoot, reportId, { hydrate: true });
   if (!existing) return undefined;
 
-  const uniqueRunIds = Array.from(
-    new Set(input.executedRunIds.filter(Boolean)),
+  const finalized = existing.status === "completed";
+  const before = input.before?.reportId === reportId ? input.before : undefined;
+  let followUps = [...(existing.followUps ?? [])];
+  const steps = [...existing.steps];
+  const linked = new Set([
+    ...steps.flatMap((step) => step.runIds ?? []),
+    ...(existing.removedRunIds ?? []),
+  ]);
+  const runIds = [...new Set(input.executedRunIds)].filter(
+    (runId) =>
+      !linked.has(runId) &&
+      loadHydratedRun(projectRoot, runId)?.status === "success",
   );
-  const nextSteps = [...existing.steps];
+  const summary = { ...existing.summary };
 
-  if (nextSteps.length === 0) {
-    // Extract display equations from finalText as a clean fallback step
-    const equations: Array<{ label?: string; latex: string }> = [];
-    const blockRe = /\$\$([\s\S]+?)\$\$/g;
-    for (const match of input.finalText.matchAll(blockRe)) {
-      const latex = (match[1] ?? "").trim();
-      if (latex) {
-        equations.push({
-          label: `(${equations.length + 1})`,
-          latex,
-        });
-      }
-      if (equations.length >= 4) break;
-    }
-
-    nextSteps.push({
-      stepId: "step-001",
-      title:
-        uniqueRunIds.length > 0 ? "解析推导与可复现计算结果" : "解析推导过程",
+  const last = steps.at(-1);
+  const answerStep = (title: string, derivationMarkdown: string) => {
+    const stepId = nextStepId(steps);
+    followUps = recordStep(followUps, stepId);
+    steps.push({
+      stepId,
+      title,
       originKind: "ai_draft",
-      derivationStatus:
-        uniqueRunIds.length > 0 ? "partially_checked" : "not_assessed",
-      methodChoiceReason: "结合知识库检索结果与内置符号/数值计算引擎完成求解。",
-      derivationMarkdown: input.finalText.slice(0, 6000),
-      equations,
-      runIds: uniqueRunIds,
-      figures: [],
-      tables: [],
+      derivationStatus: "not_assessed",
+      isChatAnswer: true,
+      methodChoiceReason: "",
+      // Its formulas stand in it where the model wrote them; as equations of the step
+      // they would be shown a second time below it.
+      derivationMarkdown,
+      equations: [],
+      runIds,
     });
-  } else if (uniqueRunIds.length > 0) {
-    // Attach any unlinked runIds produced during this turn to the last step
-    const linked = new Set(nextSteps.flatMap((s) => s.runIds ?? []));
-    const orphaned = uniqueRunIds.filter((rid) => !linked.has(rid));
-    if (orphaned.length > 0) {
-      const last = nextSteps[nextSteps.length - 1];
-      if (last) {
-        nextSteps[nextSteps.length - 1] = {
-          ...last,
-          runIds: [...(last.runIds ?? []), ...orphaned],
-        };
-      }
-    }
+  };
+  const followUp = followUps.at(-1);
+  const zh = isChinese(existing.goal.question);
+  const answer = finalized ? undefined : input.finalText;
+  if (!last) {
+    if (input.finalText)
+      answerStep(
+        zh ? "模型的最终回答" : "Final answer of the model",
+        input.finalText,
+      );
+  } else if (
+    followUp &&
+    runIds.length > 0 &&
+    before?.steps.some((step) => step.stepId === last.stepId)
+  ) {
+    // The computations do not belong to a step of an earlier message.
+    answerStep(
+      `${zh ? "追问：" : "Follow-up: "}${followUp.question.slice(0, 60)}`,
+      answer ?? "",
+    );
+  } else {
+    if (runIds.length > 0)
+      steps[steps.length - 1] = {
+        ...last,
+        runIds: [...(last.runIds ?? []), ...runIds],
+      };
+    if (answer && followUp)
+      followUps[followUps.length - 1] = { ...followUp, answer };
+    else if (answer)
+      summary.finalAnswerBullets = [...summary.finalAnswerBullets, answer];
   }
 
-  const nextSummary = { ...existing.summary };
-  if (nextSummary.finalAnswerBullets.length === 0) {
-    const bullets = input.finalText
-      .split(/\r?\n/)
-      .map((line) => line.replace(/^[\s\-*#0-9.]+/, "").trim())
-      .filter(
-        (line) =>
-          line.length >= 12 &&
-          !line.startsWith("```") &&
-          !line.startsWith("$$"),
-      )
-      .slice(0, 4);
-    nextSummary.finalAnswerBullets =
-      bullets.length > 0 ? bullets : [input.finalText.slice(0, 320)];
-  }
-
-  const hydrated = hydrateReportRuns(projectRoot, {
-    ...existing,
-    status: "completed",
-    steps: nextSteps,
-    summary: nextSummary,
-  });
-  return saveSciReport(projectRoot, hydrated);
+  return saveSciReport(
+    projectRoot,
+    hydrateReportRuns(projectRoot, {
+      ...existing,
+      status:
+        finalized || (runIds.length === 0 && staysCompleted(existing, before))
+          ? "completed"
+          : "unfinished",
+      steps,
+      summary,
+      ...(followUps.length > 0 ? { followUps } : {}),
+    }),
+  );
 }
 
-export function formatPhase0RoutePromptContext(report: SciSolveReport): string {
+/** Marks a report whose run ended without an answer, unless its status says how it ended already. */
+export function endSolveReport(
+  projectRoot: string,
+  reportId: string,
+  status: SciSolveReportStatus,
+  before?: SciSolveReport,
+): SciSolveReport | undefined {
+  const existing = readSciReport(projectRoot, reportId, { hydrate: false });
+  if (!existing || !IN_PROGRESS.includes(existing.status)) return existing;
+  return saveSciReport(projectRoot, {
+    ...existing,
+    status: staysCompleted(existing, before) ? "completed" : status,
+  });
+}
+
+/** Ends the report of a run that was lost with its Host: nothing works on it any more. */
+export function endReportOfLostRun(
+  projectRoot: string,
+  sessionId: string,
+  runId: string,
+): void {
+  const report = latestSessionReport(projectRoot, sessionId);
+  if (report?.runId === runId)
+    endSolveReport(projectRoot, report.reportId, report.status);
+}
+
+/** Whether a report was completed before a run and no tool of the run has written to it. */
+function staysCompleted(report: SciSolveReport, before?: SciSolveReport) {
+  return (
+    before?.reportId === report.reportId &&
+    before.status === "completed" &&
+    report.status === "grounding"
+  );
+}
+
+/** The report that a message continues, in short. */
+function formatReportSoFar(report: SciSolveReport): string[] {
+  const short = (text: string | undefined, length: number) => {
+    const line = (text ?? "").replace(/\s+/g, " ").trim();
+    return line.length > length ? `${line.slice(0, length)}…` : line;
+  };
+  const { goal, summary } = report;
+  return [
+    `This message continues the report "${short(report.title, 100)}" of this conversation.`,
+    `Goal: ${short(goal.question, 600)}${goal.targetExpression ? ` | target: ${short(goal.targetExpression, 200)}` : ""}`,
+    ...goal.conventions.map(
+      ({ name, value }) => `Convention: ${short(`${name} = ${value}`, 160)}`,
+    ),
+    ...report.steps
+      .filter(hasContent)
+      .map(
+        (step) =>
+          `  - ${step.stepId} | ${short(step.title, 100)} | ${step.derivationStatus} | ${short(step.equations?.at(-1)?.latex || step.derivationMarkdown, 160)}${step.runIds?.length ? ` | runs: ${step.runIds.join(", ")}` : ""}`,
+      ),
+    ...(summary.finalAnswerBullets.length > 0
+      ? [`Answer so far: ${short(summary.finalAnswerBullets.join(" "), 600)}`]
+      : []),
+    "Answer the message on this basis. If it only asks about the report as it is, answer in chat and leave the report unchanged. Only for a clearly different problem open a new one: sci_report_init(title=..., question=..., new_report=true).",
+  ];
+}
+
+const SOURCE_CONVENTIONS_NOTE =
+  "Units, metric and symbols differ between sources: what is given as the conventions of a source holds for its formulas only. Choose the conventions of your own solution and convert into them what you take over.";
+
+function formatSourceConventions(conventions: string | undefined): string {
+  return conventions ? ` [conventions of this source: ${conventions}]` : "";
+}
+
+/** Fewer direct hits than the routing has room for mean that a question may have missed papers. */
+const ENOUGH_DIRECT_HITS = 3;
+
+/** At least as many Chinese characters as words in Latin letters, such as names and symbols. */
+function isMostlyChinese(text: string): boolean {
+  const count = (pattern: RegExp) => text.match(pattern)?.length ?? 0;
+  return isChinese(text) && count(/[\u4e00-\u9fff]/g) >= count(/[A-Za-z]+/g);
+}
+
+/** The terms of a question that the kernel knows in English and searched for in both languages. */
+function formatSearchedTerms(
+  translatedTerms: Array<{ source: string; target: string }> = [],
+): string | undefined {
+  return translatedTerms.length > 0
+    ? `The automatic search translated these terms of the question into English: ${translatedTerms.map(({ source, target }) => `${source} = ${target}`).join(", ")}.`
+    : undefined;
+}
+
+/**
+ * Most papers are in English. A question in Chinese finds them by the terms that the kernel
+ * knows in English; without those, hits say only that a paper holds its Latin letters.
+ */
+function formatEnglishHint(
+  question: string,
+  directHits: number,
+  searchedInEnglish: boolean,
+): string | undefined {
+  if (
+    !isMostlyChinese(question) ||
+    (searchedInEnglish && directHits >= ENOUGH_DIRECT_HITS)
+  )
+    return undefined;
+  return [
+    "The question is in Chinese and the library mostly in English,",
+    searchedInEnglish
+      ? `so the automatic search found ${directHits === 0 ? "no" : "only few"} source blocks.`
+      : `and the automatic search has no English terms for it${directHits === 0 ? "" : ": the source blocks below may have matched only its Latin letters and numbers"}.`,
+    "If the answer depends on the literature, call sci_route with the key terms in English before you conclude that the library has nothing.",
+  ].join(" ");
+}
+
+function readTranslatedTerms(
+  route: Record<string, unknown> | undefined,
+): Array<{ source: string; target: string }> | undefined {
+  const terms = asRecord(route?.query_plan)?.translated_terms;
+  if (!Array.isArray(terms)) return undefined;
+  return terms.flatMap((term) => {
+    const source = str(asRecord(term)?.source);
+    const target = str(asRecord(term)?.target);
+    return source && target ? [{ source, target }] : [];
+  });
+}
+
+/** knowledgeRoute is what the routing found for this message, which a continued report adds to. */
+export function formatPhase0RoutePromptContext(
+  report: SciSolveReport,
+  knowledgeRoute = report.knowledgeRoute,
+  continues = false,
+): string {
   const lines: string[] = [
     `[TSUNAMI Sci · Solve Mode Active — report_id: ${report.reportId}]`,
-    `Phase 0 automatic three-channel knowledge base routing has already been executed (${report.knowledgeRoute.status}, ${report.knowledgeRoute.durationMs ?? 0}ms).`,
+    ...(continues ? formatReportSoFar(report) : []),
+    knowledgeRoute.status === "unavailable"
+      ? "The literature libraries did not answer the automatic routing in time. Call sci_route yourself before you rely on memory."
+      : knowledgeRoute.status === "idle"
+        ? "The literature libraries have not been searched yet. Call sci_route before you rely on memory."
+        : `Phase 0 automatic three-channel knowledge base routing has already been executed (${knowledgeRoute.status}, ${knowledgeRoute.durationMs ?? 0}ms).`,
   ];
 
-  if (report.goal.conventions.length > 0) {
-    lines.push(
-      `Locked/Extracted Conventions: ${report.goal.conventions.map((c) => `${c.name}=${c.value}`).join("; ")}`,
-    );
-  }
-  if (report.knowledgeRoute.channelA.length > 0) {
+  const searchedTerms = formatSearchedTerms(knowledgeRoute.translatedTerms);
+  const englishHint = formatEnglishHint(
+    knowledgeRoute.rawQuery,
+    knowledgeRoute.channelA.length,
+    Boolean(searchedTerms),
+  );
+  if (searchedTerms) lines.push(searchedTerms);
+  if (englishHint) lines.push(englishHint);
+  if (
+    [...knowledgeRoute.channelA, ...knowledgeRoute.channelM].some(
+      (item) => item.conventions,
+    )
+  )
+    lines.push(SOURCE_CONVENTIONS_NOTE);
+  if (knowledgeRoute.channelA.length > 0) {
     lines.push(
       "Channel A (Direct Source Blocks — call sci_show before citing):",
     );
-    for (const a of report.knowledgeRoute.channelA) {
+    for (const a of knowledgeRoute.channelA) {
       const scopeTag = a.kbScope ? `[${a.kbScope}] ` : "";
       lines.push(
-        `  - ${scopeTag}block_id=${a.blockId} | doc=${a.documentId}${a.page ? ` p.${a.page}` : ""} | ${a.excerpt.replace(/\s+/g, " ").slice(0, 140)}`,
+        `  - ${scopeTag}block_id=${a.blockId} | doc=${a.documentId}${a.page ? ` p.${a.page}` : ""} | ${a.excerpt.replace(/\s+/g, " ").slice(0, 140)}${formatSourceConventions(a.conventions)}`,
       );
     }
   }
-  if (report.knowledgeRoute.channelM.length > 0) {
+  if (knowledgeRoute.channelM.length > 0) {
     lines.push("Channel M (Framework, Validity Regime & Conventions):");
-    for (const m of report.knowledgeRoute.channelM) {
+    for (const m of knowledgeRoute.channelM) {
       const scopeTag = m.kbScope ? `[${m.kbScope}] ` : "";
       lines.push(
-        `  - ${scopeTag}${m.title}: ${m.validityRegime}${m.conventions ? ` [${m.conventions}]` : ""}`,
+        `  - ${scopeTag}${m.title}: ${m.validityRegime}${formatSourceConventions(m.conventions)}`,
       );
     }
   }
-  if (report.knowledgeRoute.channelB.length > 0) {
+  if (knowledgeRoute.channelB.length > 0) {
     lines.push(
       "Channel B (Cross-Domain MethodCards — inspiration, verify before applying):",
     );
-    for (const b of report.knowledgeRoute.channelB) {
+    for (const b of knowledgeRoute.channelB) {
       const scopeTag = b.kbScope ? `[${b.kbScope}] ` : "";
       lines.push(
         `  - ${scopeTag}card_id=${b.cardId} | form=${b.mathematicalForm} | obstacle=${b.coreObstacle} | effect=${b.transformationEffect}`,
       );
     }
   }
-  if (report.knowledgeRoute.status === "empty") {
+  if (knowledgeRoute.status === "empty" && !englishHint) {
     lines.push(
       "Knowledge base returned no direct hits for this problem; proceed cleanly from first principles with SymPy/SciPy verification.",
     );
@@ -968,10 +1664,10 @@ export function formatPhase0RoutePromptContext(report: SciSolveReport): string {
 
   lines.push(
     "Structured Report Discipline (MUST follow to populate the user's live Solve Report panel):",
-    `1. Call sci_report_init(report_id="${report.reportId}", title=..., goal={...}) once you frame the problem, target expression, known conditions, and explicit unit/metric conventions.`,
-    `2. Execute symbolic/numerical verification & plotting via sci_run_script / sci_compute / sci_plot (using save_figure and emit_plot_spec for visual curves).`,
-    `3. For each major derivation/computation step (step-001, step-002, ...), call sci_report_upsert_step(report_id="${report.reportId}", ...) recording methodChoiceReason, LaTeX equations, newAssumptions, checksPerformed, sourceBlockIds, and runIds (plots and code are auto-hydrated from runIds).`,
-    `4. Before ending your turn, call sci_report_finalize(report_id="${report.reportId}", summary={finalAnswerBullets, finalFormulaLatex, independentChecks, failedRoutes, openQuestions, candidateMethodCard}) and provide a concise executive summary in chat.`,
+    `1. ${continues ? "If the goal changes, call" : "Call"} sci_report_init(report_id="${report.reportId}", title=..., question=..., target_expression=..., known_conditions=[...], conventions=[...], assumptions_and_scope=[...])${continues ? "" : " once you frame the problem"}; conventions are the units, metric and symbols of your solution.`,
+    "2. Execute symbolic/numerical verification & plotting via sci_run_script / sci_compute / sci_plot (using save_figure and emit_plot_spec for visual curves).",
+    `3. For each ${continues ? "new or corrected derivation/computation step" : "major derivation/computation step (step-001, step-002, ...)"}, call sci_report_upsert_step(report_id="${report.reportId}", step_id=..., title=..., method_choice_reason=..., derivation_markdown=..., equations=[...], new_assumptions=..., checks_performed=..., source_block_ids=[...], run_ids=[...]); plots and code are taken from the runs in run_ids.${continues ? ` A new step gets a new step_id, the next free one is ${nextStepId(report.steps)}. Give the step_id of an earlier step only to correct that step: with a new derivation_markdown it is written anew, keeps its title and method_choice_reason if you leave them out, and loses the equations, sources, runs and checks of the old text, so give again what still holds.` : ""}`,
+    `4. Before ending your turn${continues ? " after a change of the report" : ""}, call sci_report_finalize(report_id="${report.reportId}", final_answer_bullets=[...], final_formula_latex=..., independent_checks=[...], failed_routes=[...], open_questions=[...], candidate_method_card=...) and provide a concise executive summary in chat. Without it the report stays unfinished.${continues && report.followUps?.length && report.summary.finalAnswerBullets.length > 0 ? " The report keeps its earlier answer, and final_answer_bullets are stored below it as the answer to this message; add replace_answer=true only if the earlier answer is wrong and they replace it." : ""}`,
   );
 
   return lines.join("\n");
@@ -991,11 +1687,13 @@ export interface AutoGroundContextResult {
 /**
  * Formats a compact, high-signal automatic Global + Project KB grounding block
  * for general agent modes (execute / plan / goal). Returns undefined when the
- * KB yields zero hits so non-matching turns suffer zero prompt bloat.
+ * KB yields zero hits so non-matching turns suffer zero prompt bloat, unless the
+ * question is in Chinese and may find more in English.
  */
 export function formatAutoGroundPromptContext(
   routeResult: unknown,
   durationMs: number,
+  question = "",
 ): AutoGroundContextResult | undefined {
   const routeRec = asRecord(routeResult);
   const channels = asRecord(routeRec?.channels);
@@ -1013,14 +1711,30 @@ export function formatAutoGroundPromptContext(
     : [];
 
   const totalHits = rawA.length + rawM.length + rawB.length;
-  if (totalHits === 0) return undefined;
-
   const scopes = strArray(queryPlan?.kb_scopes_searched);
+  const searchedTerms = formatSearchedTerms(readTranslatedTerms(routeRec));
+  const englishHint =
+    scopes.length > 0
+      ? formatEnglishHint(question, rawA.length, Boolean(searchedTerms))
+      : undefined;
+  if (totalHits === 0 && !englishHint) return undefined;
+
   const topDocs: string[] = [];
   const topCards: string[] = [];
   const lines: string[] = [
     `[TSUNAMI Sci · Global Knowledge Base Auto-Context (${totalHits} hits across ${scopes.join("+") || "global"}, ${durationMs}ms)]`,
-    "Relevant literature and cross-domain MethodCards were automatically retrieved from the user's persistent Knowledge Base. Use them when helpful, verify any cited equation verbatim via sci_show(block_id), and ignore irrelevant items.",
+    ...(totalHits > 0
+      ? [
+          "Relevant literature and cross-domain MethodCards were automatically retrieved from the user's persistent Knowledge Base. Use them when helpful, verify any cited equation verbatim via sci_show(block_id), and ignore irrelevant items.",
+        ]
+      : []),
+    ...(searchedTerms ? [searchedTerms] : []),
+    ...(englishHint ? [englishHint] : []),
+    ...([...rawA, ...rawM].some((item) =>
+      summarizeConventions(asRecord(item)?.conventions),
+    )
+      ? [SOURCE_CONVENTIONS_NOTE]
+      : []),
   ];
 
   if (rawA.length > 0) {
@@ -1043,7 +1757,7 @@ export function formatAutoGroundPromptContext(
           : "";
       const snippet = (str(item.text) ?? "").replace(/\s+/g, " ").slice(0, 160);
       lines.push(
-        `  - ${scopeTag}block_id=${bid} | ${title}${page} | ${snippet}`,
+        `  - ${scopeTag}block_id=${bid} | ${title}${page} | ${snippet}${formatSourceConventions(summarizeConventions(item.conventions))}`,
       );
     }
   }
@@ -1064,9 +1778,8 @@ export function formatAutoGroundPromptContext(
         "Framework";
       const regime =
         str(item.validity_regime) ?? str(item.transformation_effect) ?? "";
-      const conv = summarizeConventions(item.conventions);
       lines.push(
-        `  - ${scopeTag}${title}: ${regime}${conv ? ` [${conv}]` : ""}`,
+        `  - ${scopeTag}${title}: ${regime}${formatSourceConventions(summarizeConventions(item.conventions))}`,
       );
     }
   }

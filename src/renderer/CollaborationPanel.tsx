@@ -7,8 +7,9 @@ import type {
 } from "../shared/contracts";
 import { parseHostRequestFailure } from "../shared/request-policy";
 import {
+  describeFailure,
   TechnicalErrorDetails,
-  userFacingError,
+  unknownOutcome,
 } from "./ui/TechnicalErrorDetails";
 import type { HistoryRequest } from "./useSessionHistory";
 
@@ -116,6 +117,14 @@ export function CollaborationPanel({
       window.clearInterval(timer);
     };
   }, [reload, subscribe, sessionId]);
+  const decide = (current: PlanVersion, approved: boolean) =>
+    request("decidePlan", {
+      planId: current.id,
+      version: current.version,
+      digest: current.digest,
+      approved,
+      actor: "desktop-user",
+    });
   async function mutate(action: () => Promise<unknown>) {
     if (lock.current || unknown) return;
     const version = generation.current;
@@ -218,15 +227,8 @@ export function CollaborationPanel({
       )}
       {error && (
         <div role="alert">
-          {userFacingError(
-            error,
-            language,
-            unknown
-              ? undefined
-              : zh
-                ? "请求失败，请查看技术详情。"
-                : "The request failed. See technical details.",
-          )}
+          {describeFailure(error, language)}
+          {unknown && <div>{unknownOutcome(language)}</div>}
           <TechnicalErrorDetails value={error} language={language} />
           <button onClick={() => void reconcile()}>
             {zh ? "查询状态" : "Query status"}
@@ -432,48 +434,36 @@ export function CollaborationPanel({
               <>
                 <button
                   disabled={busy || unknown || edit !== undefined}
-                  onClick={() =>
-                    void mutate(() =>
-                      request("decidePlan", {
-                        planId: plan.id,
-                        version: plan.version,
-                        digest: plan.digest,
-                        approved: false,
-                        actor: "desktop-user",
-                      }),
-                    )
-                  }
+                  onClick={() => void mutate(() => decide(plan, false))}
                 >
                   {zh ? "拒绝此版本" : "Reject version"}
                 </button>
                 <button
                   className="primary-button"
                   disabled={busy || unknown || edit !== undefined}
-                  onClick={() =>
-                    void mutate(() =>
-                      request("decidePlan", {
-                        planId: plan.id,
-                        version: plan.version,
-                        digest: plan.digest,
-                        approved: true,
-                        actor: "desktop-user",
-                      }),
-                    )
-                  }
+                  onClick={() => void mutate(() => decide(plan, true))}
                 >
                   {zh ? "批准此版本" : "Approve version"}
                 </button>
               </>
             )}
             {plan.status === "approved" && (
-              <button
-                disabled={busy || unknown || edit !== undefined}
-                onClick={() =>
-                  void mutate(() => onExecute(plan, operation.current))
-                }
-              >
-                {zh ? "执行批准版本" : "Execute approved version"}
-              </button>
+              <>
+                <button
+                  disabled={busy || unknown || edit !== undefined}
+                  onClick={() => void mutate(() => decide(plan, false))}
+                >
+                  {zh ? "撤回批准" : "Withdraw approval"}
+                </button>
+                <button
+                  disabled={busy || unknown || edit !== undefined}
+                  onClick={() =>
+                    void mutate(() => onExecute(plan, operation.current))
+                  }
+                >
+                  {zh ? "执行批准版本" : "Execute approved version"}
+                </button>
+              </>
             )}
             {plan.status === "consumed" && (
               <button

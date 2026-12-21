@@ -68,7 +68,7 @@ it("does not execute configured clean/process filters during raw snapshot captur
     expect(snapshot?.filtersBypassed).toBe(true);
     expect(await exists(marker)).toBe(false);
     await fs.writeFile(path.join(root, "tracked.fixture"), "later edit\\n");
-    const restored = await git.restoreSnapshot(root, snapshot!.ref);
+    const restored = await git.restoreSnapshot(root, snapshot!.ref, "back");
     expect(restored.ok).toBe(true);
     expect(await fs.readFile(path.join(root, "tracked.fixture"), "utf8")).toBe(
       "raw bytes\n",

@@ -3,6 +3,7 @@ import type { Language, ProjectTreeEntry } from "../shared/contracts";
 import { AppIcon } from "./AppIcons";
 import { loadEditorState, type OpenDoc, saveEditorState } from "./editorStore";
 import { Button, EmptyState, IconButton, StatusBadge } from "./ui/primitives";
+import { describeFailure } from "./ui/TechnicalErrorDetails";
 
 export interface TreeNode {
   name: string;
@@ -600,7 +601,7 @@ export function FileExplorer({
       <div className="file-explorer-viewer">
         {error && (
           <p className="file-explorer-error" role="alert">
-            {error}
+            {describeFailure(error, language)}
           </p>
         )}
         {docs.length > 0 && (

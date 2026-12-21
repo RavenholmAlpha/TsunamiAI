@@ -25,6 +25,7 @@ function Fixture() {
       if (method === "terminalWrite") {
         setWritten((text) => text + String(params.data));
         setTargets((items) => [...items, String(params.terminalId)]);
+        if (location.search.includes("gone")) return { ok: false };
       }
       if (method === "terminalKill") setKills((count) => count + 1);
       return {};

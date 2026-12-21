@@ -2,10 +2,15 @@ import { useCallback, useEffect, useState } from "react";
 import type { Language, RunEvent } from "../../shared/contracts.js";
 import type {
   SciBlockRecord,
+  SciLibraryFault,
   SciReviewEvent,
   SciReviewProposal,
 } from "../../shared/sci-contracts.js";
 import type { DockRequest } from "../RightDock";
+import { describeFailure } from "../ui/TechnicalErrorDetails";
+import { FaultList } from "./LibraryFaults";
+import { LoadFailure } from "./LoadFailure";
+import { useLoaded } from "./libraryData";
 
 export interface ReviewSignoffPanelProps {
   projectId?: string;
@@ -38,8 +43,6 @@ export function ReviewSignoffPanel({
   onPendingCountChange,
 }: ReviewSignoffPanelProps) {
   const zh = language === "zh-CN";
-  const [proposals, setProposals] = useState<SciReviewProposal[]>([]);
-  const [reviews, setReviews] = useState<SciReviewEvent[]>([]);
   const [blockView, setBlockView] = useState<SciBlockRecord>();
   const [reviewerName, setReviewerName] = useState("researcher");
   const [busy, setBusy] = useState(false);
@@ -57,25 +60,35 @@ export function ReviewSignoffPanel({
   const [manualAssumptions, setManualAssumptions] = useState("");
   const [manualLimitations, setManualLimitations] = useState("");
 
-  const load = useCallback(async () => {
-    if (!projectId) return;
-    setError(undefined);
-    try {
-      const res = (await request("sciReviewList", { projectId })) as {
-        reviews?: SciReviewEvent[];
-        proposals?: SciReviewProposal[];
+  const signoffs = useLoaded(
+    useCallback(async () => {
+      const {
+        reviews,
+        proposals,
+        unreadable = [],
+      } = (await request("sciReviewList", {
+        projectId,
+      })) as {
+        reviews: SciReviewEvent[];
+        proposals: SciReviewProposal[];
+        unreadable?: SciLibraryFault[];
       };
-      const nextReviews = res.reviews ?? [];
-      const nextProposals = res.proposals ?? [];
-      setReviews(nextReviews);
-      setProposals(nextProposals);
-      onPendingCountChange?.(
-        nextProposals.filter((item) => item.status === "pending").length,
-      );
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-    }
-  }, [projectId, request, onPendingCountChange]);
+      return {
+        reviews,
+        unreadable,
+        pending: proposals.filter((item) => item.status === "pending"),
+      };
+    }, [projectId, request]),
+    Boolean(projectId),
+  );
+  const { data, reload } = signoffs;
+  useEffect(() => {
+    if (data) onPendingCountChange?.(data.pending.length);
+  }, [data, onPendingCountChange]);
+  const showFailure = useCallback(
+    (reason: unknown) => setError(describeFailure(reason, language)),
+    [language],
+  );
 
   const inspectBlock = useCallback(
     async (blockId: string) => {
@@ -89,21 +102,17 @@ export function ReviewSignoffPanel({
           setBlockView(blk);
         }
       } catch (err) {
-        setError(err instanceof Error ? err.message : String(err));
+        showFailure(err);
       }
     },
-    [projectId, request],
+    [projectId, request, showFailure],
   );
 
   useEffect(() => {
-    void load();
-  }, [load]);
-
-  useEffect(() => {
     if (!focusBlockId || !projectId) return;
-    void load();
+    void reload();
     void inspectBlock(focusBlockId);
-  }, [focusBlockId, focusSeq, projectId, load, inspectBlock]);
+  }, [focusBlockId, focusSeq, projectId, reload, inspectBlock]);
 
   useEffect(() => {
     if (!subscribe || !projectId) return;
@@ -113,10 +122,10 @@ export function ReviewSignoffPanel({
         event.type === "sci.review.proposed" ||
         event.type === "sci.review.signed"
       ) {
-        void load();
+        void reload();
       }
     });
-  }, [subscribe, projectId, load]);
+  }, [subscribe, projectId, reload]);
 
   const decideProposal = async (
     proposal: SciReviewProposal,
@@ -149,9 +158,9 @@ export function ReviewSignoffPanel({
             ? "已驳回该 AI 核查建议"
             : "Rejected AI review proposal",
       );
-      await load();
+      await reload();
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      showFailure(err);
     } finally {
       setBusy(false);
     }
@@ -190,9 +199,9 @@ export function ReviewSignoffPanel({
       setNotice(zh ? "已追加人工核查事件" : "Appended human review event");
       setManualScope("");
       setManualEvidence("");
-      await load();
+      await reload();
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      showFailure(err);
     } finally {
       setBusy(false);
     }
@@ -210,8 +219,6 @@ export function ReviewSignoffPanel({
     );
   }
 
-  const pendingProposals = proposals.filter((p) => p.status === "pending");
-
   return (
     <div className="sci-panel">
       <div className="sci-reviewer-bar">
@@ -226,7 +233,10 @@ export function ReviewSignoffPanel({
         <button
           type="button"
           className="sci-mini-btn"
-          onClick={() => void load()}
+          onClick={() => {
+            setError(undefined);
+            void reload();
+          }}
         >
           {zh ? "刷新" : "Refresh"}
         </button>
@@ -266,20 +276,28 @@ export function ReviewSignoffPanel({
 
       <div className="sci-channel-title">
         <span>
-          {zh
-            ? `待人工签核建议 (${pendingProposals.length})`
-            : `Pending AI Proposals (${pendingProposals.length})`}
+          {zh ? "待人工签核建议" : "Pending AI Proposals"}
+          {data && ` (${data.pending.length})`}
         </span>
       </div>
 
-      {pendingProposals.length === 0 ? (
+      <LoadFailure
+        loaded={signoffs}
+        what={zh ? "核查记录" : "The reviews"}
+        language={language}
+      />
+      {!data ? (
+        signoffs.loading && (
+          <p className="dock-artifact-hint">{zh ? "正在加载…" : "Loading…"}</p>
+        )
+      ) : data.pending.length === 0 ? (
         <p className="dock-artifact-hint">
           {zh
             ? "暂无待签核建议。AI 代理不能自行升级核查状态，其核查建议会汇总于此由你对照原文签核。"
             : "No pending proposals. AI agents cannot self-promote verification states; proposals appear here for human sign-off."}
         </p>
       ) : (
-        pendingProposals.map((p) => (
+        data.pending.map((p) => (
           <div key={p.id} className="sci-card">
             <div className="sci-card-head">
               <strong>
@@ -441,12 +459,24 @@ export function ReviewSignoffPanel({
 
       <div className="sci-channel-title">
         <span>
-          {zh
-            ? `已归档核查事件 (${reviews.length})`
-            : `Committed Review Events (${reviews.length})`}
+          {zh ? "已归档核查事件" : "Committed Review Events"}
+          {data && ` (${data.reviews.length})`}
         </span>
       </div>
-      {reviews.slice(0, 20).map((ev) => (
+      {data && data.unreadable.length > 0 && (
+        <div className="sci-notice-banner err">
+          <FaultList
+            label={
+              zh
+                ? `有 ${data.unreadable.length} 条核查记录无法读取，没有计入`
+                : `${data.unreadable.length} ${data.unreadable.length === 1 ? "review cannot be read and does" : "reviews cannot be read and do"} not count`
+            }
+            faults={data.unreadable}
+            language={language}
+          />
+        </div>
+      )}
+      {data?.reviews.slice(0, 20).map((ev) => (
         <div key={ev.review_id} className="sci-card">
           <div className="sci-card-head">
             <strong>

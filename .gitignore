@@ -2,6 +2,7 @@ node_modules/
 dist-electron/
 dist-renderer/
 dist-browser/
+dist-engine/
 dist-python/
 dist-search-tools/
 dist-update/

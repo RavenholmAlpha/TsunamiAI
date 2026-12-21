@@ -25,7 +25,8 @@ function isRect(value: unknown): value is Rect {
 
 /**
  * Saved state, or undefined when missing, corrupt, or no longer visible on
- * any display (a monitor was unplugged). Size is clamped to the minimum.
+ * any display (a monitor was unplugged). Size is clamped to the minimum and
+ * to the display the window opens on.
  */
 export function loadWindowState(
   dataDir: string,
@@ -46,14 +47,22 @@ export function loadWindowState(
     height: Math.max(min.height, Math.round(value.bounds.height)),
   };
   // Require a usable strip of the title bar to land on some display.
-  const visible = workAreas.some(
+  const display = workAreas.find(
     (area) =>
       bounds.x + bounds.width - 100 > area.x &&
       bounds.x + 100 < area.x + area.width &&
       bounds.y >= area.y - 10 &&
       bounds.y + 40 < area.y + area.height,
   );
-  if (!visible) return undefined;
+  if (!display) return undefined;
+  if (bounds.width > display.width) {
+    bounds.x = display.x;
+    bounds.width = display.width;
+  }
+  if (bounds.height > display.height) {
+    bounds.y = display.y;
+    bounds.height = display.height;
+  }
   return { bounds, maximized: value.maximized === true };
 }
 

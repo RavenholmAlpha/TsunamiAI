@@ -7,13 +7,17 @@ import io
 import math
 import os
 from pathlib import Path
+import threading
 from typing import Any
 
 import numpy as np
 import sympy as sp
 
 from .expressions import finite_number, parse_expression
+from .figure_fonts import use_chinese_fonts
 from .sci_ops import expr_to_latex
+
+_MATPLOTLIB = threading.Lock()  # it is not thread-safe, and computations run on several threads
 
 
 def execute_param_sweep(task: dict, names: dict[str, sp.Expr], allow_complex: bool) -> dict:
@@ -297,10 +301,18 @@ def render_matplotlib_figure(
     dpi: int = 180,
 ) -> tuple[str, str]:
     """Render a publication-grade Matplotlib PNG (base64) and SVG from a SciPlotSpec."""
+    with _MATPLOTLIB:
+        return _render_figure(plot_spec, png_path=png_path, svg_path=svg_path, dpi=dpi)
+
+
+def _render_figure(
+    plot_spec: dict[str, Any], *, png_path: Path | None, svg_path: Path | None, dpi: int
+) -> tuple[str, str]:
     os.environ.setdefault("MPLBACKEND", "Agg")
     import matplotlib
 
     matplotlib.use("Agg", force=True)
+    use_chinese_fonts()
     import matplotlib.pyplot as plt
 
     fig, ax = plt.subplots(figsize=(7.2, 4.6), dpi=dpi)

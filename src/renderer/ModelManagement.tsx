@@ -18,6 +18,7 @@ import {
   formatTokens,
 } from "./format.js";
 import { Button, EmptyState } from "./ui/index.js";
+import { describeFailure } from "./ui/TechnicalErrorDetails";
 
 interface ModelManagementProps {
   snapshot?: AppSnapshot;
@@ -388,7 +389,7 @@ export function ModelManagement({
       setTestNotice({
         id: provider.id,
         ok: false,
-        msg: err instanceof Error ? err.message : String(err),
+        msg: describeFailure(err, language),
       });
       setTimeout(() => setTestNotice(null), 4000);
     } finally {

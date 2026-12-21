@@ -29,28 +29,30 @@ describe("packaged TSUNAMI Sci bundled Python resolution and execution", () => {
     const workspace = path.join(fakeRoot, "research-project");
     await fs.mkdir(workspace, { recursive: true });
 
-    // Create a simulated Electron resourcesPath layout pointing to our Python env + mathskill-src
+    // Simulate the installed layout: the venv's files next to a real copy of the
+    // kernel sources. pyvenv.cfg has to be adjacent to the linked executables.
     const resourcesDir = path.join(fakeRoot, "resources");
     const engineBase = path.join(resourcesDir, "upstream", "python-engine");
     const bundledSrc = path.join(engineBase, "mathskill-src");
-    await fs.mkdir(engineBase, { recursive: true });
     await fs.cp(path.resolve("python", "mathskill", "src"), bundledSrc, {
       recursive: true,
+      filter: (source) => path.basename(source) !== "__pycache__",
     });
-
-    // Link or copy the executable entrypoint into the exact packaged location
     const isWin = process.platform === "win32";
+    const venvRoot = path.resolve("python", "mathskill", ".venv");
+    for (const name of isWin ? ["Scripts", "Lib"] : ["bin", "lib"])
+      await fs.symlink(
+        path.join(venvRoot, name),
+        path.join(engineBase, name),
+        isWin ? "junction" : "dir",
+      );
+    await fs.copyFile(
+      path.join(venvRoot, "pyvenv.cfg"),
+      path.join(engineBase, "pyvenv.cfg"),
+    );
     const bundledExe = isWin
       ? path.join(engineBase, "Scripts", "python.exe")
       : path.join(engineBase, "bin", "python3");
-    await fs.mkdir(path.dirname(bundledExe), { recursive: true });
-
-    // On Windows a venv python.exe needs pyvenv.cfg adjacent to its venv root; symlink the venv directory for zero-copy smoke verification
-    const venvRoot = path.resolve("python", "mathskill", ".venv");
-    const linkedVenvBase = path.join(resourcesDir, "upstream", "python-engine");
-    await fs.rm(linkedVenvBase, { recursive: true, force: true });
-    await fs.mkdir(path.dirname(linkedVenvBase), { recursive: true });
-    await fs.symlink(venvRoot, linkedVenvBase, isWin ? "junction" : "dir");
 
     const origResourcesPath = (
       process as NodeJS.Process & { resourcesPath?: string }
@@ -100,6 +102,26 @@ describe("packaged TSUNAMI Sci bundled Python resolution and execution", () => {
       expect(comp.status).toBe("success");
       expect(comp.result.solutions).toEqual(
         expect.arrayContaining([{ x: "-7" }, { x: "7" }]),
+      );
+
+      // Documents are extracted in worker processes of the bundled kernel.
+      const note = path.join(workspace, "note.md");
+      await fs.writeFile(
+        note,
+        "# Graf\n\nGraf addition of Bessel functions.\n",
+      );
+      const library = path.join(fakeRoot, "kb");
+      await fs.mkdir(library);
+      const imported = await sci.call<{ ingested_count: number }>(
+        "batch_ingest",
+        { global_kb_root: library, sources: [note] },
+      );
+      expect(imported.ingested_count).toBe(1);
+
+      // Anything written into the installed app would invalidate its signature.
+      const shipped = await fs.readdir(bundledSrc, { recursive: true });
+      expect(shipped.filter((name) => name.includes("__pycache__"))).toEqual(
+        [],
       );
 
       await sci.stop();

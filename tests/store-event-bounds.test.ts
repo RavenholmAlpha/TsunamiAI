@@ -121,3 +121,57 @@ it("bounds durable event payloads before persistence and preserves event identit
     await fs.rm(root, { recursive: true, force: true, maxRetries: 5 });
   }
 });
+
+it("keeps what a too large event is about and loses only its long texts", async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "tsunami-event-keep-"));
+  const store = new RuntimeStore(root);
+  try {
+    const project = store.createProject({ rootPath: root });
+    const session = store.createSession(project.id, "large");
+    const run = store.createRun(session.id);
+    const about = { toolCallId: "call_1", tool: "read", isError: false };
+    const long = "字".repeat(MAX_DURABLE_EVENT_PAYLOAD_BYTES / 2);
+    const event = store.emit({
+      type: "engine.tool_execution_end",
+      sessionId: session.id,
+      runId: run.id,
+      payload: {
+        ...about,
+        result: { content: [{ type: "text", text: long }], details: { n: 1 } },
+      },
+    });
+    expect(event.payload).toMatchObject({
+      ...about,
+      truncated: true,
+      result: {
+        content: [{ text: `[${long.length} characters omitted]` }],
+        details: { n: 1 },
+      },
+    });
+    store.saveTrustedToolExecution({
+      runId: run.id,
+      sessionId: session.id,
+      toolCallId: "call_1",
+      tool: "read",
+      args: {},
+      command: "",
+      startedAt: event.timestamp,
+      endedAt: event.timestamp,
+      outputRef: event.eventId,
+      exitCode: null,
+      isError: false,
+      versionStatus: "unverified",
+    });
+    expect(store.getTrustedToolExecution(event.eventId)).toBeDefined();
+
+    const many = store.emit({
+      type: "tool.succeeded",
+      payload: { ...about, rows: Array(1_500_000).fill("x") },
+    });
+    expect(many.payload).toMatchObject({ ...about, truncated: true });
+    expect(many.payload.rows).toBeUndefined();
+  } finally {
+    store.close();
+    await fs.rm(root, { recursive: true, force: true, maxRetries: 5 });
+  }
+});

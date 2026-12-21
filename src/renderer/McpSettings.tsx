@@ -1,6 +1,7 @@
 import { useState } from "react";
 import type { McpServerSummary } from "../shared/contracts.js";
 import { Select, useConfirm } from "./ui/index.js";
+import { describeFailure } from "./ui/TechnicalErrorDetails";
 
 export type McpAction =
   | "add"
@@ -215,7 +216,7 @@ export function McpSettings({
       </form>
       {error && (
         <p className="inline-error" role="alert">
-          MCP: {error}
+          MCP: {describeFailure(error, zh ? "zh-CN" : "en-US")}
         </p>
       )}
       <div className="mcp-list">

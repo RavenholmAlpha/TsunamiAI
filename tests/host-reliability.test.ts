@@ -31,6 +31,14 @@ describe("Runtime Host reliability", () => {
       payload: { tool: "write_file" },
     });
     const interruptedRun = store.createRun(session.id, "fixture", "fixture");
+    // Every run starts with this event; without one its history counts as lost.
+    store.emit({
+      projectId: project.id,
+      sessionId: session.id,
+      runId: interruptedRun.id,
+      type: "run.queued",
+      payload: {},
+    });
     store.updateRun(interruptedRun.id, "running");
     const recovered = store.recoverStaleRunsDetailed();
     expect(recovered).toEqual([

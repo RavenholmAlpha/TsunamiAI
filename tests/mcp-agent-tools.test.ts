@@ -9,6 +9,7 @@ import {
   buildMcpToolExtension,
   MAX_MCP_TOOL_CALLS_IN_FLIGHT,
   type McpAgentToolProvider,
+  type McpToolEndpoint,
   startMcpToolEndpoint,
 } from "../src/runtime/mcp-tool-source.js";
 
@@ -18,7 +19,7 @@ interface RegisteredTool {
     id: string,
     params: unknown,
     signal?: AbortSignal,
-  ) => Promise<{ content: { text: string }[]; details: { failed: boolean } }>;
+  ) => Promise<{ content: { text: string }[] }>;
 }
 
 const dirs: string[] = [];
@@ -32,6 +33,21 @@ async function importSource<T>(source: string, name: string): Promise<T> {
   const file = path.join(dir, name);
   await fs.writeFile(file, source, "utf8");
   return (await import(pathToFileURL(file).href)) as T;
+}
+
+/** The tool that the generated extension registers with the Engine. */
+async function extensionTool(endpoint: McpToolEndpoint) {
+  const extension = await importSource<{
+    default: (engine: { registerTool: (tool: RegisteredTool) => void }) => void;
+  }>(buildMcpToolExtension(endpoint), "tsunami-mcp-tools.mjs");
+  let registered: RegisteredTool | undefined;
+  extension.default({
+    registerTool: (tool) => {
+      registered = tool;
+    },
+  });
+  if (!registered) throw new Error("tool missing");
+  return registered;
 }
 
 function provider(calls: unknown[]): McpAgentToolProvider {
@@ -362,14 +378,119 @@ describe("MCP tools exposed to the Engine agent", () => {
 
       const ok = await tool.execute("1", { text: "hi" });
       expect(ok.content[0]?.text).toBe("echo:hi");
-      expect(ok.details.failed).toBe(false);
       expect(calls).toEqual([
         { name: "mcp_fixture_echo", args: { text: "hi" } },
       ]);
 
-      const failed = await tool.execute("2", { fail: true });
-      expect(failed.details.failed).toBe(true);
-      expect(failed.content[0]?.text).toContain("boom");
+      // Only what a tool throws is an error for the Engine, the model and the interface.
+      await expect(tool.execute("2", { fail: true })).rejects.toThrow(/^boom$/);
+      await endpoint.close();
+      await expect(tool.execute("3", {})).rejects.toThrow("ECONNREFUSED");
+    } finally {
+      await endpoint.close();
+    }
+  });
+
+  it("waits for a tool longer than the Engine waits for other HTTP answers", async () => {
+    await fetch("data:,");
+    const dispatcher = Symbol.for("undici.globalDispatcher.1");
+    const original = Reflect.get(globalThis, dispatcher);
+    Reflect.set(
+      globalThis,
+      dispatcher,
+      new original.constructor({ headersTimeout: 100 }),
+    );
+    const endpoint = await startMcpToolEndpoint({
+      listTools: provider([]).listTools,
+      callTool: async () => {
+        await new Promise((resolve) => setTimeout(resolve, 1_000));
+        return { content: [{ type: "text", text: "late" }] };
+      },
+    });
+    if (!endpoint) throw new Error("endpoint missing");
+    try {
+      await expect(
+        fetch(endpoint.url, {
+          method: "POST",
+          headers: { authorization: `Bearer ${endpoint.token}` },
+          body: JSON.stringify({ name: "mcp_fixture_echo" }),
+        }),
+      ).rejects.toThrow("fetch failed");
+      const tool = await extensionTool(endpoint);
+      expect(await tool.execute("1", {})).toMatchObject({
+        content: [{ text: "late" }],
+      });
+    } finally {
+      Reflect.set(globalThis, dispatcher, original);
+      await endpoint.close();
+    }
+  });
+
+  it("ends the tool call in the Host when the Engine stops it", async () => {
+    let entered!: (signal?: AbortSignal) => void;
+    const called = new Promise<AbortSignal | undefined>((resolve) => {
+      entered = resolve;
+    });
+    const endpoint = await startMcpToolEndpoint({
+      listTools: provider([]).listTools,
+      callTool: (_name, _args, signal) => {
+        entered(signal);
+        return new Promise(() => {});
+      },
+    });
+    if (!endpoint) throw new Error("endpoint missing");
+    try {
+      const stop = new AbortController();
+      const tool = await extensionTool(endpoint);
+      const call = tool.execute("1", {}, stop.signal);
+      const signal = await called;
+      stop.abort();
+      await expect(call).rejects.toThrow();
+      await expect.poll(() => signal?.aborted).toBe(true);
+    } finally {
+      await endpoint.close();
+    }
+  });
+
+  it("leaves it to the Engine to end the calls of a run that is stopped, and begins no other", async () => {
+    const run = new AbortController();
+    const engine = new AbortController();
+    const begun: (AbortSignal | undefined)[] = [];
+    const endpoint = await startMcpToolEndpoint(
+      {
+        listTools: provider([]).listTools,
+        callTool: (_name, _args, signal) => {
+          begun.push(signal);
+          return new Promise((_resolve, reject) => {
+            signal?.addEventListener("abort", () =>
+              reject(new Error("cancelled in the Host")),
+            );
+          });
+        },
+      },
+      run.signal,
+    );
+    if (!endpoint) throw new Error("endpoint missing");
+    try {
+      const tool = await extensionTool(endpoint);
+      /** What the model reads of a call. */
+      const call = (id: string) =>
+        tool.execute(id, {}, engine.signal).then(
+          () => "a result",
+          (error: Error) => error.message,
+        );
+      const first = call("1");
+      await expect.poll(() => begun.length).toBe(1);
+      run.abort();
+      expect(begun[0]?.aborted).toBe(true);
+      // The next call of the message: the Engine has not heard of the stop yet.
+      const second = call("2");
+      const pause = new Promise((resolve) => setTimeout(resolve, 200, "open"));
+      expect(await Promise.race([first, second, pause])).toBe("open");
+      engine.abort();
+      const stopped = "The user stopped this call before it had a result.";
+      expect(await Promise.all([first, second])).toEqual([stopped, stopped]);
+      expect(begun).toHaveLength(1);
     } finally {
       await endpoint.close();
     }

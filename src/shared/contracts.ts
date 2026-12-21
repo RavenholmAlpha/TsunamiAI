@@ -10,7 +10,9 @@ export const PRODUCT = {
 export type Language = "zh-CN" | "en-US";
 export type ThemeMode = "light" | "dark" | "system";
 export type PermissionMode = "ask" | "auto" | "full" | "yolo";
-export type AgentMode = "plan" | "execute" | "solve" | "goal";
+/** The only list of agent modes: Host validation and the UI outbox both read it. */
+export const AGENT_MODES = ["plan", "execute", "solve", "goal"] as const;
+export type AgentMode = (typeof AGENT_MODES)[number];
 export type EngineThinkingLevel =
   | "off"
   | "minimal"
@@ -121,7 +123,7 @@ export interface Session {
   id: string;
   projectId: string;
   title: string;
-  /** Agent behaviour mode (plan / execute / goal). */
+  /** Agent behaviour mode (plan / execute / goal / solve) that was used last. */
   mode: AgentMode;
   /** Context handling mode, fixed when the session is created. */
   contextMode: ContextMode;
@@ -161,6 +163,8 @@ export interface Message {
   text: string;
   toolName?: string;
   toolState?: ToolState;
+  /** The call that a tool message starts or answers, where it was stored. */
+  toolCallId?: string;
   createdAt: string;
   attachments?: AttachmentSummary[];
 }
@@ -476,6 +480,8 @@ export interface ScheduleSummary {
   enabled: boolean;
   nextRunAt?: string;
   missedPolicy: string;
+  /** Why the last run did not start; absent if it did. */
+  lastFailure?: { at: string; error: string };
 }
 
 export interface MemorySummary {
@@ -654,6 +660,25 @@ export interface AppSnapshot {
     /** Model reasoning/thinking depth forwarded to Engine (--thinking); "auto" defers to model default. */
     thinkingLevel?: ThinkingLevel;
   };
+}
+
+/** Whether the app reaches the Runtime Host, which does all the work. */
+export interface HostConnectionState {
+  /** Unresponsive: a Host is running, but it has not answered for a while. */
+  state: "connecting" | "connected" | "unresponsive" | "failed";
+  /** Why the app has given up, in the words of whatever failed. */
+  reason?: string;
+  /** The Host that does not answer; missing if no process is the Host for certain. */
+  pid?: number;
+}
+
+export interface HostConnectionApi {
+  state(): Promise<HostConnectionState>;
+  onState(listener: (state: HostConnectionState) => void): () => void;
+  /** Starts another round after the app has given up. */
+  retry(): Promise<void>;
+  /** Ends the Host and starts a new one; false if it cannot be told for certain which process it is. */
+  restart(): Promise<boolean>;
 }
 
 export interface RuntimeStats {
@@ -843,6 +868,7 @@ export type HostMethod =
   | "sciRebuild"
   | "sciReportsList"
   | "sciReportRead"
+  | "sciReportFigure"
   | "sciReportExportHtml"
   | "sciReportPromoteCard"
   | "renameSession"
@@ -952,6 +978,7 @@ export interface IpcApi {
     options?: import("./request-policy.js").HostRequestOptions,
   ): Promise<unknown>;
   onEvent(listener: (event: RunEvent) => void): () => void;
+  hostConnection?: HostConnectionApi;
   pickProject(): Promise<string | undefined>;
   pickFile(): Promise<string | undefined>;
   pickLiteratureFiles?(): Promise<string[] | undefined>;
@@ -966,12 +993,15 @@ export interface IpcApi {
   openSessionWindow(sessionId: string): Promise<void>;
   closeWindow(): Promise<void>;
   quitUi(): Promise<void>;
+  showWindow?(): Promise<void>;
   minimizeWindow?(): Promise<void>;
   maximizeWindow?(): Promise<void>;
   isWindowMaximized?(): Promise<boolean>;
   /** Widen (or narrow, when negative) the window on its right side; resolves to the width change actually applied. */
   growWindowRight?(delta: number): Promise<number>;
   onWindowStateChange?(listener: (isMaximized: boolean) => void): () => void;
+  /** "Settings…" was chosen in the macOS menu bar. */
+  onOpenSettings?(listener: () => void): () => void;
   exportReportPdf?(
     projectId: string,
     reportId: string,

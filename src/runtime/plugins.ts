@@ -2,6 +2,7 @@ import { spawn } from "node:child_process";
 import fs from "node:fs/promises";
 import path from "node:path";
 import type { PluginSummary } from "../shared/contracts.js";
+import { canonicalPath } from "./paths.js";
 import { resolveCapabilities, validateConfig } from "./plugin-capabilities.js";
 import {
   processTreeSpawnOptions,
@@ -201,12 +202,14 @@ export class PluginManager {
         `Plugin capabilities are unavailable until OS isolation is configured: ${unenforced.join(", ")}`,
       );
     validateConfig(context.config, manifest.configSchema);
-    const entry = path.resolve(plugin.path, manifest.entry);
-    assertWithin(entry, plugin.path);
+    // Node may not follow a link above the only folder the plugin can read.
+    const directory = canonicalPath(plugin.path);
+    const entry = path.resolve(directory, manifest.entry);
+    assertWithin(entry, directory);
     if (!(await fs.stat(entry).catch(() => undefined))?.isFile())
       throw new Error("Plugin entry does not exist");
     return invokeWorker(
-      plugin.path,
+      directory,
       entry,
       {
         cwd: context.cwd,
@@ -253,12 +256,19 @@ export function pluginPermissionArgs(
     "--max-old-space-size=256",
   ];
   if (cwd && (granted.has("filesystem") || granted.has("filesystem:read")))
-    args.push(`--allow-fs-read=${cwd}`);
+    args.push(...accessFlags("read", cwd));
   if (cwd && (granted.has("filesystem") || granted.has("filesystem:write")))
-    args.push(`--allow-fs-write=${cwd}`);
+    args.push(...accessFlags("write", cwd));
   if (granted.has("process")) args.push("--allow-child-process");
   if (granted.has("worker")) args.push("--allow-worker");
   return args;
+}
+
+/** Node compares only the text of a path, so a linked folder has two flags. */
+function accessFlags(access: "read" | "write", folder: string): string[] {
+  const real = canonicalPath(folder);
+  const names = real === path.resolve(folder) ? [folder] : [folder, real];
+  return names.map((name) => `--allow-fs-${access}=${name}`);
 }
 
 /** Plugins get no host secrets; only what Node needs to start. */

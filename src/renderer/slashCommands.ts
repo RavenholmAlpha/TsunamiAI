@@ -1,4 +1,8 @@
-import type { Language } from "../shared/contracts.js";
+import {
+  AGENT_MODES,
+  type AgentMode,
+  type Language,
+} from "../shared/contracts.js";
 
 /**
  * Slash command registry and matching rules for the composer.
@@ -200,6 +204,24 @@ export function parseSlashQuery(input: string): string | undefined {
   const rest = input.slice(1);
   if (/\s/.test(rest)) return undefined;
   return rest;
+}
+
+/**
+ * A mode command with its prompt behind it: "/solve <question>" is the question in Solve mode.
+ * The other commands take no text, so a line that starts with one of them is a normal prompt.
+ */
+export function parseModePrompt(
+  input: string,
+): { mode: AgentMode; prompt: string } | undefined {
+  // The name ends at a space or, as in "/solve求解", at the first character that is not ASCII.
+  const [, name, prompt] =
+    /^\/([a-z-]+)(?![!-~])\s*([\s\S]+)$/i.exec(input.trim()) ?? [];
+  if (!name || !prompt) return undefined;
+  const command = SLASH_COMMANDS.find((item) =>
+    [item.name, ...(item.aliases ?? [])].includes(name.toLowerCase()),
+  );
+  const mode = AGENT_MODES.find((item) => item === command?.id);
+  return mode && { mode, prompt };
 }
 
 /** Does every character of query appear in order inside value? */

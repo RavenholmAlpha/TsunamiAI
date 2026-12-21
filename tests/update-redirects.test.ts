@@ -68,6 +68,54 @@ it.each(["headers", "body"] as const)(
   },
 );
 
+it("accepts an installer of the size of the Mac disk image", async () => {
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(
+      async () =>
+        new Response("disk image", {
+          headers: { "content-length": String(600 * 1024 * 1024) },
+        }),
+    ),
+  );
+  expect(await readUrl("https://updates.example/artifact")).toEqual(
+    Buffer.from("disk image"),
+  );
+});
+
+it("lets a slow but steady download take longer than the time limit", async () => {
+  vi.useFakeTimers();
+  try {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (_url: URL, options: RequestInit) => {
+        const signal = options.signal as AbortSignal;
+        let sent = 0;
+        return new Response(
+          new ReadableStream<Uint8Array>({
+            start(controller) {
+              signal.addEventListener("abort", () =>
+                controller.error(signal.reason),
+              );
+            },
+            async pull(controller) {
+              await new Promise((resolve) => setTimeout(resolve, 40));
+              controller.enqueue(Buffer.from(String(sent++)));
+              if (sent === 5) controller.close();
+            },
+          }),
+        );
+      }),
+    );
+    const pending = readUrl("https://updates.example/slow", 1024, 50);
+    const received = expect(pending).resolves.toEqual(Buffer.from("01234"));
+    await vi.advanceTimersByTimeAsync(400);
+    await received;
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
 it("bounds response bytes even when Content-Length understates them", async () => {
   const cancel = vi.fn();
   const stream = new ReadableStream<Uint8Array>({

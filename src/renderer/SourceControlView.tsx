@@ -29,6 +29,7 @@ import {
 } from "./gitUtils";
 import { SegmentedControl, Switch, useConfirm } from "./ui";
 import { ContextMenu, type ContextMenuItem } from "./ui/ContextMenu";
+import { describeFailure } from "./ui/TechnicalErrorDetails";
 
 export interface CustomDiffPayload {
   title: string;
@@ -113,6 +114,7 @@ export function SourceControlView({
   const [switchingBranch, setSwitchingBranch] = useState(false);
   const branchBtnRef = useRef<HTMLButtonElement>(null);
   const branchPopupRef = useRef<HTMLDivElement>(null);
+  const branchFilterRef = useRef<HTMLInputElement>(null);
   const [branchPopupPos, setBranchPopupPos] = useState<{
     left: number;
     top: number;
@@ -144,12 +146,19 @@ export function SourceControlView({
   );
   const parsedLog = useMemo(() => parseGitLog(gitLogRaw), [gitLogRaw]);
 
-  const showStatus = useCallback((text: string, isError = false) => {
-    setStatusMessage({ text, isError });
-    window.setTimeout(() => {
-      setStatusMessage((current) => (current?.text === text ? null : current));
-    }, 4200);
-  }, []);
+  const showStatus = useCallback(
+    (message: string, isError = false) => {
+      const shown = {
+        text: isError ? describeFailure(message, language) : message,
+        isError,
+      };
+      setStatusMessage(shown);
+      window.setTimeout(() => {
+        setStatusMessage((current) => (current === shown ? null : current));
+      }, 4200);
+    },
+    [language],
+  );
 
   const fetchBranches = useCallback(async () => {
     if (!project?.id || !parsedStatus.isGitRepo) return;
@@ -208,6 +217,12 @@ export function SourceControlView({
   useLayoutEffect(() => {
     if (branchMenuOpen) placeBranchPopup();
   }, [branchMenuOpen, placeBranchPopup]);
+
+  // The popup is hidden until it is placed, and a hidden field takes no focus.
+  const branchMenuPlaced = branchMenuOpen && Boolean(branchPopupPos);
+  useEffect(() => {
+    if (branchMenuPlaced) branchFilterRef.current?.focus();
+  }, [branchMenuPlaced]);
 
   useEffect(() => {
     if (!branchMenuOpen) return;
@@ -885,7 +900,7 @@ export function SourceControlView({
         (zh
           ? "AI 生成失败，已使用本地草稿："
           : "AI draft failed, used a local draft: ") +
-          (err instanceof Error ? err.message : String(err)),
+          describeFailure(err, language),
         true,
       );
     } finally {
@@ -1385,9 +1400,9 @@ export function SourceControlView({
           type="text"
           className="sc-branch-search-input"
           placeholder={zh ? "搜索分支…" : "Filter branches…"}
+          ref={branchFilterRef}
           value={branchFilter}
           onChange={(e) => setBranchFilter(e.target.value)}
-          autoFocus
         />
       </div>
 
@@ -1714,29 +1729,42 @@ export function SourceControlView({
             <div className="sc-uninitialized-icon-circle">
               <AppIcon name="gitBranch" size={22} />
             </div>
-            <h3>{zh ? "初始化 Git 仓库" : "Initialize Repository"}</h3>
-            <p className="sc-uninitialized-desc">
-              {zh
-                ? `当前目录 "${project?.name || ""}" 尚未配置为 Git 仓库。初始化后即可使用更改追踪、储藏、分支与差异对比。`
-                : `The folder "${project?.name || ""}" is not a Git repository yet. Initialize it to enable full source control.`}
-            </p>
-            <button
-              type="button"
-              className="sc-init-repo-btn"
-              onClick={() => void handleInitRepo()}
-              disabled={initializing}
-            >
-              <AppIcon name="gitBranch" size={14} />
-              <span>
-                {initializing
-                  ? zh
-                    ? "正在初始化…"
-                    : "Initializing…"
-                  : zh
-                    ? "初始化 Git 仓库"
-                    : "Initialize Repository"}
-              </span>
-            </button>
+            {parsedStatus.problem ? (
+              <>
+                <h3>
+                  {zh ? "读不到 Git 状态" : "The Git status is not available"}
+                </h3>
+                <p className="sc-uninitialized-desc" role="alert">
+                  {parsedStatus.problem}
+                </p>
+              </>
+            ) : (
+              <>
+                <h3>{zh ? "初始化 Git 仓库" : "Initialize Repository"}</h3>
+                <p className="sc-uninitialized-desc">
+                  {zh
+                    ? `当前目录 "${project?.name || ""}" 尚未配置为 Git 仓库。初始化后即可使用更改追踪、储藏、分支与差异对比。`
+                    : `The folder "${project?.name || ""}" is not a Git repository yet. Initialize it to enable full source control.`}
+                </p>
+                <button
+                  type="button"
+                  className="sc-init-repo-btn"
+                  onClick={() => void handleInitRepo()}
+                  disabled={initializing}
+                >
+                  <AppIcon name="gitBranch" size={14} />
+                  <span>
+                    {initializing
+                      ? zh
+                        ? "正在初始化…"
+                        : "Initializing…"
+                      : zh
+                        ? "初始化 Git 仓库"
+                        : "Initialize Repository"}
+                  </span>
+                </button>
+              </>
+            )}
             <div className="sc-uninitialized-path" title={project?.rootPath}>
               <code>{project?.rootPath}</code>
             </div>

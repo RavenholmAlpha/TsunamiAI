@@ -13,6 +13,9 @@ export type SciSolveReportStatus =
   | "deriving"
   | "computing"
   | "completed"
+  /** The run ended, but the model did not finalize the report. */
+  | "unfinished"
+  /** The run failed. */
   | "failed";
 
 export type SciSolveDerivationStatus =
@@ -37,6 +40,8 @@ export interface SciReportChannelAItem {
   lineStart?: number | null;
   excerpt: string;
   originKind?: string;
+  /** Those of the source. They can differ from those of other sources and of the report. */
+  conventions?: string;
   score?: number;
   kbScope?: "global" | "project";
 }
@@ -84,6 +89,8 @@ export interface SciReportFigure {
   caption?: string;
   runId?: string;
   plotSpec?: SciPlotSpec;
+  /** The plot did not fit into the answer of the Host; sciReportFigure brings it. */
+  plotOmitted?: boolean;
   staticImagePath?: string;
 }
 
@@ -95,9 +102,13 @@ export interface SciReportHydratedRun {
   code?: string;
   stdout?: string;
   stderr?: string;
+  /** Why the run failed. */
+  error?: string;
   scientificStatus?: string;
   imageArtifacts?: string[];
   plotSpecs?: SciPlotSpec[];
+  /** Titles of plots without data that can be drawn. */
+  emptyPlots?: string[];
 }
 
 export interface SciReportReviewDiff {
@@ -113,6 +124,8 @@ export interface SciReportStep {
   title: string;
   originKind: SciSolveOriginKind;
   derivationStatus: SciSolveDerivationStatus;
+  /** Whether the run added the step at its end, for an answer that was given only in the chat. */
+  isChatAnswer?: boolean;
   inputPremise?: string;
   methodChoiceReason: string;
   derivationMarkdown: string;
@@ -133,6 +146,8 @@ export interface SciReportIndependentCheck {
   status: "pass" | "warning" | "fail" | "not_run";
   detail: string;
   runId?: string;
+  /** The status of that run; "missing" if its archive cannot be read. */
+  runStatus?: string;
 }
 
 export interface SciReportCandidateMethodCard {
@@ -146,6 +161,31 @@ export interface SciReportCandidateMethodCard {
   anchorBlockIds?: string[];
 }
 
+export interface SciReportFollowUp {
+  question: string;
+  /** What the model answered in the chat, unless it put the answer into the report. */
+  answer?: string;
+  /**
+   * When its run took up the report and what the report was then, for a branch of the
+   * conversation that leaves the message out. Earlier versions did not record this.
+   */
+  startedAt?: string;
+  before?: Pick<
+    SciSolveReport,
+    "mode" | "title" | "status" | "goal" | "summary"
+  >;
+  /**
+   * The steps that its run has written, with what they were before if they are older. One that it
+   * has removed stood after the step "after", or first.
+   */
+  steps?: Array<{
+    stepId: string;
+    before?: SciReportStep;
+    removed?: true;
+    after?: string;
+  }>;
+}
+
 export interface SciSolveReport {
   schemaVersion: 1;
   reportId: string;
@@ -155,17 +195,26 @@ export interface SciSolveReport {
   mode: SciSolveReportMode;
   title: string;
   status: SciSolveReportStatus;
+  /** The status that a later message found, which holds again if its run writes nothing. */
+  statusBeforeRun?: SciSolveReportStatus;
+  /** Computations of steps that were taken out; they are not put into another step. */
+  removedRunIds?: string[];
   createdAt: string;
   updatedAt: string;
 
   /** Mirrors MATHSKILL templates/research-goal.md */
   goal: {
     question: string;
+    /** The message that opened the report; the model can word the question anew. Not in old reports. */
+    openedBy?: string;
     targetExpression?: string;
     knownConditions: string[];
     conventions: SciReportConvention[];
     assumptionsAndScope: string[];
   };
+
+  /** Later messages of the conversation that continued the report. */
+  followUps?: SciReportFollowUp[];
 
   /** Automatic Phase 0 three-channel knowledge base routing snapshot */
   knowledgeRoute: {
@@ -174,6 +223,8 @@ export interface SciSolveReport {
     abstractQuery: string;
     durationMs?: number;
     note?: string;
+    /** Terms of the query that the kernel also searched for in the language of the library. */
+    translatedTerms?: Array<{ source: string; target: string }>;
     channelA: SciReportChannelAItem[];
     channelM: SciReportChannelMItem[];
     channelB: SciReportChannelBItem[];
@@ -181,6 +232,9 @@ export interface SciSolveReport {
 
   /** Mirrors MATHSKILL templates/derivation-record.md (step-001, step-002...) */
   steps: SciReportStep[];
+
+  /** Cited source blocks that no library could be asked about. */
+  uncheckedBlockIds?: string[];
 
   /** Mirrors derivation-record.md Result, Independent Checks, Failed Routes & Open Questions */
   summary: {
@@ -220,5 +274,4 @@ export interface SciSolveReportExportResult {
   absolutePath: string;
   relativePath: string;
   bytes: number;
-  html?: string;
 }

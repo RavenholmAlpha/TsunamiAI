@@ -1,7 +1,9 @@
-import * as pdfjsLib from "pdfjs-dist";
-import pdfWorkerUrl from "pdfjs-dist/build/pdf.worker.min.mjs?url";
+// The modern build of pdf.js needs a newer Chromium than that of Electron.
+import * as pdfjsLib from "pdfjs-dist/legacy/build/pdf.mjs";
+import pdfWorkerUrl from "pdfjs-dist/legacy/build/pdf.worker.min.mjs?url";
 import { useEffect, useRef, useState } from "react";
 import type { Language } from "../../shared/contracts.js";
+import { PdfFiles } from "./pdf-files";
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
 
@@ -53,7 +55,11 @@ export function PdfPageViewer({
     setLoading(true);
     setError(undefined);
     const data = base64ToUint8Array(base64);
-    const task = pdfjsLib.getDocument({ data, useSystemFonts: true });
+    const task = pdfjsLib.getDocument({
+      data,
+      useSystemFonts: true,
+      BinaryDataFactory: PdfFiles,
+    });
     void task.promise
       .then((pdf) => {
         if (cancelled) {

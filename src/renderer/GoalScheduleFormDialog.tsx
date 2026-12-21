@@ -2,8 +2,8 @@ import { useId, useRef, useState } from "react";
 import { parseHostRequestFailure } from "../shared/request-policy";
 import { Select, useModalDialog } from "./ui/index.js";
 import {
+  describeFailure,
   TechnicalErrorDetails,
-  userFacingError,
 } from "./ui/TechnicalErrorDetails";
 
 export interface GoalScheduleDialogField {
@@ -152,7 +152,7 @@ export function GoalScheduleFormDialog({
           {error && (
             <div role="alert">
               <span>
-                {userFacingError(
+                {describeFailure(
                   error,
                   /[\u3400-\u9fff]/.test(title) ? "zh-CN" : "en-US",
                 )}
@@ -200,12 +200,7 @@ export function GoalScheduleFormDialog({
                     })
                     .catch((error) => {
                       setUnknownOperation(unknownOperation);
-                      setError(
-                        userFacingError(
-                          error,
-                          /[\u3400-\u9fff]/.test(title) ? "zh-CN" : "en-US",
-                        ),
-                      );
+                      setError(String(error));
                     });
                 }}
               >
