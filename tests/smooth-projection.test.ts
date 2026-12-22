@@ -26,10 +26,10 @@ afterEach(async () => {
   vi.restoreAllMocks();
 });
 
-type ContextHandler = (event: {
-  type: string;
-  messages: unknown[];
-}) => Promise<{ messages?: unknown[] } | undefined>;
+type ContextHandler = (
+  event: { type: string; messages: unknown[] },
+  context?: { signal?: AbortSignal },
+) => Promise<{ messages?: unknown[] } | undefined>;
 
 interface LoadedExtension {
   stateFile: string;
@@ -202,7 +202,6 @@ describe("smooth context projection extension", () => {
     expect(textOf(projected[0])).toContain('<smooth-context phase="global"');
     expect(textOf(projected[0])).toContain('cutoff-timestamp="15"');
     expect(textOf(projected[0])).toContain("GLOBAL_SUMMARY_MARKER");
-    expect(textOf(projected[0])).toContain('kept-turns="2"');
     expect(textOf(projected[0])).toContain('dropped-turns="1"');
     // No synthetic user turn: the bridge never fakes user input.
     const carriers = bridgeCarriers(projected);
@@ -249,6 +248,140 @@ describe("smooth context projection extension", () => {
     expect(orphanedResults(projected)).toEqual([]);
   });
 
+  it("begins every request the same way until the next summary, so that the model can reuse what it has read", async () => {
+    const extension = await loadExtension(4);
+    await writeState(extension.stateFile, {
+      phase: "transition",
+      summary: "SUMMARY_MARKER",
+      cutoffTimestamp: 15,
+    });
+    const messages = [
+      systemMessage("SYS_PROMPT_MARKER"),
+      userMessage("OLD_TURN_MARKER", 10),
+      userMessage("TASK_MARKER", 20),
+      assistantMessage([toolCall("c1")], 21),
+      toolResultMessage("c1", "RESULT_MARKER", 22),
+    ];
+    const first = (await project(extension, messages)) ?? [];
+    const second =
+      (await project(extension, [
+        ...messages,
+        assistantMessage([toolCall("c2")], 23),
+        toolResultMessage("c2", "NEXT_RESULT_MARKER", 24),
+      ])) ?? [];
+
+    expect(textOf(first[0])).toContain("SUMMARY_MARKER");
+    expect(second.slice(0, first.length)).toEqual(first);
+    expect(second).toHaveLength(first.length + 2);
+  });
+
+  it("lets only a request with hardly any room left wait for a summary written during a run", async () => {
+    // 80 % of this window is 1,000 tokens.
+    const extension = await loadExtension(4, {
+      contextWindow: 9_442,
+      outputReserve: 8_192,
+    });
+    const deadline = Date.now() + 60_000;
+    await writeState(extension.stateFile, {
+      phase: "transition",
+      summary: "",
+      pending: {
+        epoch: 1,
+        cutoffTimestamp: 15,
+        windowTurns: 1,
+        cutoffEntryId: "u2",
+        startedAt: Date.now(),
+        deadline,
+        duringRun: true,
+      },
+    });
+    const request = (totalTokens: number, signal?: AbortSignal) =>
+      extension.handler(
+        {
+          type: "context_with_system",
+          messages: [
+            systemMessage("SYS_PROMPT_MARKER"),
+            userMessage("TASK_MARKER", 10),
+            userMessage("KEPT_MARKER", 20),
+            {
+              ...(assistantMessage([toolCall("c1")], 21) as object),
+              usage: { totalTokens },
+            },
+            toolResultMessage("c1", "x".repeat(40), 22),
+          ],
+        },
+        { signal },
+      );
+    const waits = (answer: Promise<unknown>) =>
+      Promise.race([
+        answer.then(() => false),
+        new Promise((resolve) => setTimeout(() => resolve(true), 600)),
+      ]);
+
+    // Without a projection Engine sends everything it has.
+    expect(await request(900)).toBeUndefined();
+
+    const cancelled = new AbortController();
+    const given = request(1_000, cancelled.signal);
+    expect(await waits(given)).toBe(true);
+    cancelled.abort();
+    await given;
+
+    const held = request(1_000);
+    expect(await waits(held)).toBe(true);
+    await writeState(extension.stateFile, {
+      phase: "transition",
+      summary: "SUMMARY_MARKER",
+      cutoffTimestamp: 15,
+    });
+    const messages = (await held)?.messages ?? [];
+    expect(mentions(messages, "SUMMARY_MARKER")).toBe(true);
+    expect(mentions(messages, "TASK_MARKER")).toBe(false);
+    expect(mentions(messages, "KEPT_MARKER")).toBe(true);
+  });
+
+  it("waits rather than send again what an earlier summary stands for", async () => {
+    // By the usual estimate this window has room for 5,000 characters.
+    const extension = await loadExtension(4, {
+      contextWindow: 9_442,
+      outputReserve: 8_192,
+    });
+    const summary = { phase: "transition", summary: "SUMMARY_MARKER" };
+    await writeState(extension.stateFile, {
+      ...summary,
+      cutoffTimestamp: 15,
+      pending: {
+        epoch: 2,
+        cutoffTimestamp: 25,
+        windowTurns: 1,
+        cutoffEntryId: "u3",
+        startedAt: Date.now(),
+        deadline: Date.now() + 60_000,
+        duringRun: true,
+      },
+    });
+    const request = project(extension, [
+      systemMessage("SYS_PROMPT_MARKER"),
+      userMessage("OLD_TURN_MARKER", 10),
+      userMessage(`LONG_MARKER ${"x".repeat(6_000)}`, 20),
+      userMessage("TASK_MARKER", 25),
+      {
+        ...(assistantMessage([toolCall("c1")], 26) as object),
+        usage: { totalTokens: 500 },
+      },
+      toolResultMessage("c1", "RESULT_MARKER", 27),
+    ]);
+    setTimeout(
+      () =>
+        writeState(extension.stateFile, { ...summary, cutoffTimestamp: 25 }),
+      600,
+    );
+    const messages = (await request) ?? [];
+    expect(mentions(messages, "SUMMARY_MARKER")).toBe(true);
+    expect(mentions(messages, "LONG_MARKER")).toBe(false);
+    expect(mentions(messages, "TASK_MARKER")).toBe(true);
+  });
+
   it("keeps a turn that starts before the boundary but is not fully covered", async () => {
     const extension = await loadExtension(4);
     await writeState(extension.stateFile, {
@@ -271,7 +404,6 @@ describe("smooth context projection extension", () => {
     expect(mentions(projected, "c3")).toBe(true);
     expect(mentions(projected, "OLD_TURN_MARKER")).toBe(false);
     expect(mentions(projected, "OLD_ANSWER_MARKER")).toBe(false);
-    expect(textOf(projected[0])).toContain('kept-turns="1"');
     expect(orphanedResults(projected)).toEqual([]);
   });
 
@@ -331,7 +463,6 @@ describe("smooth context projection extension", () => {
     expect(mentions(projected, "TURN_D_MARKER")).toBe(true);
     expect(mentions(projected, "c5")).toBe(true);
     expect(mentions(projected, "TURN_C_TOOL_RESULT_MARKER")).toBe(true);
-    expect(textOf(projected[0])).toContain('kept-turns="3"');
     expect(textOf(projected[0])).toContain('dropped-turns="1"');
     expect(orphanedResults(projected)).toEqual([]);
   });
@@ -369,7 +500,6 @@ describe("smooth context projection extension", () => {
 
     // One user message plus six cycles is seven segments, not one turn: the
     // window keeps the last two whole cycles.
-    expect(textOf(projected[0])).toContain('kept-turns="2"');
     expect(textOf(projected[0])).toContain("CYCLE_SUMMARY_MARKER");
     expect(mentions(projected, "USER_ONLY_MARKER")).toBe(false);
     expect(mentions(projected, "TOOL_RESULT_4_MARKER")).toBe(false);
@@ -423,7 +553,6 @@ describe("smooth context projection extension", () => {
     expect(bridge).toContain('pending-messages="2"');
     expect(bridge).toContain('dropped-messages="2"');
     expect(bridge).toContain("epoch 7");
-    expect(bridge).toContain('kept-turns="1"');
     expect(orphanedResults(projected)).toEqual([]);
   });
 
@@ -459,7 +588,6 @@ describe("smooth context projection extension", () => {
     expect(mentions(projected, "TURN_B_MARKER")).toBe(true);
     expect(mentions(projected, "TURN_C_MARKER")).toBe(true);
     expect(mentions(projected, "TURN_A_MARKER")).toBe(false);
-    expect(textOf(projected[0])).toContain('kept-turns="2"');
   });
 
   it("puts the frozen prefix back once a pending window has expired", async () => {

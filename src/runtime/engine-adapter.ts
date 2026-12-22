@@ -901,6 +901,7 @@ export class EngineAdapter {
         );
       return;
     }
+    if (verdict.waits) return;
     if (verdict.status === "refused")
       throw new Error(
         `smooth context refused: ${verdict.reason}` +
