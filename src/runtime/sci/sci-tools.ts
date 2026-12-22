@@ -38,7 +38,6 @@ import {
   continueSolveReport,
   createGroundedSolveReport,
   hasOtherGoal,
-  hasSameAnswer,
   hydrateReportRuns,
   loadHydratedRun,
   mentionsOf,
@@ -1867,18 +1866,31 @@ export function createSciToolProvider(
         let length = 0;
         for (const step of report.steps) {
           if (asked.length > 0 && !asked.includes(step.stepId)) continue;
-          const text = byParameterNames({
-            ...step,
-            isChatAnswer: undefined,
-            hydratedRuns: undefined,
-            // They come from the runs in run_ids; given back without their plots they would be empty.
-            figures: undefined,
-          });
+          const own = step.figures?.filter(({ runId }) => !runId) ?? [];
+          const text = {
+            ...byParameterNames({
+              ...step,
+              equations: step.equations.map((equation) => ({
+                ...equation,
+                numberedAt: undefined,
+              })),
+              isChatAnswer: undefined,
+              hydratedRuns: undefined,
+              figures: undefined,
+            }),
+            // Those of the runs in run_ids come with them again. A plot is given as it is stored.
+            ...(own.length > 0 && {
+              figures: own.map(({ plotSpec, ...figure }) => ({
+                ...byParameterNames(figure),
+                plot_spec: plotSpec,
+              })),
+            }),
+          };
           length += JSON.stringify(text).length;
           if (length <= MAX_REPORT_CHARS || steps.length === 0) {
             steps.push(text);
-            for (const { title } of step.figures ?? [])
-              figures.push(`${step.stepId}: ${title}`);
+            for (const { title, runId } of step.figures ?? [])
+              if (runId) figures.push(`${step.stepId}: ${title}`);
           } else later.push(step.stepId);
         }
         return textReply({
@@ -2232,7 +2244,7 @@ export function createSciToolProvider(
         const replacesEarlier =
           before !== undefined &&
           before.summary.finalAnswerBullets.length > 0 &&
-          hasSameAnswer(existing, before);
+          !followUp?.finalized;
 
         const independentChecks: SciReportIndependentCheck[] | undefined =
           Array.isArray(args.independent_checks)

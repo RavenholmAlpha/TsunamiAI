@@ -72,6 +72,11 @@ export interface SciReportChannelBItem {
 
 export interface SciReportEquation {
   label?: string;
+  /**
+   * How many later messages the report had when the number that the display gave the equation
+   * became its label. Before that, its place counted.
+   */
+  numberedAt?: number;
   latex: string;
   note?: string;
   sourceBlockId?: string;

@@ -1072,6 +1072,26 @@ describe("a report that a later message continues", () => {
       new_assumptions: "ξ ≫ 1",
       checks_performed: "Quadrature",
       tables: [{ title: "Values", headers: ["ξ"], rows: [["1"]] }],
+      figures: [
+        {
+          figure_id: "rate",
+          title: "Rate",
+          caption: "For a plane wave",
+          plot_spec: {
+            xAxis: { label: "ξ" },
+            yAxis: { label: "W" },
+            series: [
+              {
+                name: "W",
+                data: [
+                  [1, 0.3],
+                  [2, 0.5],
+                ],
+              },
+            ],
+          },
+        },
+      ],
     };
     await use("sci_report_upsert_step", { ...written, title: "Old title" });
     await use("sci_report_upsert_step", written);
@@ -1368,6 +1388,25 @@ describe("a report that a later message continues", () => {
     expect(structuredContent.answer_note).toMatch(
       /replaced the earlier answer.*has no final_formula_latex now.*still has the earlier independent_checks,/,
     );
+  });
+
+  test("keeps a formula that its message has given when that finalizes again", async () => {
+    const { use: first, stored } = openReport();
+    const answer = { final_answer_bullets: ["W follows from the formula."] };
+    await first("sci_report_finalize", {
+      ...answer,
+      final_formula_latex: "W = 1",
+    });
+    const use = answering(stored(), "A factor of 2 is missing");
+    await use("sci_report_finalize", {
+      ...answer,
+      final_formula_latex: "W = 2",
+    });
+    await use("sci_report_finalize", { ...answer, open_questions: ["Spin"] });
+    expect(stored().summary).toMatchObject({
+      finalFormulaLatex: "W = 2",
+      openQuestions: ["Spin"],
+    });
   });
 
   test("tells the model what of the header of the earlier messages it replaced", async () => {

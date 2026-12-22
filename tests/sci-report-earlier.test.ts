@@ -13,6 +13,7 @@ import {
   readSciReport,
   reconcileSolveReportAfterRun,
   reportBeforeRun,
+  saveSciReport,
 } from "../src/runtime/sci/sci-report-store.js";
 import type { SciRuntimeManager } from "../src/runtime/sci/sci-runtime.js";
 import { createSciToolProvider } from "../src/runtime/sci/sci-tools.js";
@@ -158,6 +159,46 @@ it("shows a first question once that is sent again after its run failed", async 
   }).report;
   expect(again.goal.question).toBe("What is the emission rate at xi = 1?");
   expect(again.followUps ?? []).toEqual([]);
+});
+
+it("numbers the equations in a branch as they were before the message that moved them", async () => {
+  const report = await solved("run-1", "Rate for xi = 1?", "W = 1");
+  const { mode, title, status, goal, summary } = report;
+  const steps = (...latex: string[][]) =>
+    latex.map((formulas, index) => ({
+      ...report.steps[0]!,
+      stepId: `step-00${index + 1}`,
+      equations: formulas.map((formula) => ({ latex: formula })),
+    }));
+  const startedAt = "2026-12-02T00:00:00.000Z";
+  // Earlier versions did not store the numbers that they showed.
+  const moved = saveSciReport(projectRoot, {
+    ...report,
+    createdAt: "2026-12-01T00:00:00.000Z",
+    steps: steps(["a", "b"], ["c"]),
+    followUps: [
+      {
+        question: "More detail, please",
+        startedAt,
+        before: { mode, title, status, goal, summary },
+        steps: [{ stepId: "step-001", before: steps(["a"])[0]! }],
+      },
+    ],
+  });
+  later(moved, "run-3", "Thanks");
+  const labels = (one: SciSolveReport | undefined) =>
+    one?.steps.map(({ equations }) => equations.map(({ label }) => label));
+  expect(labels(stored(report))).toEqual([["(1)", "(2)"], ["(3)"]]);
+
+  const branch = branchSessionReport({
+    projectRoot,
+    parentSessionId: "session",
+    sessionId: "branch",
+    asked: ["Rate for xi = 1?"],
+    leftOutAt: startedAt,
+  });
+  // Without a label, the place counts: (1) and (2).
+  expect(labels(branch)).toEqual([[undefined], [undefined]]);
 });
 
 describe("a call that names a report of earlier messages", () => {

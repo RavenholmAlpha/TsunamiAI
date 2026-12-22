@@ -1049,6 +1049,7 @@ function withoutFollowUps(
   report: SciSolveReport,
   isKept: (item: SciReportFollowUp) => boolean,
 ): SciSolveReport {
+  const kept = report.followUps?.filter(isKept);
   const leftOut = (report.followUps ?? []).filter((item) => !isKept(item));
   const written = leftOut.flatMap(({ steps = [] }) => steps);
   let steps = report.steps.flatMap((step) => {
@@ -1067,8 +1068,15 @@ function withoutFollowUps(
   return {
     ...report,
     ...leftOut.find(({ before }) => before)?.before,
-    followUps: report.followUps?.filter(isKept),
-    steps,
+    followUps: kept,
+    steps: steps.map((step) => ({
+      ...step,
+      equations: step.equations.map((equation) =>
+        (equation.numberedAt ?? 0) > (kept?.length ?? 0)
+          ? { ...equation, label: undefined, numberedAt: undefined }
+          : equation,
+      ),
+    })),
   };
 }
 
@@ -1250,7 +1258,11 @@ export function continueSolveReport(
         equations += 1;
         return equation.label?.trim()
           ? equation
-          : { ...equation, label: `(${equations})` };
+          : {
+              ...equation,
+              label: `(${equations})`,
+              numberedAt: followUps.length,
+            };
       }),
     })),
     runId: input.runId,
