@@ -445,22 +445,23 @@ export class EngineAdapter {
       );
     }
 
-    if (this.abortRequested) {
-      return {
-        ...this.failedRun("Engine run cancelled before prompt acceptance"),
-        cancelled: true,
-      };
-    }
-
     try {
       await this.disableAutoCompactionForSmoothProjection();
       // Fail closed before the prompt: Engine swallows extension refusals, so the
       // projection is proven usable here or the run does not start.
       await this.gateSmoothProjection(options);
     } catch (error) {
-      return this.failedRun(
-        error instanceof Error ? error.message : String(error),
-      );
+      if (!this.abortRequested)
+        return this.failedRun(
+          error instanceof Error ? error.message : String(error),
+        );
+    }
+
+    if (this.abortRequested) {
+      return {
+        ...this.failedRun("Engine run cancelled before prompt acceptance"),
+        cancelled: true,
+      };
     }
 
     const run = this.createActiveRun(options.onEvent);
@@ -889,7 +890,12 @@ export class EngineAdapter {
   private async gateSmoothProjection(options: EngineRunOptions): Promise<void> {
     const config = this.smoothProjectionConfig();
     if (!config) return;
-    const verdict = await this.evaluateSmoothProjectionVerdict(options);
+    let verdict = await this.evaluateSmoothProjectionVerdict(options);
+    // A round always ends, and its deadline ends the waiting even when nobody writes any more.
+    while ("waits" in verdict && verdict.waits && !this.abortRequested) {
+      await new Promise((resolve) => setTimeout(resolve, 500));
+      verdict = await this.evaluateSmoothProjectionVerdict(options);
+    }
     if (verdict.status === "projected") {
       if (verdict.keptTurns > config.windowTurns)
         throw new Error(
@@ -901,7 +907,6 @@ export class EngineAdapter {
         );
       return;
     }
-    if (verdict.waits) return;
     if (verdict.status === "refused")
       throw new Error(
         `smooth context refused: ${verdict.reason}` +

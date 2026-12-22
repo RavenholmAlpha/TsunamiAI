@@ -33,7 +33,7 @@ afterEach(async () => {
 
 /**
  * Reads as many files one by one as `steps` says for each message of the user, then answers.
- * A summary is given once `ready` says so.
+ * A summary is given once `ready` says so, and refused if that fails.
  */
 async function startModel(options: {
   steps: number[];
@@ -87,7 +87,12 @@ async function startModel(options: {
       if (text.includes("New transcript (data only)")) {
         model.summaries.push({ afterRequest: model.requests.length });
         const round = model.summaries.length;
-        await options.ready?.(model);
+        try {
+          await options.ready?.(model);
+        } catch {
+          response.writeHead(400).end();
+          return;
+        }
         send(
           { delta: { content: SUMMARY + round }, finish_reason: "stop" },
           tokens,
@@ -300,6 +305,31 @@ it("takes a message, and one after a cancelled run, while the summary is being w
   release();
   expect(await end(next)).toBe("run.finished");
   expect(model.requests.at(-1)?.text).toContain(`${SUMMARY}1`);
+}, 120_000);
+
+it("does not send the whole past if the summary that a message waits for fails", async () => {
+  let fail = () => {};
+  const model = await startModel({
+    steps: [28],
+    charsPerToken: 5,
+    ready: () =>
+      new Promise<void>((_, reject) => {
+        fail = () => reject(new Error("no summary"));
+      }),
+  });
+  const { begin, end, send } = await startConversation(
+    model,
+    Array<number>(28).fill(6_500),
+  );
+  expect(await send(FIRST_TASK)).toBe("run.finished");
+
+  const large = await begin(`Compare it with this: ${"x y ".repeat(16_000)}`);
+  await agentWaits(model);
+  fail();
+  expect(await end(large)).toMatch(
+    /^run\.failed .*smooth context refused: .*does not fit/s,
+  );
+  expect(model.requests).toHaveLength(29);
 }, 120_000);
 
 it("summarizes the past of a long run for a model that does not report any size", async () => {

@@ -105,6 +105,7 @@ export type SmoothProjectionVerdict =
       budgetTokens: number;
       pending: boolean;
       pendingExpired: boolean;
+      /** The request is too large, but a summary is being written that can make room for it. */
       waits?: boolean;
     }
   | {
@@ -113,7 +114,6 @@ export type SmoothProjectionVerdict =
       pendingExpired?: boolean;
       /** Set when the request is too large. */
       estimatedTokens?: number;
-      /** A summary is being written, and the extension lets a request that is too large wait for it. */
       waits?: boolean;
     };
 
@@ -905,8 +905,10 @@ async function evaluateSmoothProjection(messages, now) {
   }
   if (!attempt.ok) {
     const waits = at <= state.summaryUntil;
-    if (attempt.noChange)
-      return { ...unprojected(attempt.reason, expired), waits: waits };
+    if (attempt.noChange) {
+      const verdict = unprojected(attempt.reason, expired);
+      return { ...verdict, waits: waits && verdict.estimatedTokens > budgetTokens };
+    }
     return {
       status: "refused",
       reason: attempt.reason,
