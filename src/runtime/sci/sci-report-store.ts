@@ -448,6 +448,18 @@ export function hydrateReportRuns(
   };
 }
 
+/**
+ * The answers to later messages that belong to the report and are not in its own answer yet: a run
+ * has changed the report but not finalized it, or an earlier version has stored them so.
+ */
+export function answersApart(report: SciSolveReport): SciReportFollowUp[] {
+  const followUps = report.followUps ?? [];
+  const since = followUps.map(({ finalized }) => finalized).lastIndexOf(true);
+  return followUps
+    .slice(since + 1)
+    .filter(({ answer, inChat }) => answer && !inChat);
+}
+
 /** How much of the plots goes out with a report. */
 const PLOTS_IN_REPORT = 1024 * 1024;
 
@@ -459,7 +471,7 @@ export function reportForWindow(report: SciSolveReport): SciSolveReport {
   let room = PLOTS_IN_REPORT;
   return {
     ...report,
-    followUps: report.followUps?.map(({ question, answer, startedAt }) => ({
+    followUps: answersApart(report).map(({ question, answer, startedAt }) => ({
       question,
       answer,
       startedAt,
@@ -1037,6 +1049,7 @@ function withoutFollowUps(
   report: SciSolveReport,
   isKept: (item: SciReportFollowUp) => boolean,
 ): SciSolveReport {
+  const kept = report.followUps?.filter(isKept);
   const leftOut = (report.followUps ?? []).filter((item) => !isKept(item));
   const written = leftOut.flatMap(({ steps = [] }) => steps);
   let steps = report.steps.flatMap((step) => {
@@ -1050,13 +1063,20 @@ function withoutFollowUps(
     if (!removed || !before) continue;
     steps = steps.filter((step) => step.stepId !== stepId);
     const at = after ? steps.findIndex((step) => step.stepId === after) + 1 : 0;
-    steps.splice(at || (after ? steps.length : 0), 0, before);
+    steps.splice(at || (after ? placeOf(stepId, steps) : 0), 0, before);
   }
   return {
     ...report,
     ...leftOut.find(({ before }) => before)?.before,
-    followUps: report.followUps?.filter(isKept),
-    steps,
+    followUps: kept,
+    steps: steps.map((step) => ({
+      ...step,
+      equations: step.equations.map((equation) =>
+        (equation.numberedAt ?? 0) > (kept?.length ?? 0)
+          ? { ...equation, label: undefined, numberedAt: undefined }
+          : equation,
+      ),
+    })),
   };
 }
 
@@ -1099,6 +1119,7 @@ export function withOnlyRemovals(report: SciSolveReport): SciSolveReport {
       {
         ...last,
         answer: undefined,
+        finalized: undefined,
         steps: (last.steps ?? []).filter(({ removed }) => removed),
       },
     ],
@@ -1128,6 +1149,23 @@ function recordStep(
         { stepId, before: before && { ...before, hydratedRuns: undefined } },
       ];
   return [...followUps.slice(0, -1), { ...last, steps }];
+}
+
+/** Whether a report says something else about its problem than before, such as a convention. */
+export function hasOtherGoal(
+  projectRoot: string,
+  {
+    reportId,
+    title,
+    mode,
+    goal,
+  }: Pick<SciSolveReport, "reportId" | "title" | "mode" | "goal">,
+): boolean {
+  const now = readSciReport(projectRoot, reportId, { hydrate: false });
+  return (
+    JSON.stringify([now?.title, now?.mode, now?.goal]) !==
+    JSON.stringify([title, mode, goal])
+  );
 }
 
 /** Whether a report still has the answer that it had before. */
@@ -1180,7 +1218,8 @@ export function continueSolveReport(
   const unanswered =
     !before.steps.some((step) => step.isChatAnswer && isOwn(step)) &&
     (asked
-      ? asked.answer === undefined &&
+      ? !asked.finalized &&
+        asked.answer === undefined &&
         (!asked.before || hasSameAnswer(before, asked.before))
       : before.summary.finalAnswerBullets.length === 0);
   const changed: Partial<SciSolveReport> = {};
@@ -1207,9 +1246,25 @@ export function continueSolveReport(
       changed.followUps = [...followUps.slice(0, -1), { ...asked, startedAt }];
     else changed.createdAt = startedAt;
   }
+  let equations = 0;
   const report = saveSciReport(input.projectRoot, {
     ...before,
     ...changed,
+    // The message may put an equation between those of an earlier version, which have no label but
+    // are referred to by the number that is shown.
+    steps: before.steps.map((step) => ({
+      ...step,
+      equations: step.equations.map((equation) => {
+        equations += 1;
+        return equation.label?.trim()
+          ? equation
+          : {
+              ...equation,
+              label: `(${equations})`,
+              numberedAt: followUps.length,
+            };
+      }),
+    })),
     runId: input.runId,
     // What a run has finalized stays so when it is resumed.
     status:
@@ -1230,6 +1285,29 @@ export function continueSolveReport(
   return { report, knowledgeRoute };
 }
 
+/** The number of a step in its step_id, and what follows it: 8 and "a" for step-008a. */
+function numberOf(stepId: string): [number, string] | undefined {
+  const [, number, rest = ""] = /^step-(\d+)(.*)$/.exec(stepId) ?? [];
+  return number === undefined ? undefined : [Number(number), rest];
+}
+
+/** Where a new step belongs: step-008a stands after step-008 and before step-009. */
+function placeOf(stepId: string, steps: SciReportStep[]): number {
+  const own = numberOf(stepId);
+  if (!own) return steps.length;
+  const isEarlier = steps.map((step) => {
+    const other = numberOf(step.stepId);
+    return (
+      other !== undefined &&
+      (other[0] === own[0] ? other[1] < own[1] : other[0] < own[0])
+    );
+  });
+  const at = isEarlier.lastIndexOf(true) + 1;
+  // One without a number belongs to the step before it.
+  const next = steps.slice(at).findIndex((step) => numberOf(step.stepId));
+  return next < 0 ? steps.length : at + next;
+}
+
 export function upsertSciReportStep(
   projectRoot: string,
   reportId: string,
@@ -1240,17 +1318,29 @@ export function upsertSciReportStep(
   if (!existing) {
     throw new Error(`Solve report not found: ${reportId}`);
   }
+  const stepId = step.stepId.trim() || nextStepId(existing.steps);
+  const equations = Array.isArray(step.equations) ? step.equations : [];
+  const labels = new Set(equations.map(({ label }) => label?.trim()));
+  // Numbered within the step, so that a change of one step leaves the numbers of the others.
+  const freeLabel = (number: number): string => {
+    const label = `(${stepId.replace(/^step-0*/, "")}.${number})`;
+    if (labels.has(label)) return freeLabel(number + 1);
+    labels.add(label);
+    return label;
+  };
   const normalizedStep: SciReportStep = {
     ...step,
-    stepId:
-      step.stepId.trim() ||
-      `step-${String(existing.steps.length + 1).padStart(3, "0")}`,
+    stepId,
     title: step.title.trim() || "Derivation Step",
     originKind: step.originKind ?? "ai_draft",
     derivationStatus: step.derivationStatus ?? "partially_checked",
     methodChoiceReason: step.methodChoiceReason ?? "",
     derivationMarkdown: step.derivationMarkdown ?? "",
-    equations: Array.isArray(step.equations) ? step.equations : [],
+    equations: equations.map((equation, index) =>
+      equation.label?.trim()
+        ? equation
+        : { ...equation, label: freeLabel(index + 1) },
+    ),
     sourceBlockIds: strArray(step.sourceBlockIds),
     runIds: strArray(step.runIds),
     figures: Array.isArray(step.figures) ? step.figures : [],
@@ -1275,7 +1365,12 @@ export function upsertSciReportStep(
   if (idx >= 0) nextSteps[idx] = normalizedStep;
   else if (removed && (after >= 0 || !removed.after))
     nextSteps.splice(after + 1, 0, normalizedStep);
-  else nextSteps.push(normalizedStep);
+  else
+    nextSteps.splice(
+      placeOf(normalizedStep.stepId, nextSteps),
+      0,
+      normalizedStep,
+    );
 
   const hydrated = hydrateReportRuns(projectRoot, {
     ...existing,
@@ -1334,23 +1429,10 @@ export function removeSciReportStep(
             ],
     },
   ];
-  const names = new RegExp(`(?<![\\w-])${escapeRegExp(stepId)}(?![\\w-])`);
-  const mentionedIn = [
-    ...steps
-      .filter((one) =>
-        names.test(
-          [
-            one.title,
-            one.inputPremise,
-            one.methodChoiceReason,
-            one.derivationMarkdown,
-            one.checksPerformed,
-          ].join("\n"),
-        ),
-      )
-      .map((one) => one.stepId),
-    ...(names.test(JSON.stringify(existing.summary)) ? ["the summary"] : []),
-  ];
+  const mentionedIn = mentionsOf({ ...existing, steps }, [
+    stepId,
+    ...step.equations.map(({ label }) => label ?? ""),
+  ]);
   const report = saveSciReport(projectRoot, {
     ...existing,
     ...(runId && { runId }),
@@ -1366,15 +1448,54 @@ export function removeSciReportStep(
   return { report, mentionedIn };
 }
 
+/** Where a report speaks of a step, as step-008, 第 8 步 or step 8, or of an equation by its label. */
+export function mentionsOf(
+  { steps, summary }: Pick<SciSolveReport, "steps" | "summary">,
+  names: string[],
+): string[] {
+  const patterns = names.filter(Boolean).flatMap((name) => {
+    const [number, rest = ""] = numberOf(name) ?? [];
+    const said = `\\s*${number}${escapeRegExp(rest)}`;
+    return [
+      `(?<![\\w\\\\-])${escapeRegExp(name)}(?![\\w-])`,
+      ...(number === undefined
+        ? []
+        : [`第${said}\\s*步`, `(?:步骤|[Ss]teps?)${said}(?!\\w)`]),
+    ];
+  });
+  if (patterns.length === 0) return [];
+  const mention = new RegExp(patterns.join("|"));
+  return [
+    ...steps
+      .filter((step) =>
+        mention.test(
+          [
+            step.title,
+            step.inputPremise,
+            step.methodChoiceReason,
+            step.derivationMarkdown,
+            step.newAssumptions,
+            step.checksPerformed,
+          ].join("\n"),
+        ),
+      )
+      .map((step) => step.stepId),
+    ...(mention.test(textsIn(summary).join("\n")) ? ["the summary"] : []),
+  ];
+}
+
+const textsIn = (value: unknown): string[] =>
+  typeof value === "string"
+    ? [value]
+    : Object.values(value ?? {}).flatMap(textsIn);
+
 const escapeRegExp = (text: string) =>
   text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
-/** The first step_id after the steps of a report that no step has yet. */
+/** The step_id for a step after all those of a report. */
 function nextStepId(steps: SciReportStep[]): string {
-  let number = steps.length + 1;
-  const stepId = () => `step-${String(number).padStart(3, "0")}`;
-  while (steps.some((step) => step.stepId === stepId())) number += 1;
-  return stepId();
+  const numbers = steps.map(({ stepId }) => numberOf(stepId)?.[0] ?? 0);
+  return `step-${String(Math.max(steps.length, ...numbers) + 1).padStart(3, "0")}`;
 }
 
 /**
@@ -1429,6 +1550,12 @@ export function reconcileSolveReportAfterRun(
     });
   };
   const followUp = followUps.at(-1);
+  /** The last step that was written for a later message. */
+  const own = steps
+    .filter(({ stepId }) =>
+      followUp?.steps?.some((step) => step.stepId === stepId && !step.removed),
+    )
+    .at(-1);
   const zh = isChinese(existing.goal.question);
   const answer = finalized ? undefined : input.finalText;
   if (!last) {
@@ -1437,24 +1564,29 @@ export function reconcileSolveReportAfterRun(
         zh ? "模型的最终回答" : "Final answer of the model",
         input.finalText,
       );
-  } else if (
-    followUp &&
-    runIds.length > 0 &&
-    before?.steps.some((step) => step.stepId === last.stepId)
-  ) {
+  } else if (followUp && runIds.length > 0 && before && !own) {
     // The computations do not belong to a step of an earlier message.
     answerStep(
       `${zh ? "追问：" : "Follow-up: "}${followUp.question.slice(0, 60)}`,
       answer ?? "",
     );
   } else {
+    const step = own ?? last;
     if (runIds.length > 0)
-      steps[steps.length - 1] = {
-        ...last,
-        runIds: [...(last.runIds ?? []), ...runIds],
+      steps[steps.indexOf(step)] = {
+        ...step,
+        runIds: [...(step.runIds ?? []), ...runIds],
       };
     if (answer && followUp)
-      followUps[followUps.length - 1] = { ...followUp, answer };
+      followUps[followUps.length - 1] = {
+        ...followUp,
+        answer,
+        ...(followUp.before &&
+          !followUp.steps?.length &&
+          !hasOtherGoal(projectRoot, { ...followUp.before, reportId }) && {
+            inChat: true,
+          }),
+      };
     else if (answer)
       summary.finalAnswerBullets = [...summary.finalAnswerBullets, answer];
   }
@@ -1529,9 +1661,15 @@ function formatReportSoFar(report: SciSolveReport): string[] {
           `  - ${step.stepId} | ${short(step.title, 100)} | ${step.derivationStatus} | ${short(step.equations?.at(-1)?.latex || step.derivationMarkdown, 160)}${step.runIds?.length ? ` | runs: ${step.runIds.join(", ")}` : ""}`,
       ),
     ...(summary.finalAnswerBullets.length > 0
-      ? [`Answer so far: ${short(summary.finalAnswerBullets.join(" "), 600)}`]
+      ? [
+          `Answer of the report so far: ${short(summary.finalAnswerBullets.join(" "), 6000)}`,
+        ]
       : []),
-    "Answer the message on this basis. If it only asks about the report as it is, answer in chat and leave the report unchanged. Only for a clearly different problem open a new one: sci_report_init(title=..., question=..., new_report=true).",
+    ...answersApart(report).map(
+      ({ question, answer }) =>
+        `Not in it yet, the answer to "${short(question, 100)}": ${short(answer, 3000)}`,
+    ),
+    "Answer the message on this basis. If it only asks about the report as it is, answer in chat and leave the report unchanged. Otherwise revise the report: it is one document with the solution as it stands now, not a record of the messages. Who reads nothing else must find one consistent derivation and one answer to the whole problem. Only for a clearly different problem open a new one: sci_report_init(title=..., question=..., new_report=true).",
   ];
 }
 
@@ -1664,10 +1802,10 @@ export function formatPhase0RoutePromptContext(
 
   lines.push(
     "Structured Report Discipline (MUST follow to populate the user's live Solve Report panel):",
-    `1. ${continues ? "If the goal changes, call" : "Call"} sci_report_init(report_id="${report.reportId}", title=..., question=..., target_expression=..., known_conditions=[...], conventions=[...], assumptions_and_scope=[...])${continues ? "" : " once you frame the problem"}; conventions are the units, metric and symbols of your solution.`,
+    `1. ${continues ? "If the problem, its conditions or its scope change, call" : "Call"} sci_report_init(report_id="${report.reportId}", title=..., question=..., target_expression=..., known_conditions=[...], conventions=[...], assumptions_and_scope=[...])${continues ? "" : " once you frame the problem"}; conventions are the units, metric and symbols of your solution.`,
     "2. Execute symbolic/numerical verification & plotting via sci_run_script / sci_compute / sci_plot (using save_figure and emit_plot_spec for visual curves).",
-    `3. For each ${continues ? "new or corrected derivation/computation step" : "major derivation/computation step (step-001, step-002, ...)"}, call sci_report_upsert_step(report_id="${report.reportId}", step_id=..., title=..., method_choice_reason=..., derivation_markdown=..., equations=[...], new_assumptions=..., checks_performed=..., source_block_ids=[...], run_ids=[...]); plots and code are taken from the runs in run_ids.${continues ? ` A new step gets a new step_id, the next free one is ${nextStepId(report.steps)}. Give the step_id of an earlier step only to correct that step: with a new derivation_markdown it is written anew, keeps its title and method_choice_reason if you leave them out, and loses the equations, sources, runs and checks of the old text, so give again what still holds.` : ""}`,
-    `4. Before ending your turn${continues ? " after a change of the report" : ""}, call sci_report_finalize(report_id="${report.reportId}", final_answer_bullets=[...], final_formula_latex=..., independent_checks=[...], failed_routes=[...], open_questions=[...], candidate_method_card=...) and provide a concise executive summary in chat. Without it the report stays unfinished.${continues && report.followUps?.length && report.summary.finalAnswerBullets.length > 0 ? " The report keeps its earlier answer, and final_answer_bullets are stored below it as the answer to this message; add replace_answer=true only if the earlier answer is wrong and they replace it." : ""}`,
+    `3. ${continues ? "Change the steps that the message affects, wherever they stand: write anew each one that no longer holds as it is, under its own step_id, take out with delete=true what is superseded, and add a step only for what is new. For each" : "For each major derivation/computation step (step-001, step-002, ...)"}, call sci_report_upsert_step(report_id="${report.reportId}", step_id=..., title=..., method_choice_reason=..., derivation_markdown=..., equations=[...], new_assumptions=..., checks_performed=..., source_block_ids=[...], run_ids=[...]); plots and code are taken from the runs in run_ids. An equation without a label is numbered by its step: (2.1) is the first one of step-002.${continues ? ` A new step stands where its step_id puts it: step-002a comes after step-002, and the next free one at the end is ${nextStepId(report.steps)}. With a new derivation_markdown an earlier step keeps its title and method_choice_reason if you leave them out, and loses the equations, sources, runs and checks of the old text, so give again what still holds. Other steps refer to an equation by its label: one that stays keeps it. Read a step with sci_report_read(step_ids=[...]) before you write it anew.` : ""}`,
+    `4. Before ending your turn${continues ? " after a change of the report" : ""}, call sci_report_finalize(report_id="${report.reportId}", final_answer_bullets=[...], final_formula_latex=..., independent_checks=[...], failed_routes=[...], open_questions=[...], candidate_method_card=...) and provide a concise executive summary in chat. Without it the report stays unfinished.${continues ? " final_answer_bullets are the answer to the whole problem as it stands now and replace what the report has: take over from the earlier answers above what still holds. Say in chat which steps you have changed." : ""}`,
   );
 
   return lines.join("\n");

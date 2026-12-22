@@ -25,6 +25,7 @@ import {
   listSciReports,
   readSciReport,
   reconcileSolveReportAfterRun,
+  reportForWindow,
   reportJsonPath,
   type SciRouteOutcome,
   saveSciReport,
@@ -738,11 +739,77 @@ describe("a report that a later message continues", () => {
     expect(inBranch([before.goal.question], leftOutAt)?.steps).toMatchObject([
       { stepId: "step-001" },
     ]);
-    const html = compileSolveReportToHtml(
-      projectRoot,
-      goOn(before, "Why?").report,
+  });
+
+  test("does not show a question about it that is answered in the chat", async () => {
+    const solved = await completed();
+    // The display leaves this convention out, which does not make it another report.
+    const conventions = [{ name: "natural_units", value: "false" }];
+    const before = saveSciReport(projectRoot, {
+      ...solved,
+      goal: { ...solved.goal, conventions },
+    });
+    const { report } = goOn(before, "Why?");
+    const ended = reconcileSolveReportAfterRun(projectRoot, report.reportId, {
+      finalText: "Because",
+      executedRunIds: [],
+      before,
+    })!;
+    expect(ended).toMatchObject({
+      status: "completed",
+      followUps: [{ question: "Why?", answer: "Because", inChat: true }],
+    });
+    expect(reportForWindow(ended).followUps).toEqual([]);
+    expect(compileSolveReportToHtml(projectRoot, ended)).not.toContain("Why?");
+  });
+
+  test("shows an answer from the chat if the report has the new question but not its answer", async () => {
+    const before = await completed();
+    const use = answering(before, "And in three dimensions?");
+    await use("sci_report_init", {
+      title: "Rate",
+      question: "W in three dimensions",
+      new_report: false,
+    });
+    const ended = reconcileSolveReportAfterRun(projectRoot, before.reportId, {
+      finalText: "3W",
+      executedRunIds: [],
+      before,
+    })!;
+    expect(ended.goal.question).toBe("W in three dimensions");
+    expect(reportForWindow(ended).followUps).toMatchObject([{ answer: "3W" }]);
+  });
+
+  test("gets the other computations of a message in the last step that it has written", async () => {
+    const { use: first, stored } = openReport();
+    const step = (step_id: string) => ({
+      step_id,
+      title: "Numbers",
+      method_choice_reason: "r",
+      derivation_markdown: "W",
+    });
+    await first("sci_report_upsert_step", step("step-001"));
+    await first("sci_report_upsert_step", step("step-002"));
+    await first("sci_report_finalize", { final_answer_bullets: ["W"] });
+    const before = stored();
+    const use = answering(before, "ξ = 5?");
+    await use("sci_report_upsert_step", step("step-001a"));
+    await use("sci_report_finalize", { final_answer_bullets: ["W(5) = 2"] });
+    await fs.writeFile(
+      path.join(projectRoot, "runs", "run-5.json"),
+      JSON.stringify({ result: { status: "success" } }),
     );
-    expect(html).toMatch(/追问.*Why\?/s);
+    expect(
+      reconcileSolveReportAfterRun(projectRoot, before.reportId, {
+        finalText: "In chat",
+        executedRunIds: ["run-5"],
+        before,
+      })!.steps,
+    ).toMatchObject([
+      { stepId: "step-001", runIds: [] },
+      { stepId: "step-001a", runIds: ["run-5"] },
+      { stepId: "step-002", runIds: [] },
+    ]);
   });
 
   test("keeps equal messages apart if the answer to the one before is in a step", async () => {
@@ -777,6 +844,36 @@ describe("a report that a later message continues", () => {
       ).toBe(`Answer of ${before}`);
     }
     expect(latest.followUps).toMatchObject([{ question }, { question }]);
+  });
+
+  test("keeps equal messages apart if the one before has confirmed the answer", async () => {
+    const before = await completed();
+    let leftOutAt = "";
+    for (const [runId, step_id] of [
+      ["run-2", "step-002"],
+      ["run-3", "step-003"],
+    ] as const) {
+      leftOutAt = await sentAt();
+      const use = answering(reports()[0]!, "继续", { runId });
+      await use("sci_report_upsert_step", {
+        step_id,
+        title: "Numbers",
+        method_choice_reason: "r",
+        derivation_markdown: "W(1) = 2",
+      });
+      await use("sci_report_finalize", { final_answer_bullets: ["W"] });
+      // A run that is resumed after that has nothing left to do.
+      expect(goOn(reports()[0]!, "Go on", { runId }).report.status).toBe(
+        "completed",
+      );
+    }
+    expect(reports()[0]!.followUps).toMatchObject([
+      { steps: [{ stepId: "step-002" }] },
+      { steps: [{ stepId: "step-003" }] },
+    ]);
+    expect(
+      inBranch([before.goal.question, "继续"], leftOutAt)?.steps,
+    ).toMatchObject([{ stepId: "step-001" }, { stepId: "step-002" }]);
   });
 
   test("offers a method card that a later message brings, also after one was promoted", async () => {
@@ -859,23 +956,18 @@ describe("a report that a later message continues", () => {
       independent_checks: [{ kind: "QMC", status: "pass", detail: "0.34" }],
       open_questions: [],
     });
-    expect(finalized.structuredContent.answer_note).toContain(
-      "final_answer_bullets and final_formula_latex are stored below it",
+    expect(finalized.structuredContent.answer_note).toMatch(
+      /replaced the earlier answer of the report\. If they answer only the last message, repeat the call.*Some of the earlier independent_checks, open_questions are gone/,
     );
     expect(stored()).toMatchObject({
       status: "completed",
       summary: {
-        finalAnswerBullets: answer.finalAnswerBullets,
-        finalFormulaLatex: answer.finalFormulaLatex,
-        independentChecks: [{ kind: "limit" }, { kind: "QMC" }],
-        openQuestions: ["Radiation reaction"],
+        finalAnswerBullets: ["ξ=1 时 $W_1=0.34$。"],
+        finalFormulaLatex: "W_1 = 0.34",
+        independentChecks: [{ kind: "QMC" }],
+        openQuestions: [],
       },
-      followUps: [
-        {
-          question: "补充：ξ=1",
-          answer: expect.stringMatching(/W_1=0\.34.*[^$]\$\$W_1 = 0\.34\$\$$/s),
-        },
-      ],
+      followUps: [{ question: "补充：ξ=1", before: { summary: answer } }],
       steps: [
         {
           title: "ξ=1 时的数值",
@@ -892,15 +984,314 @@ describe("a report that a later message continues", () => {
       ],
     });
     expect(stored().steps[0]).not.toHaveProperty("checksPerformed");
+  });
 
-    // The model says so if the earlier answer was wrong.
-    await use("sci_report_finalize", {
-      final_answer_bullets: ["W is a sum over odd harmonics."],
-      replace_answer: true,
+  test("is revised by a later message: one derivation, one answer, and no question at its end", async () => {
+    const { use: first, stored } = openReport();
+    const step = (step_id: string, more: Params = {}) => ({
+      step_id,
+      title: `Title of ${step_id}`,
+      method_choice_reason: "r",
+      derivation_markdown: `Text of ${step_id}`,
+      equations: [{ latex: "a" }, { latex: "b" }],
+      ...more,
     });
-    expect(stored().summary.finalAnswerBullets).toEqual([
-      "W is a sum over odd harmonics.",
+    await first("sci_report_upsert_step", step("step-001"));
+    await first("sci_report_upsert_step", step("step-002"));
+    await first(
+      "sci_report_upsert_step",
+      step("step-003", { checks_performed: "From (1.2), 第 2 步 and f(2.1)" }),
+    );
+    await first("sci_report_finalize", {
+      final_answer_bullets: ["In one dimension W follows from (1.2)."],
+      final_formula_latex: "W",
+      open_questions: ["Radiation reaction"],
+    });
+
+    const use = answering(stored(), "Solve it in three dimensions");
+    expect(use.prompt).toContain("In one dimension W follows from (1.2).");
+    const rewritten = await use(
+      "sci_report_upsert_step",
+      step("step-001", {
+        derivation_markdown: "In three dimensions.",
+        equations: [{ latex: "q" }],
+      }),
+    );
+    expect(rewritten.structuredContent.rewritten_note).toContain(
+      "Its equations (1.2) are gone, but step-003, the summary still refer to them.",
+    );
+    await use("sci_report_upsert_step", step("step-001a"));
+    const removed = await use("sci_report_upsert_step", {
+      step_id: "step-002",
+      delete: true,
+    });
+    expect(removed.structuredContent.still_mentioned_in).toEqual(["step-003"]);
+    const finalized = await use("sci_report_finalize", {
+      final_answer_bullets: ["W holds in three dimensions."],
+    });
+    expect(finalized.structuredContent.answer_note).toMatch(
+      /repeat the call with the answer to the whole problem.*has no final_formula_latex now.*still has the earlier open_questions/,
+    );
+
+    const report = stored();
+    expect(
+      report.steps.map(({ stepId, equations }) => [
+        stepId,
+        ...equations.map(({ label }) => label),
+      ]),
+    ).toEqual([
+      ["step-001", "(1.1)"],
+      ["step-001a", "(1a.1)", "(1a.2)"],
+      ["step-003", "(3.1)", "(3.2)"],
     ]);
+    expect(report).toMatchObject({
+      status: "completed",
+      summary: {
+        finalAnswerBullets: ["W holds in three dimensions."],
+        openQuestions: ["Radiation reaction"],
+      },
+    });
+    expect(report.summary).not.toHaveProperty("finalFormulaLatex");
+    expect(reportForWindow(report).followUps).toEqual([]);
+    expect(compileSolveReportToHtml(projectRoot, report)).not.toContain(
+      "Solve it in three dimensions",
+    );
+  });
+
+  test("reads a step as it is now, in the form in which it can be stored again", async () => {
+    const { use, stored } = openReport();
+    const written = {
+      step_id: "step-001",
+      title: "Phase integral",
+      origin_kind: "literature",
+      derivation_status: "partially_checked",
+      input_premise: "A plane wave",
+      method_choice_reason: "Stationary phase",
+      derivation_markdown: "The integral is $\\pi$.",
+      equations: [{ label: "(A)", latex: "\\pi", note: "exact" }],
+      new_assumptions: "ξ ≫ 1",
+      checks_performed: "Quadrature",
+      tables: [{ title: "Values", headers: ["ξ"], rows: [["1"]] }],
+      figures: [
+        {
+          figure_id: "rate",
+          title: "Rate",
+          caption: "For a plane wave",
+          plot_spec: {
+            xAxis: { label: "ξ" },
+            yAxis: { label: "W" },
+            series: [
+              {
+                name: "W",
+                data: [
+                  [1, 0.3],
+                  [2, 0.5],
+                ],
+              },
+            ],
+          },
+        },
+      ],
+    };
+    await use("sci_report_upsert_step", { ...written, title: "Old title" });
+    await use("sci_report_upsert_step", written);
+    await use("sci_report_upsert_step", { ...written, step_id: "step-002" });
+    await fs.writeFile(
+      path.join(projectRoot, "runs", "run-5.json"),
+      JSON.stringify({ result: { status: "success" } }),
+    );
+    const answer = {
+      final_answer_bullets: ["W"],
+      independent_checks: [
+        { kind: "QMC", status: "pass", detail: "0.34", run_id: "run-5" },
+      ],
+      failed_routes: ["Saddle point"],
+    };
+    await use("sci_report_finalize", answer);
+    const before = stored();
+    const read = async (args: Params) =>
+      (await use("sci_report_read", args)).structuredContent;
+
+    const one = await read({ step_ids: ["step-001", "step-007"] });
+    expect(one).toMatchObject({
+      steps: [written],
+      unknown_step_ids: ["step-007"],
+      step_ids: ["step-001", "step-002"],
+    });
+    expect(one).not.toHaveProperty("final_answer_bullets");
+    const all = await read({});
+    expect(all).toMatchObject({
+      title: before.title,
+      question: before.goal.question,
+      steps: [written, { step_id: "step-002" }],
+      ...answer,
+    });
+    await use("sci_report_upsert_step", (one.steps as Params[])[0]!);
+    const { final_answer_bullets, independent_checks } = all;
+    await use("sci_report_finalize", {
+      final_answer_bullets,
+      independent_checks,
+    });
+    expect(stored()).toMatchObject({
+      steps: before.steps,
+      summary: before.summary,
+    });
+
+    // A long report comes in parts, each with whole steps.
+    const long = { ...written, derivation_markdown: "x".repeat(30_000) };
+    for (const step_id of ["step-001", "step-002"])
+      await use("sci_report_upsert_step", { ...long, step_id });
+    expect(await read({})).toMatchObject({
+      steps: [{ step_id: "step-001" }],
+      not_shown: ["step-002"],
+    });
+    expect(await read({ step_ids: ["step-002"] })).toMatchObject({
+      steps: [{ ...long, step_id: "step-002" }],
+    });
+  });
+
+  test("puts a new step where its step_id says, and the next one at the end", async () => {
+    const { use, stored } = openReport();
+    const write = (step_id: string, more: Params = {}) =>
+      use("sci_report_upsert_step", {
+        step_id,
+        title: "t",
+        method_choice_reason: "r",
+        derivation_markdown: "d",
+        ...more,
+      });
+    for (const step_id of ["step-001", "step-numbers", "step-010", "step-009"])
+      await write(step_id);
+    for (const step_id of ["step-002", "step-009b", "step-009a", "appendix"])
+      await write(step_id);
+    // One that exists stays where it is, and an equation gets a number that is free.
+    await write("step-010", {
+      title: "Corrected",
+      equations: [
+        { label: "(10.1)", latex: "a" },
+        { latex: "new" },
+        { label: "(10.2)", latex: "b" },
+        { latex: "new too" },
+      ],
+    });
+    expect(
+      stored()
+        .steps.find(({ stepId }) => stepId === "step-010")!
+        .equations.map(({ label }) => label),
+    ).toEqual(["(10.1)", "(10.3)", "(10.2)", "(10.4)"]);
+    expect(stored().steps.map(({ stepId }) => stepId)).toEqual([
+      "step-001",
+      "step-numbers",
+      "step-002",
+      "step-009",
+      "step-009a",
+      "step-009b",
+      "step-010",
+      "appendix",
+    ]);
+    expect(answering(stored(), "And ξ = 5?").prompt).toContain(
+      "the next free one at the end is step-011",
+    );
+  });
+
+  test.each([
+    ["By step-002", true],
+    ["代入第 2 步的结果", true],
+    ["见步骤 2", true],
+    ["Steps 2 and 3", true],
+    ["In (2.1)", true],
+    ["In step-0021, 第 12 步, step 20 and J(2.1)", false],
+  ])(
+    "tells that a step refers to one that is removed: %s",
+    async (text, does) => {
+      const { use } = openReport();
+      for (const [step_id, derivation_markdown] of [
+        ["step-001", text],
+        ["step-002", "d"],
+      ])
+        await use("sci_report_upsert_step", {
+          step_id,
+          title: "t",
+          method_choice_reason: "r",
+          derivation_markdown,
+          equations: [{ latex: "a" }],
+        });
+      const removed = await use("sci_report_upsert_step", {
+        step_id: "step-002",
+        delete: true,
+      });
+      expect(removed.structuredContent.still_mentioned_in).toEqual(
+        does ? ["step-001"] : undefined,
+      );
+    },
+  );
+
+  test("tells that its answer refers to an equation that is removed, however it is written", async () => {
+    const { use } = openReport();
+    for (const label of ["(2.1)", "(\\ast)"])
+      await use("sci_report_upsert_step", {
+        step_id: label === "(2.1)" ? "step-001" : "step-002",
+        title: "t",
+        method_choice_reason: "r",
+        derivation_markdown: "d",
+        equations: [{ latex: "a", label }],
+      });
+    await use("sci_report_finalize", {
+      final_answer_bullets: ["First\n(2.1) holds", "W by $(\\ast)$"],
+    });
+    for (const step_id of ["step-001", "step-002"])
+      expect(
+        (await use("sci_report_upsert_step", { step_id, delete: true }))
+          .structuredContent.still_mentioned_in,
+      ).toEqual(["the summary"]);
+  });
+
+  test("shows what an earlier version stored below its answer until one answer takes that in", async () => {
+    const { followUps: _, ...report } = await completed();
+    const before = saveSciReport(projectRoot, {
+      ...report,
+      steps: report.steps.map((step) => ({
+        ...step,
+        equations: [
+          { latex: "a" },
+          { latex: "b", label: "(B)" },
+          { latex: "c" },
+        ],
+      })),
+      followUps: [
+        { question: "ξ = 5?", answer: "W(5) = 2" },
+        { question: "Why?", answer: "Said in the chat", inChat: true },
+        {
+          // That version could replace the answer of the report and leave those below it.
+          question: "The sign is wrong",
+          before: {
+            ...report,
+            summary: { ...report.summary, finalAnswerBullets: ["-W"] },
+          },
+        },
+      ],
+    });
+    const shown = () =>
+      reportForWindow(reports()[0]!).followUps!.map(({ answer }) => answer);
+    expect(shown()).toEqual(["W(5) = 2"]);
+    expect(compileSolveReportToHtml(projectRoot, before)).toMatch(
+      /追问.*ξ = 5\?.*W\(5\) = 2/s,
+    );
+
+    const use = answering(before, "ξ = 9?");
+    expect(use.prompt).toContain('the answer to "ξ = 5?": W(5) = 2');
+    expect(use.prompt).not.toContain("Said in the chat");
+    // Other steps refer to these numbers, which only the display gave them.
+    expect(reports()[0]!.steps[0]!.equations).toMatchObject([
+      { label: "(1)" },
+      { label: "(B)" },
+      { label: "(3)" },
+    ]);
+    expect(shown()).toEqual(["W(5) = 2"]);
+    await use("sci_report_finalize", {
+      final_answer_bullets: ["W(5) = 2 and W(9) = 3"],
+    });
+    expect(shown()).toEqual([]);
   });
 
   test("takes a corrected text for an earlier step without its title and reason", async () => {
@@ -947,25 +1338,20 @@ describe("a report that a later message continues", () => {
     );
   });
 
-  test("has the new answer once if the model says only the second time that it replaces the earlier one", async () => {
+  test("has the last answer of a message that is finalized twice", async () => {
     const use = answering(await completed(), "The factor is wrong");
-    const answer = { final_answer_bullets: ["2W"] };
-    const kept = await use("sci_report_finalize", answer);
-    expect(kept.structuredContent.answer_note).toMatch(
-      /keeps its earlier answer.*replace_answer=true/,
-    );
-    const replacing = { ...answer, replace_answer: true };
-    // Once replaced, the earlier answer does not come back with a call that leaves this out.
-    for (const [args, note] of [
-      [replacing, /replaced the earlier answer.*stored below it is gone/],
-      [answer, /replaced the earlier answer/],
-    ] as const) {
-      const replaced = await use("sci_report_finalize", args);
+    for (const bullet of ["2W", "The rate is 2W for every ξ"]) {
+      await use("sci_report_finalize", {
+        final_answer_bullets: [bullet],
+        ...(bullet === "2W" && { final_formula_latex: "2W" }),
+      });
       const [report] = reports();
-      expect(report!.summary.finalAnswerBullets).toEqual(["2W"]);
+      expect(report!.summary).toMatchObject({
+        finalAnswerBullets: [bullet],
+        finalFormulaLatex: "2W",
+      });
       expect(report!.followUps).toHaveLength(1);
       expect(report!.followUps![0]).not.toHaveProperty("answer");
-      expect(replaced.structuredContent.answer_note).toMatch(note);
     }
     // The message has its answer, so the same words are another message.
     const again = goOn(reports()[0]!, "The factor is wrong", {
@@ -992,7 +1378,6 @@ describe("a report that a later message continues", () => {
     const { structuredContent } = await use("sci_report_finalize", {
       final_answer_bullets: ["There is no finite W."],
       open_questions: [],
-      replace_answer: true,
     });
     expect(stored().summary).toMatchObject({
       finalAnswerBullets: ["There is no finite W."],
@@ -1003,6 +1388,25 @@ describe("a report that a later message continues", () => {
     expect(structuredContent.answer_note).toMatch(
       /replaced the earlier answer.*has no final_formula_latex now.*still has the earlier independent_checks,/,
     );
+  });
+
+  test("keeps a formula that its message has given when that finalizes again", async () => {
+    const { use: first, stored } = openReport();
+    const answer = { final_answer_bullets: ["W follows from the formula."] };
+    await first("sci_report_finalize", {
+      ...answer,
+      final_formula_latex: "W = 1",
+    });
+    const use = answering(stored(), "A factor of 2 is missing");
+    await use("sci_report_finalize", {
+      ...answer,
+      final_formula_latex: "W = 2",
+    });
+    await use("sci_report_finalize", { ...answer, open_questions: ["Spin"] });
+    expect(stored().summary).toMatchObject({
+      finalFormulaLatex: "W = 2",
+      openQuestions: ["Spin"],
+    });
   });
 
   test("tells the model what of the header of the earlier messages it replaced", async () => {
@@ -1163,10 +1567,7 @@ describe("a report that a later message continues", () => {
       step("step-003", "-W(1) = -2"),
     ])
       await second("sci_report_upsert_step", args);
-    await second("sci_report_finalize", {
-      final_answer_bullets: ["-W"],
-      replace_answer: true,
-    });
+    await second("sci_report_finalize", { final_answer_bullets: ["-W"] });
     const [latest] = reports();
     expect(latest!.steps).toHaveLength(3);
 
