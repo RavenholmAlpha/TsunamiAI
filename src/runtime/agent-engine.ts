@@ -8,7 +8,10 @@ import type {
   RunSummary,
   Session,
 } from "../shared/contracts.js";
-import { normalizeThinkingLevel } from "../shared/contracts.js";
+import {
+  contextWindowOf,
+  normalizeThinkingLevel,
+} from "../shared/contracts.js";
 import { explainProviderError } from "../shared/provider-error.js";
 import type { SciSolveReport } from "../shared/sci-report-contracts.js";
 import {
@@ -724,7 +727,7 @@ export class AgentEngine {
       editingTools: toolsEnabled,
     });
     if (session.contextMode === "smooth") {
-      if (!this.smooth || !provider.contextWindow)
+      if (!this.smooth || !contextWindowOf(provider))
         throw new Error(
           "SmoothContext controller or model context window is missing",
         );
@@ -1422,6 +1425,7 @@ export class AgentEngine {
     const configuredThinking = normalizeThinkingLevel(settings.thinkingLevel);
     const thinkingLevel: EngineThinkingLevel | undefined =
       configuredThinking === "auto" ? undefined : configuredThinking;
+    const contextWindow = contextWindowOf(provider);
     const adapter = new EngineAdapter({
       projectRoot: cwd,
       ...(thinkingLevel ? { thinkingLevel } : {}),
@@ -1441,15 +1445,14 @@ export class AgentEngine {
       },
       sessionDir: path.join(this.dataDir, "engine", session.id, "sessions"),
       sessionId: session.id,
-      ...(session.contextMode === "smooth" &&
-      this.smooth &&
-      provider.contextWindow
+      ...(session.contextMode === "smooth" && this.smooth && contextWindow
         ? {
             smoothProjection: {
               stateFile: this.smooth.getStatus().stateFile,
-              contextWindow: provider.contextWindow,
+              contextWindow,
               outputReserve: 8192,
-              windowTurns: Math.max(5, this.smooth.getStatus().keepTurns + 32),
+              // One run may take hundreds of small steps. Their size counts, not their number.
+              windowTurns: Number.MAX_SAFE_INTEGER,
             },
           }
         : {}),
@@ -1561,8 +1564,11 @@ export class AgentEngine {
           // while it reports progress, but a silent Engine fails closed instead of
           // hanging the session forever.
           idleTimeoutMs: 10 * 60_000,
-          onEvent: (event) =>
-            this.mapEngineEvent(event, projectId, session.id, runId, hostTools),
+          onEvent: (event) => {
+            this.mapEngineEvent(event, projectId, session.id, runId, hostTools);
+            if (session.contextMode === "smooth" && event.type === "turn_end")
+              this.summarizeDuringRun(event.raw.message);
+          },
         });
         await this.drainToolEvidence();
         allEvents.push(...result.events);
@@ -1676,6 +1682,18 @@ export class AgentEngine {
       this.store.getSettings().language,
     );
     return `${what}${advice}\n\n${failure}`;
+  }
+
+  /** Tells the smooth mode how large the request was that the model has just answered. */
+  private summarizeDuringRun(answer: unknown): void {
+    const { usage, timestamp } = answer as {
+      usage?: { totalTokens?: number };
+      timestamp?: number;
+    };
+    void this.smooth
+      ?.onStep(usage?.totalTokens ?? 0, timestamp ?? 0)
+      // The run does not depend on it, and the next step tries again.
+      .catch(() => undefined);
   }
 
   private mapEngineEvent(

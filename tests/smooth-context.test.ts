@@ -875,6 +875,88 @@ describe("smooth context round budget", () => {
   });
 });
 
+describe("smooth context during a run", () => {
+  it("starts with the size the model reports, and leaves the request whole meanwhile", async () => {
+    const setup = await harness({ triggerTokens: 90_000 });
+    await setup.controller.start();
+    await setup.controller.onStep(89_999, 1);
+    expect(setup.calls).toHaveLength(0);
+
+    await setup.controller.onStep(90_000, 2);
+    await setup.controller.onStep(95_000, 3);
+    expect(setup.calls).toHaveLength(1);
+    const { stateFile } = setup.controller.getStatus();
+    expect(await readState(stateFile)).toMatchObject({
+      summary: "",
+      pending: { duringRun: true },
+    });
+
+    setup.calls[0]?.resolve("SUMMARY_MARKER");
+    await setup.controller.waitForIdle();
+    const state = await readState(stateFile);
+    expect(state.summary).toBe("SUMMARY_MARKER");
+    expect(state).not.toHaveProperty("pending");
+  });
+
+  it("does not count a request from before the last summary", async () => {
+    let clock = 1_000;
+    const setup = await harness({ triggerTokens: 90_000, now: () => clock });
+    await setup.controller.start();
+    await setup.controller.onStep(90_000, 900);
+    clock = 2_000;
+    setup.calls[0]?.resolve("SUMMARY_MARKER");
+    await setup.controller.waitForIdle();
+
+    await setup.controller.onStep(95_000, 1_999);
+    expect(eventsOf(setup.events, "skipped")).toEqual([]);
+    // Evaluated, but there is nothing new to summarize yet.
+    await setup.controller.onStep(95_000, 2_001);
+    expect(eventsOf(setup.events, "skipped").at(-1)?.reason).toBe(
+      "prefix-unchanged",
+    );
+  });
+
+  it("tries a failed summary again after a pause that doubles", async () => {
+    let clock = 1_000;
+    const setup = await harness({ now: () => clock, retryAfterMs: 60_000 });
+    await setup.controller.start();
+    const attempts = async (at: number) => {
+      clock = at;
+      await setup.controller.prepareForTurn();
+      return setup.calls.length;
+    };
+    const fail = async () => {
+      setup.calls.at(-1)?.reject(new Error("offline"));
+      expect((await setup.controller.waitForIdle()).degraded).toBe(true);
+    };
+
+    expect(await attempts(1_000)).toBe(1);
+    await fail();
+    expect(await attempts(60_999)).toBe(1);
+    expect(await attempts(61_000)).toBe(2);
+    expect(setup.controller.getStatus().degraded).toBe(false);
+    await fail();
+    expect(await attempts(180_999)).toBe(2);
+    expect(await attempts(181_000)).toBe(3);
+    setup.calls.at(-1)?.resolve("SUMMARY_MARKER");
+    expect(await setup.controller.waitForIdle()).toMatchObject({
+      completedRounds: 1,
+      degraded: false,
+      failure: null,
+    });
+  });
+
+  it("begins no round after it was stopped", async () => {
+    const setup = await harness({ triggerTokens: 90_000 });
+    await setup.controller.start();
+    const step = setup.controller.onStep(90_000, 1);
+    await setup.controller.stop();
+    expect(setup.calls).toHaveLength(0);
+    await step;
+    expect(setup.calls).toHaveLength(0);
+  });
+});
+
 describe("smooth context recovery", () => {
   it("resumes the published cutoff from the state file after a restart", async () => {
     const setup = await harness();

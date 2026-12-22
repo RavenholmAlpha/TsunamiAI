@@ -9,6 +9,7 @@ import {
   zstdDecompressSync,
 } from "node:zlib";
 import { afterEach, expect, it } from "vitest";
+import { HostClient } from "../src/desktop/host-client.js";
 import { RuntimeHost } from "../src/runtime/host.js";
 import type { SmoothContextController } from "../src/runtime/smooth-context.js";
 import type { ProviderConfig } from "../src/shared/contracts.js";
@@ -305,6 +306,8 @@ interface SmoothFixture {
  */
 async function setupSmoothCodex(options: {
   holdSummary: boolean;
+  /** Leaves the window of the model empty, as it is after a ChatGPT login. */
+  noWindow?: boolean;
 }): Promise<SmoothFixture> {
   const root = await fs.mkdtemp(
     path.join(os.tmpdir(), "tsunami-smooth-oauth-"),
@@ -329,7 +332,7 @@ async function setupSmoothCodex(options: {
     protocol: "openai-codex",
     baseUrl: codex.baseUrl,
     modelId: "gpt-5.6-luna",
-    contextWindow: 32_000,
+    ...(options.noWindow ? {} : { contextWindow: 32_000 }),
     credentialRef: CODEX_CREDENTIAL_REF,
     capabilities: {
       tools: true,
@@ -487,6 +490,44 @@ it("summarizes a Smooth session through a temporary ChatGPT OAuth Engine process
     type: "oauth",
     refresh: "fixture-refresh",
     access: CODEX_ACCESS_TOKEN,
+  });
+}, 90_000);
+
+it("works for a ChatGPT model whose window nobody has entered", async () => {
+  const { host, codex, controller, sessionId } = await setupSmoothCodex({
+    holdSummary: true,
+    noWindow: true,
+  });
+  // It is not saved as if the user had entered it: another model of the login has another one.
+  expect(host.store.listProviders()[0]).not.toHaveProperty("contextWindow");
+  const client = new HostClient(host.dataDir);
+  try {
+    await client.connect();
+    expect(
+      await client.request("sessionContext", {
+        sessionId,
+        providerId: "codex-fixture",
+      }),
+    ).toMatchObject({ contextWindow: 272_000 });
+  } finally {
+    client.close();
+  }
+
+  await controller.onStep(158_283, Date.now());
+  expect(controller.getStatus().pending).toBe(false);
+  await controller.onStep(158_284, Date.now());
+  const { pending, pendingUntil } = controller.getStatus();
+  expect(pending).toBe(true);
+  // A model that thinks first needs minutes for a long past.
+  expect((pendingUntil ?? 0) - Date.now()).toBeGreaterThan(5 * 60_000);
+
+  expect(
+    await waitUntil(() => codex.summaryRequests().length === 1, 30_000),
+  ).toBe(true);
+  codex.release();
+  expect(await controller.waitForIdle()).toMatchObject({
+    completedRounds: 1,
+    failure: null,
   });
 }, 90_000);
 

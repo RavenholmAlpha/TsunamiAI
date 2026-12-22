@@ -342,7 +342,7 @@ export type SmoothFailureReason =
 export type SmoothTriggerBudget = number | (() => number);
 
 /** Which entry point asked for the trigger evaluation. */
-export type SmoothEvaluateSource = "prepare" | "settled";
+export type SmoothEvaluateSource = "prepare" | "settled" | "step";
 
 /** Events the controller reports. They never carry the summary text itself. */
 export type SmoothContextEvent =
@@ -444,7 +444,7 @@ export interface SmoothContextStatus {
   /** Generation counter; the last round that ran is generation. */
   generation: number;
   completedRounds: number;
-  /** True after a failure, until the host calls start() again. */
+  /** True after a failure, until the host calls start() again or the next attempt begins. */
   degraded: boolean;
   failure: SmoothFailure | null;
   /** Most recent skipped evaluation, or null when none was skipped yet. */
@@ -483,6 +483,11 @@ export interface SmoothContextCommonOptions {
   triggerRatio?: number;
   /** Budget for one round, enforced with a real setTimeout. */
   summaryTimeoutMs?: number;
+  /**
+   * How long after a failed round the next one may begin. Twice as long after each further failure.
+   * Unset means never: only start() re-arms the controller.
+   */
+  retryAfterMs?: number;
   /**
    * Optional cap on the merged summary. Undefined means no cap: the controller
    * never truncates a summary, because truncating silently hides messages the
@@ -546,6 +551,8 @@ export interface SmoothStateFilePending {
   startedAt: number;
   /** After this instant the projection stops honouring the provisional window. */
   deadline: number;
+  /** Set by a round that began during a run: the request keeps the frozen prefix meanwhile. */
+  duringRun?: true;
 }
 
 /** The state file, as written by this controller. */
@@ -1171,6 +1178,7 @@ export class SmoothContextController {
   /** Budget source; read at every evaluation so a model switch is followed. */
   private readonly triggerBudget: () => number;
   private readonly timeoutMs: number;
+  private readonly retryAfterMs: number;
   private readonly maxSummaryChars: number | undefined;
   private readonly onEvent: ((event: SmoothContextEvent) => void) | undefined;
   private readonly now: () => number;
@@ -1211,6 +1219,11 @@ export class SmoothContextController {
   private generation = 0;
   private completedRounds = 0;
   private degraded = false;
+  /** Failed rounds in a row, and when the next one may begin. */
+  private failures = 0;
+  private retryAt = 0;
+  private publishedAt = 0;
+  private evaluating: Promise<unknown> = Promise.resolve();
   private failure: SmoothFailure | null = null;
   private lastSkip: SmoothSkip | null = null;
   private stopped = false;
@@ -1247,6 +1260,7 @@ export class SmoothContextController {
     this.keepTurns = keepTurns;
     this.triggerBudget = resolveTriggerBudget(options);
     this.timeoutMs = timeoutMs;
+    this.retryAfterMs = options.retryAfterMs ?? Number.POSITIVE_INFINITY;
     this.maxSummaryChars = options.maxSummaryChars;
     this.onEvent = options.onEvent;
     this.now = options.now ?? (() => Date.now());
@@ -1263,6 +1277,7 @@ export class SmoothContextController {
     this.stopped = false;
     this.started = true;
     this.degraded = false;
+    this.failures = 0;
     this.failure = null;
     const resumed = await this.loadState();
     if (this.stalePending) {
@@ -1306,12 +1321,33 @@ export class SmoothContextController {
   }
 
   /**
+   * Call after every step of the model inside a run, with the tokens it reported for the request
+   * and its answer, or 0, and the time it was asked. One run can fill the window several times over,
+   * and nothing else compacts it.
+   */
+  async onStep(usedTokens: number, askedAt: number): Promise<void> {
+    const triggerTokens = this.currentTriggerTokens();
+    if (
+      triggerTokens === null ||
+      (usedTokens > 0 && usedTokens < triggerTokens) ||
+      // That request still carried what the last summary stands for now.
+      askedAt <= this.publishedAt ||
+      this.round ||
+      (this.degraded && this.now() < this.retryAt)
+    )
+      return;
+    await this.evaluate("step", usedTokens);
+  }
+
+  /**
    * Abort the in-flight round and disarm. Idempotent. Nothing is written and
    * the last published state stays valid; start() re-arms the controller.
    */
   async stop(): Promise<void> {
     if (this.stopped) return;
     this.stopped = true;
+    // An evaluation that is still reading the transcript begins no round any more.
+    await this.evaluating;
     const round = this.round;
     const pending = round !== undefined;
     if (round) {
@@ -1399,8 +1435,21 @@ export class SmoothContextController {
     }
   }
 
-  private async evaluate(
+  /** One at a time: a step may end while another evaluation is still reading the transcript. */
+  private evaluate(
     source: SmoothEvaluateSource,
+    usedTokens = 0,
+  ): Promise<SmoothContextStatus> {
+    const evaluation = this.evaluating.then(() =>
+      this.evaluateNow(source, usedTokens),
+    );
+    this.evaluating = evaluation.catch(() => undefined);
+    return evaluation;
+  }
+
+  private async evaluateNow(
+    source: SmoothEvaluateSource,
+    usedTokens: number,
   ): Promise<SmoothContextStatus> {
     if (this.stopped) {
       this.skip(source, "stopped", "the controller is stopped");
@@ -1421,6 +1470,10 @@ export class SmoothContextController {
       return this.getStatus();
     }
     const read = await this.readBranch();
+    if (this.stopped) {
+      this.skip(source, "stopped", "the controller is stopped");
+      return this.getStatus();
+    }
     if (!read.ok) {
       // Fail closed: no transcript that can be proven to be this session's is a
       // reason to do nothing, never a reason to summarize the wrong branch.
@@ -1430,9 +1483,9 @@ export class SmoothContextController {
     }
     this.sessionFile = read.file;
     this.estimate = this.estimateFor(read.entries);
-    if (this.degraded) {
-      // The host owns the decision after a failure: the controller does not
-      // retry on its own and never replays the history instead.
+    if (this.degraded && this.now() < this.retryAt) {
+      // The host owns the decision after a failure: the controller retries only
+      // after the pause it was given and never replays the history instead.
       this.skip(
         source,
         "degraded",
@@ -1456,7 +1509,7 @@ export class SmoothContextController {
       return this.getStatus();
     }
     this.resolvedTrigger = triggerTokens;
-    if (this.estimate.tokens < triggerTokens) {
+    if (Math.max(this.estimate.tokens, usedTokens) < triggerTokens) {
       this.skip(
         source,
         "below-trigger",
@@ -1547,6 +1600,7 @@ export class SmoothContextController {
       pendingDeadline: null,
     };
     this.round = round;
+    this.degraded = false;
     const published = await this.publishPending(source, round, snapshot);
     this.emit({
       kind: "triggered",
@@ -1592,6 +1646,7 @@ export class SmoothContextController {
       cutoffEntryId: snapshot.cutoffEntryId,
       startedAt,
       deadline,
+      ...(source === "step" ? { duringRun: true } : {}),
     };
     const state: SmoothStateFile = {
       phase: "transition",
@@ -1945,6 +2000,8 @@ export class SmoothContextController {
     this.coveredEntryId = snapshot.cutoffEntryId;
     this.publishedPhase = "transition";
     this.completedRounds += 1;
+    this.publishedAt = this.now();
+    this.failures = 0;
     this.failure = null;
     this.estimate = this.estimateFor(fresh.entries);
     this.emit({
@@ -2023,7 +2080,11 @@ export class SmoothContextController {
     degraded = true,
   ): void {
     this.failure = { reason, detail, at: this.now() };
-    if (degraded) this.degraded = true;
+    if (degraded) {
+      this.degraded = true;
+      this.retryAt = this.now() + this.retryAfterMs * 2 ** this.failures;
+      this.failures += 1;
+    }
     this.emit({
       kind: "failed",
       source,

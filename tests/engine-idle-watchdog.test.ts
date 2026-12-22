@@ -46,18 +46,27 @@ process.stdin.on("data", (chunk) => {
     }
     if (parsed && typeof parsed.id === "string") {
       // Accept every command, then report no further activity at all.
-      process.stdout.write(JSON.stringify({ type: "response", id: parsed.id, success: true }) + "\\n");
+      const accept = () => report({ type: "response", id: parsed.id, success: true });
+      if (parsed.type === "prompt") onPrompt(accept);
+      else accept();
     }
   }
 });
 // Keep the process alive with no further output.
 setInterval(() => {}, 1000);
+function report(event) {
+  process.stdout.write(JSON.stringify(event) + "\\n");
+}
 `;
 
-async function makeSilentEngineRoot(): Promise<string> {
+async function makeSilentEngineRoot(onPrompt = "accept()"): Promise<string> {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "tsunami-idle-engine-"));
   roots.push(root);
-  await fs.writeFile(path.join(root, "rpc-entry.js"), SILENT_PI, "utf8");
+  await fs.writeFile(
+    path.join(root, "rpc-entry.js"),
+    `${SILENT_PI}\nfunction onPrompt(accept) {${onPrompt}}\n`,
+    "utf8",
+  );
   return root;
 }
 
@@ -143,4 +152,72 @@ it("does not count the time in which the Host works on a tool call", async () =>
     clearTimeout(work);
     await adapter.dispose();
   }
+}, 60_000);
+
+/** How a run ends with an Engine that is told what to do with its second prompt. */
+async function runWith(onPrompt: string) {
+  const engineRoot = await makeSilentEngineRoot(`
+    if (!globalThis.hasStarted) {
+      globalThis.hasStarted = true;
+      accept();
+      report({ type: "agent_settled" });
+      return;
+    }
+    ${onPrompt}`);
+  const projectRoot = await fs.mkdtemp(
+    path.join(os.tmpdir(), "tsunami-idle-proj-"),
+  );
+  roots.push(projectRoot);
+  const adapter = new EngineAdapter({
+    projectRoot,
+    engineRoot,
+    model: {
+      protocol: "openai-chat",
+      baseUrl: "http://127.0.0.1:1/v1",
+      modelId: "fixture",
+      apiKey: "sk-fixture",
+    },
+    persistSession: false,
+    enableTools: false,
+  });
+  try {
+    // The time that its process takes to start is not measured.
+    await adapter.run({ message: "hello", timeoutMs: 30_000 });
+    const { events, error } = await adapter.run({
+      message: "hello",
+      timeoutMs: 1_000,
+      idleTimeoutMs: 1_000,
+    });
+    return { events: events.map(({ type }) => type), error };
+  } finally {
+    await adapter.dispose();
+  }
+}
+
+it("gives Engine more time, but not any time, to write the summary of a compaction", async () => {
+  const start = 'report({ type: "compaction_start" });';
+  const end = (then = "") =>
+    `setTimeout(() => { report({ type: "compaction_end" }); ${then} }, 4000);`;
+  // Engine compacts during a run, or before it accepts the prompt.
+  const [during, endless, before, neverAccepted] = await Promise.all([
+    runWith(`accept(); ${start} ${end()}`),
+    runWith(`accept(); ${start}`),
+    runWith(`${start} ${end("accept();")}`),
+    runWith(start),
+  ]);
+  const events = ["compaction_start", "compaction_end"];
+  // The silence after it counts as before.
+  expect(during).toEqual({
+    events,
+    error: expect.stringContaining("no activity for 1s"),
+  });
+  expect(before).toEqual(during);
+  expect(endless).toEqual({
+    events: ["compaction_start"],
+    error: expect.stringContaining("no activity for 6s"),
+  });
+  expect(neverAccepted).toEqual({
+    events: ["compaction_start"],
+    error: "Timed out waiting for Engine RPC response to prompt",
+  });
 }, 60_000);

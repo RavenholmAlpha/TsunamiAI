@@ -690,7 +690,6 @@ it("compacts a smooth session in the background, publishes the checkpoint, proje
   expect(bridge).toContain('<smooth-context phase="transition"');
   expect(bridge).toContain(SUMMARY_MARKER);
   expect(bridge).toContain('dropped-turns="2"');
-  expect(bridge).toContain('kept-turns="6"');
   const projectedText = requestText(projectedRequest);
   expect(projectedText).not.toContain("SEED_TURN_1");
   expect(projectedText).not.toContain("SEED_TURN_2");

@@ -105,8 +105,17 @@ export type SmoothProjectionVerdict =
       budgetTokens: number;
       pending: boolean;
       pendingExpired: boolean;
+      /** The request is too large, but a summary is being written that can make room for it. */
+      waits?: boolean;
     }
-  | { status: "refused"; reason: string; pendingExpired?: boolean };
+  | {
+      status: "refused";
+      reason: string;
+      pendingExpired?: boolean;
+      /** Set when the request is too large. */
+      estimatedTokens?: number;
+      waits?: boolean;
+    };
 
 /** Surface of the generated extension module used by the adapter preflight. */
 export interface SmoothProjectionModule {
@@ -573,9 +582,9 @@ function buildBridge(state, facts) {
     lines.push("</summary>");
   }
   lines.push(
-    '<projection kept-turns="' +
-      String(facts.keptTurns) +
-      '" dropped-turns="' +
+    // Only what stays the same until the next summary: a provider reads a request again from the
+    // first difference on, and this is its beginning.
+    '<projection dropped-turns="' +
       String(facts.coveredTurns) +
       '" dropped-messages="' +
       String(facts.coveredMessages) +
@@ -614,6 +623,7 @@ function readPending(raw) {
       windowTurns: raw.windowTurns,
       startedAt: typeof raw.startedAt === "number" ? raw.startedAt : undefined,
       deadline: raw.deadline,
+      duringRun: raw.duringRun === true,
     },
   };
 }
@@ -651,6 +661,18 @@ function readState(raw) {
     return {
       ok: false,
       reason: "a transition state file requires cutoffTimestamp or a pending block",
+    };
+  // Such a round leaves nothing out before its summary is there: see evaluateRequest.
+  if (pending !== undefined && pending.duringRun)
+    return {
+      ok: true,
+      state: {
+        phase: cutoffTimestamp === undefined ? "global" : parsed.phase,
+        summary: parsed.summary,
+        cutoffTimestamp: cutoffTimestamp,
+        pending: undefined,
+        summaryUntil: pending.deadline,
+      },
     };
   return {
     ok: true,
@@ -747,7 +769,6 @@ function buildProjection(messages, state, now) {
 
   const budgetTokens = CONFIG.contextWindow - CONFIG.outputReserve;
   const bridge = buildBridge(state, {
-    keptTurns: keptTurns,
     coveredTurns: coveredTurns,
     pendingTurns: pendingTurns,
     coveredMessages: coveredMessages,
@@ -776,6 +797,7 @@ function buildProjection(messages, state, now) {
   if (totalTokens > budgetTokens)
     return {
       ok: false,
+      totalTokens: totalTokens,
       reason:
         "projected request is over budget (" +
         String(totalTokens) +
@@ -882,8 +904,18 @@ async function evaluateSmoothProjection(messages, now) {
     };
   }
   if (!attempt.ok) {
-    if (attempt.noChange) return unprojected(attempt.reason, expired);
-    return { status: "refused", reason: attempt.reason, pendingExpired: expired };
+    const waits = at <= state.summaryUntil;
+    if (attempt.noChange) {
+      const verdict = unprojected(attempt.reason, expired);
+      return { ...verdict, waits: waits && verdict.estimatedTokens > budgetTokens };
+    }
+    return {
+      status: "refused",
+      reason: attempt.reason,
+      pendingExpired: expired,
+      estimatedTokens: attempt.totalTokens,
+      waits: waits && attempt.totalTokens !== undefined,
+    };
   }
   log(
     "projected " +
@@ -916,6 +948,52 @@ async function evaluateSmoothProjection(messages, now) {
   };
 }
 
+// Tokens of the last request with its answer, as the model reported them, and what came after it.
+function reportedSize(messages) {
+  let size = 0;
+  for (let index = messages.length - 1; index >= 0; index -= 1) {
+    const message = messages[index];
+    // An answer that was cancelled has the size 0.
+    if (isRecord(message) && isRecord(message.usage) && message.usage.totalTokens > 0)
+      return size + message.usage.totalTokens;
+    size += estimateMessage(message);
+  }
+  return 0;
+}
+
+async function isSummaryComing() {
+  try {
+    const parsed = readState(await fs.readFile(CONFIG.stateFile, "utf8"));
+    return parsed.ok && Date.now() <= parsed.state.summaryUntil;
+  } catch {
+    return false;
+  }
+}
+
+// While a summary is written during a run, the request keeps its past, as the task the agent is
+// working on is part of it. Only one that leaves less than a fifth of the room waits for the
+// summary: a single step can fill that. A round always ends, and its deadline ends the waiting even
+// when the Host is gone.
+async function evaluateRequest(messages, signal) {
+  const verdict = await evaluateSmoothProjection(messages);
+  const limit = 0.8 * (CONFIG.contextWindow - CONFIG.outputReserve);
+  const reported = reportedSize(messages);
+  const isLarge = (reported || verdict.estimatedTokens || 0) >= limit;
+  // Without a projection Engine would send even what is summarized already.
+  const isRefused = verdict.status === "refused" && verdict.waits;
+  if (!isLarge && !isRefused) return verdict;
+  // The Host learns only now how large the last request was, and may still be about to begin.
+  let patience = reported < limit ? 0 : Date.now() + 2000;
+  while (!(signal && signal.aborted)) {
+    if (await isSummaryComing()) patience = 0;
+    else if (Date.now() >= patience) break;
+    await new Promise(function (resolve) {
+      setTimeout(resolve, 250);
+    });
+  }
+  return evaluateSmoothProjection(messages);
+}
+
 export { evaluateSmoothProjection };
 
 export default function tsunamiSmoothProjectionExtension(engine) {
@@ -923,10 +1001,10 @@ export default function tsunamiSmoothProjectionExtension(engine) {
     log("extension host does not expose engine.on; smooth projection is disabled");
     return;
   }
-  engine.on("context_with_system", async function (event) {
+  engine.on("context_with_system", async function (event, ctx) {
     let verdict;
     try {
-      verdict = await evaluateSmoothProjection(event && event.messages);
+      verdict = await evaluateRequest(event && event.messages, ctx && ctx.signal);
     } catch (error) {
       log("keeping Engine context: " + String((error && error.message) || error));
       return undefined;
