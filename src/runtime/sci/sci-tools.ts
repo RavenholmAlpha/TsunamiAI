@@ -37,9 +37,11 @@ import {
   type ContinuedSolveReport,
   continueSolveReport,
   createGroundedSolveReport,
+  hasOtherGoal,
   hasSameAnswer,
   hydrateReportRuns,
   loadHydratedRun,
+  mentionsOf,
   normalizeSciPlotSpec,
   readSciReport,
   removeSciReportStep,
@@ -624,7 +626,8 @@ const ALL_SCI_TOOL_SPECS: readonly SciToolSpec[] = [
         report_id: { type: "string" },
         step_id: {
           type: "string",
-          description: "Unique step identifier such as step-001, step-002.",
+          description:
+            "Unique step identifier such as step-001, step-002. It also says where a new step stands: step-001a comes after step-001.",
         },
         delete: {
           type: "boolean",
@@ -661,7 +664,11 @@ const ALL_SCI_TOOL_SPECS: readonly SciToolSpec[] = [
           items: {
             type: "object",
             properties: {
-              label: { type: "string" },
+              label: {
+                type: "string",
+                description:
+                  "Left out, an equation is numbered by its step: (2.1) is the first one of step-002. One of an earlier message that stays keeps its label.",
+              },
               latex: { type: "string" },
               note: { type: "string" },
               source_block_id: { type: "string" },
@@ -725,6 +732,22 @@ const ALL_SCI_TOOL_SPECS: readonly SciToolSpec[] = [
     },
   },
   {
+    name: "sci_report_read",
+    description:
+      "Read a Solve Report as it is now: its header, the full text of its steps and its answer, by the names of the parameters that store them. Read a step before you write it anew.",
+    parameters: {
+      type: "object",
+      properties: {
+        report_id: { type: "string" },
+        step_ids: {
+          type: "array",
+          items: { type: "string" },
+          description: "Only these steps. Left out, the whole report.",
+        },
+      },
+    },
+  },
+  {
     name: "sci_report_finalize",
     description:
       "Finalize the structured Solve Report with executive final answer, independent cross-checks, failed routes/negative results, open questions/validity limits, and an optional reusable 4-tuple candidate MethodCard.",
@@ -732,13 +755,13 @@ const ALL_SCI_TOOL_SPECS: readonly SciToolSpec[] = [
       type: "object",
       properties: {
         report_id: { type: "string" },
-        final_answer_bullets: { type: "array", items: { type: "string" } },
-        final_formula_latex: { type: "string" },
-        replace_answer: {
-          type: "boolean",
+        final_answer_bullets: {
+          type: "array",
+          items: { type: "string" },
           description:
-            "Only for a later message about a report that has an answer: by default that answer stays and final_answer_bullets are stored below it as the answer to the message. Set true if the earlier answer is wrong: final_answer_bullets and final_formula_latex then replace it, and its formula goes even if you give none. The other fields stay unless you give them.",
+            "The answer to the whole problem of the report as it stands now. After a later message it replaces the earlier answer with its final_formula_latex, so take over what still holds; the other fields stay unless you give them.",
         },
+        final_formula_latex: { type: "string" },
         independent_checks: {
           type: "array",
           items: {
@@ -781,6 +804,27 @@ const ALL_SCI_TOOL_SPECS: readonly SciToolSpec[] = [
     },
   },
 ];
+
+/** How many characters of the steps of a report one call reads. */
+const MAX_REPORT_CHARS = 40_000;
+
+/** What a report stores, by the parameters that the model gives for it. */
+function byParameterNames(stored: object): Record<string, unknown> {
+  const named = (value: unknown): unknown =>
+    Array.isArray(value)
+      ? value.map(named)
+      : value && typeof value === "object"
+        ? byParameterNames(value)
+        : value;
+  return Object.fromEntries(
+    Object.entries(stored)
+      .filter(([, value]) => value !== undefined)
+      .map(([key, value]) => [
+        key.replace(/[A-Z]/g, (letter) => `_${letter.toLowerCase()}`),
+        named(value),
+      ]),
+  );
+}
 
 /** What the header of a report says, by the parameters of sci_report_init. */
 function reportHeader({
@@ -1069,15 +1113,6 @@ export function createSciToolProvider(
     leftReports.delete(reportId);
   };
 
-  /** Whether the run has changed what a report says about its problem, such as a convention. */
-  const hasOtherGoal = ({ reportId, title, mode, goal }: SciSolveReport) => {
-    const now = readSciReport(ctx.projectRoot, reportId, { hydrate: false });
-    return (
-      JSON.stringify([now?.title, now?.mode, now?.goal]) !==
-      JSON.stringify([title, mode, goal])
-    );
-  };
-
   /** Leaves the report that the run goes on in. Without anything stored there it is as before. */
   const leaveContinued = () => {
     const { continued } = ctx;
@@ -1087,7 +1122,7 @@ export function createSciToolProvider(
       stepsOfThisRun.size ||
       removedByThisRun.size ||
       answerOfThisRun ||
-      hasOtherGoal(continued.before)
+      hasOtherGoal(ctx.projectRoot, continued.before)
     )
       leftReports.set(reportId, {
         continued,
@@ -1116,7 +1151,7 @@ export function createSciToolProvider(
 
   /**
    * Goes on in a report of earlier messages, as a run does that starts in it: this message becomes
-   * a follow-up of it, below its answer. A report that this run has left before is as it left it.
+   * a follow-up of it. A report that this run has left before is as it left it.
    */
   const goOnInEarlierReport = (report: SciSolveReport): SciSolveReport => {
     if (!messageOfRun) return report;
@@ -1150,24 +1185,30 @@ export function createSciToolProvider(
     return next.report;
   };
 
+  /** The report that a call names or that is open; in a branch its own copy of it. */
+  const findOwnReport = (
+    args: Record<string, unknown>,
+  ): SciSolveReport | undefined => {
+    const report = findReport(args);
+    if (!report || !isOfTheOriginal(report)) return report;
+    const copy = branchCopyOf(report, {
+      projectRoot: ctx.projectRoot,
+      sessionId: home,
+      askedIn: messagesIn,
+    });
+    if (!copy)
+      throw new Error(
+        `Nothing was stored. ${report.reportId} is about a message that this branch of the conversation has left out; ${ctx.activeReportId ? `the open report of the branch is ${ctx.activeReportId}` : "start one of the branch with sci_report_init without report_id"}.`,
+      );
+    return copy;
+  };
+
   /** Goes on in the report that a call names or that is open. Without one a question opens it. */
   const openReport = (
     args: Record<string, unknown>,
     question?: string,
   ): SciSolveReport => {
-    let report = findReport(args);
-    if (report && isOfTheOriginal(report)) {
-      const copy = branchCopyOf(report, {
-        projectRoot: ctx.projectRoot,
-        sessionId: home,
-        askedIn: messagesIn,
-      });
-      if (!copy)
-        throw new Error(
-          `Nothing was stored. ${report.reportId} is about a message that this branch of the conversation has left out; ${ctx.activeReportId ? `the open report of the branch is ${ctx.activeReportId}` : "start one of the branch with sci_report_init without report_id"}.`,
-        );
-      report = copy;
-    }
+    let report = findOwnReport(args);
     if (
       report &&
       !worksFor(report) &&
@@ -1810,6 +1851,71 @@ export function createSciToolProvider(
         });
       }
 
+      if (name === "sci_report_read") {
+        const report = findOwnReport(args);
+        if (!report)
+          throw new Error(
+            `There is no report ${String(args.report_id ?? "").trim() || "open"}.`,
+          );
+        const asked = list(args.step_ids).map(String);
+        const missing = asked.filter(
+          (stepId) => !report.steps.some((step) => step.stepId === stepId),
+        );
+        const steps: object[] = [];
+        const figures: string[] = [];
+        const later: string[] = [];
+        let length = 0;
+        for (const step of report.steps) {
+          if (asked.length > 0 && !asked.includes(step.stepId)) continue;
+          const text = byParameterNames({
+            ...step,
+            isChatAnswer: undefined,
+            hydratedRuns: undefined,
+            // They come from the runs in run_ids; given back without their plots they would be empty.
+            figures: undefined,
+          });
+          length += JSON.stringify(text).length;
+          if (length <= MAX_REPORT_CHARS || steps.length === 0) {
+            steps.push(text);
+            for (const { title } of step.figures ?? [])
+              figures.push(`${step.stepId}: ${title}`);
+          } else later.push(step.stepId);
+        }
+        return textReply({
+          report_id: report.reportId,
+          status: report.status,
+          ...(asked.length === 0
+            ? {
+                title: report.title,
+                ...byParameterNames({ ...report.goal, openedBy: undefined }),
+              }
+            : {}),
+          steps,
+          ...(figures.length > 0 ? { figures } : {}),
+          ...(later.length > 0
+            ? {
+                not_shown: later,
+                note: "The answer would be too long with the steps in not_shown. Read them with step_ids.",
+              }
+            : {}),
+          ...(missing.length > 0
+            ? {
+                unknown_step_ids: missing,
+                step_ids: report.steps.map(({ stepId }) => stepId),
+              }
+            : {}),
+          ...(asked.length === 0
+            ? byParameterNames({
+                ...report.summary,
+                promotedCardId: undefined,
+                independentChecks: report.summary.independentChecks.map(
+                  (check) => ({ ...check, runStatus: undefined }),
+                ),
+              })
+            : {}),
+        });
+      }
+
       if (name === "sci_report_upsert_step" && args.delete === true) {
         const open = openReport(args);
         const { report: updated, mentionedIn } = removeSciReportStep(
@@ -2058,6 +2164,13 @@ export function createSciToolProvider(
           stepCount: updated.steps.length,
         });
         const storedStep = updated.steps.find((s) => s.stepId === step.stepId);
+        const gone = (rewritten ? stored.equations : [])
+          .map(({ label }) => label ?? "")
+          .filter(
+            (label) =>
+              !storedStep?.equations.some((one) => one.label === label),
+          );
+        const mentionedIn = mentionsOf(updated, gone);
         const failedRuns = (storedStep?.hydratedRuns ?? [])
           .filter((run) => run.status === "error")
           .map((run) => run.runId);
@@ -2077,6 +2190,8 @@ export function createSciToolProvider(
                     `It keeps its old ${leftOut.join(" and ")}.`,
                   lost.length > 0 &&
                     `It no longer has the old ${lost.join(", ")}; give again what still holds.`,
+                  mentionedIn.length > 0 &&
+                    `Its equations ${gone.join(", ")} are gone, but ${mentionedIn.join(", ")} still refer to them.`,
                 ]
                   .filter(Boolean)
                   .join(" "),
@@ -2108,17 +2223,14 @@ export function createSciToolProvider(
             bareFormula(args.final_formula_latex)) ||
           undefined;
 
-        // The answer to a later message stands below the answer that the report has, unless the
-        // model says that it replaces it, now or in an earlier call of this run.
+        // A report has one answer, also after a later message.
         const before =
           existing.reportId === ctx.continued?.before.reportId
             ? ctx.continued.before
             : undefined;
-        const followUp = before && existing.followUps?.at(-1);
-        const keepsAnswer =
+        const followUp = existing.followUps?.at(-1);
+        const replacesEarlier =
           before !== undefined &&
-          followUp !== undefined &&
-          args.replace_answer !== true &&
           before.summary.finalAnswerBullets.length > 0 &&
           hasSameAnswer(existing, before);
 
@@ -2176,7 +2288,7 @@ export function createSciToolProvider(
         // What the call leaves out stays as it is.
         const given: Partial<SciSolveReport["summary"]> = {
           finalAnswerBullets,
-          ...(finalFormulaLatex || args.replace_answer === true
+          ...(finalFormulaLatex || replacesEarlier
             ? { finalFormulaLatex }
             : {}),
           ...(independentChecks ? { independentChecks } : {}),
@@ -2190,16 +2302,6 @@ export function createSciToolProvider(
         };
         const own = before ? { ...answerOfThisRun, ...given } : given;
         const old = existing.summary;
-        const added = <T>(
-          kept: T[],
-          more: T[] = [],
-          key: (item: T) => unknown = (item) => item,
-        ) => [
-          ...kept,
-          ...more.filter(
-            (item) => !kept.some((other) => key(other) === key(item)),
-          ),
-        ];
         const hydrated = hydrateReportRuns(ctx.projectRoot, {
           ...existing,
           status: "completed",
@@ -2210,18 +2312,8 @@ export function createSciToolProvider(
                   ...(existing.followUps ?? []).slice(0, -1),
                   {
                     ...followUp,
-                    answer: keepsAnswer
-                      ? [
-                          finalAnswerBullets.length > 1
-                            ? finalAnswerBullets
-                                .map((bullet) => `- ${bullet}`)
-                                .join("\n")
-                            : finalAnswerBullets[0],
-                          ...(own.finalFormulaLatex
-                            ? [`$$${own.finalFormulaLatex}$$`]
-                            : []),
-                        ].join("\n\n")
-                      : undefined,
+                    ...(before && { answer: undefined }),
+                    finalized: true,
                   },
                 ],
               }
@@ -2229,19 +2321,6 @@ export function createSciToolProvider(
           summary: {
             ...old,
             ...given,
-            ...(keepsAnswer
-              ? {
-                  finalAnswerBullets: old.finalAnswerBullets,
-                  finalFormulaLatex: old.finalFormulaLatex,
-                  independentChecks: added(
-                    old.independentChecks,
-                    given.independentChecks,
-                    (check) => `${check.kind}\n${check.detail}`,
-                  ),
-                  failedRoutes: added(old.failedRoutes, given.failedRoutes),
-                  openQuestions: added(old.openQuestions, given.openQuestions),
-                }
-              : {}),
             // A later message may bring another card, which nobody has promoted yet.
             promotedCardId:
               !candidateMethodCard ||
@@ -2270,6 +2349,19 @@ export function createSciToolProvider(
           open_questions: summary.openQuestions.length,
           candidate_method_card: summary.candidateMethodCard,
         }).flatMap(([name, has]) => (has && args[name] == null ? [name] : []));
+        const gone = Object.entries({
+          independent_checks: [
+            old.independentChecks,
+            summary.independentChecks,
+          ],
+          failed_routes: [old.failedRoutes, summary.failedRoutes],
+          open_questions: [old.openQuestions, summary.openQuestions],
+        }).flatMap(([name, [earlier = [], now = []]]) => {
+          const text = (item: string | SciReportIndependentCheck) =>
+            typeof item === "string" ? item : `${item.kind}\n${item.detail}`;
+          const kept = new Set(now.map(text));
+          return earlier.some((item) => !kept.has(text(item))) ? [name] : [];
+        });
         return textReply({
           ok: true,
           report_id: saved.reportId,
@@ -2287,20 +2379,18 @@ export function createSciToolProvider(
           has_candidate_method_card: Boolean(summary.candidateMethodCard),
           ...(old.finalAnswerBullets.length > 0
             ? {
-                answer_note: keepsAnswer
-                  ? `The report keeps its earlier answer; final_answer_bullets${own.finalFormulaLatex ? " and final_formula_latex" : ""} are stored below it as the answer to the later message, and independent_checks, failed_routes and open_questions are added to the earlier ones. If they replace the earlier answer, repeat the whole call with replace_answer=true.`
-                  : [
-                      "final_answer_bullets replaced the earlier answer of the report.",
-                      followUp?.answer !== undefined &&
-                        "What you had stored below it is gone.",
-                      args.replace_answer === true &&
-                        !finalFormulaLatex &&
-                        "It has no final_formula_latex now, because the call gave none.",
-                      stays.length > 0 &&
-                        `It still has the earlier ${stays.join(", ")}, which the call left out: give them anew if they no longer hold ([] empties a list).`,
-                    ]
-                      .filter(Boolean)
-                      .join(" "),
+                answer_note: [
+                  `final_answer_bullets replaced the earlier answer of the report.${replacesEarlier ? " If they answer only the last message, repeat the call with the answer to the whole problem." : ""}`,
+                  old.finalFormulaLatex &&
+                    !summary.finalFormulaLatex &&
+                    "It has no final_formula_latex now, because the call gave none.",
+                  stays.length > 0 &&
+                    `It still has the earlier ${stays.join(", ")}, which the call left out: give them anew if they no longer hold ([] empties a list).`,
+                  gone.length > 0 &&
+                    `Some of the earlier ${gone.join(", ")} are gone; if they still hold, repeat the call with them as well.`,
+                ]
+                  .filter(Boolean)
+                  .join(" "),
               }
             : {}),
           ...citations.note,

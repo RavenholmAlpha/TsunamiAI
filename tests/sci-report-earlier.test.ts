@@ -161,7 +161,7 @@ it("shows a first question once that is sent again after its run failed", async 
 });
 
 describe("a call that names a report of earlier messages", () => {
-  it("goes on in it below its answer, and leaves the open report as it was", async () => {
+  it("revises it, and leaves the open report as it was", async () => {
     const first = await solved("run-1", "Rate for xi = 1?", "W = 1");
     const second = await solved("run-2", "Rate for chi = 1?", "W = 2");
     const message = "Back to the first problem: with a_0 = 5, please";
@@ -177,14 +177,16 @@ describe("a call that names a report of earlier messages", () => {
     });
 
     const now = stored(first);
-    expect(now.summary.finalAnswerBullets).toEqual(["W = 1"]);
+    expect(now.summary.finalAnswerBullets).toEqual(["W = 5"]);
     expect(now.steps.map(({ stepId }) => stepId)).toEqual([
       "step-001",
       "step-002",
     ]);
     expect(now.followUps).toHaveLength(1);
-    expect(now.followUps?.[0]).toMatchObject({ question: message });
-    expect(JSON.stringify(now.followUps?.[0]?.answer)).toContain("W = 5");
+    expect(now.followUps?.[0]).toMatchObject({
+      question: message,
+      before: { summary: { finalAnswerBullets: ["W = 1"] } },
+    });
     const other = stored(second);
     expect(other.followUps ?? []).toEqual([]);
     expect(other).toMatchObject({ status: "completed", runId: "run-2" });
@@ -218,39 +220,39 @@ describe("a call that names a report of earlier messages", () => {
 
 describe("a message that works in several reports", () => {
   const answers = (report: SciSolveReport) => ({
-    own: stored(report).summary.finalAnswerBullets,
-    followUps: stored(report).followUps?.map(({ answer }) =>
-      JSON.stringify(answer),
+    now: stored(report).summary.finalAnswerBullets,
+    before: stored(report).followUps?.map(
+      ({ before }) => before?.summary.finalAnswerBullets,
     ),
   });
 
   it.each([
     ["after something was stored there", true],
     ["without anything stored there before", false],
-  ])("keeps the answer of the one it comes back to, %s", async (_, stores) => {
-    const first = await solved("run-1", "Rate for xi = 1?", "W = 1");
-    const second = await solved("run-2", "Rate for chi = 1?", "W = 2");
-    const use = later(second, "run-3", "Correct both, please");
-    if (stores) await use("sci_report_upsert_step", step(2));
-    for (const [report, answer] of [
-      [first, "W = 1.1"],
-      [second, "W = 2.2"],
-    ] as const)
-      await use("sci_report_finalize", {
-        report_id: report.reportId,
-        final_answer_bullets: [answer],
+  ])(
+    "knows the earlier answer of the one it comes back to, %s",
+    async (_, stores) => {
+      const first = await solved("run-1", "Rate for xi = 1?", "W = 1");
+      const second = await solved("run-2", "Rate for chi = 1?", "W = 2");
+      const use = later(second, "run-3", "Correct both, please");
+      if (stores) await use("sci_report_upsert_step", step(2));
+      for (const [report, answer] of [
+        [first, "W = 1.1"],
+        [second, "W = 2.2"],
+      ] as const)
+        await use("sci_report_finalize", {
+          report_id: report.reportId,
+          final_answer_bullets: [answer],
+        });
+      expect(answers(first)).toEqual({ now: ["W = 1.1"], before: [["W = 1"]] });
+      expect(answers(second)).toEqual({
+        now: ["W = 2.2"],
+        before: [["W = 2"]],
       });
-    expect(answers(first)).toEqual({
-      own: ["W = 1"],
-      followUps: [expect.stringContaining("W = 1.1")],
-    });
-    expect(answers(second)).toEqual({
-      own: ["W = 2"],
-      followUps: [expect.stringContaining("W = 2.2")],
-    });
-  });
+    },
+  );
 
-  it("keeps the answer of one whose steps have moved to a new report since", async () => {
+  it("knows the earlier answer of one whose steps have moved to a new report since", async () => {
     const first = await solved("run-1", "Rate for xi = 1?", "W = 1");
     const second = await solved("run-2", "Rate for chi = 1?", "W = 2");
     const use = later(second, "run-3", "Correct both, then solve a third");
@@ -270,10 +272,7 @@ describe("a message that works in several reports", () => {
       report_id: second.reportId,
       final_answer_bullets: ["W = 2.2"],
     });
-    expect(answers(second)).toEqual({
-      own: ["W = 2"],
-      followUps: [expect.stringContaining("W = 2.2")],
-    });
+    expect(answers(second)).toEqual({ now: ["W = 2.2"], before: [["W = 2"]] });
   });
 
   it("keeps a convention that it has stored in the one it leaves", async () => {
@@ -357,7 +356,7 @@ describe("a call that names the report of another conversation", () => {
     return { store, original, branch, agent, unrelated, report };
   }
 
-  it("goes on in it below its answer", async () => {
+  it("revises it", async () => {
     const { store, unrelated, report } = await conversations();
     const use = run("run-9", {
       sessionId: unrelated,
@@ -368,9 +367,10 @@ describe("a call that names the report of another conversation", () => {
       report_id: report.reportId,
       final_answer_bullets: ["W = 5"],
     });
-    expect(stored(report).summary.finalAnswerBullets).toEqual(["W = 1"]);
+    expect(stored(report).summary.finalAnswerBullets).toEqual(["W = 5"]);
     expect(stored(report).followUps?.[0]).toMatchObject({
       question: "Add a_0 = 5 to that report",
+      before: { summary: { finalAnswerBullets: ["W = 1"] } },
     });
     store.close();
   });
@@ -398,6 +398,12 @@ describe("a call that names the report of another conversation", () => {
     });
     expect(ids(stored(copy))).toEqual(["step-001", "step-009"]);
     expect(ids(stored(report))).toEqual(["step-001"]);
+    // It reads that copy, too, by the name that its messages have for the original.
+    const read = await use("sci_report_read", { report_id: report.reportId });
+    expect(JSON.parse(read.content[0]?.text ?? "{}")).toMatchObject({
+      report_id: copy.reportId,
+      steps: [{ step_id: "step-001" }, { step_id: "step-009" }],
+    });
     store.close();
   });
 
@@ -432,8 +438,8 @@ describe("a call that names the report of another conversation", () => {
       readSciReport(projectRoot, reportId),
     );
     const first = own.find((one) => one?.goal.question === "Rate for xi = 1?");
-    expect(first?.summary.finalAnswerBullets).toEqual(["W = 1"]);
-    expect(JSON.stringify(first?.followUps?.[0]?.answer)).toContain("W = 1.1");
+    expect(first?.summary.finalAnswerBullets).toEqual(["W = 1.1"]);
+    expect(stored(report).summary.finalAnswerBullets).toEqual(["W = 1"]);
     store.close();
   });
 
@@ -501,6 +507,22 @@ describe("a step that the model removes", () => {
     });
     expect(ids(branch)).toEqual(["step-001", "step-002", "step-003"]);
     expect(branch?.steps[0]?.derivationMarkdown).toBe("Formula 1");
+  });
+
+  it("comes back in its place in a branch that lacks the step before it, too", async () => {
+    const report = await withThreeSteps();
+    const use = later(report, "run-2", "With the correction");
+    await use("sci_report_upsert_step", { ...step(1), step_id: "step-001a" });
+    await use("sci_report_upsert_step", { step_id: "step-002", delete: true });
+    expect(ids(stored(report))).toEqual(["step-001", "step-001a", "step-003"]);
+    const branch = branchSessionReport({
+      projectRoot,
+      parentSessionId: "session",
+      sessionId: "branch",
+      asked: ["Rate for xi = 1?"],
+      leftOutAt: stored(report).followUps?.[0]?.startedAt,
+    });
+    expect(ids(branch)).toEqual(["step-001", "step-002", "step-003"]);
   });
 
   it("leaves no trace of a step that the same message has written", async () => {

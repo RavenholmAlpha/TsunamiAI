@@ -1677,7 +1677,9 @@ describe("TSUNAMI Sci Solve Mode — Standalone Report UI & Closed Loop", () => 
 
   it("shows a link of the export in a colour that reads on its page, light and dark", async () => {
     const { page } = await openReport("zh-CN", {
-      followUps: [{ question: "见 [论文](https://arxiv.org/abs/1)" }],
+      followUps: [
+        { question: "ξ = 5?", answer: "见 [论文](https://arxiv.org/abs/1)" },
+      ],
     });
     const exported = await openExport(page);
     for (const theme of ["light", "dark"]) {

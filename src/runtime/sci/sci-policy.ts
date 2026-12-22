@@ -13,6 +13,7 @@ export const SCI_READONLY_TOOLS = [
   "sci_runs_list",
   "sci_run_read",
   "sci_job_status",
+  "sci_report_read",
 ] as const;
 
 export const SCI_COMPUTE_TOOLS = [

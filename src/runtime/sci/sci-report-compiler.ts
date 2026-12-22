@@ -26,6 +26,7 @@ import {
   runStatusLabel,
 } from "../../shared/sci-report-labels.js";
 import {
+  answersApart,
   hydrateReportRuns,
   reportDir,
   saveSciReport,
@@ -775,7 +776,7 @@ export function compileSolveReportToHtml(
           }
         </div>
       </div>
-      ${(report.followUps ?? [])
+      ${answersApart(report)
         .map(
           ({ question, answer }) =>
             `<div class="prose"><strong>追问</strong>${renderAcademicMarkdown(question)}${answer ? `<strong>回答</strong>${renderAcademicMarkdown(answer)}` : ""}</div>`,

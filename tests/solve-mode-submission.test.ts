@@ -513,9 +513,9 @@ describe("a solve-mode run", () => {
       "sci_report_upsert_step",
       { step_id, title, method_choice_reason: "r", derivation_markdown: title },
     ];
-    const answer = (bullet: string, more = {}): [string, object] => [
+    const answer = (bullet: string): [string, object] => [
       "sci_report_finalize",
-      { final_answer_bullets: [bullet], ...more },
+      { final_answer_bullets: [bullet] },
     ];
     const branch = async (sessionId: string, keepUserTurns: number) =>
       (
@@ -538,7 +538,7 @@ describe("a solve-mode run", () => {
     next = [
       step("step-001", "Corrected integral"),
       step("step-002", "Numbers"),
-      answer("W = 2", { replace_answer: true }),
+      answer("W = 2"),
     ];
     await solve("full", "And for xi = 5?", sessionId);
     await reports(2, sessionId!);
@@ -802,9 +802,12 @@ describe("a solve-mode run", () => {
           { title: "Hamiltonian", runIds: ["run-3"] },
           { title: "Levels", runIds: ["run-4"] },
         ],
-        summary: { finalAnswerBullets: ["E_0 = 1/2"] },
+        summary: { finalAnswerBullets: ["E_n = n + 1/2"] },
         followUps: [
-          { question: "All levels? And a rotor?", answer: "E_n = n + 1/2" },
+          {
+            question: "All levels? And a rotor?",
+            before: { summary: { finalAnswerBullets: ["E_0 = 1/2"] } },
+          },
         ],
       },
       {
