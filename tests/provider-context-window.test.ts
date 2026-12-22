@@ -3,8 +3,13 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { HostClient } from "../src/desktop/host-client.js";
+import { EngineAdapter } from "../src/runtime/engine-adapter.js";
 import { RuntimeHost } from "../src/runtime/host.js";
-import type { AppSnapshot, ProviderConfig } from "../src/shared/contracts.js";
+import {
+  type AppSnapshot,
+  contextWindowOf,
+  type ProviderConfig,
+} from "../src/shared/contracts.js";
 
 const roots: string[] = [];
 const hosts: RuntimeHost[] = [];
@@ -122,4 +127,47 @@ describe("provider context window", () => {
       999_000,
     );
   });
+});
+
+/* Engine compacts a conversation when it comes near to this window. */
+it.each([
+  { protocol: "openai-codex", told: 272_000 },
+  { protocol: "openai-codex", contextWindow: 500_000, told: 500_000 },
+  { protocol: "openai-codex", modelId: "gpt-5.3-codex-spark", told: 128_000 },
+  { protocol: "openai-responses", told: 128_000 },
+] as const)(
+  "tells Engine a window of $told for $protocol $modelId",
+  ({ protocol, told, ...stored }) => {
+    const adapter = new EngineAdapter({
+      projectRoot: os.tmpdir(),
+      model: {
+        protocol,
+        baseUrl: "http://127.0.0.1:1/v1",
+        modelId: "fixture",
+        ...stored,
+      },
+    });
+    const { providers } = (
+      adapter as unknown as {
+        modelsJson(): {
+          providers: Record<string, { models: { contextWindow: number }[] }>;
+        };
+      }
+    ).modelsJson();
+    expect(Object.values(providers)[0]!.models[0]!.contextWindow).toBe(told);
+  },
+);
+
+it("knows the windows of the ChatGPT models that Engine lists", async () => {
+  const file = "engine/packages/ai/src/providers/data/openai-codex.json";
+  const { "openai-codex-responses": listed } = JSON.parse(
+    await fs.readFile(file, "utf8"),
+  ) as Record<string, Record<string, { contextWindow: number }>>;
+  const windows = Object.entries(listed!);
+  expect(windows.length).toBeGreaterThan(0);
+  for (const [modelId, { contextWindow }] of windows)
+    expect(
+      contextWindowOf({ protocol: "openai-codex", modelId }),
+      modelId,
+    ).toBe(contextWindow);
 });

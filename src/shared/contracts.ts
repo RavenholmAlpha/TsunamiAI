@@ -217,6 +217,18 @@ export interface ProviderConfig {
   updatedAt: string;
 }
 
+/** The window of a model as the user has entered it, or as it is known for a ChatGPT login. */
+export function contextWindowOf({
+  protocol,
+  modelId,
+  contextWindow,
+}: Pick<ProviderConfig, "protocol" | "modelId" | "contextWindow">):
+  | number
+  | undefined {
+  if (contextWindow || protocol !== "openai-codex") return contextWindow;
+  return modelId.endsWith("-spark") ? 128_000 : 272_000;
+}
+
 export interface AvailableModel {
   id: string;
   name?: string;
