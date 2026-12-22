@@ -10,6 +10,7 @@ import type {
   PermissionMode,
   ProviderProtocol,
 } from "../shared/contracts.js";
+import { contextWindowOf } from "../shared/contracts.js";
 import { scrubbedEnv } from "./child-environment.js";
 import {
   type ExecutionMode,
@@ -206,7 +207,7 @@ export interface EngineRunOptions {
    * idle budget, not a total runtime cap, so a legitimately long task keeps
    * running as long as it reports progress. Paused while Engine waits for a human
    * approval, which is an unbounded wait by design, or for a tool that runs in the
-   * Host, such as a sub-agent.
+   * Host, such as a sub-agent. It is longer during a compaction.
    */
   idleTimeoutMs?: number;
   onEvent?: (event: EngineAdapterEvent) => void;
@@ -239,6 +240,8 @@ interface ActiveRun {
   lastActivity: number;
   /** Outstanding human approval prompts; the watchdog pauses while non-zero. */
   awaitingApproval: number;
+  /** Engine writes the summary of a compaction, which it reports only when it starts and ends. */
+  compacting: boolean;
 }
 
 interface EngineProcessExitEvent {
@@ -259,6 +262,11 @@ const DEFAULT_COMMAND_TIMEOUT_MS = 30_000;
  * session until the host restarted.
  */
 const DEFAULT_RUN_IDLE_TIMEOUT_MS = 10 * 60_000;
+/**
+ * How many times longer Engine may be silent during a compaction: the summary of a long
+ * conversation takes its time, and so do the retries if the provider does not answer.
+ */
+const COMPACTION_PATIENCE = 6;
 /** Upper bound on how often the watchdog re-checks the idle budget. */
 const IDLE_WATCHDOG_TICK_MS = 5_000;
 /** Floor for the watchdog tick, so a small budget cannot busy-poll. */
@@ -990,7 +998,7 @@ export class EngineAdapter {
             ? "anthropic-messages"
             : "openai-codex-responses";
     const provider = this.providerId();
-    const contextWindow = model.contextWindow ?? 128_000;
+    const contextWindow = contextWindowOf(model) ?? 128_000;
     const explicitThinking = this.options.thinkingLevel;
     const effectiveReasoning =
       explicitThinking && explicitThinking !== "off"
@@ -1052,6 +1060,7 @@ export class EngineAdapter {
       aborted: false,
       lastActivity: Date.now(),
       awaitingApproval: 0,
+      compacting: false,
     };
     this.activeRun = run;
     return run;
@@ -1084,11 +1093,13 @@ export class EngineAdapter {
           run.lastActivity = Date.now();
           return;
         }
-        if (Date.now() - run.lastActivity < idleTimeoutMs) return;
+        const budget =
+          idleTimeoutMs * (run.compacting ? COMPACTION_PATIENCE : 1);
+        if (Date.now() - run.lastActivity < budget) return;
         resolvePromise({
           type: "process_exit",
           error: `Engine produced no activity for ${Math.round(
-            idleTimeoutMs / 1000,
+            budget / 1000,
           )}s and never reported agent_settled`,
         });
       }, tick);
@@ -1140,7 +1151,7 @@ export class EngineAdapter {
 
   private async sendCommand(
     command: EngineJsonRecord,
-    timeoutMs = this.options.commandTimeoutMs,
+    timeoutMs = this.options.commandTimeoutMs ?? DEFAULT_COMMAND_TIMEOUT_MS,
   ): Promise<EngineJsonRecord> {
     const child = this.process;
     if (!child || child.exitCode !== null || !child.stdin.writable)
@@ -1148,23 +1159,34 @@ export class EngineAdapter {
     const id = `tsunami_${++this.sequence}`;
     const fullCommand = { ...command, id };
     return new Promise<EngineJsonRecord>((resolveResponse, rejectResponse) => {
-      const timer = setTimeout(() => {
+      const expire = () => {
+        const run = this.activeRun;
+        // A prompt that finds the conversation too long is accepted only after its compaction.
+        if (
+          command.type === "prompt" &&
+          run?.compacting &&
+          Date.now() - run.lastActivity < timeoutMs * COMPACTION_PATIENCE
+        ) {
+          pending.timer = setTimeout(expire, timeoutMs);
+          return;
+        }
         this.pending.delete(id);
         rejectResponse(
           new Error(
             `Timed out waiting for Engine RPC response to ${String(command.type)}`,
           ),
         );
-      }, timeoutMs);
-      this.pending.set(id, {
+      };
+      const pending: PendingResponse = {
         resolve: resolveResponse,
         reject: rejectResponse,
-        timer,
-      });
+        timer: setTimeout(expire, timeoutMs),
+      };
+      this.pending.set(id, pending);
       try {
         child.stdin.write(`${JSON.stringify(fullCommand)}\n`);
       } catch (error) {
-        clearTimeout(timer);
+        clearTimeout(pending.timer);
         this.pending.delete(id);
         rejectResponse(
           error instanceof Error ? error : new Error(String(error)),
@@ -1219,6 +1241,8 @@ export class EngineAdapter {
       // Any event is progress: the idle budget only elapses when Engine goes
       // completely silent.
       this.activeRun.lastActivity = Date.now();
+      if (event.type === "compaction_start") this.activeRun.compacting = true;
+      if (event.type === "compaction_end") this.activeRun.compacting = false;
     }
     try {
       this.options.onEvent?.(event);
