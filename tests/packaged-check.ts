@@ -12,8 +12,13 @@ import http from "node:http";
 import type { AddressInfo } from "node:net";
 import os from "node:os";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
 import { extractAll } from "@electron/asar";
 import { HostClient, waitForHost } from "../src/desktop/host-client.js";
+import {
+  createGroundedSolveReport,
+  upsertSciReportStep,
+} from "../src/runtime/sci/sci-report-store.js";
 import type { Project, RunEvent, Session } from "../src/shared/contracts.js";
 import {
   importProblems,
@@ -346,6 +351,7 @@ for name in sorted(names - {"mathskill.__main__"}):
           return results.length > 0 || undefined;
         });
     });
+    let plotRun = "";
     await check("Python kernel calculates and plots", async () => {
       const symbols = { x: { real: true } };
       const solved = (await request("sciCompute", {
@@ -368,9 +374,49 @@ for name in sorted(names - {"mathskill.__main__"}):
           range: [0, 6],
           render_image: true,
         },
-      })) as { status: string; image_artifacts?: string[] };
+      })) as { status: string; image_artifacts?: string[]; run_id: string };
       assert.equal(plot.status, "success");
       assert(plot.image_artifacts?.length, "no image was drawn");
+      plotRun = plot.run_id;
+    });
+    await check("exported report shows the plot", async () => {
+      const { reportId } = createGroundedSolveReport({
+        projectRoot,
+        projectId: project.id,
+        sessionId: "packaged",
+        prompt: "Plot the cosine.",
+      });
+      upsertSciReportStep(projectRoot, reportId, {
+        stepId: "step-001",
+        title: "Cosine",
+        originKind: "ai_draft",
+        derivationStatus: "not_assessed",
+        methodChoiceReason: "",
+        derivationMarkdown: "",
+        equations: [],
+        runIds: [plotRun],
+      });
+      const { absolutePath } = (await request("sciReportExportHtml", {
+        projectId: project.id,
+        reportId,
+      })) as { absolutePath: string };
+      for (const step of [
+        () =>
+          request("browserOpen", {
+            url: pathToFileURL(absolutePath).href,
+            headless: true,
+          }),
+        () =>
+          request("browserAction", {
+            action: "wait",
+            selector: "figure .chart-host svg",
+            timeoutMs: 10_000,
+          }),
+      ]) {
+        const { ok, error } = (await step()) as { ok: boolean; error?: string };
+        assert(ok, error);
+      }
+      await request("browserClose");
     });
 
     await check("terminal runs a command", async () => {

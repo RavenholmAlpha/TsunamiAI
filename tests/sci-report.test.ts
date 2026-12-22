@@ -1,6 +1,8 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
+import { chromium } from "playwright";
 import { afterEach, describe, expect, it } from "vitest";
 import { resolveDockReveal } from "../src/renderer/dockOrchestrator.js";
 import {
@@ -606,6 +608,121 @@ describe("TSUNAMI Sci Solve Report — Store, Hydration & Compiler", () => {
       "文献库中没有找到相关条目（已同时用英文检索：光子 = photon）。",
     );
   });
+
+  it("draws the charts of the export in a browser and prints them as wide as the paper", async () => {
+    const projectRoot = makeTempProject();
+    fs.writeFileSync(
+      path.join(projectRoot, "runs", "both.svg"),
+      '<svg xmlns="http://www.w3.org/2000/svg" width="300" height="200"/>',
+    );
+    const plotSpec = {
+      chartType: "line" as const,
+      xAxis: { label: "x", scale: "value" as const },
+      yAxis: { label: "y", scale: "value" as const },
+      series: [
+        {
+          name: "a",
+          data: [
+            [0, 0],
+            [1, 1],
+          ] as [number, number][],
+        },
+      ],
+    };
+    const { reportId } = createGroundedSolveReport({
+      projectRoot,
+      projectId: "p1",
+      sessionId: "s1",
+      prompt: "Plot a line.",
+    });
+    const report = upsertSciReportStep(projectRoot, reportId, {
+      stepId: "step-001",
+      title: "Figures",
+      originKind: "ai_draft",
+      derivationStatus: "not_assessed",
+      methodChoiceReason: "",
+      derivationMarkdown: "See the figures.",
+      equations: [],
+      figures: [
+        {
+          figureId: "both",
+          title: "Both",
+          plotSpec: { ...plotSpec, title: "Both" },
+          staticImagePath: "runs/both.svg",
+        },
+        {
+          figureId: "chart",
+          title: "Chart only",
+          plotSpec: { ...plotSpec, title: "Chart only" },
+        },
+      ],
+    });
+    const { absolutePath } = exportSolveReportHtml(projectRoot, report);
+    const url = pathToFileURL(absolutePath).href;
+    const browser = await chromium.launch({ headless: true });
+    try {
+      const page = await browser.newPage();
+      await page.goto(url);
+      const chart = page.locator("#fig-1 .chart-host svg");
+      const picture = page.locator("#fig-1 img");
+      const widths = () =>
+        page
+          .locator("#fig-1, #fig-2")
+          .evaluateAll((figures) =>
+            figures.map((figure) =>
+              ["svg", ".chart-host"].map((part) =>
+                Math.round(
+                  figure.querySelector(part)!.getBoundingClientRect().width,
+                ),
+              ),
+            ),
+          );
+      expect(await chart.isVisible()).toBe(true);
+      expect(await picture.isVisible()).toBe(false);
+      const onScreen = await widths();
+      for (const [svg, host] of onScreen) expect(svg).toBe(host);
+      // For the paper a chart is drawn as wide as its frame is there, and then as before.
+      const printed = await page.evaluate(() => {
+        window.dispatchEvent(new Event("beforeprint"));
+        const svg = document.querySelector("#fig-2 .chart-host svg")!;
+        const box = svg.getBoundingClientRect();
+        const ends = [...svg.querySelectorAll("path, text")].map(
+          (part) => part.getBoundingClientRect().right,
+        );
+        window.dispatchEvent(new Event("afterprint"));
+        return {
+          width: Math.round(box.width),
+          whole: Math.max(...ends) <= box.right,
+        };
+      });
+      expect(await widths()).toEqual(onScreen);
+
+      // A chart that is not shown while the window changes fits when it comes back.
+      await page.getByRole("button", { name: "HD Static" }).click();
+      expect(await chart.isVisible()).toBe(false);
+      expect(await picture.isVisible()).toBe(true);
+      await page.setViewportSize({ width: 1000, height: 900 });
+      await page.getByRole("button", { name: "Interactive" }).click();
+      expect(await picture.isVisible()).toBe(false);
+      const [narrower] = await widths();
+      expect(narrower![0]).toBe(narrower![1]);
+      expect(narrower![0]).toBeGreaterThan(300);
+
+      // The pictures of a script need not be those of its charts, so the chart is printed.
+      await page.emulateMedia({ media: "print" });
+      expect(await chart.isVisible()).toBe(true);
+      expect(await picture.isVisible()).toBe(false);
+      await page.setViewportSize({ width: 680, height: 900 });
+      const frame = await page.locator("#fig-2 .chart-host").boundingBox();
+      expect(printed).toEqual({
+        width: Math.round(frame!.width),
+        whole: true,
+      });
+      expect(printed.width).toBeLessThan(onScreen[1]![0]!);
+    } finally {
+      await browser.close();
+    }
+  }, 60_000);
 
   it("integrates report panel into RightDock ordering and DockOrchestrator auto-reveal", () => {
     expect(DOCK_PANEL_ORDER).toContain("report");
