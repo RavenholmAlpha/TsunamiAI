@@ -24,8 +24,15 @@ jobs:
           node-version-file: .nvmrc
           cache: npm
 
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
       - name: Fetch pinned upstreams
         run: node scripts/fetch-upstream.mjs --build
+
+      - name: Install & build Engine workspace
+        run: npm --prefix engine ci --ignore-scripts && npm --prefix engine run build:offline
 
       - name: Install
         run: npm ci
@@ -39,11 +46,14 @@ jobs:
       - name: Install regression browser
         run: npx playwright install chromium
 
-      - name: Build frontend
-        run: npm run build:renderer && npm run build:preload
+      - name: Install Python kernel
+        run: python -m venv python/mathskill/.venv && python/mathskill/.venv/Scripts/python.exe -m pip install -e ./python/mathskill
 
-      - name: Build Vault bundle
-        run: npm run build:vault && npm run build:vault-bundle
+      - name: Build frontend
+        run: npm run build:renderer
+
+      - name: Build desktop program and Vault bundle
+        run: npm run build:electron
 
       - name: Unit tests
         run: npm test
