@@ -36,38 +36,32 @@ const require = createRequire(import.meta.url);
 let cachedKatexCss: string | undefined;
 let cachedEchartsJs: string | undefined;
 
+// An app that lacks one of these files must say so: a report without its
+// formulas or charts looks finished.
 function loadBundledKatexCss(): string {
   if (cachedKatexCss !== undefined) return cachedKatexCss;
-  try {
-    const cssPath = require.resolve("katex/dist/katex.min.css");
-    const fontsDir = path.join(path.dirname(cssPath), "fonts");
-    let css = fs.readFileSync(cssPath, "utf8");
-    // Strip legacy .woff and .ttf src entries and inline .woff2 as base64 for
-    // 100% offline, cross-machine vector math rendering.
-    css = css.replace(
+  const cssPath = require.resolve("katex/dist/katex.min.css");
+  const fontsDir = path.join(path.dirname(cssPath), "fonts");
+  // Strip legacy .woff and .ttf src entries and inline .woff2 as base64 for
+  // 100% offline, cross-machine vector math rendering.
+  cachedKatexCss = fs
+    .readFileSync(cssPath, "utf8")
+    .replace(
       /url\(fonts\/([^)]+\.woff2)\)\s*format\(["']woff2["']\)(?:\s*,\s*url\(fonts\/[^)]+\)\s*format\(["'][^"']+["']\))*/g,
       (_match, fontFile: string) => {
         const fontPath = path.join(fontsDir, fontFile);
-        if (!fs.existsSync(fontPath)) return "";
         const b64 = fs.readFileSync(fontPath).toString("base64");
         return `url("data:font/woff2;base64,${b64}") format("woff2")`;
       },
     );
-    cachedKatexCss = css;
-  } catch {
-    cachedKatexCss = "";
-  }
   return cachedKatexCss;
 }
 
 function loadBundledEchartsJs(): string {
-  if (cachedEchartsJs !== undefined) return cachedEchartsJs;
-  try {
-    const echartsPath = require.resolve("echarts/dist/echarts.min.js");
-    cachedEchartsJs = fs.readFileSync(echartsPath, "utf8");
-  } catch {
-    cachedEchartsJs = "";
-  }
+  cachedEchartsJs ??= fs.readFileSync(
+    require.resolve("echarts/dist/echarts.min.js"),
+    "utf8",
+  );
   return cachedEchartsJs;
 }
 
@@ -924,7 +918,6 @@ ${echartsScriptTag}
   }
 
   function renderAllCharts() {
-    if (typeof echarts === 'undefined') return;
     var isDark = document.documentElement.getAttribute('data-theme') === 'dark';
     CHARTS.forEach(function(item) {
       var el = document.getElementById(item.domId);
@@ -938,9 +931,11 @@ ${echartsScriptTag}
   }
 
   renderAllCharts();
-  window.addEventListener('resize', function() {
-    Object.keys(instances).forEach(function(k) { instances[k].resize(); });
-  });
+  function fitCharts() {
+    Object.keys(instances).forEach(function(k) { instances[k].resize({ width: 'auto' }); });
+  }
+  window.addEventListener('resize', fitCharts);
+  window.addEventListener('afterprint', fitCharts);
 
   var toggleBtn = document.getElementById('themeToggle');
   if (toggleBtn) {
@@ -968,6 +963,7 @@ ${echartsScriptTag}
       var showingStatic = !staticEl.classList.contains('is-hidden');
       staticEl.classList.toggle('is-hidden', showingStatic);
       chartEl.classList.toggle('is-hidden', !showingStatic);
+      if (showingStatic && instances[id]) instances[id].resize();
       btn.textContent = showingStatic ? 'HD Static' : 'Interactive';
     });
   });
@@ -994,6 +990,14 @@ ${echartsScriptTag}
 
   // 680: the width of an A4 page inside the margins of @page, in px.
   window.addEventListener('beforeprint', function() {
+    var paper = document.querySelector('.paper-header').offsetWidth;
+    Object.keys(instances).forEach(function(k) {
+      var width = instances[k].getDom().offsetWidth;
+      if (!width) return;
+      instances[k].resize({ width: 680 - paper + width });
+      // A chart is drawn again in the next frame, which comes after the printing.
+      instances[k].getZr().flush();
+    });
     var tables = Array.prototype.slice.call(document.querySelectorAll('.table-scroll > table'));
     tables.forEach(function(table) { table.style.width = 'min-content'; });
     var wide = tables.map(function(table) { return table.offsetWidth > 680; });
