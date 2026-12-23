@@ -197,6 +197,58 @@ module.exports = {
     });
   });
 
+  it("commits although others have committed since the run began", async () => {
+    const dir = await fs.mkdtemp(
+      path.join(os.tmpdir(), "tsunami-vault-stale-"),
+    );
+    roots.push(dir);
+    const bundle = path.join(dir, "vault-bundle.cjs");
+    await fs.writeFile(
+      bundle,
+      `let current = 5;
+const tried = [];
+module.exports = {
+  services: {
+    snapshot: { getSnapshot() { return { snapshot_version: current }; } },
+    commit: {
+      appendCommit(input) {
+        tried.push(input.observed_snapshot_version);
+        if (input.summary === "refused") throw new Error("scope is locked");
+        if (input.observed_snapshot_version !== current)
+          throw Object.assign(new Error("Snapshot " + input.observed_snapshot_version + " is stale (current: " + current + ")"), { code: "STALE_SNAPSHOT" });
+        current += 1;
+        return { created: true, commit: { id: "c" + current } };
+      },
+    },
+  },
+  tried,
+};`,
+      "utf8",
+    );
+    const registered = await loadExtension(
+      buildVaultToolExtension({
+        ...baseOptions,
+        bundlePath: bundle,
+        config: DEFAULT_VAULT_TOOLS_CONFIG,
+      }),
+    );
+    const commit = async (summary: string) => {
+      const tool = registered.find((tool) => tool.name === "vault_commit");
+      const answer = await tool!.execute("call", { summary });
+      return (answer as { content: Array<{ text: string }> }).content[0]?.text;
+    };
+    expect(await commit("first")).toBe(
+      "Recorded Vault commit c6. Others have committed since this run read Vault; vault_snapshot shows it.",
+    );
+    expect(await commit("second")).toBe("Recorded Vault commit c7");
+    // Any other refusal reaches the model, without a second attempt.
+    await expect(commit("refused")).rejects.toThrow("scope is locked");
+    const { tried } = createRequire(import.meta.url)(bundle) as {
+      tried: number[];
+    };
+    expect(tried).toEqual([3, 5, 6, 7]);
+  });
+
   it("validates required arguments before touching Vault", async () => {
     const source = buildVaultToolExtension({
       ...baseOptions,

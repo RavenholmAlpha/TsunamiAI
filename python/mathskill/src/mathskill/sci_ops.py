@@ -442,23 +442,38 @@ def _dim_eq(a: tuple[float, ...], b: tuple[float, ...]) -> bool:
     return all(abs(x - y) < 1e-9 for x, y in zip(a, b))
 
 
+# In a product, N and J are the dimensions of amount and luminous intensity, so units beside them would mislead.
+SI_UNITS = ("kg", "m", "s", "A", "K", "mol")
+
+
 def _parse_dim_spec(raw: Any, bases: tuple[str, ...], aliases: dict[str, dict[str, float]]) -> tuple[float, ...]:
     if isinstance(raw, str):
         key = raw.strip()
         if key in aliases:
             mapping = aliases[key]
             return tuple(float(mapping.get(b, 0.0)) for b in bases)
-        # Support expressions like "E^-2" or "M*L^2/T^2"
-        expr_clean = key.replace("^", "**")
-        sym_map = {b: sp.Symbol(b) for b in bases}
-        tree = ast.parse(expr_clean, mode="eval")
-        return _eval_dim_ast(tree.body, {b: tuple(1.0 if x == b else 0.0 for x in bases) for b in bases}, bases)
+        # Support expressions like "E^-2", "M*L^2/T^2" or "energy**2*length"
+        tree = ast.parse(key.replace("^", "**"), mode="eval")
+        units = sorted({node.id for node in ast.walk(tree) if isinstance(node, ast.Name)} & set(SI_UNITS))
+        if units and "T" in bases:
+            raise ValueError(f"{key!r} has the unit {units[0]}; use M, L, T, I, Theta, or names such as force and energy")
+        known = {name: tuple(float(mapping.get(b, 0.0)) for b in bases) for name, mapping in aliases.items()}
+        known.update({b: tuple(1.0 if x == b else 0.0 for x in bases) for b in bases})
+        return _eval_dim_ast(tree.body, known, bases)
+    if type(raw) in (int, float) and (bases == ("E",) or raw == 0):
+        # In natural units a number is a power of the energy.
+        return tuple(finite_number(raw, "dimension") for _ in bases)
     if isinstance(raw, dict):
-        unknown = set(raw) - set(bases)
+        known = {name: mapping for name, mapping in aliases.items() if name not in SI_UNITS} | {b: {b: 1} for b in bases}
+        unknown = set(raw) - set(known)
         if unknown:
             raise ValueError(f"unknown base dimension(s): {sorted(unknown)}")
-        return tuple(finite_number(raw.get(b, 0.0), f"dim.{b}") for b in bases)
-    raise ValueError("dimension spec must be a base string, alias, or {base: exponent} dict")
+        powers = {name: finite_number(power, f"dim.{name}") for name, power in raw.items()}
+        return tuple(sum(power * known[name].get(b, 0.0) for name, power in powers.items()) for b in bases)
+    raise ValueError(
+        'symbol_dimensions takes a name like "energy", a product like "' + ("E^-1" if bases == ("E",) else "M*L^2/T^2")
+        + '", or a mapping {base: exponent}'
+    )
 
 
 def _eval_dim_ast(node: ast.AST, sym_dims: dict[str, tuple[float, ...]], bases: tuple[str, ...]) -> tuple[float, ...]:
@@ -550,7 +565,11 @@ def execute_dimensional_check(task: dict) -> dict:
 
     raw_dims = task.get("symbol_dimensions")
     if not isinstance(raw_dims, dict):
-        raise ValueError("dimensional_check requires symbol_dimensions mapping")
+        raise ValueError(
+            'dimensional_check requires symbol_dimensions, for example {"m": "energy", "r": "length", "n": "dimensionless"}'
+        )
+    if system == "natural" and {raw for raw in raw_dims.values() if type(raw) in (int, float)} == {1}:
+        raise ValueError('the number 1 could mean energy^1 or dimensionless here; write "energy" or "dimensionless"')
     sym_dims = {
         str(k): _parse_dim_spec(v, bases, aliases)
         for k, v in raw_dims.items()
