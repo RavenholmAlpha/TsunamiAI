@@ -43,7 +43,8 @@ export function copyFormulasAsTex(event: ClipboardEvent): void {
     return;
   }
 
-  // LaTeX has these environments for paragraphs, and others for what stands between $$ and $$.
+  // LaTeX has these environments, and \tag, for paragraphs, and others for what stands between $$ and $$. There it also
+  // refuses blank lines, and a comment would take the closing dollar signs along.
   const inner: Record<string, string> = {
     align: "aligned",
     alignat: "alignedat",
@@ -53,11 +54,17 @@ export function copyFormulasAsTex(event: ClipboardEvent): void {
   };
   const texOf = (formula: Element) =>
     (formula.querySelector("annotation")?.textContent ?? "")
+      .replace(/(\\[\s\S])|%.*/g, "$1")
       .replace(/\\(?:begin|end)\{equation\*?\}/g, "")
       .replace(
         /\\(begin|end)\{(align|alignat|darray|gather|split)\*?\}/g,
         (_, side, name) => `\\${side}{${inner[name]}}`,
       )
+      .replace(
+        /\\tag(\*?)\s*\{((?:[^{}]|\{[^{}]*\})*)\}/g,
+        (_, star, name) => `\\qquad\\text{${star ? name : `(${name})`}}`,
+      )
+      .replace(/\n\s*\n/g, "\n")
       .trim();
   // innerText leaves out blanks at the ends of a paragraph, but not beside this character.
   const edge = "\u2060";

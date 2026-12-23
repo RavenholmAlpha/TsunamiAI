@@ -260,6 +260,26 @@ second line</div></div><div class="row"><div class="pair"><span>left</span><span
     ]);
   }, 30_000);
 
+  it("writes the numbers of formulas as text, and leaves out comments", async () => {
+    // LaTeX refuses \tag and blank lines between $$ and $$, and a comment would take the closing dollar signs along.
+    const sources = [
+      String.raw`\begin{align*} a &= b \tag{7} \\ c &= d \tag*{B$_{1}$} \end{align*}`,
+      String.raw`E = mc^2 \tag{3.1}`,
+      "a = 5\\% % five\n\n  % of all\n+ b \\\\% last",
+    ];
+    const page = await openPage(
+      "",
+      `<div id="all">${sources.map((source) => katex.renderToString(source, { displayMode: true, strict: false })).join("")}<p>${tex("c % last")}</p></div>`,
+    );
+    await select(page, "#all");
+    expect((await copied(page)).text.split(/\n\n+/)).toEqual([
+      String.raw`$$\begin{aligned} a &= b \qquad\text{(7)} \\ c &= d \qquad\text{B$_{1}$} \end{aligned}$$`,
+      String.raw`$$E = mc^2 \qquad\text{(3.1)}$$`,
+      "$$a = 5\\% \n+ b \\\\$$",
+      "$c$",
+    ]);
+  }, 30_000);
+
   it("keeps the lines of code and of a formula", async () => {
     const code = "    return 1\n\n\ndef b():\n    return 2";
     const page = await openPage(
@@ -267,7 +287,7 @@ second line</div></div><div class="row"><div class="pair"><span>left</span><span
       `<div id="all"><pre>${code}</pre><p>${tex("a % note\n+ b")}</p></div>`,
     );
     await select(page, "#all");
-    expect((await copied(page)).text).toBe(`${code}\n\n$a % note\n+ b$`);
+    expect((await copied(page)).text).toBe(`${code}\n\n$a \n+ b$`);
   }, 30_000);
 
   it("stays a table when some rows are selected", async () => {
