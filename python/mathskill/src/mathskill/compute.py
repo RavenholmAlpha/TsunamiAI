@@ -19,6 +19,7 @@ import math
 import subprocess
 import warnings
 
+import mpmath
 import numpy as np
 from scipy import __version__ as scipy_version
 from scipy import special as sc
@@ -219,12 +220,45 @@ def _sanitize_for_continuity_check(expr: sp.Expr) -> sp.Expr:
     return _walk(expr)
 
 
-def _numeric_callable(expr: sp.Expr, symbols: tuple[sp.Symbol, ...], label: str, *, allow_complex: bool = False):
+def _precise_callable(expr: sp.Expr, symbols: tuple[sp.Symbol, ...]):
+    """For places where the computer finds inf*0 or inf/inf, as in exp(x)*erfc(x) at x = 800. Numbers of any size fit
+    here, but not all digits: cosh(x) - sinh(x) needs hundreds of them there, and two precisions differ."""
+    function = sp.lambdify(symbols, expr, modules="mpmath")
+    # exp(1e300) takes long, and exp(exp(3e6)) minutes.
+    functions = expr.atoms(sp.Function) - expr.atoms(sp.log, sp.Abs)
+    arguments = [part for node in functions for part in node.args if isinstance(part, sp.Expr)]
+    arguments_of = sp.lambdify(symbols, arguments, modules=SCIPY_SPECIAL_MODULES)
+
+    def evaluate(*values) -> complex:
+        results = []
+        try:
+            if not all(abs(argument) < 1e60 for argument in arguments_of(*values)):
+                raise ValueError("the argument of a function is too large")
+            for digits in (80, 110):
+                with mpmath.workdps(digits):
+                    results.append(mpmath.mpmathify(function(*map(mpmath.mpf, values))))
+        except Exception as exc:
+            raise ValueError(str(exc) or type(exc).__name__) from None
+        if not abs(results[0] - results[1]) <= 1e-10 * abs(results[1]):
+            raise ValueError("it has no reliable digits")
+        return complex(results[1])
+
+    return evaluate
+
+
+def _numeric_callable(
+    expr: sp.Expr, symbols: tuple[sp.Symbol, ...], label: str, *, allow_complex: bool = False, precise: bool = True
+):
     function = sp.lambdify(symbols, expr, modules=SCIPY_SPECIAL_MODULES)
+    precise_function = None
 
     def evaluate(*values):
+        nonlocal precise_function
         try:
             output = function(*values)
+            if precise and not np.isfinite(output):
+                precise_function = precise_function or _precise_callable(expr, symbols)
+                output = precise_function(*values)
             if allow_complex:
                 cval = complex(output)
                 re_v = finite_number(cval.real, f"{label}.re")
@@ -249,6 +283,7 @@ def _integrate_numeric_1d_real(fn, knots: list[float]) -> tuple[float, float]:
     # The widest parts first: where the integrand oscillates without end, they fail at once.
     for low, high in sorted(zip(knots, knots[1:]), key=lambda part: part[0] - part[1]):
         with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("ignore")  # 1/cosh(x) overflows far out, and is 0 there.
             warnings.simplefilter("always", IntegrationWarning)
             try:
                 value, error = quad(fn, low, high, epsabs=1e-10, epsrel=1e-9, limit=200)
@@ -353,7 +388,7 @@ def _place(share: float, low: float, high: float) -> float:
 
 def _integrate_undecided(expr, symbol, low, high, *, allow_complex: bool):
     """For an integrand that SymPy cannot judge: finite all over the bounds, and the same integral for two subdivisions."""
-    integrand = _numeric_callable(expr, (symbol,), "integrand", allow_complex=allow_complex)
+    integrand = _numeric_callable(_with_one_exponential(expr), (symbol,), "integrand", allow_complex=allow_complex)
     for index in range(POINTS_CHECKED):
         place = _place((index + 0.5) / POINTS_CHECKED, low, high)
         try:
@@ -388,7 +423,8 @@ def _domain_labels(conditions):
     return list(dict.fromkeys(f"{expr}{suffix[kind]}" for kind, expr in conditions))
 
 
-def _require_input_domain(conditions, symbol, low, high):
+def _require_input_domain(conditions, symbol, low, high, *, improper: bool = False):
+    """improper: SymPy finds the poles itself, so that single points may be missing, such as x = 0 in log(x)*exp(-x)."""
     interval = sp.Interval(_sympy_bound(low) if isinstance(low, float) else low,
                            _sympy_bound(high) if isinstance(high, float) else high)
     for kind, expr in conditions:
@@ -396,16 +432,22 @@ def _require_input_domain(conditions, symbol, low, high):
             if not _domain_proven(kind, expr):
                 raise ValueError(f"parameter domain condition not established: {expr} ({kind})")
             continue
-        if kind == "nonzero":
+        if kind == "nonzero" and not improper:
             _require_continuous_real_interval(
                 sp.Mul(1, sp.Pow(expr, -1, evaluate=False), evaluate=False), symbol, low, high
             )
         elif kind in ("positive", "nonnegative"):
             condition = expr > 0 if kind == "positive" else expr >= 0
-            _require_no_gap(
-                lambda: interval - solve_univariate_inequality(condition, symbol, relational=False, domain=interval),
-                "integrand has a real-domain gap in interval",
-            )
+
+            def gap():
+                missing = interval - solve_univariate_inequality(condition, symbol, relational=False, domain=interval)
+                return sp.S.EmptySet if improper and missing.is_FiniteSet else missing
+
+            try:
+                _require_no_gap(gap, "integrand has a real-domain gap in interval")
+            except Undecided:
+                if not improper:
+                    raise
 
 
 def _bessel_zero_breakpoints(expr: sp.Expr, symbol: sp.Symbol, low: float, high: float) -> list[float]:
@@ -476,26 +518,54 @@ def _magnitudes(fn, low: float, high: float, ratio: float) -> set[float]:
     return knots
 
 
+def _constants_in_exponents(expr: sp.Expr) -> sp.Expr:
+    """SymPy turns exp(3000.0 - 1000.0*x) into 7.6e+1302*exp(-1000.0*x). For the computer this is inf*0, and the place
+    where the exponent is 0 cannot be seen in it."""
+    parts = [_constants_in_exponents(part) for part in expr.args]
+    factor = next((place for place, part in enumerate(parts) if part.is_Float), None)
+    place = next((place for place, part in enumerate(parts) if isinstance(part, sp.exp)), None)
+    if expr.is_Mul and factor is not None and place is not None:
+        parts[place] = sp.exp(sp.Add(parts[place].exp, sp.log(abs(parts[factor])), evaluate=False), evaluate=False)
+        parts[factor] = sp.sign(parts[factor])
+    if all(part is old for part, old in zip(parts, expr.args)):
+        return expr
+    return expr.func(*parts, evaluate=False)
+
+
+def _with_one_exponential(expr: sp.Expr) -> sp.Expr:
+    """For the computer exp(-x)*exp(-x**2) is inf*0 far out."""
+    return _constants_in_exponents(sp.powsimp(expr, combine="exp"))
+
+
 def _peak_makers(fn, expr, symbol):
-    """Logarithms of the integrand and of what makes narrow peaks and steps in it: exponentials, denominators, zeros of
-    Abs and Heaviside. A Gaussian that is 0 at every sample still has an exponent with a visible maximum."""
+    """Functions whose maxima show the narrow peaks and steps of the integrand: the logarithms of itself, of its
+    exponentials and denominators, and the places where the argument of a function is smallest. A Gaussian or erfc(u**2)
+    may be 0 at every sample, but not the logarithm of its exponent or argument."""
 
     def number(part):
-        return _numeric_callable(part, (symbol,), "factor", allow_complex=True)
+        return _numeric_callable(part, (symbol,), "factor", allow_complex=True, precise=False)
 
     def power(base, exponent):
         base, exponent = number(base), number(exponent)
         return lambda place: exponent(place).real * math.log(abs(base(place)))
 
+    def smallness(part, of=abs):
+        part = number(part)
+        return lambda place: -math.log(of(part(place)))
+
+    nodes = [node for node in expr.atoms(sp.Function, sp.Pow) if symbol in node.free_symbols]
+    nodes.sort(key=sp.default_sort_key)
+    # 1/(1 + exp(u)) changes where u is 0; exp(u) alone does not.
+    within = {part for node in nodes for argument in node.args for part in argument.atoms(sp.exp)}
     makers = [lambda place: math.log(abs(fn(place)))]
-    for node in sorted(expr.atoms(sp.Function, sp.Pow), key=sp.default_sort_key):
-        if symbol not in node.free_symbols:
-            continue
+    for node in nodes:
         if isinstance(node, sp.exp):
             makers.append(lambda place, exponent=number(node.exp): exponent(place).real)
-        elif isinstance(node, (sp.Abs, sp.sign, sp.Heaviside)):
-            makers.append(power(node.args[0], sp.Integer(-1)))
-        elif isinstance(node, sp.Pow) and (symbol in node.exp.free_symbols or sp.re(node.exp).is_negative):
+            if node in within:
+                makers.append(smallness(node.exp, of=lambda exponent: abs(exponent.real)))
+        elif not isinstance(node, sp.Pow):
+            makers.extend(smallness(part) for part in node.args if symbol in part.free_symbols)
+        elif symbol in node.exp.free_symbols or sp.re(node.exp).is_negative:
             makers.append(power(node.base, node.exp))
     return makers
 
@@ -545,15 +615,22 @@ def _peak_knots(fn, expr, symbol, low: float, high: float) -> set[float]:
     """Subdivisions around the peaks that quad would not see by itself, in steps that grow from the width of the peak."""
     if symbol not in expr.free_symbols:
         return set()
-    knots = set()
     infinite = math.isinf(low) or math.isinf(high)
+    size = 0.0 if infinite else high - low
     places = _samples(low, high)
-    for maker in _peak_makers(fn, expr, symbol):
-        for peak, width in _peaks(maker, places, low, high):
-            if width > (abs(peak - _start(low, high)) / 20 if infinite else (high - low) / 100):
-                continue
-            steps = [width * 4**exponent for exponent in range(26)]
-            knots.update(place for step in (0, *steps) for place in (peak - step, peak + step) if low < place < high)
+    found = sorted(peak for maker in _peak_makers(fn, expr, symbol) for peak in _peaks(maker, places, low, high))
+    peaks: list[tuple[float, float]] = []
+    for peak, width in found:
+        if width > (abs(peak - _start(low, high)) / 20 if infinite else size / 100):
+            continue
+        if peaks and peak - peaks[-1][0] <= max(1e-15 * max(abs(peak), size), 1e-44):  # the same place
+            peak, width = peaks[-1][0], min(peaks.pop()[1], width)
+        peaks.append((peak, width))
+    knots = set()
+    for peak, width in peaks:
+        farthest = 1e15 * width if infinite else size
+        for step in (0, *(width * 4**exponent for exponent in range(int(math.log(farthest / width, 4)) + 2))):
+            knots.update(place for place in (peak - step, peak + step) if low < place < high)
     return knots
 
 
@@ -572,7 +649,7 @@ def _integrate_with_features_real(fn, expr, symbol, low: float, high: float, cut
 
 
 def _integrate_numeric_1d(expr: sp.Expr, symbol: sp.Symbol, low: float, high: float, *, allow_complex: bool, cuts: int = CUTS):
-    expr = sp.powsimp(expr, combine="exp")  # exp(-x)*exp(-x**2) would be inf*0 far out.
+    expr = _with_one_exponential(expr)
     if not allow_complex:
         fn = _numeric_callable(expr, (symbol,), "integrand", allow_complex=False)
         val, err = _integrate_with_features_real(fn, expr, symbol, low, high, cuts)
@@ -662,13 +739,10 @@ def _symbolic_single_step(
     # For SymPy, oo is not positive but only extended_positive.
     upwards = (endpoints[1] - endpoints[0]).is_extended_positive
     low, high = endpoints if upwards else reversed(endpoints)
-    if low.is_finite and high.is_finite:
-        if not allow_complex:
-            _require_continuous_real_interval(expr, symbol, low, high)
-    else:
-        # SymPy itself finds the poles in an infinite range, where these checks would refuse sin(x)/x.
-        input_conditions = [(kind, part) for kind, part in input_conditions if symbol not in part.free_symbols]
-    _require_input_domain(input_conditions, symbol, low, high)
+    finite = low.is_finite and high.is_finite
+    if finite and not allow_complex:
+        _require_continuous_real_interval(expr, symbol, low, high)
+    _require_input_domain(input_conditions, symbol, low, high, improper=not finite)
 
     # First check exact analytical 2*pi-periodic Bessel / Jacobi-Anger / Fourier harmonic reducer!
     reduced = reduce_periodic_bessel_integral(expr, symbol, endpoints[0], endpoints[1])

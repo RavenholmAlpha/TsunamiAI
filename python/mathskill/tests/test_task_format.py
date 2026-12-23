@@ -229,6 +229,18 @@ def test_a_narrow_peak_in_a_long_expression_is_found(place, width):
         ("exp(-x)*exp(-x**2/4)", "-oo", "oo", 2 * math.sqrt(math.pi) * math.e),
         ("cosh(x)*exp(-x**2)", "-oo", "oo", math.sqrt(math.pi) * math.exp(0.25)),
         ("1e-3/((x-1e6)**2+1e-6)", "-oo", 2e6, math.pi),
+        ("exp(-x)+1e6/cosh(1e6*(x-3))", 0, 10, 1 - math.exp(-10) + math.pi),
+        ("exp(-x)+1e6*(1-tanh(1e6*(x-3))**2)", 0, 10, 1 - math.exp(-10) + 2),
+        ("exp(-x)+1e6*(1/(1+exp(1e6*(x-3))))*(1-1/(1+exp(1e6*(x-3))))", 0, 10, 1 - math.exp(-10) + 1),
+        ("exp(-x)+1e6*exp(-(1e6*(x-3)+exp(-1e6*(x-3))))", 0, 10, 1 - math.exp(-10) + 1),
+        ("x/(1+exp((x-5)/0.005))", 0, 10, 12.5 + math.pi**2 * 0.005**2 / 6),
+        ("1+1e6/cosh(1e6*x)", -1, 2, 3 + math.pi),
+        ("erfc((1000000*(x-37/100))**2)", 0, 1, 1.382734678e-6),
+        ("besselk(0,1+(1e6*(x-0.37))**2)", 0, 1, 6.520991372640993e-7),
+        ("x**4*exp(x)/(exp(x)-1)**2", "1e-3", 2000, 4 * math.pi**4 / 15),
+        ("exp(-exp(-1000000*(x-3)))", 0, 10, 6.9999994227843351),
+        ("exp(x)*erfc(sqrt(x))/(1+x)**2", "0", "oo", 0.4378134541011731),
+        ("exp(-x)/(1+exp(-1e3*(x-3)))", 0, "oo", math.exp(-3) * (math.pi / 1e3) / math.sin(math.pi / 1e3)),
         ("Heaviside(x-0.3)*cos(x)", 0, 1, math.sin(1) - math.sin(0.3)),
         ("1.1e7*Heaviside(x-6.167628)", 0, 10, 1.1e7 * 3.832372),
         ("sin(400*x)*exp(-x)", 0, 20, 400 / 160001),
@@ -261,6 +273,12 @@ def test_an_integrand_that_is_zero_everywhere_has_a_warning():
 )
 def test_a_closed_form(expression, limits, expected):
     assert result(operation="integrate", symbols={"x": REAL}, variable="x", expression=expression, limits=limits)["expression"] == expected
+
+
+@pytest.mark.parametrize("limits", [["0", "oo"], ["oo", "0"], ["-1", "oo"]])
+def test_a_part_without_real_values_in_an_infinite_interval_is_refused(limits):
+    with pytest.raises(ValueError, match="real-domain gap"):
+        result(operation="integrate", symbols={"x": REAL}, variable="x", expression="sqrt(-x)**2*exp(-x)", limits=limits)
 
 
 def test_a_pole_in_an_infinite_interval_is_refused():
