@@ -32,8 +32,9 @@ def main():
         if len(raw) > MAX_TASK_BYTES:
             raise ValueError("task is too large")
         result = execute_task(json.loads(raw))
-    except (ValueError, TypeError, OverflowError, RecursionError, MemoryError) as exc:
-        result = {"status": "error", "error": {"type": type(exc).__name__, "message": str(exc)}}
+    except Exception as exc:  # SymPy and mpmath also have errors of their own.
+        name = type(exc).__name__
+        result = {"status": "error", "error": {"type": name, "message": str(exc).strip() or f"SymPy has no method for this ({name})"}}
     try:
         print(json.dumps(result, allow_nan=False))
     except ValueError:

@@ -30,6 +30,7 @@ import {
 import type { McpAgentTool, McpAgentToolProvider } from "../mcp-tool-source.js";
 import { requireProjectFolder } from "../project-folder.js";
 import type { RuntimeStore } from "../store.js";
+import { COMPUTE_TASK_DESCRIPTION } from "./compute-examples.js";
 import { startLibraryTask } from "./sci-library-tasks.js";
 import { type SciToolTier, sciToolsForTier } from "./sci-policy.js";
 import {
@@ -346,8 +347,7 @@ const ALL_SCI_TOOL_SPECS: readonly SciToolSpec[] = [
       properties: {
         task: {
           type: "object",
-          description:
-            "Validated task JSON object containing 'operation' and operation fields.",
+          description: COMPUTE_TASK_DESCRIPTION,
         },
         timeout: {
           type: "number",

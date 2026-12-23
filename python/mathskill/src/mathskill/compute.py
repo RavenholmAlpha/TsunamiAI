@@ -38,6 +38,7 @@ from .sci_ops import (
     execute_solve_equation,
     expr_to_latex,
 )
+from .task_format import normalize_task
 from .task_runner import MAX_TASK_BYTES, run_task
 from .transforms import (
     execute_integral_transform,
@@ -242,16 +243,30 @@ def _numeric_callable(expr: sp.Expr, symbols: tuple[sp.Symbol, ...], label: str,
     return evaluate
 
 
-def _integrate_numeric_1d_real(fn, low: float, high: float) -> tuple[float, float]:
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter("always", IntegrationWarning)
-        try:
-            value, error = quad(fn, low, high, epsabs=1e-10, epsrel=1e-9, limit=200)
-        except (ValueError, ArithmeticError, OverflowError) as exc:
-            raise ValueError(f"numerical integration failed: {exc}") from None
-    if caught or not math.isfinite(value) or not math.isfinite(error) or error > max(1e-8, abs(value) * 1e-5):
-        raise ValueError("numerical integration did not converge reliably")
-    return value, error
+def _integrate_numeric_1d_real(fn, knots: list[float]) -> tuple[float, float]:
+    """The sum of the integrals from knot to knot."""
+    values, errors, size, doubtful = [], [], 0.0, 0.0
+    # The widest parts first: where the integrand oscillates without end, they fail at once.
+    for low, high in sorted(zip(knots, knots[1:]), key=lambda part: part[0] - part[1]):
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always", IntegrationWarning)
+            try:
+                value, error = quad(fn, low, high, epsabs=1e-10, epsrel=1e-9, limit=200)
+                if caught or not error <= max(1e-8, abs(value) * 1e-5):
+                    # At a step of the integrand quad warns, however short the part is. At a pole the integrand grows.
+                    width = high - low
+                    around = [abs(fn(x)) for x in (low - 100 * width, high + 100 * width) if knots[0] < x < knots[-1]]
+                    if not abs(value) + error <= 10 * width * max(around, default=0):
+                        raise ValueError("it did not converge reliably")
+                    doubtful += abs(value) + error
+            except (ValueError, ArithmeticError, OverflowError) as exc:
+                raise ValueError(f"numerical integration failed: {exc}") from None
+        values.append(value)
+        errors.append(error)
+        size += abs(value)
+        if not (math.isfinite(size) and doubtful <= 1e-9 * size):
+            raise ValueError("numerical integration failed: it did not converge reliably")
+    return math.fsum(values), math.fsum(errors)
 
 
 def _parse_numeric_bound(raw_bound, names: dict[str, sp.Expr], label: str) -> float:
@@ -275,7 +290,10 @@ def _parse_numeric_bound(raw_bound, names: dict[str, sp.Expr], label: str) -> fl
 
 def _interval(value, label, allowed=None, *, names: dict[str, sp.Expr] | None = None, allow_infinite: bool = False):
     if not isinstance(value, (list, tuple)) or len(value) != 2:
-        raise ValueError(f"{label} must have two endpoints")
+        raise ValueError(
+            f"{label} must be [lower, upper] for one variable; several take integrations: "
+            f'[{{"variable": "x", "{label}": [lower, upper]}}, ...]'
+        )
     if allow_infinite:
         low = _parse_numeric_bound(value[0], names or {}, label)
         high = _parse_numeric_bound(value[1], names or {}, label)
@@ -292,18 +310,62 @@ def _sympy_bound(val: float) -> sp.Expr:
     return sp.Float(val)
 
 
+class Undecided(ValueError):
+    """SymPy can neither prove nor refute that an expression is real and finite in an interval."""
+
+
+def _require_no_gap(find_gap, message: str) -> None:
+    """find_gap gives the part of the interval that is missing. SymPy fails with errors of many kinds."""
+    try:
+        gap = find_gap()
+        empty = gap.is_empty
+    except Exception as exc:
+        reason = str(exc).strip() or type(exc).__name__
+        raise Undecided(f"integrand real domain cannot be established: {reason}") from None
+    if empty is None:
+        raise Undecided(f"integrand real domain cannot be established: {gap}")
+    if not empty:
+        raise ValueError(f"{message}: {gap}")
+
+
 def _require_continuous_real_interval(expr, symbol, low, high):
     """Reject known real-domain gaps; conservative check supporting entire special functions & infinite intervals."""
-    try:
+
+    def gap():
         interval = sp.Interval(_sympy_bound(low) if isinstance(low, float) else low,
                                _sympy_bound(high) if isinstance(high, float) else high)
-        sanitized = _sanitize_for_continuity_check(expr)
-        domain = continuous_domain(sanitized, symbol, sp.S.Reals)
-        missing = interval - domain
-        if missing.is_empty is not True:
-            raise ValueError(f"integrand has a singularity or real-domain gap in interval: {missing}")
-    except (NotImplementedError, TypeError, RecursionError) as exc:
-        raise ValueError(f"integrand real domain cannot be established: {exc}") from None
+        return interval - continuous_domain(_sanitize_for_continuity_check(expr), symbol, sp.S.Reals)
+
+    _require_no_gap(gap, "integrand has a singularity or real-domain gap in interval")
+
+
+POINTS_CHECKED = 2001
+
+
+def _place(share: float, low: float, high: float) -> float:
+    """From (0, 1) to an interval that may be infinite."""
+    if math.isinf(low) and math.isinf(high):
+        return math.tan(math.pi * (share - 0.5))
+    if math.isinf(high):
+        return low + share / (1 - share)
+    return high - (1 - share) / share if math.isinf(low) else low + share * (high - low)
+
+
+def _integrate_undecided(expr, symbol, low, high, *, allow_complex: bool):
+    """For an integrand that SymPy cannot judge: finite all over the bounds, and the same integral for two subdivisions."""
+    integrand = _numeric_callable(expr, (symbol,), "integrand", allow_complex=allow_complex)
+    for index in range(POINTS_CHECKED):
+        place = _place((index + 0.5) / POINTS_CHECKED, low, high)
+        try:
+            integrand(place)
+        except ValueError:
+            raise ValueError(f"integrand is not {'' if allow_complex else 'real and '}finite at {symbol} = {place:.6g}") from None
+    value, error = _integrate_numeric_1d(expr, symbol, low, high, allow_complex=allow_complex)
+    again, _ = _integrate_numeric_1d(expr, symbol, low, high, allow_complex=allow_complex, cuts=OTHER_CUTS)
+    first, second = ((complex(v["re"], v["im"]) if allow_complex else v) for v in (value, again))
+    if abs(first - second) > max(1e-8, abs(first) * 1e-6):
+        raise ValueError(f"numerical integration did not converge reliably: {first:.6g} and {second:.6g} for two subdivisions")
+    return value, error
 
 
 def _require_finite_symbolic(expr, *, allow_complex: bool = False):
@@ -314,7 +376,8 @@ def _require_finite_symbolic(expr, *, allow_complex: bool = False):
 
 def _domain_proven(kind, expr):
     if kind == "nonzero":
-        return (expr.is_nonzero is True) or (sp.ask(sp.Q.nonzero(expr)) is True)
+        # is_nonzero means real and not zero, which I*pi is not.
+        return expr.is_zero is False or (sp.ask(sp.Q.nonzero(expr)) is True)
     if kind == "positive":
         return (expr.is_positive is True) or (sp.ask(sp.Q.positive(expr)) is True)
     return (expr.is_nonnegative is True) or (sp.ask(sp.Q.nonnegative(expr)) is True)
@@ -338,17 +401,11 @@ def _require_input_domain(conditions, symbol, low, high):
                 sp.Mul(1, sp.Pow(expr, -1, evaluate=False), evaluate=False), symbol, low, high
             )
         elif kind in ("positive", "nonnegative"):
-            try:
-                admissible = solve_univariate_inequality(
-                    expr > 0 if kind == "positive" else expr >= 0,
-                    symbol,
-                    relational=False,
-                    domain=interval,
-                )
-                if (interval - admissible).is_empty is not True:
-                    raise ValueError("integrand has a real-domain gap in interval")
-            except (NotImplementedError, TypeError, RecursionError) as exc:
-                raise ValueError(f"integrand real domain cannot be established: {exc}") from None
+            condition = expr > 0 if kind == "positive" else expr >= 0
+            _require_no_gap(
+                lambda: interval - solve_univariate_inequality(condition, symbol, relational=False, domain=interval),
+                "integrand has a real-domain gap in interval",
+            )
 
 
 def _bessel_zero_breakpoints(expr: sp.Expr, symbol: sp.Symbol, low: float, high: float) -> list[float]:
@@ -381,61 +438,160 @@ def _bessel_zero_breakpoints(expr: sp.Expr, symbol: sp.Symbol, low: float, high:
     return sorted(set(breakpoints))[:32]
 
 
-def _integration_points(expr, symbol, low, high):
-    """Find isolated stationary points on finite intervals to split narrow smooth features."""
-    if symbol not in expr.free_symbols or math.isinf(low) or math.isinf(high):
-        return []
-    try:
-        roots = sp.solveset(sp.diff(expr, symbol), symbol, domain=sp.Interval(low, high))
-        if not isinstance(roots, sp.FiniteSet) or len(roots) > 32:
-            return []
-        return sorted(
-            {float(root) for root in roots if root.is_real and root.is_number and low < float(root) < high}
-        )
-    except (NotImplementedError, TypeError, ValueError, RecursionError):
-        return []
+CUTS, OTHER_CUTS = 64, 61  # Equal parts of the interval. Both have only its ends in common.
+SAMPLES = 5000
 
 
-def _integrate_with_features_real(fn, expr, symbol, low: float, high: float) -> tuple[float, float]:
-    bessel_pts = _bessel_zero_breakpoints(expr, symbol, low, high)
-    if bessel_pts:
-        knots = [low, *bessel_pts, high]
-        vals = [_integrate_numeric_1d_real(fn, a, b) for a, b in zip(knots, knots[1:])]
-        return sum(v for v, _ in vals), sum(err for _, err in vals)
+def _start(low: float, high: float) -> float:
+    """The place from which distances are measured: the finite end of an infinite range, or 0."""
+    return high if math.isfinite(high) else low if math.isfinite(low) else 0.0
 
+
+def _samples(low: float, high: float) -> list[float]:
+    """Places all over an interval. Towards infinity they cover all magnitudes, from 1e-40 to 1e40."""
+    shares = [(index + 0.5) / SAMPLES for index in range(SAMPLES)]
+    if math.isfinite(low) and math.isfinite(high):
+        return [low + (high - low) * share for share in shares]
+    start, distances = _start(low, high), [10 ** (80 * share - 40) for share in shares]
+    below = [start - distance for distance in reversed(distances)] if math.isinf(low) else []
+    return below + ([start + distance for distance in distances] if math.isinf(high) else [])
+
+
+def _magnitudes(fn, low: float, high: float, ratio: float) -> set[float]:
+    """Subdivisions of an infinite range: distances that grow by a ratio, wherever the integrand matters."""
+    start, weights = _start(low, high), []
+    for place in _samples(low, high):
+        try:
+            weights.append((abs(fn(place) * (place - start)), place - start))
+        except ValueError:
+            pass
+    knots = set()
+    for side in (-1, 1):
+        most = max((weight for weight, distance in weights if distance * side > 0), default=0)
+        distances = [abs(distance) for weight, distance in weights if distance * side > 0 and weight > 1e-20 * most]
+        distance = min(distances, default=math.inf)
+        while distance < max(distances, default=0) * ratio:
+            knots.add(start + side * distance)
+            distance *= ratio
+    return knots
+
+
+def _peak_makers(fn, expr, symbol):
+    """Logarithms of the integrand and of what makes narrow peaks and steps in it: exponentials, denominators, zeros of
+    Abs and Heaviside. A Gaussian that is 0 at every sample still has an exponent with a visible maximum."""
+
+    def number(part):
+        return _numeric_callable(part, (symbol,), "factor", allow_complex=True)
+
+    def power(base, exponent):
+        base, exponent = number(base), number(exponent)
+        return lambda place: exponent(place).real * math.log(abs(base(place)))
+
+    makers = [lambda place: math.log(abs(fn(place)))]
+    for node in sorted(expr.atoms(sp.Function, sp.Pow), key=sp.default_sort_key):
+        if symbol not in node.free_symbols:
+            continue
+        if isinstance(node, sp.exp):
+            makers.append(lambda place, exponent=number(node.exp): exponent(place).real)
+        elif isinstance(node, (sp.Abs, sp.sign, sp.Heaviside)):
+            makers.append(power(node.args[0], sp.Integer(-1)))
+        elif isinstance(node, sp.Pow) and (symbol in node.exp.free_symbols or sp.re(node.exp).is_negative):
+            makers.append(power(node.base, node.exp))
+    return makers
+
+
+GOLDEN = (math.sqrt(5) - 1) / 2
+
+
+def _peaks(maker, places, low: float, high: float, most: int = 100):
+    """(place, width) of the highest maxima that are narrow. The function may fail at some places."""
+
+    def height(place):
+        try:
+            return maker(place)
+        except (ValueError, ArithmeticError):
+            return -math.inf
+
+    heights = [-math.inf, *map(height, places), -math.inf]
+    tops = [i for i in range(len(places)) if heights[i] <= heights[i + 1] > heights[i + 2]]
+    for i in sorted(tops, key=lambda i: heights[i + 1], reverse=True)[:most]:
+        nearby = heights[max(i + 1 - len(places) // 100, 1) : i + 2 + len(places) // 100]
+        if min(nearby) > heights[i + 1] - 1:
+            continue
+        left = places[i - 1] if i else (places[0] if math.isinf(low) else low)
+        right = places[i + 1] if i + 1 < len(places) else (places[-1] if math.isinf(high) else high)
+        first, second = right - GOLDEN * (right - left), left + GOLDEN * (right - left)
+        at_first, at_second = height(first), height(second)
+        while left < first < second < right and right - left > 1e-45:
+            if at_first < at_second:
+                left, first, at_first = first, second, at_second
+                second = left + GOLDEN * (right - left)
+                at_second = height(second)
+            else:
+                right, second, at_second = second, first, at_first
+                first = right - GOLDEN * (right - left)
+                at_first = height(first)
+        peak = left + (right - left) / 2
+        top = max(height(left), height(peak), height(right))
+        width = max(abs(peak) * 1e-15, 1e-60)
+        while width < 1e60 and all(
+            not low <= place <= high or height(place) > top - 1 for place in (peak - width, peak + width)
+        ):
+            width *= 2
+        yield peak, width
+
+
+def _peak_knots(fn, expr, symbol, low: float, high: float) -> set[float]:
+    """Subdivisions around the peaks that quad would not see by itself, in steps that grow from the width of the peak."""
+    if symbol not in expr.free_symbols:
+        return set()
+    knots = set()
+    infinite = math.isinf(low) or math.isinf(high)
+    places = _samples(low, high)
+    for maker in _peak_makers(fn, expr, symbol):
+        for peak, width in _peaks(maker, places, low, high):
+            if width > (abs(peak - _start(low, high)) / 20 if infinite else (high - low) / 100):
+                continue
+            steps = [width * 4**exponent for exponent in range(26)]
+            knots.update(place for step in (0, *steps) for place in (peak - step, peak + step) if low < place < high)
+    return knots
+
+
+def _integrate_with_features_real(fn, expr, symbol, low: float, high: float, cuts: int = CUTS) -> tuple[float, float]:
     if math.isinf(low) or math.isinf(high):
-        return _integrate_numeric_1d_real(fn, low, high)
-
-    points = [low, *_integration_points(expr, symbol, low, high), high]
-    subdivisions = set(points)
-    span = high - low
-    for peak in points[1:-1]:
-        for exponent in range(1, 19):
-            delta = span / (2 ** exponent)
-            if low < peak - delta < high:
-                subdivisions.add(peak - delta)
-            if low < peak + delta < high:
-                subdivisions.add(peak + delta)
-    points = sorted(subdivisions)
-    subdivisions_list = [points[0]]
-    for left, right in zip(points, points[1:]):
-        subdivisions_list.extend((left + (right - left) / 2, right))
-    values = [
-        _integrate_numeric_1d_real(fn, left, right)
-        for left, right in zip(subdivisions_list, subdivisions_list[1:])
-    ]
-    return sum(value for value, _ in values), sum(error for _, error in values)
+        parts = _magnitudes(fn, low, high, 4 if cuts == CUTS else 3)
+    else:
+        parts = {low + (high - low) * index / cuts for index in range(1, cuts)}
+    knots = {*parts, *_bessel_zero_breakpoints(expr, symbol, low, high), *_peak_knots(fn, expr, symbol, low, high)}
+    ordered = [low]
+    for knot in sorted(knots):
+        if min(knot - ordered[-1], high - knot) > 1e-13 * abs(knot):
+            ordered.append(knot)
+    ordered.append(high)
+    return _integrate_numeric_1d_real(fn, ordered)
 
 
-def _integrate_numeric_1d(expr: sp.Expr, symbol: sp.Symbol, low: float, high: float, *, allow_complex: bool):
+def _integrate_numeric_1d(expr: sp.Expr, symbol: sp.Symbol, low: float, high: float, *, allow_complex: bool, cuts: int = CUTS):
+    expr = sp.powsimp(expr, combine="exp")  # exp(-x)*exp(-x**2) would be inf*0 far out.
     if not allow_complex:
         fn = _numeric_callable(expr, (symbol,), "integrand", allow_complex=False)
-        val, err = _integrate_with_features_real(fn, expr, symbol, low, high)
+        val, err = _integrate_with_features_real(fn, expr, symbol, low, high, cuts)
         return val, err
     fn_c = _numeric_callable(expr, (symbol,), "integrand", allow_complex=True)
-    re_val, re_err = _integrate_with_features_real(lambda x: fn_c(x).real, sp.re(expr), symbol, low, high)
-    im_val, im_err = _integrate_with_features_real(lambda x: fn_c(x).imag, sp.im(expr), symbol, low, high)
+    re_val, re_err = _integrate_with_features_real(lambda x: fn_c(x).real, expr, symbol, low, high, cuts)
+    im_val, im_err = _integrate_with_features_real(lambda x: fn_c(x).imag, expr, symbol, low, high, cuts)
     return {"re": re_val, "im": im_val}, {"re": re_err, "im": im_err, "modulus": math.hypot(re_err, im_err)}
+
+
+def _integrate_checked_1d(expr, input_conditions, symbol, low, high, *, allow_complex: bool):
+    """Value, error, and whether SymPy could not judge the integrand."""
+    try:
+        if not allow_complex:
+            _require_continuous_real_interval(expr, symbol, low, high)
+        _require_input_domain(input_conditions, symbol, low, high)
+    except Undecided:
+        return *_integrate_undecided(expr, symbol, low, high, allow_complex=allow_complex), True
+    return *_integrate_numeric_1d(expr, symbol, low, high, allow_complex=allow_complex), False
 
 
 def _integrate_numeric_nd(
@@ -496,23 +652,53 @@ def _symbolic_single_step(
     if any(symbol in ep.free_symbols for ep in endpoints):
         raise ValueError("integration endpoints cannot depend on variable")
     if not all((ep in (sp.oo, -sp.oo)) or (ep.is_number and ep.is_real and ep.is_finite) for ep in endpoints):
-        raise ValueError("definite integration bounds must be finite numeric expressions or '-oo'/'oo'")
+        raise ValueError(
+            "definite integration bounds must be finite numeric expressions or '-oo'/'oo'; "
+            "for symbols in the bounds, integrate without limits and insert them into the antiderivative"
+        )
     if endpoints[0] == endpoints[1]:
         raise ValueError("definite integration bounds must be distinct")
 
-    lo_ep, hi_ep = (endpoints[0], endpoints[1]) if (endpoints[1] - endpoints[0]).is_positive else (endpoints[1], endpoints[0])
-    if not allow_complex:
-        _require_continuous_real_interval(expr, symbol, lo_ep, hi_ep)
-    _require_input_domain(input_conditions, symbol, lo_ep, hi_ep)
+    # For SymPy, oo is not positive but only extended_positive.
+    upwards = (endpoints[1] - endpoints[0]).is_extended_positive
+    low, high = endpoints if upwards else reversed(endpoints)
+    if low.is_finite and high.is_finite:
+        if not allow_complex:
+            _require_continuous_real_interval(expr, symbol, low, high)
+    else:
+        # SymPy itself finds the poles in an infinite range, where these checks would refuse sin(x)/x.
+        input_conditions = [(kind, part) for kind, part in input_conditions if symbol not in part.free_symbols]
+    _require_input_domain(input_conditions, symbol, low, high)
 
     # First check exact analytical 2*pi-periodic Bessel / Jacobi-Anger / Fourier harmonic reducer!
     reduced = reduce_periodic_bessel_integral(expr, symbol, endpoints[0], endpoints[1])
     if reduced is not None:
         return reduced
 
-    integrated = sp.integrate(expr, (symbol, endpoints[0], endpoints[1]))
+    integrated = sp.integrate(expr, (symbol, low, high))
     _require_finite_symbolic(integrated, allow_complex=allow_complex)
-    return _simplify_special(integrated)
+    integrated = _simplify_special(integrated)
+    _require_numeric_agreement(integrated, expr, symbol, low, high)
+    return integrated if upwards else -integrated  # simplify() gives nonsense for some negated integrals.
+
+
+def _require_numeric_agreement(integrated, expr, symbol, low, high):
+    """SymPy gives wrong values for some integrands, such as Abs(sin(x)) over several periods."""
+    if symbol in integrated.free_symbols:
+        raise ValueError("SymPy has no closed form for this definite integral; use numeric_integral")
+    if integrated.has(sp.Integral) or expr.free_symbols != {symbol}:
+        return
+    try:
+        value, error = _integrate_numeric_1d(expr, symbol, float(low), float(high), allow_complex=True)
+        claimed = complex(integrated.evalf())
+    except Exception:
+        return  # There is nothing to compare with.
+    number = complex(value["re"], value["im"])
+    if abs(claimed - number) > max(100 * error["modulus"], 1e-6 * abs(number)):
+        raise ValueError(
+            f"SymPy gives {integrated} for this integral, but numerical integration gives "
+            f"{number if number.imag else number.real:.10g}; use numeric_integral"
+        )
 
 
 def _require_nonnegative(expr, symbol, low, high):
@@ -593,6 +779,7 @@ def execute_task(task: dict) -> dict:
     if "task_id" in task and (not isinstance(task["task_id"], str) or len(task["task_id"]) > 128):
         raise ValueError("invalid task_id")
 
+    task = normalize_task(task)
     operation = task["operation"]
     domain = resolve_domain(task)
     allow_complex = domain == "complex"
@@ -600,11 +787,17 @@ def execute_task(task: dict) -> dict:
         raise ValueError("two_body_cross_section requires real-valued |M|^2 (domain='real')")
 
     extra = ("cos_theta",) if operation == "two_body_cross_section" else ()
-    names, assumptions = prepare_symbols(task, extra=extra, allow_complex=(allow_complex or operation == "dirac_trace"))
+    # A check of dimensions takes its names from symbol_dimensions, where I may be an intensity.
+    names, assumptions = (
+        ({}, {})
+        if operation == "dimensional_check"
+        else prepare_symbols(task, extra=extra, allow_complex=(allow_complex or operation == "dirac_trace"))
+    )
     if operation == "two_body_cross_section" and ("s" in names or "s" in task.get("symbols", {})):
         raise ValueError("s is reserved for cross-section energy")
 
     metadata = {"sympy_version": sp.__version__, "scipy_version": scipy_version, "domain": domain}
+    undecided = False
 
     if operation == "dimensional_check":
         result = execute_dimensional_check(task)
@@ -683,13 +876,18 @@ def execute_task(task: dict) -> dict:
                     seen_syms.add(v_name)
                     b_pair = _interval(step.get("bounds"), "bounds", names=names, allow_infinite=True)
                     sym = names[v_name]
-                    if not allow_complex:
-                        _require_continuous_real_interval(expr, sym, *b_pair)
-                    _require_input_domain(input_conditions, sym, *b_pair)
+                    if len(raw_steps) > 1:
+                        if not allow_complex:
+                            _require_continuous_real_interval(expr, sym, *b_pair)
+                        _require_input_domain(input_conditions, sym, *b_pair)
                     specs.append((sym, b_pair))
                 if expr.free_symbols - {s for s, _ in specs}:
                     raise ValueError("numerical integral has unresolved symbols")
-                val, err, ranges = _integrate_numeric_nd(expr, specs, allow_complex=allow_complex)
+                if len(specs) == 1:
+                    (sym, b_pair), ranges = specs[0], [specs[0][1]]
+                    val, err, undecided = _integrate_checked_1d(expr, input_conditions, sym, *b_pair, allow_complex=allow_complex)
+                else:
+                    val, err, ranges = _integrate_numeric_nd(expr, specs, allow_complex=allow_complex)
                 result = {
                     "value": val,
                     "absolute_error": err,
@@ -707,10 +905,9 @@ def execute_task(task: dict) -> dict:
                 bounds = _interval(task.get("bounds"), "bounds", names=names, allow_infinite=True)
                 if expr.free_symbols - {symbol}:
                     raise ValueError("numerical integral has unresolved symbols")
-                if not allow_complex:
-                    _require_continuous_real_interval(expr, symbol, *bounds)
-                _require_input_domain(input_conditions, symbol, *bounds)
-                value, error = _integrate_numeric_1d(expr, symbol, *bounds, allow_complex=allow_complex)
+                value, error, undecided = _integrate_checked_1d(
+                    expr, input_conditions, symbol, *bounds, allow_complex=allow_complex
+                )
                 serialized_bounds = [
                     "-oo" if math.isinf(b) and b < 0 else ("oo" if math.isinf(b) else b)
                     for b in bounds
@@ -718,6 +915,8 @@ def execute_task(task: dict) -> dict:
                 result = {"value": value, "absolute_error": error, "bounds": serialized_bounds}
         result["input_domain_conditions"] = _domain_labels(input_conditions)
     elif operation == "equivalence":
+        if not (isinstance(task.get("left"), str) and isinstance(task.get("right"), str)):
+            raise ValueError("equivalence needs two expressions, 'left' and 'right'")
         domain_conditions = []
         left = parse_expression(task.get("left"), names, domain_conditions, allow_complex=allow_complex)
         right = parse_expression(task.get("right"), names, domain_conditions, allow_complex=allow_complex)
@@ -757,6 +956,15 @@ def execute_task(task: dict) -> dict:
         warnings_list.append(
             "quadrature error is an estimate, not a rigorous bound; unresolved narrow features may be missed"
         )
+        if expr != 0 and result["absolute_error"] in (0, {"re": 0, "im": 0, "modulus": 0}):
+            warnings_list.append(
+                "the integrand is 0 wherever it was evaluated; if it has a narrow peak, put the bounds close around it"
+            )
+        if undecided:
+            warnings_list.append(
+                "SymPy could not prove that the integrand has no gap or singularity within the bounds; instead, it was "
+                f"evaluated at {POINTS_CHECKED} points and integrated over two different subdivisions, which agree"
+            )
     elif operation == "qmc_integrate":
         warnings_list.append(
             "QMC standard error is estimated from randomized scrambled replicates; verify convergence across sample sizes"
