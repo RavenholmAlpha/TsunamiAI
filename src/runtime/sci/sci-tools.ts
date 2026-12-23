@@ -575,7 +575,7 @@ const ALL_SCI_TOOL_SPECS: readonly SciToolSpec[] = [
   {
     name: "sci_report_init",
     description:
-      "Initialize or update the structured problem-solving report header, goal statement, known conditions, explicit unit/metric conventions, and applicability scope (aligned with MATHSKILL research-goal.md). What you leave out stays; a list that you give replaces the stored one, but conventions replace only those of the same name.",
+      "Initialize or update the structured problem-solving report header, goal statement, known conditions, explicit unit/metric conventions, and applicability scope (aligned with MATHSKILL research-goal.md). What you leave out stays; a list that you give replaces the stored one, but conventions replace only those of the same name. Write every formula in its texts as LaTeX between $...$, also in titles, premises, checks and conventions.",
     parameters: {
       type: "object",
       properties: {
@@ -617,7 +617,7 @@ const ALL_SCI_TOOL_SPECS: readonly SciToolSpec[] = [
   {
     name: "sci_report_upsert_step",
     description:
-      "Add or update a structured derivation/computation step (step-001, step-002, ...) in the live Solve Report panel. A step that exists keeps the fields you leave out; only a step of an earlier message that gets a new derivation_markdown is written anew and keeps nothing but its title and method_choice_reason. Passing run_ids automatically hydrates reproducible Python code, interactive plot_specs, and publication PNG/SVG figures from runs/<run_id>.json. With delete=true it takes a step out of the report instead.",
+      "Add or update a structured derivation/computation step (step-001, step-002, ...) in the live Solve Report panel. A step that exists keeps the fields you leave out; only a step of an earlier message that gets a new derivation_markdown is written anew and keeps nothing but its title and method_choice_reason. Passing run_ids automatically hydrates reproducible Python code, interactive plot_specs, and publication PNG/SVG figures from runs/<run_id>.json. With delete=true it takes a step out of the report instead. Write every formula in its texts as LaTeX between $...$, also in titles, premises, checks and conventions.",
     parameters: {
       type: "object",
       properties: {
@@ -727,7 +727,7 @@ const ALL_SCI_TOOL_SPECS: readonly SciToolSpec[] = [
   {
     name: "sci_report_finalize",
     description:
-      "Finalize the structured Solve Report with executive final answer, independent cross-checks, failed routes/negative results, open questions/validity limits, and an optional reusable 4-tuple candidate MethodCard.",
+      "Finalize the structured Solve Report with executive final answer, independent cross-checks, failed routes/negative results, open questions/validity limits, and an optional reusable 4-tuple candidate MethodCard. Write every formula in its texts as LaTeX between $...$, also in titles, premises, checks and conventions.",
     parameters: {
       type: "object",
       properties: {

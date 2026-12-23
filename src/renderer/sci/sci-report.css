@@ -89,6 +89,7 @@
   font-weight: 500;
   white-space: nowrap;
   cursor: pointer;
+  user-select: none;
   transition:
     border-color 120ms ease,
     background 120ms ease;
