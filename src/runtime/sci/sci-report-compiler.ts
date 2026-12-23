@@ -2,6 +2,7 @@ import fs from "node:fs";
 import { createRequire } from "node:module";
 import path from "node:path";
 import { marked } from "marked";
+import { copyFormulasAsTex } from "../../shared/copy-formulas.js";
 import { isSafeExternalUrl, withoutLinks } from "../../shared/safe-url.js";
 import {
   renderInlineMath,
@@ -211,7 +212,7 @@ export function compileSolveReportToHtml(
 
   const sourceConventions = (conventions: string | undefined) =>
     conventions
-      ? `<div class="muted">该文献的约定：${escapeHtml(conventions)}</div>`
+      ? `<div class="muted">该文献的约定：${renderInline(conventions)}</div>`
       : "";
 
   // Build § 1 Knowledge Grounding table rows
@@ -220,7 +221,7 @@ export function compileSolveReportToHtml(
     kbRows.push(`<tr>
       <td class="ch-cell">Channel A</td>
       <td class="mono name-cell">${escapeHtml(a.documentId)}</td>
-      <td class="prose-cell">${escapeHtml(a.title)} — ${escapeHtml(a.excerpt)}${sourceConventions(a.conventions)}</td>
+      <td class="prose-cell">${renderInline(a.title)} — ${escapeHtml(a.excerpt)}${sourceConventions(a.conventions)}</td>
       <td class="mono">${a.page ? `p.${a.page}` : escapeHtml(a.blockId.slice(0, 8))}</td>
     </tr>`);
   }
@@ -228,7 +229,7 @@ export function compileSolveReportToHtml(
     kbRows.push(`<tr>
       <td class="ch-cell">Channel M</td>
       <td class="mono name-cell">${escapeHtml(m.documentId ?? m.cardId ?? "framework")}</td>
-      <td class="prose-cell"><strong>${escapeHtml(m.title)}</strong>: ${escapeHtml(m.validityRegime)}${sourceConventions(m.conventions)}</td>
+      <td class="prose-cell"><strong>${renderInline(m.title)}</strong>: ${renderInline(m.validityRegime)}${sourceConventions(m.conventions)}</td>
       <td class="mono">${m.page ? `p.${m.page}` : "M"}</td>
     </tr>`);
   }
@@ -236,7 +237,7 @@ export function compileSolveReportToHtml(
     kbRows.push(`<tr>
       <td class="ch-cell">Channel B</td>
       <td class="mono name-cell">${escapeHtml(b.cardId)}</td>
-      <td class="prose-cell"><strong>${escapeHtml(b.title)}</strong> — ${escapeHtml(b.transformationEffect || b.mathematicalForm)}</td>
+      <td class="prose-cell"><strong>${renderInline(b.title)}</strong> — ${renderInline(b.transformationEffect || b.mathematicalForm)}</td>
       <td class="mono">Card</td>
     </tr>`);
   }
@@ -508,6 +509,7 @@ export function compileSolveReportToHtml(
     display: inline-flex; align-items: center; gap: 5px;
     border: 1px solid var(--line-strong); background: var(--surface); color: var(--text);
     border-radius: 4px; padding: 4px 10px; font-size: 11.5px; font-weight: 500; cursor: pointer;
+    -webkit-user-select: none; user-select: none;
     font-family: var(--font-ui); white-space: nowrap;
   }
   .btn.primary { background: var(--accent); border-color: var(--accent-strong); color: #fff; }
@@ -798,6 +800,7 @@ export function compileSolveReportToHtml(
 
 ${echartsScriptTag}
 <script>
+document.addEventListener("copy", ${copyFormulasAsTex.toString()});
 (function() {
   var CHARTS = ${safeJsonForScript(chartPayloads)};
   var instances = {};

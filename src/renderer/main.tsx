@@ -6,6 +6,7 @@ import type {
   IpcApi,
   ProviderConfig,
 } from "../shared/contracts.js";
+import { copyFormulasAsTex } from "../shared/copy-formulas.js";
 import App from "./App.js";
 import { installCompositionGuard } from "./composition.js";
 import { ErrorBoundary } from "./ErrorBoundary";
@@ -22,6 +23,7 @@ if (typeof document !== "undefined" && window.tsunami?.platform) {
 
 installRendererHostRequests();
 installCompositionGuard();
+document.addEventListener("copy", copyFormulasAsTex);
 
 // ── Development Browser Fallback (When running directly in browser without Electron) ──
 if (typeof window !== "undefined" && !window.tsunami) {

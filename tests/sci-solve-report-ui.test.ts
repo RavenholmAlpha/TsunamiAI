@@ -774,6 +774,35 @@ describe("TSUNAMI Sci Solve Mode — Standalone Report UI & Closed Loop", () => 
         conventions: [{ name: "单位制", value: "$\\hbar=c=1$" }],
         assumptionsAndScope: ["单色近似 $\\tau\\to\\infty$"],
       },
+      knowledgeRoute: {
+        status: "grounded",
+        rawQuery: "",
+        abstractQuery: "",
+        channelA: [
+          {
+            blockId: "b1",
+            documentId: "d1",
+            title: `$\\gamma$ 射线${html}`,
+            excerpt: "",
+          },
+        ],
+        channelM: [
+          {
+            title: "规范 $A^-=0$",
+            validityRegime: `$\\eta\\ll1$${html}`,
+            conventions: "度规 $(+,-,-,-)$",
+          },
+        ],
+        channelB: [
+          {
+            cardId: "c1",
+            title: "鞍点 $s_*$",
+            mathematicalForm: "$\\int e^{if(s)}ds$",
+            coreObstacle: `$f''\\to0$${html}`,
+            transformationEffect: `换成 $K_{1/3}$${html}`,
+          },
+        ],
+      },
       steps: [
         {
           stepId: "step-001",
@@ -837,6 +866,7 @@ describe("TSUNAMI Sci Solve Mode — Standalone Report UI & Closed Loop", () => 
       [panel.locator(".sci-doc-title"), 1],
       [panel.locator(".sci-doc-kicker"), 1],
       [panel.locator(".sci-field-table").first(), 3],
+      [panel.locator(".sci-kb-table"), 6],
       [step.locator(".sci-step-title"), 1],
       [step.locator(".sci-eq-num"), 1],
       [step.locator(".sci-eq-note"), 1],
@@ -860,10 +890,14 @@ describe("TSUNAMI Sci Solve Mode — Standalone Report UI & Closed Loop", () => 
     expect(await heads.nth(0).locator(".katex-html").innerText()).toBe("n");
     expect(await heads.nth(2).innerText()).toBe("eV");
     await step.locator("td", { hasText: `2*x*y${html}` }).waitFor();
-    expect(await panel.locator('img[src="x"]').count()).toBe(0);
+    // The wide view has the method cards of the library beside the report.
+    await panel.getByRole("button", { name: /宽屏阅读/ }).click();
+    const cards = page.locator(".sci-insp-card", { hasText: "四元方法卡" });
+    await expect.poll(() => cards.locator(".katex").count()).toBe(4);
+    expect(await cards.innerText()).not.toContain("$");
+    expect(await page.locator('img[src="x"]').count()).toBe(0);
     expect(await page.evaluate("window.pwned")).toBeUndefined();
     if (process.env.CAPTURE_SOLVE_SCREENSHOTS) {
-      await panel.getByRole("button", { name: /宽屏阅读/ }).click();
       await page.screenshot({
         path: `${process.env.CAPTURE_SOLVE_SCREENSHOTS}/live_solve_formulas.png`,
         fullPage: true,
@@ -923,6 +957,36 @@ describe("TSUNAMI Sci Solve Mode — Standalone Report UI & Closed Loop", () => 
     },
     30_000,
   );
+
+  it("copies the formulas of the report as LaTeX", async () => {
+    const { page, panel } = await openReport("zh-CN", {
+      goal: {
+        question: "求 $W_n$。",
+        targetExpression: "W_n = \\sum_s |M_n|^2",
+        knownConditions: ["强度参数 $\\xi = eE/(m\\omega)$"],
+        conventions: [],
+        assumptionsAndScope: [],
+      },
+    });
+    await panel.locator(".katex").first().waitFor();
+    // A synthetic event: the real clipboard stays as it is.
+    const text = await panel.evaluate((element) => {
+      document.getSelection()!.selectAllChildren(element);
+      const clipboardData = new DataTransfer();
+      element.dispatchEvent(
+        new ClipboardEvent("copy", { clipboardData, bubbles: true }),
+      );
+      return clipboardData.getData("text/plain");
+    });
+    expect(text).toContain("求 $W_n$。");
+    expect(text).toContain("$$W_n = \\sum_s |M_n|^2$$");
+    expect(text).toContain("强度参数 $\\xi = eE/(m\\omega)$");
+    // The page of a source belongs to the text, the buttons of the report do not.
+    expect(text).toContain("p.3 ↗");
+    for (const button of await panel.locator(".sci-rep-btn").all())
+      expect(text).not.toContain((await button.innerText()) || "never");
+    await page.context().close();
+  });
 
   it("lists the reports of the project with the state of each, also one that another conversation just ended", async () => {
     const { page, errors } = await openPage("light", {

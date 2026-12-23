@@ -435,6 +435,33 @@ describe("TSUNAMI Sci Solve Report — Store, Hydration & Compiler", () => {
     });
     const report = readSciReport(projectRoot, init.structuredContent.report_id);
     if (!report) throw new Error("the report was not stored");
+    report.knowledgeRoute = {
+      ...report.knowledgeRoute,
+      channelA: [
+        {
+          blockId: "b1",
+          documentId: "d1",
+          title: `$\\gamma$ 射线${extra}`,
+          excerpt: "",
+        },
+      ],
+      channelM: [
+        {
+          title: `规范 $A^-=0$${extra}`,
+          validityRegime: `$\\eta\\ll1$${extra}`,
+          conventions: `度规 $(+,-,-,-)$${extra}`,
+        },
+      ],
+      channelB: [
+        {
+          cardId: "c1",
+          title: `鞍点 $s_*$${extra}`,
+          mathematicalForm: "",
+          coreObstacle: "",
+          transformationEffect: `换成 $K_{1/3}$${extra}`,
+        },
+      ],
+    };
     return { projectRoot, report };
   }
 
@@ -468,6 +495,12 @@ describe("TSUNAMI Sci Solve Report — Store, Hydration & Compiler", () => {
       "J_n(z)",
       "z\\to n",
       "\\mathrm{Ai}",
+      "\\gamma",
+      "A^-=0",
+      "\\eta\\ll1",
+      "(+,-,-,-)",
+      "s_*",
+      "K_{1/3}",
     ])
       expect(page).toContain(
         `<annotation encoding="application/x-tex">${tex}</annotation>`,
@@ -498,8 +531,12 @@ describe("TSUNAMI Sci Solve Report — Store, Hydration & Compiler", () => {
     expect(render("half a formula $\\xi")).toBe("half a formula $\\xi");
     // Some models leave blanks beside the dollar signs.
     expect(render("参数 $ \\xi_0 $ 与 $ a_0 $")).toBe("参数 [\\xi_0] 与 [a_0]");
-    const money = "$ 5 and $ 6, 5 $ or $ 6, a $ b $ c, $ HOME";
+    const money =
+      "$ 5 and $ 6, 5 $ or $ 6, a $ b $ c, $ HOME; 5$, 6$ or 7$; 100$/h, 200$/h (5$) (6$)";
     expect(render(money)).toBe(money);
+    expect(render("10$^{-3}$, 5$\\,\\mu$m, 2$x$")).toBe(
+      "10[^{-3}], 5[\\,\\mu]m, 2[x]",
+    );
   });
 
   it("reads the formulas of prose as those of short fields in the export", async () => {
@@ -508,11 +545,11 @@ describe("TSUNAMI Sci Solve Report — Store, Hydration & Compiler", () => {
     );
     const page = visible(compileSolveReportToHtml(projectRoot, report));
     const count = (text: string) => page.split(text).length - 1;
-    // Wherever the model wrote it: 11 short fields and 4 fields of prose.
+    // Wherever the model wrote it: 11 short fields, 4 fields of prose and 6 of the evidence.
     expect(
       count('<annotation encoding="application/x-tex">1</annotation>'),
-    ).toBe(15);
-    expect(count("costs $5 and $6, $1,000 to $2,000")).toBe(15);
+    ).toBe(21);
+    expect(count("costs $5 and $6, $1,000 to $2,000")).toBe(21);
   });
 
   it("keeps the code of a derivation as the model wrote it in the export", async () => {
@@ -563,7 +600,7 @@ describe("TSUNAMI Sci Solve Report — Store, Hydration & Compiler", () => {
     expect(html.match(/<script/gi)).toHaveLength(1);
     // Short fields and prose alike show it as the text it is; a web link of prose stays
     // one, and an image is the link to it.
-    expect(page.split("&lt;img src=x onerror=").length - 1).toBe(15);
+    expect(page.split("&lt;img src=x onerror=").length - 1).toBe(21);
     for (const link of [
       '<a href="https://arxiv.org/abs/1">paper</a>',
       '<a href="https://tracker.example/p.png">remote</a>',
@@ -599,6 +636,9 @@ describe("TSUNAMI Sci Solve Report — Store, Hydration & Compiler", () => {
       knowledgeRoute: {
         ...report.knowledgeRoute,
         status: "empty",
+        channelA: [],
+        channelM: [],
+        channelB: [],
         translatedTerms: [{ source: "光子", target: "photon" }],
       },
     });
