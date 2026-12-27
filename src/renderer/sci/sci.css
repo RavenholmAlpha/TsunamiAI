@@ -28,6 +28,7 @@
   font-size: 11px;
   font-family: var(--font-mono, monospace);
   cursor: pointer;
+  user-select: none;
   opacity: 0.75;
   transition:
     opacity 0.15s ease,

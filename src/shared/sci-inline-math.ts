@@ -2,9 +2,9 @@ import katex from "katex";
 import { escapeHtml } from "./safe-url.js";
 
 // $$…$$, \[…\], \(…\), an environment for formulas, and $…$ within a line. "$5 and $6" is money, not a formula. With blanks
-// beside the dollar signs it needs a command, or to be one word with ^ or _, to be a formula.
+// beside the dollar signs it needs a command, or to be one word with ^ or _, to be a formula. Nor is "5$, 6$ or 7$" one.
 const FORMULA =
-  /\$\$(?<dollars>[\s\S]+?)\$\$|\\\[(?<brackets>[\s\S]+?)\\\]|\\\((?<parens>.+?)\\\)|(?<environment>\\begin\{(?<kind>(?:equation|align|alignat|gather|multline|eqnarray)\*?)\}[\s\S]+?\\end\{\k<kind>\})|(?<![\\$])\$(?:(?!\s)(?<dollar>[^$`\n]+?)(?<!\s)|[ \t]+(?![ \t])(?=[^$`\n]*\\[A-Za-z]|(?=[^\s$`]*[\^_])[^\s$`]+[ \t]+\$)(?<spaced>[^$`\n]*[^$`\s])[ \t]+)\$(?!\d)/g;
+  /\$\$(?<dollars>[\s\S]+?)\$\$|\\\[(?<brackets>[\s\S]+?)\\\]|\\\((?<parens>.+?)\\\)|(?<environment>\\begin\{(?<kind>(?:equation|align|alignat|gather|multline|eqnarray)\*?)\}[\s\S]+?\\end\{\k<kind>\})|(?<![\\$])\$(?!(?<=\d\$)[,;./)])(?:(?!\s)(?<dollar>[^$`\n]+?)(?<!\s)|[ \t]+(?![ \t])(?=[^$`\n]*\\[A-Za-z]|(?=[^\s$`]*[\^_])[^\s$`]+[ \t]+\$)(?<spaced>[^$`\n]*[^$`\s])[ \t]+)\$(?!\d)/g;
 
 // A block of code, also in a list or a quotation and while it is still being written, and code
 // within a paragraph.

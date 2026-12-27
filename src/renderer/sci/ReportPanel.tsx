@@ -71,7 +71,7 @@ function sourceConventions(conventions: string | undefined, zh: boolean) {
   return conventions ? (
     <div style={{ color: "var(--muted)" }}>
       {zh ? "该文献的约定：" : "Conventions of this source: "}
-      {conventions}
+      <Tex text={conventions} />
     </div>
   ) : null;
 }
@@ -778,7 +778,10 @@ export function ReportPanel({
                       {a.documentId}
                     </td>
                     <td className="sci-cell-prose">
-                      <strong>{a.title}</strong> — {a.excerpt}
+                      <strong>
+                        <Tex text={a.title} />
+                      </strong>{" "}
+                      — {a.excerpt}
                       {sourceConventions(a.conventions, zh)}
                     </td>
                     <td>
@@ -804,7 +807,10 @@ export function ReportPanel({
                       {m.documentId ?? m.cardId ?? "framework"}
                     </td>
                     <td className="sci-cell-prose">
-                      <strong>{m.title}</strong>: {m.validityRegime}
+                      <strong>
+                        <Tex text={m.title} />
+                      </strong>
+                      : <Tex text={m.validityRegime} />
                       {sourceConventions(m.conventions, zh)}
                     </td>
                     <td>
@@ -829,8 +835,13 @@ export function ReportPanel({
                       {b.cardId}
                     </td>
                     <td className="sci-cell-prose">
-                      <strong>{b.title}</strong> —{" "}
-                      {b.transformationEffect || b.mathematicalForm}
+                      <strong>
+                        <Tex text={b.title} />
+                      </strong>{" "}
+                      —{" "}
+                      <Tex
+                        text={b.transformationEffect || b.mathematicalForm}
+                      />
                     </td>
                     <td>
                       {b.anchorBlockIds?.[0] ? (
@@ -1622,23 +1633,23 @@ export function ReportPanel({
                     }}
                   >
                     <div style={{ fontWeight: 700, marginBottom: 3 }}>
-                      {card.title}
+                      <Tex text={card.title} />
                     </div>
                     <div>
                       <strong>
                         {methodFieldLabel("mathematicalForm", zh)}
                       </strong>{" "}
-                      {card.mathematicalForm}
+                      <Tex text={card.mathematicalForm} />
                     </div>
                     <div>
                       <strong>{methodFieldLabel("coreObstacle", zh)}</strong>{" "}
-                      {card.coreObstacle}
+                      <Tex text={card.coreObstacle} />
                     </div>
                     <div>
                       <strong>
                         {methodFieldLabel("transformationEffect", zh)}
                       </strong>{" "}
-                      {card.transformationEffect}
+                      <Tex text={card.transformationEffect} />
                     </div>
                   </div>
                 ))}
