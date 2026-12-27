@@ -109,4 +109,31 @@ describe("native browser surface", () => {
       manager.setBounds({ x: 0, y: 0, height: 200 } as never),
     ).toThrow();
   });
+
+  it("disposes cleanly even if the host window is already destroyed", async () => {
+    const surface = fakeSurface();
+    let closed = 0;
+    let emittedAfterDispose = 0;
+    let disposing = false;
+    surface.view.webContents.close = () => {
+      closed += 1;
+    };
+    const manager = new BrowserSurfaceManager(
+      surface.window,
+      () => surface.view,
+      () => {
+        if (disposing) emittedAfterDispose += 1;
+      },
+    );
+    await manager.createTab("https://example.com");
+    manager.setVisible(true);
+    surface.window.contentView.removeChildView = () => {
+      throw new TypeError("Object has been destroyed");
+    };
+    disposing = true;
+    expect(() => manager.dispose()).not.toThrow();
+    expect(closed).toBe(1);
+    expect(emittedAfterDispose).toBe(0);
+    expect(manager.state().tabs).toEqual([]);
+  });
 });

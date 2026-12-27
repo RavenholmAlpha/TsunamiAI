@@ -9,6 +9,14 @@ import type { RunChange } from "../shared/contracts.js";
 
 const execFileAsync = promisify(execFile);
 
+const ALLOWED_GIT_OVERRIDES = new Set([
+  "GIT_INDEX_FILE",
+  "GIT_AUTHOR_NAME",
+  "GIT_AUTHOR_EMAIL",
+  "GIT_COMMITTER_NAME",
+  "GIT_COMMITTER_EMAIL",
+]);
+
 export function buildGitEnvironment(
   inherited: NodeJS.ProcessEnv,
   overrides: NodeJS.ProcessEnv = {},
@@ -17,7 +25,7 @@ export function buildGitEnvironment(
   for (const [key, value] of Object.entries(inherited))
     if (!/^GIT_/i.test(key)) result[key] = value;
   for (const [key, value] of Object.entries(overrides)) {
-    if (!/^GIT_/i.test(key) || key.toUpperCase() === "GIT_INDEX_FILE")
+    if (!/^GIT_/i.test(key) || ALLOWED_GIT_OVERRIDES.has(key.toUpperCase()))
       result[key] = value;
   }
   // Some answers are recognized by their English text.
@@ -725,10 +733,10 @@ const RAW_BYTES = ["-c", "core.autocrlf=false", "-c", "core.safecrlf=false"];
 /** commit-tree needs an identity; fall back when the user has none configured. */
 function identityEnv(): NodeJS.ProcessEnv {
   return {
-    GIT_AUTHOR_NAME: process.env.GIT_AUTHOR_NAME ?? "TSUNAMI",
-    GIT_AUTHOR_EMAIL: process.env.GIT_AUTHOR_EMAIL ?? "tsunami@localhost",
-    GIT_COMMITTER_NAME: process.env.GIT_COMMITTER_NAME ?? "TSUNAMI",
-    GIT_COMMITTER_EMAIL: process.env.GIT_COMMITTER_EMAIL ?? "tsunami@localhost",
+    GIT_AUTHOR_NAME: process.env.GIT_AUTHOR_NAME || "TSUNAMI",
+    GIT_AUTHOR_EMAIL: process.env.GIT_AUTHOR_EMAIL || "tsunami@localhost",
+    GIT_COMMITTER_NAME: process.env.GIT_COMMITTER_NAME || "TSUNAMI",
+    GIT_COMMITTER_EMAIL: process.env.GIT_COMMITTER_EMAIL || "tsunami@localhost",
   };
 }
 

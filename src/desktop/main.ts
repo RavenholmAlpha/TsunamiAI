@@ -167,6 +167,8 @@ if (isHostProcess) {
         });
         app.on("before-quit", () => {
           isQuitting = true;
+          browserSurface?.dispose();
+          browserSurface = undefined;
           hostConnection?.close();
           // Hand a prepared, re-verified installer to the OS as we exit.
           const pending = app.isPackaged
@@ -311,8 +313,10 @@ function createWindow(): void {
           nodeIntegration: false,
         },
       }) as unknown as BrowserViewLike,
-    (state) =>
-      mainWindow?.webContents.send("tsunami:browser-surface-state", state),
+    (state) => {
+      if (mainWindow && !mainWindow.isDestroyed())
+        mainWindow.webContents.send("tsunami:browser-surface-state", state);
+    },
   );
   const browserSession = session.fromPartition("persist:tsunami-browser");
   browserSession.setPermissionRequestHandler(

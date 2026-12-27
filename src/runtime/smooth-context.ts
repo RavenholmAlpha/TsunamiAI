@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { promises as fs } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { samePath } from "./paths.js";
@@ -1224,6 +1224,8 @@ export class SmoothContextController {
   private retryAt = 0;
   private publishedAt = 0;
   private evaluating: Promise<unknown> = Promise.resolve();
+  /** Serializes state-file writes so a pending renewal cannot overwrite a publish or release. */
+  private stateWriteChain: Promise<void> = Promise.resolve();
   private failure: SmoothFailure | null = null;
   private lastSkip: SmoothSkip | null = null;
   private stopped = false;
@@ -1286,7 +1288,7 @@ export class SmoothContextController {
       // to the request instead of staying out of it until the deadline.
       this.stalePending = false;
       try {
-        await this.restoreCheckpoint();
+        await this.withStateLock(() => this.restoreCheckpoint());
       } catch {
         // Keep the block: it is still bounded by its own deadline.
       }
@@ -1632,57 +1634,69 @@ export class SmoothContextController {
    * message, the block names its own epoch and deadline, and releasePending()
    * puts the prefix back whenever the round does not publish.
    */
+  private withStateLock<T>(operation: () => Promise<T>): Promise<T> {
+    const run = this.stateWriteChain.then(operation, operation);
+    this.stateWriteChain = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
+  }
+
   private async publishPending(
     source: SmoothEvaluateSource,
     round: ActiveRound,
     snapshot: SmoothSummarizeSnapshot,
   ): Promise<boolean> {
-    const startedAt = this.now();
-    const deadline = startedAt + this.timeoutMs + SMOOTH_PENDING_SLACK_MS;
-    const pendingBlock: SmoothStateFilePending = {
-      epoch: round.generation,
-      cutoffTimestamp: snapshot.cutoffTimestamp,
-      windowTurns: this.keepTurns,
-      cutoffEntryId: snapshot.cutoffEntryId,
-      startedAt,
-      deadline,
-      ...(source === "step" ? { duringRun: true } : {}),
-    };
-    const state: SmoothStateFile = {
-      phase: "transition",
-      summary: this.summary,
-      ...(this.coveredCutoff === null
-        ? {}
-        : { cutoffTimestamp: this.coveredCutoff }),
-      pending: pendingBlock,
-      sessionId: this.sessionId,
-      ...(this.coveredEntryId === null
-        ? {}
-        : { cutoffEntryId: this.coveredEntryId }),
-      generation: round.generation,
-      updatedAt: new Date(startedAt).toISOString(),
-    };
-    try {
-      await this.writeState(state);
-    } catch (error) {
-      // The round can still publish its summary, so this is retryable rather
-      // than a degradation: the foreground simply keeps the full transcript.
-      this.recordFailure(
-        source,
-        round.generation,
-        "state-write-failed",
-        describeError(error),
-        false,
-      );
-      return false;
-    }
-    round.pendingDeadline = deadline;
-    this.pendingWindow = {
-      epoch: round.generation,
-      deadline,
-      block: pendingBlock,
-    };
-    return true;
+    return this.withStateLock(async () => {
+      if (this.stopped || this.round !== round) return false;
+      const startedAt = this.now();
+      const deadline = startedAt + this.timeoutMs + SMOOTH_PENDING_SLACK_MS;
+      const pendingBlock: SmoothStateFilePending = {
+        epoch: round.generation,
+        cutoffTimestamp: snapshot.cutoffTimestamp,
+        windowTurns: this.keepTurns,
+        cutoffEntryId: snapshot.cutoffEntryId,
+        startedAt,
+        deadline,
+        ...(source === "step" ? { duringRun: true } : {}),
+      };
+      const state: SmoothStateFile = {
+        phase: "transition",
+        summary: this.summary,
+        ...(this.coveredCutoff === null
+          ? {}
+          : { cutoffTimestamp: this.coveredCutoff }),
+        pending: pendingBlock,
+        sessionId: this.sessionId,
+        ...(this.coveredEntryId === null
+          ? {}
+          : { cutoffEntryId: this.coveredEntryId }),
+        generation: round.generation,
+        updatedAt: new Date(startedAt).toISOString(),
+      };
+      try {
+        await this.writeState(state);
+      } catch (error) {
+        // The round can still publish its summary, so this is retryable rather
+        // than a degradation: the foreground simply keeps the full transcript.
+        this.recordFailure(
+          source,
+          round.generation,
+          "state-write-failed",
+          describeError(error),
+          false,
+        );
+        return false;
+      }
+      round.pendingDeadline = deadline;
+      this.pendingWindow = {
+        epoch: round.generation,
+        deadline,
+        block: pendingBlock,
+      };
+      return true;
+    });
   }
 
   /**
@@ -1697,32 +1711,35 @@ export class SmoothContextController {
    * the previous block, which is still bounded by its own deadline.
    */
   private async renewPending(round: ActiveRound): Promise<void> {
-    const pending = this.pendingWindow;
-    if (pending === null || pending.epoch !== round.generation) return;
-    const deadline = this.now() + this.timeoutMs + SMOOTH_PENDING_SLACK_MS;
-    if (deadline <= pending.deadline) return;
-    const block: SmoothStateFilePending = { ...pending.block, deadline };
-    const state: SmoothStateFile = {
-      phase: "transition",
-      summary: this.summary,
-      ...(this.coveredCutoff === null
-        ? {}
-        : { cutoffTimestamp: this.coveredCutoff }),
-      pending: block,
-      sessionId: this.sessionId,
-      ...(this.coveredEntryId === null
-        ? {}
-        : { cutoffEntryId: this.coveredEntryId }),
-      generation: round.generation,
-      updatedAt: new Date(this.now()).toISOString(),
-    };
-    try {
-      await this.writeState(state);
-    } catch {
-      return;
-    }
-    round.pendingDeadline = deadline;
-    this.pendingWindow = { epoch: round.generation, deadline, block };
+    return this.withStateLock(async () => {
+      if (this.stopped || this.round !== round) return;
+      const pending = this.pendingWindow;
+      if (pending === null || pending.epoch !== round.generation) return;
+      const deadline = this.now() + this.timeoutMs + SMOOTH_PENDING_SLACK_MS;
+      if (deadline <= pending.deadline) return;
+      const block: SmoothStateFilePending = { ...pending.block, deadline };
+      const state: SmoothStateFile = {
+        phase: "transition",
+        summary: this.summary,
+        ...(this.coveredCutoff === null
+          ? {}
+          : { cutoffTimestamp: this.coveredCutoff }),
+        pending: block,
+        sessionId: this.sessionId,
+        ...(this.coveredEntryId === null
+          ? {}
+          : { cutoffEntryId: this.coveredEntryId }),
+        generation: round.generation,
+        updatedAt: new Date(this.now()).toISOString(),
+      };
+      try {
+        await this.writeState(state);
+      } catch {
+        return;
+      }
+      round.pendingDeadline = deadline;
+      this.pendingWindow = { epoch: round.generation, deadline, block };
+    });
   }
 
   /**
@@ -1730,6 +1747,10 @@ export class SmoothContextController {
    * summary, so history is never left out of the request because a round died.
    */
   private async releasePending(round: ActiveRound): Promise<void> {
+    return this.withStateLock(() => this.releasePendingLocked(round));
+  }
+
+  private async releasePendingLocked(round: ActiveRound): Promise<void> {
     const pending = this.pendingWindow;
     if (pending === null || pending.epoch !== round.generation) return;
     this.pendingWindow = null;
@@ -1945,16 +1966,58 @@ export class SmoothContextController {
       });
       return;
     }
-    if (this.stopped || this.round !== round) {
-      await this.releasePending(round);
-      return this.discardCancelled(round);
-    }
-    // A late publish from an older generation must never overwrite the window a
-    // newer round owns.
-    const published = await this.readPublishedGeneration();
-    if (published !== null && published.generation > round.generation) {
+    const result = await this.withStateLock(async () => {
+      if (this.stopped || this.round !== round) {
+        await this.releasePendingLocked(round);
+        return { outcome: "cancelled" as const };
+      }
+      // A late publish from an older generation must never overwrite the window a
+      // newer round owns.
+      const published = await this.readPublishedGeneration();
+      if (published !== null && published.generation > round.generation) {
+        this.pendingWindow = null;
+        round.pendingDeadline = null;
+        return { outcome: "stale" as const };
+      }
+      const state: SmoothStateFile = {
+        phase: "transition",
+        summary: merged,
+        cutoffTimestamp: snapshot.cutoffTimestamp,
+        sessionId: this.sessionId,
+        cutoffEntryId: snapshot.cutoffEntryId,
+        generation: round.generation,
+        updatedAt: new Date(this.now()).toISOString(),
+      };
+      try {
+        await this.writeState(state);
+      } catch (error) {
+        // The summary is good but nothing was published, so this is retryable
+        // rather than a degradation. The provisional window is released, so the
+        // frozen prefix is not left out of the request without a summary.
+        await this.releasePendingLocked(round);
+        return { outcome: "write-failed" as const, error };
+      }
+      if (this.stopped || this.round !== round) {
+        return { outcome: "cancelled" as const };
+      }
+      // The published checkpoint carries no pending block: the window closed with
+      // the summary, and the frozen prefix is now represented by that summary.
       this.pendingWindow = null;
       round.pendingDeadline = null;
+      this.rememberCheckpoint(state);
+      this.summary = merged;
+      this.coveredCutoff = snapshot.cutoffTimestamp;
+      this.coveredEntryId = snapshot.cutoffEntryId;
+      this.publishedPhase = "transition";
+      this.completedRounds += 1;
+      this.publishedAt = this.now();
+      this.failures = 0;
+      this.failure = null;
+      this.estimate = this.estimateFor(fresh.entries);
+      return { outcome: "published" as const };
+    });
+    if (result.outcome === "cancelled") return this.discardCancelled(round);
+    if (result.outcome === "stale") {
       this.emit({
         kind: "discarded",
         generation: round.generation,
@@ -1963,47 +2026,16 @@ export class SmoothContextController {
       });
       return;
     }
-    const state: SmoothStateFile = {
-      phase: "transition",
-      summary: merged,
-      cutoffTimestamp: snapshot.cutoffTimestamp,
-      sessionId: this.sessionId,
-      cutoffEntryId: snapshot.cutoffEntryId,
-      generation: round.generation,
-      updatedAt: new Date(this.now()).toISOString(),
-    };
-    try {
-      await this.writeState(state);
-    } catch (error) {
-      // The summary is good but nothing was published, so this is retryable
-      // rather than a degradation. The provisional window is released, so the
-      // frozen prefix is not left out of the request without a summary.
-      await this.releasePending(round);
+    if (result.outcome === "write-failed") {
       this.recordFailure(
         source,
         round.generation,
         "state-write-failed",
-        describeError(error),
+        describeError(result.error),
         false,
       );
       return;
     }
-    if (this.stopped || this.round !== round)
-      return this.discardCancelled(round);
-    // The published checkpoint carries no pending block: the window closed with
-    // the summary, and the frozen prefix is now represented by that summary.
-    this.pendingWindow = null;
-    round.pendingDeadline = null;
-    this.rememberCheckpoint(state);
-    this.summary = merged;
-    this.coveredCutoff = snapshot.cutoffTimestamp;
-    this.coveredEntryId = snapshot.cutoffEntryId;
-    this.publishedPhase = "transition";
-    this.completedRounds += 1;
-    this.publishedAt = this.now();
-    this.failures = 0;
-    this.failure = null;
-    this.estimate = this.estimateFor(fresh.entries);
     this.emit({
       kind: "summarized",
       source,
@@ -2104,6 +2136,8 @@ export class SmoothContextController {
       String(process.pid) +
       "." +
       String(state.generation) +
+      "." +
+      randomUUID().slice(0, 8) +
       ".tmp";
     await fs.writeFile(
       temporary,
@@ -2115,7 +2149,12 @@ export class SmoothContextController {
         await fs.rename(temporary, this.stateFilePath);
         return;
       } catch (error) {
-        if (attempt >= 2) {
+        const code = (error as NodeJS.ErrnoException).code;
+        const transient =
+          process.platform === "win32" &&
+          (code === "EPERM" || code === "EBUSY" || code === "EACCES");
+        const maxAttempts = transient ? 8 : 2;
+        if (attempt >= maxAttempts) {
           await fs.rm(temporary, { force: true }).catch(() => undefined);
           throw error;
         }

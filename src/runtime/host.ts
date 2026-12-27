@@ -5857,7 +5857,18 @@ export async function readHostInfo(
 export function isHostOf(dataDir: string, info: HostInfo): boolean {
   if (info.dataDir) return samePath(info.dataDir, dataDir);
   const endpoint = endpointFor(dataDir);
-  return info.endpoint === endpoint || samePath(info.endpoint, endpoint);
+  if (info.endpoint === endpoint || samePath(info.endpoint, endpoint))
+    return true;
+  if (process.platform === "win32") {
+    const legacyHash = crypto
+      .createHash("sha1")
+      .update(path.resolve(dataDir))
+      .digest("hex")
+      .slice(0, 16);
+    if (info.endpoint === `\\\\.\\pipe\\${PRODUCT.pipePrefix}-${legacyHash}`)
+      return true;
+  }
+  return false;
 }
 
 export async function probeHost(info: HostInfo): Promise<boolean> {
@@ -6005,9 +6016,13 @@ export function endpointFor(
   dataDir: string,
   platform: NodeJS.Platform = process.platform,
 ): string {
+  const resolved =
+    platform === process.platform
+      ? canonicalPath(dataDir)
+      : path.resolve(dataDir);
   const hash = crypto
     .createHash("sha1")
-    .update(path.resolve(dataDir))
+    .update(platform === "win32" ? resolved.toLowerCase() : resolved)
     .digest("hex")
     .slice(0, 16);
   if (platform === "win32") {

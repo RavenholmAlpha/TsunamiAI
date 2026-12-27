@@ -211,8 +211,20 @@ export class BrowserSurfaceManager {
   }
 
   dispose(): void {
-    for (const id of [...this.tabs.keys()]) this.closeTab(id);
-    this.detach();
+    try {
+      this.detach();
+    } catch {
+      this.attached = undefined;
+    }
+    for (const entry of this.tabs.values()) {
+      try {
+        entry.view.webContents.close();
+      } catch {
+        /* view may already be destroyed while the window is closing */
+      }
+    }
+    this.tabs.clear();
+    this.activeTabId = undefined;
   }
 
   private tab(id: string): TabEntry {

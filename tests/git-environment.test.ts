@@ -13,14 +13,26 @@ it("removes ambient Git path/config/command overrides but preserves system env a
       GIT_CONFIG_VALUE_0: "attacker-worktree",
       GIT_SSH_COMMAND: "attacker-command",
       GIT_INDEX_FILE: "attacker-index",
+      GIT_AUTHOR_NAME: "attacker-author",
     },
-    { GIT_INDEX_FILE: "temp-snapshot-index" },
+    {
+      GIT_INDEX_FILE: "temp-snapshot-index",
+      GIT_AUTHOR_NAME: "TSUNAMI",
+      GIT_AUTHOR_EMAIL: "tsunami@localhost",
+      GIT_COMMITTER_NAME: "TSUNAMI",
+      GIT_COMMITTER_EMAIL: "tsunami@localhost",
+      GIT_DIR: "ignored-override-repo",
+    },
   );
   expect(sanitized).toMatchObject({
     PATH: "system-path",
     HOME: "user-home",
+    GIT_INDEX_FILE: "temp-snapshot-index",
+    GIT_AUTHOR_NAME: "TSUNAMI",
+    GIT_AUTHOR_EMAIL: "tsunami@localhost",
+    GIT_COMMITTER_NAME: "TSUNAMI",
+    GIT_COMMITTER_EMAIL: "tsunami@localhost",
   });
-  expect(sanitized.GIT_INDEX_FILE).toBe("temp-snapshot-index");
   expect(sanitized.GIT_TERMINAL_PROMPT).toBeUndefined();
   for (const key of Object.keys(sanitized))
     expect(key.toUpperCase()).not.toBe("GIT_DIR");

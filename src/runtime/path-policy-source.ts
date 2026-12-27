@@ -18,9 +18,9 @@ function nativePath(value) {
   return path.resolve(ROOT, normalized);
 }
 
-// Only the native function reports the stored spelling on a file system that
-// ignores case, as on macOS. Windows compares paths without case anyway.
-const realPath = process.platform === "win32" ? realpathSync : realpathSync.native;
+// The native function reports the stored spelling on case-insensitive file
+// systems (macOS APFS) and also expands Windows 8.3 short paths (e.g. RUNNER~1).
+const realPath = realpathSync.native;
 
 function contained(root, target) {
   const relative = path.relative(root, target);

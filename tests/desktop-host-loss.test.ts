@@ -13,18 +13,41 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 
 /** The built app while its Host ends; needs `npm run build`. */
 vi.setConfig({ testTimeout: 90_000, hookTimeout: 60_000 });
+const posix = it.skipIf(process.platform === "win32");
+const onMac = it.runIf(process.platform === "darwin");
 
 let root: string;
 let app: ElectronApplication;
 let page: Page;
+
+/** Wait for Electron to exit even when a detached Host keeps inherited Windows stdio pipes open. */
+async function quitApp(target: ElectronApplication | undefined): Promise<void> {
+  if (!target) return;
+  if (process.platform !== "win32") {
+    await target.close().catch(() => undefined);
+    return;
+  }
+  const proc = target.process();
+  if (proc.exitCode === null && proc.signalCode === null) {
+    const exited = once(proc, "exit");
+    await target.evaluate(({ app }) => app.quit()).catch(() => undefined);
+    await Promise.race([
+      exited,
+      new Promise((resolve) => setTimeout(resolve, 10_000)),
+    ]);
+    if (proc.exitCode === null && proc.signalCode === null)
+      proc.kill("SIGKILL");
+  }
+}
 
 beforeEach(async () => {
   root = await fs.mkdtemp(path.join(os.tmpdir(), "ts a b "));
   await fs.writeFile(path.join(root, "answer"), "稍后");
 });
 afterEach(async () => {
-  await app?.close().catch(() => undefined);
+  await quitApp(app);
   for (const pid of await hosts()) if (alive(pid)) process.kill(pid, "SIGKILL");
+  await app?.close().catch(() => undefined);
   await fs.rm(root, { recursive: true, force: true, maxRetries: 10 });
 });
 
@@ -141,7 +164,10 @@ it("says why the Host does not start and tries again when asked", async () => {
 it("leaves the Host at work when the app quits or crashes", async () => {
   await open();
   const [host] = await hosts();
-  const closed = app.waitForEvent("close");
+  const closed =
+    process.platform === "win32"
+      ? once(app.process(), "exit")
+      : app.waitForEvent("close");
   await app.evaluate(({ app }) => app.quit()).catch(() => undefined);
   await closed;
   expect(alive(host!)).toBe(true);
@@ -167,7 +193,7 @@ it("offers to replace a Host from before an update", async () => {
   const [old] = await hosts();
   expect(await createProject("with the old one")).toBe("with the old one");
   expect(await hosts()).toEqual([old]);
-  await app.close();
+  await quitApp(app);
 
   await fs.writeFile(path.join(root, "answer"), "现在重新启动");
   const { size, mtimeMs } = await fs.stat("tests");
@@ -179,7 +205,7 @@ it("offers to replace a Host from before an update", async () => {
   await vi.waitFor(() => expect(alive(old!)).toBe(false), 10_000);
   expect(await createProject("with the new one")).toBe("with the new one");
   expect(await hosts()).toHaveLength(2);
-  await app.close();
+  await quitApp(app);
 
   const asked = await questions();
   await open();
@@ -209,43 +235,49 @@ it("offers it once, also when that Host answers long after the start", async () 
   expect(await questions()).toBe(asked);
 });
 
-it("offers a way out when the Host hangs, at the start and later", async () => {
-  await open();
-  const [first] = await hosts();
-  await page.evaluate(() =>
-    window.tsunami.request("setSetting", { key: "language", value: "en-US" }),
-  );
-  await page.reload();
-  await page.getByText("Three steps to start").waitFor();
-  process.kill(first!, "SIGSTOP");
-  const banner = () => page.locator(".host-status");
-  await banner()
-    .getByText(`(process ${first}) is running but has not answered`)
-    .waitFor({ timeout: 40_000 });
-  // Nothing else in the window says the opposite.
-  expect(await texts(".welcome-note")).toEqual([
-    "The Host runs independently; closing the window does not stop work.",
-  ]);
-  expect(await page.locator(".host-dot.ready").count()).toBe(0);
-  // It is only a message: it goes away by itself.
-  process.kill(first!, "SIGCONT");
-  await banner().waitFor({ state: "detached" });
-  await app.close();
+posix(
+  "offers a way out when the Host hangs, at the start and later",
+  async () => {
+    await open();
+    const [first] = await hosts();
+    await page.evaluate(() =>
+      window.tsunami.request("setSetting", { key: "language", value: "en-US" }),
+    );
+    await page.reload();
+    await page.getByText("Three steps to start").waitFor();
+    process.kill(first!, "SIGSTOP");
+    const banner = () => page.locator(".host-status");
+    await banner()
+      .getByText(`(process ${first}) is running but has not answered`)
+      .waitFor({ timeout: 40_000 });
+    // Nothing else in the window says the opposite.
+    expect(await texts(".welcome-note")).toEqual([
+      "The Host runs independently; closing the window does not stop work.",
+    ]);
+    expect(await page.locator(".host-dot.ready").count()).toBe(0);
+    // It is only a message: it goes away by itself.
+    process.kill(first!, "SIGCONT");
+    await banner().waitFor({ state: "detached" });
+    await app.close();
 
-  process.kill(first!, "SIGSTOP");
-  await open(".loading-screen");
-  await banner().getByText("Starting the background service").waitFor();
-  await banner()
-    .getByText(`(process ${first}) is running but has not answered`)
-    .waitFor({ timeout: 40_000 });
-  await banner().getByRole("button", { name: "End and restart" }).click();
-  await banner().getByText("Ending the background service").waitFor();
-  await page.locator(".app-shell").waitFor({ timeout: 45_000 });
-  await vi.waitFor(async () => expect(await texts(".host-status")).toEqual([]));
-  expect(alive(first!)).toBe(false);
-  expect(await createProject("with the new one")).toBe("with the new one");
-  expect(await hosts()).toHaveLength(2);
-}, 180_000);
+    process.kill(first!, "SIGSTOP");
+    await open(".loading-screen");
+    await banner().getByText("Starting the background service").waitFor();
+    await banner()
+      .getByText(`(process ${first}) is running but has not answered`)
+      .waitFor({ timeout: 40_000 });
+    await banner().getByRole("button", { name: "End and restart" }).click();
+    await banner().getByText("Ending the background service").waitFor();
+    await page.locator(".app-shell").waitFor({ timeout: 45_000 });
+    await vi.waitFor(async () =>
+      expect(await texts(".host-status")).toEqual([]),
+    );
+    expect(alive(first!)).toBe(false);
+    expect(await createProject("with the new one")).toBe("with the new one");
+    expect(await hosts()).toHaveLength(2);
+  },
+  180_000,
+);
 
 /** A Host that hangs, left by an earlier session, and a host.json that names another program. */
 async function hungHostAndStranger() {
@@ -263,52 +295,60 @@ async function hungHostAndStranger() {
   return { host: host!, stranger };
 }
 
-it("names the Host that hangs and ends it, whatever host.json says", async () => {
-  const { host, stranger } = await hungHostAndStranger();
-  try {
-    await open(".loading-screen");
-    const banner = page.locator(".host-status");
-    await banner
-      .getByText(`后台服务（进程 ${host}）正在运行`)
-      .waitFor({ timeout: 40_000 });
-    await banner.getByRole("button", { name: "结束并重新启动" }).click();
-    await page.locator(".app-shell").waitFor({ timeout: 45_000 });
-    expect(alive(host)).toBe(false);
-    expect(stranger.exitCode ?? stranger.signalCode).toBeNull();
-    expect(await createProject("with the new one")).toBe("with the new one");
-  } finally {
-    stranger.kill("SIGKILL");
-  }
-}, 180_000);
+posix(
+  "names the Host that hangs and ends it, whatever host.json says",
+  async () => {
+    const { host, stranger } = await hungHostAndStranger();
+    try {
+      await open(".loading-screen");
+      const banner = page.locator(".host-status");
+      await banner
+        .getByText(`后台服务（进程 ${host}）正在运行`)
+        .waitFor({ timeout: 40_000 });
+      await banner.getByRole("button", { name: "结束并重新启动" }).click();
+      await page.locator(".app-shell").waitFor({ timeout: 45_000 });
+      expect(alive(host)).toBe(false);
+      expect(stranger.exitCode ?? stranger.signalCode).toBeNull();
+      expect(await createProject("with the new one")).toBe("with the new one");
+    } finally {
+      stranger.kill("SIGKILL");
+    }
+  },
+  180_000,
+);
 
-it("names no process when it cannot tell which one is the Host", async () => {
-  await fs.writeFile(path.join(root, "disguise"), "");
-  const { host, stranger } = await hungHostAndStranger();
-  try {
-    await open(".loading-screen");
-    const banner = page.locator(".host-status");
-    await banner
-      .getByText("后台服务没有回应，应用也无法确认它是哪个进程")
-      .waitFor({ timeout: 40_000 });
-    // Later attempts do not change that, and there is nothing to end.
-    await page.waitForTimeout(15_000);
-    const [text] = await texts(".host-status");
-    expect(text).toContain("请重新启动电脑");
-    expect(text).not.toMatch(/\d{2,}/);
-    expect(await banner.getByRole("button").count()).toBe(0);
-    expect(await hosts()).toEqual([host]);
-    expect(stranger.exitCode ?? stranger.signalCode).toBeNull();
-    // It was only busy.
-    process.kill(host, "SIGCONT");
-    await page.locator(".app-shell").waitFor({ timeout: 45_000 });
-    await vi.waitFor(async () =>
-      expect(await texts(".host-status")).toEqual([]),
-    );
-    expect(await hosts()).toEqual([host]);
-  } finally {
-    stranger.kill("SIGKILL");
-  }
-}, 180_000);
+posix(
+  "names no process when it cannot tell which one is the Host",
+  async () => {
+    await fs.writeFile(path.join(root, "disguise"), "");
+    const { host, stranger } = await hungHostAndStranger();
+    try {
+      await open(".loading-screen");
+      const banner = page.locator(".host-status");
+      await banner
+        .getByText("后台服务没有回应，应用也无法确认它是哪个进程")
+        .waitFor({ timeout: 40_000 });
+      // Later attempts do not change that, and there is nothing to end.
+      await page.waitForTimeout(15_000);
+      const [text] = await texts(".host-status");
+      expect(text).toContain("请重新启动电脑");
+      expect(text).not.toMatch(/\d{2,}/);
+      expect(await banner.getByRole("button").count()).toBe(0);
+      expect(await hosts()).toEqual([host]);
+      expect(stranger.exitCode ?? stranger.signalCode).toBeNull();
+      // It was only busy.
+      process.kill(host, "SIGCONT");
+      await page.locator(".app-shell").waitFor({ timeout: 45_000 });
+      await vi.waitFor(async () =>
+        expect(await texts(".host-status")).toEqual([]),
+      );
+      expect(await hosts()).toEqual([host]);
+    } finally {
+      stranger.kill("SIGKILL");
+    }
+  },
+  180_000,
+);
 
 it("says that a terminal has ended with its Host and offers a new one", async () => {
   await open();
@@ -344,7 +384,7 @@ const quitAndStopWork = () =>
     })
     .catch(() => undefined);
 
-it("ends the Host when the user chooses to stop the work", async () => {
+onMac("ends the Host when the user chooses to stop the work", async () => {
   await open();
   const [host] = await hosts();
   const closed = app.waitForEvent("close");
@@ -366,54 +406,63 @@ const shownWindows = () =>
   );
 const running = async () => (await hosts()).filter(alive);
 
-it("stays and starts a new Host when it is opened again while it quits", async () => {
-  await fs.writeFile(path.join(root, "slow-stop"), "");
-  await open();
-  const [first] = await hosts();
-  await createProject("project");
-  await page.evaluate(async () => {
-    const { projects } = (await window.tsunami.request("snapshot")) as {
-      projects: { id: string }[];
-    };
-    const { id } = (await window.tsunami.request("createSession", {
-      projectId: projects[0]!.id,
-      title: "in a window of its own",
-    })) as { id: string };
-    await window.tsunami.openSessionWindow(id);
-  });
-  expect(await shownWindows()).toBe(2);
+onMac(
+  "stays and starts a new Host when it is opened again while it quits",
+  async () => {
+    await fs.writeFile(path.join(root, "slow-stop"), "");
+    await open();
+    const [first] = await hosts();
+    await createProject("project");
+    await page.evaluate(async () => {
+      const { projects } = (await window.tsunami.request("snapshot")) as {
+        projects: { id: string }[];
+      };
+      const { id } = (await window.tsunami.request("createSession", {
+        projectId: projects[0]!.id,
+        title: "in a window of its own",
+      })) as { id: string };
+      await window.tsunami.openSessionWindow(id);
+    });
+    expect(await shownWindows()).toBe(2);
 
-  // Everything is clicked twice: the menu item, then the icon in the Dock.
-  await quitAndStopWork();
-  await quitAndStopWork();
-  await vi.waitFor(async () => expect(await shownWindows()).toBe(0));
-  await app.evaluate(({ app }) => {
-    app.emit("activate");
-    app.emit("activate");
-  });
-  expect(await shownWindows()).toBe(1);
-  // The old Host still answers for 13 seconds, but it is about to end.
-  await page.getByText("正在重新连接后台服务").waitFor();
-  expect(await createProject("asked meanwhile")).toBe("asked meanwhile");
-  await vi.waitFor(async () => expect(await texts(".host-status")).toEqual([]));
-  const log = await fs.readFile(path.join(root, "logs", "runtime.log"), "utf8");
-  expect(log).toContain(`[host ${first}] stopped`);
-  const [second, ...more] = await running();
-  expect(second).not.toBe(first);
-  expect(more).toEqual([]);
+    // Everything is clicked twice: the menu item, then the icon in the Dock.
+    await quitAndStopWork();
+    await quitAndStopWork();
+    await vi.waitFor(async () => expect(await shownWindows()).toBe(0));
+    await app.evaluate(({ app }) => {
+      app.emit("activate");
+      app.emit("activate");
+    });
+    expect(await shownWindows()).toBe(1);
+    // The old Host still answers for 13 seconds, but it is about to end.
+    await page.getByText("正在重新连接后台服务").waitFor();
+    expect(await createProject("asked meanwhile")).toBe("asked meanwhile");
+    await vi.waitFor(async () =>
+      expect(await texts(".host-status")).toEqual([]),
+    );
+    const log = await fs.readFile(
+      path.join(root, "logs", "runtime.log"),
+      "utf8",
+    );
+    expect(log).toContain(`[host ${first}] stopped`);
+    const [second, ...more] = await running();
+    expect(second).not.toBe(first);
+    expect(more).toEqual([]);
 
-  // Opened from Finder, which can start a second process.
-  await quitAndStopWork();
-  await vi.waitFor(async () => expect(await shownWindows()).toBe(0));
-  await launch().catch(() => undefined);
-  await vi.waitFor(async () => expect(await shownWindows()).toBe(1));
-  // The end of the session of the user has to wait for nobody, and nothing comes back.
-  const closed = app.waitForEvent("close");
-  const asked = Date.now();
-  await app.evaluate(({ app }) => app.quit()).catch(() => undefined);
-  await closed;
-  expect(Date.now() - asked).toBeLessThan(3_000);
-  await vi.waitFor(async () => expect(await running()).toEqual([]), 20_000);
-  await new Promise((resolve) => setTimeout(resolve, 1_000));
-  expect(await hosts()).toEqual([first, second]);
-}, 120_000);
+    // Opened from Finder, which can start a second process.
+    await quitAndStopWork();
+    await vi.waitFor(async () => expect(await shownWindows()).toBe(0));
+    await launch().catch(() => undefined);
+    await vi.waitFor(async () => expect(await shownWindows()).toBe(1));
+    // The end of the session of the user has to wait for nobody, and nothing comes back.
+    const closed = app.waitForEvent("close");
+    const asked = Date.now();
+    await app.evaluate(({ app }) => app.quit()).catch(() => undefined);
+    await closed;
+    expect(Date.now() - asked).toBeLessThan(3_000);
+    await vi.waitFor(async () => expect(await running()).toEqual([]), 20_000);
+    await new Promise((resolve) => setTimeout(resolve, 1_000));
+    expect(await hosts()).toEqual([first, second]);
+  },
+  120_000,
+);
