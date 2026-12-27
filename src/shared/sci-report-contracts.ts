@@ -72,6 +72,11 @@ export interface SciReportChannelBItem {
 
 export interface SciReportEquation {
   label?: string;
+  /**
+   * How many later messages the report had when the number that the display gave the equation
+   * became its label. Before that, its place counted.
+   */
+  numberedAt?: number;
   latex: string;
   note?: string;
   sourceBlockId?: string;
@@ -165,6 +170,10 @@ export interface SciReportFollowUp {
   question: string;
   /** What the model answered in the chat, unless it put the answer into the report. */
   answer?: string;
+  /** Whether that answer is about a report that its run has left as it was, so only the chat shows it. */
+  inChat?: true;
+  /** Whether the report got a whole answer for it, which also takes in the answers before it. */
+  finalized?: true;
   /**
    * When its run took up the report and what the report was then, for a branch of the
    * conversation that leaves the message out. Earlier versions did not record this.

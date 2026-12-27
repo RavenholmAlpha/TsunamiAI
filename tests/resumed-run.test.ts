@@ -463,8 +463,13 @@ it("goes on with the problem and the report of a solve run", async () => {
     {
       title: "Stationary phase",
       status: "completed",
-      summary: { finalAnswerBullets: ["t = 0"] },
-      followUps: [{ question: followUp, answer: "t = ±1" }],
+      summary: { finalAnswerBullets: ["t = ±1"] },
+      followUps: [
+        {
+          question: followUp,
+          before: { summary: { finalAnswerBullets: ["t = 0"] } },
+        },
+      ],
     },
   ]);
 
