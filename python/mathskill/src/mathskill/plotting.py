@@ -42,8 +42,8 @@ def execute_param_sweep(task: dict, names: dict[str, sp.Expr], allow_complex: bo
         raise ValueError("param_sweep range must satisfy min < max")
 
     n_points = int(task.get("n_points", 200))
-    if not 5 <= n_points <= 2000:
-        raise ValueError("n_points must be between 5 and 2000")
+    if not 2 <= n_points <= 2000:
+        raise ValueError("n_points must be between 2 and 2000")
     x_scale = str(task.get("x_scale", "linear")).lower()
     if x_scale not in {"linear", "log"}:
         raise ValueError("x_scale must be 'linear' or 'log'")

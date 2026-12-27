@@ -40,4 +40,7 @@ def run_task(task: dict, timeout: float = 30, should_stop: Callable[[], bool] = 
     try:
         return json.loads(child.stdout)
     except json.JSONDecodeError:
-        return {"status": "error", "error": {"type": "WorkerError", "message": "worker failed without valid JSON"}}
+        last = (child.stderr or b"").decode("utf-8", "replace").strip().splitlines()[-1:]
+        reason = "".join(f": {line[:300]}" for line in last)
+        message = f"the computation ended without an answer (exit code {child.returncode}){reason}"
+        return {"status": "error", "error": {"type": "WorkerError", "message": message}}

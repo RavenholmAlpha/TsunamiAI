@@ -36,6 +36,15 @@ ASSUMPTIONS = frozenset(
 
 IDENTIFIER = re.compile(r"^[A-Za-z][A-Za-z0-9_]{0,63}$")
 RESERVED_CONSTANTS = frozenset({"pi", "E", "EulerGamma", "I", "oo"})
+RESERVED_NAMES = {
+    "pi": "the number pi",
+    "E": "the number exp(1)",
+    "EulerGamma": "Euler's constant",
+    "I": "the imaginary unit",
+    "oo": "infinity",
+}
+# How deep powers may stand in the base of each other: ((a**2 + b)**2 + c)**2 has three.
+MAX_POWER_DEPTH = 4
 
 
 def _lg_mode_radial(p, l, r, w):
@@ -160,26 +169,34 @@ def resolve_domain(task: dict) -> str:
     return domain
 
 
+def _check_name(name) -> None:
+    if not isinstance(name, str) or not IDENTIFIER.fullmatch(name):
+        raise ValueError(f"{name!r} cannot be the name of a symbol; use letters, digits and _")
+    if name in RESERVED_NAMES:
+        raise ValueError(f"{name!r} is {RESERVED_NAMES[name]} here; give this symbol another name, for example {name}0")
+
+
+def _power_depth(node: ast.AST) -> int:
+    inner = max((_power_depth(child) for child in ast.iter_child_nodes(node)), default=0)
+    return inner + (isinstance(node, ast.BinOp) and isinstance(node.op, ast.Pow))
+
+
 def prepare_symbols(task, extra=(), *, allow_complex: bool = False):
     definitions = task.get("symbols", {})
     parameters = task.get("parameters", {})
     if not isinstance(definitions, dict) or not isinstance(parameters, dict) or len(definitions) + len(parameters) > 48:
         raise ValueError("symbols and parameters must be small mappings")
-    if set(definitions) & set(parameters):
-        raise ValueError("symbols and parameters must not overlap")
+    for name in definitions:
+        if name in parameters:
+            raise ValueError(f"{name!r} is in symbols and has a value in parameters; leave out one of them")
     names = {}
     assumptions = {}
     for name, props in definitions.items():
-        if (
-            not isinstance(name, str)
-            or not IDENTIFIER.fullmatch(name)
-            or name in FUNCTION_SPECS
-            or name in RESERVED_CONSTANTS
-            or not isinstance(props, dict)
+        _check_name(name)
+        if not isinstance(props, dict) or any(
+            key not in ASSUMPTIONS or type(value) is not bool for key, value in props.items()
         ):
-            raise ValueError("invalid symbol declaration")
-        if any(key not in ASSUMPTIONS or type(value) is not bool for key, value in props.items()):
-            raise ValueError(f"invalid assumptions for {name}")
+            raise ValueError(f'invalid assumptions for {name}; use for example {{"{name}": {{"real": true}}}} with {sorted(ASSUMPTIONS)}')
         if not allow_complex and props.get("complex") is True and props.get("real") is not True:
             raise ValueError(f"symbol {name} declares complex=true; set task domain='complex'")
         try:
@@ -188,14 +205,9 @@ def prepare_symbols(task, extra=(), *, allow_complex: bool = False):
             raise ValueError(f"inconsistent assumptions for {name}: {exc}") from None
         assumptions[name] = props
     for name, value in parameters.items():
-        if (
-            not isinstance(name, str)
-            or not IDENTIFIER.fullmatch(name)
-            or name in FUNCTION_SPECS
-            or name in RESERVED_CONSTANTS
-            or name in extra
-        ):
-            raise ValueError("invalid parameter name")
+        _check_name(name)
+        if name in extra:
+            raise ValueError(f"{name!r} cannot be a parameter of this operation")
         if allow_complex and isinstance(value, dict) and set(value.keys()) <= {"re", "im"} and value:
             re_val = finite_number(value.get("re", 0.0), f"{name}.re")
             im_val = finite_number(value.get("im", 0.0), f"{name}.im")
@@ -289,11 +301,11 @@ def parse_expression(text, names, domain_conditions=None, *, allow_complex: bool
             return item if isinstance(node.op, ast.UAdd) else -item
         if isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Add, ast.Sub, ast.Mult, ast.Div, ast.Pow)):
             if isinstance(node.op, ast.Pow):
-                # Block exponent towers (e.g. 2**64**64, x**(2**64), (x**2)**2**2**2**2)
+                # Block exponent towers (e.g. 2**64**64, x**(2**64), ((((x**9)**9)**9)**9)**9)
                 if any(isinstance(sub, ast.Pow) for sub in ast.walk(node.right)):
                     raise ValueError("nested power in exponent is not supported")
-                if sum(isinstance(sub, ast.Pow) for sub in ast.walk(node)) > 2:
-                    raise ValueError("chained power tower is not supported")
+                if _power_depth(node) > MAX_POWER_DEPTH:
+                    raise ValueError(f"powers of powers may be nested {MAX_POWER_DEPTH} deep at most")
 
             left, right = build(node.left), build(node.right)
 
@@ -361,6 +373,8 @@ def parse_expression(text, names, domain_conditions=None, *, allow_complex: bool
             and not node.keywords
         ):
             fn_name = node.func.id
+            if fn_name in names:
+                raise ValueError(f"{fn_name!r} is declared as a symbol and used as a function; give the symbol another name")
             constructor, arities, needs_complex = FUNCTION_SPECS[fn_name]
             if len(node.args) not in arities:
                 raise ValueError(f"function {fn_name} expects {arities} argument(s), got {len(node.args)}")
