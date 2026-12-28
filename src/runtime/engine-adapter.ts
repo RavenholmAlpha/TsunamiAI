@@ -476,6 +476,11 @@ export class EngineAdapter {
         },
         options.timeoutMs,
       );
+      if (this.abortRequested) {
+        if (this.process && this.process.exitCode === null)
+          await terminateOwnedProcess(this.process);
+        return this.finishRun(run, true, false, "Engine run cancelled");
+      }
       if (response.success !== true) {
         const error =
           typeof response.error === "string"
@@ -525,7 +530,12 @@ export class EngineAdapter {
     this.abortRequested = true;
     const child = this.process;
     if (!child || child.exitCode !== null) return;
-    if (this.activeRun) this.activeRun.aborted = true;
+    const run = this.activeRun;
+    if (!run) {
+      await terminateOwnedProcess(child);
+      return;
+    }
+    run.aborted = true;
     let acknowledged = false;
     try {
       await this.sendCommand({ type: "abort" }, timeoutMs);
@@ -535,7 +545,19 @@ export class EngineAdapter {
       // terminate the worker. This closes the underlying HTTP connection and
       // prevents a cancelled run from retaining a live child indefinitely.
     }
-    if (!acknowledged && child.exitCode === null) {
+    let settled = false;
+    if (acknowledged && child.exitCode === null) {
+      // If abort raced prompt preflight, Engine can acknowledge while still idle
+      // and then start executing the prompt right afterward; verify the run
+      // actually settled before trusting the ack.
+      settled = await Promise.race([
+        run.settled.then(() => true),
+        new Promise<boolean>((resolve) =>
+          setTimeout(() => resolve(false), 250),
+        ),
+      ]);
+    }
+    if ((!acknowledged || !settled) && child.exitCode === null) {
       await terminateOwnedProcess(child);
     }
   }

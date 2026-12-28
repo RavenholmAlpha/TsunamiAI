@@ -317,9 +317,11 @@ it("notices a Host that came back after it had given up", async () => {
     Array.from({ length: 10 }, () => hostPid(first.connection)),
   );
   expect(new Set(answers)).toEqual(new Set([await hostPid(second.connection)]));
-  expect(
-    (await log()).filter((line) => line.includes("] connected to ")),
-  ).toHaveLength(2);
+  await vi.waitFor(async () =>
+    expect(
+      (await log()).filter((line) => line.includes("] connected to ")),
+    ).toHaveLength(2),
+  );
   expect(first.connection.state).toEqual({ state: "connected" });
   expect(first.launch).toHaveBeenCalledTimes(starts);
 });
