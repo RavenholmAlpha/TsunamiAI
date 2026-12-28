@@ -189,21 +189,43 @@ export function CollaborationPanel({
     if (!pendingSignature || revealedSignature.current === pendingSignature)
       return;
     revealedSignature.current = pendingSignature;
+    const el = sectionRef.current;
+    const scroller = el?.closest<HTMLElement>(".conversation-scroll");
+    if (!el || !scroller) return;
+    const initialTop = scroller.scrollTop;
+    let userScrolled = false;
+    let lastTop = initialTop;
+    const isAtBottom = () =>
+      scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight <= 48;
+    const onScroll = () => {
+      const current = scroller.scrollTop;
+      if (current !== lastTop && !isAtBottom()) userScrolled = true;
+      lastTop = current;
+    };
+    scroller.addEventListener("scroll", onScroll, { passive: true });
     /* The transcript itself scrolls to the newest message in a parent effect
-       (parent effects run after child effects); reveal after that settles. */
-    const timer = window.setTimeout(() => {
-      const el = sectionRef.current;
-      if (!el) return;
-      const scroller = el.closest<HTMLElement>(".conversation-scroll");
-      if (!scroller) return;
-      const offset =
-        el.getBoundingClientRect().top -
-        scroller.getBoundingClientRect().top +
-        scroller.scrollTop -
-        8;
-      scroller.scrollTo({ top: Math.max(0, offset), behavior: "smooth" });
-    }, 120);
-    return () => window.clearTimeout(timer);
+       (parent effects run after child effects); reveal on the next frame
+       unless the user has already scrolled elsewhere. */
+    const frame = window.requestAnimationFrame(() => {
+      scroller.removeEventListener("scroll", onScroll);
+      if (userScrolled || (scroller.scrollTop !== initialTop && !isAtBottom()))
+        return;
+      const node = sectionRef.current;
+      if (!node) return;
+      const nodeRect = node.getBoundingClientRect();
+      const scrollerRect = scroller.getBoundingClientRect();
+      if (
+        nodeRect.top >= scrollerRect.top &&
+        nodeRect.top < scrollerRect.bottom
+      )
+        return;
+      const offset = nodeRect.top - scrollerRect.top + scroller.scrollTop - 8;
+      scroller.scrollTop = Math.max(0, offset);
+    });
+    return () => {
+      window.cancelAnimationFrame(frame);
+      scroller.removeEventListener("scroll", onScroll);
+    };
   }, [pendingSignature]);
   const pending = questions.filter((item) => item.status === "pending");
   /* Nothing to decide: do not pin an empty strip above the transcript. */

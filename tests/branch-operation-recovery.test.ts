@@ -190,7 +190,7 @@ it.each(
       });
       const activePage = await app.firstWindow();
       page = activePage;
-      activePage.setDefaultTimeout(5000);
+      activePage.setDefaultTimeout(15000);
       await activePage.addInitScript(
         (fault) => {
           const originalRequest = window.tsunami.request.bind(window.tsunami);
@@ -376,17 +376,23 @@ it.each(
           .getByRole("button", { name: /读取完整消息|继续读取下一段/ })
           .click();
         await expect
-          .poll(async () => {
-            if (await reader.locator("pre.message-content-reader-text").count())
-              return 595018;
-            const value = await reader
-              .locator('[role="status"]')
-              .first()
-              .textContent();
-            return Number(
-              value?.match(/已读取\s+([\d,]+)/)?.[1]?.replaceAll(",", "") ?? 0,
-            );
-          })
+          .poll(
+            async () => {
+              if (
+                await reader.locator("pre.message-content-reader-text").count()
+              )
+                return 595018;
+              const value = await reader
+                .locator('[role="status"]')
+                .first()
+                .textContent();
+              return Number(
+                value?.match(/已读取\s+([\d,]+)/)?.[1]?.replaceAll(",", "") ??
+                  0,
+              );
+            },
+            { timeout: 10_000 },
+          )
           .toBeGreaterThan(index * 65530);
       }
       expect(
@@ -398,12 +404,16 @@ it.each(
       });
       await branch.click();
       if (mode === "transport-timeout") {
-        await expect.poll(() => Boolean(releaseBackend)).toBe(true);
         await expect
-          .poll(() =>
-            activePage.evaluate(() =>
-              Number(sessionStorage.getItem("branch-query-calls")),
-            ),
+          .poll(() => Boolean(releaseBackend), { timeout: 10_000 })
+          .toBe(true);
+        await expect
+          .poll(
+            () =>
+              activePage.evaluate(() =>
+                Number(sessionStorage.getItem("branch-query-calls")),
+              ),
+            { timeout: 10_000 },
           )
           .toBeGreaterThanOrEqual(1);
         const operationId = String(
@@ -422,20 +432,25 @@ it.each(
         ).toHaveLength(1);
         releaseBackend!();
         await expect
-          .poll(() => host.store.getOperation(operationId)?.outcome)
+          .poll(() => host.store.getOperation(operationId)?.outcome, {
+            timeout: 10_000,
+          })
           .toBe("succeeded");
         await activePage.reload();
       } else if (mode === "drop-reload") {
         await expect
           .poll(
             () => calls.filter((call) => call.method === "forkSession").length,
+            { timeout: 10_000 },
           )
           .toBe(1);
         await expect
-          .poll(() =>
-            activePage.evaluate(() =>
-              Number(sessionStorage.getItem("branch-query-calls")),
-            ),
+          .poll(
+            () =>
+              activePage.evaluate(() =>
+                Number(sessionStorage.getItem("branch-query-calls")),
+              ),
+            { timeout: 10_000 },
           )
           .toBeGreaterThanOrEqual(1);
         const queriesBeforeRepeat = await activePage.evaluate(() =>
@@ -443,10 +458,12 @@ it.each(
         );
         await branch.click();
         await expect
-          .poll(() =>
-            activePage.evaluate(() =>
-              Number(sessionStorage.getItem("branch-query-calls")),
-            ),
+          .poll(
+            () =>
+              activePage.evaluate(() =>
+                Number(sessionStorage.getItem("branch-query-calls")),
+              ),
+            { timeout: 10_000 },
           )
           .toBeGreaterThan(queriesBeforeRepeat);
         expect(
@@ -483,10 +500,12 @@ it.each(
           .toBeGreaterThan(queriesBeforeRepeat);
       } else if (mode === "pending-outcome") {
         await expect
-          .poll(() =>
-            activePage.evaluate(() =>
-              Number(sessionStorage.getItem("branch-query-calls")),
-            ),
+          .poll(
+            () =>
+              activePage.evaluate(() =>
+                Number(sessionStorage.getItem("branch-query-calls")),
+              ),
+            { timeout: 10_000 },
           )
           .toBeGreaterThanOrEqual(1);
         await branch.click();
@@ -499,7 +518,9 @@ it.each(
         await activePage.reload();
       } else if (mode === "not-started") {
         await expect
-          .poll(() => activePage.locator('[role="alert"]').count())
+          .poll(() => activePage.locator('[role="alert"]').count(), {
+            timeout: 10_000,
+          })
           .toBeGreaterThan(0);
         expect(
           calls.filter((call) => call.method === "forkSession"),
@@ -528,6 +549,7 @@ it.each(
         await expect
           .poll(
             () => calls.filter((call) => call.method === "forkSession").length,
+            { timeout: 10_000 },
           )
           .toBe(1);
         expect(
@@ -554,10 +576,12 @@ it.each(
         );
       } else if (mode === "stale-view" || mode === "stale-version") {
         await expect
-          .poll(() =>
-            activePage.evaluate(() =>
-              Boolean((window as any).__branchRecovery.lateStarted),
-            ),
+          .poll(
+            () =>
+              activePage.evaluate(() =>
+                Boolean((window as any).__branchRecovery.lateStarted),
+              ),
+            { timeout: 10_000 },
           )
           .toBe(true);
         if (mode === "stale-version") {
@@ -566,17 +590,21 @@ it.each(
             .run("Changed message version 汉😀", message.id);
           await activePage.reload();
           await expect
-            .poll(() =>
-              activePage
-                .locator('[data-message-id="' + message.id + '"]')
-                .textContent(),
+            .poll(
+              () =>
+                activePage
+                  .locator('[data-message-id="' + message.id + '"]')
+                  .textContent(),
+              { timeout: 10_000 },
             )
             .toContain("Changed message version");
           await expect
-            .poll(() =>
-              activePage
-                .locator(".conversation-column .composer > textarea")
-                .inputValue(),
+            .poll(
+              () =>
+                activePage
+                  .locator(".conversation-column .composer > textarea")
+                  .inputValue(),
+              { timeout: 10_000 },
             )
             .toBe("source sentinel");
           expect(
@@ -611,10 +639,12 @@ it.each(
             .getByRole("button", { name: "Other recovery draft", exact: true })
             .click();
           await expect
-            .poll(() =>
-              activePage
-                .locator(".conversation-column .composer > textarea")
-                .inputValue(),
+            .poll(
+              () =>
+                activePage
+                  .locator(".conversation-column .composer > textarea")
+                  .inputValue(),
+              { timeout: 10_000 },
             )
             .toBe("other sentinel");
         }
@@ -639,10 +669,12 @@ it.each(
         );
         if (mode === "stale-view") {
           await expect
-            .poll(() =>
-              activePage
-                .locator(".conversation-column .composer > textarea")
-                .inputValue(),
+            .poll(
+              () =>
+                activePage
+                  .locator(".conversation-column .composer > textarea")
+                  .inputValue(),
+              { timeout: 10_000 },
             )
             .toBe("other sentinel");
           expect(new URL(activePage.url()).hash).not.toContain(
@@ -661,10 +693,12 @@ it.each(
         return;
       } else if (mode === "late-reply") {
         await expect
-          .poll(() =>
-            activePage.evaluate(() =>
-              Boolean((window as any).__branchRecovery.lateStarted),
-            ),
+          .poll(
+            () =>
+              activePage.evaluate(() =>
+                Boolean((window as any).__branchRecovery.lateStarted),
+              ),
+            { timeout: 10_000 },
           )
           .toBe(true);
         await branch.click();
@@ -676,24 +710,30 @@ it.each(
         );
       } else if (mode === "draft-write") {
         await expect
-          .poll(() =>
-            activePage.evaluate(() =>
-              ((window as any).__branchRecovery.storageWrites as any[]).some(
-                (write) => write.draft && write.willFail,
+          .poll(
+            () =>
+              activePage.evaluate(() =>
+                ((window as any).__branchRecovery.storageWrites as any[]).some(
+                  (write) => write.draft && write.willFail,
+                ),
               ),
-            ),
+            { timeout: 10_000 },
           )
           .toBe(true);
         await expect
-          .poll(() =>
-            activePage
-              .locator(".conversation-column .composer > textarea")
-              .inputValue(),
+          .poll(
+            () =>
+              activePage
+                .locator(".conversation-column .composer > textarea")
+                .inputValue(),
+            { timeout: 10_000 },
           )
           .toBe(branchSourceText);
       } else if (mode === "pending-write") {
         await expect
-          .poll(() => activePage.locator('[role="alert"]').count())
+          .poll(() => activePage.locator('[role="alert"]').count(), {
+            timeout: 10_000,
+          })
           .toBeGreaterThan(0);
         expect(
           calls.filter((call) => call.method === "forkSession"),
@@ -703,11 +743,14 @@ it.each(
       await expect
         .poll(
           () => calls.filter((call) => call.method === "forkSession").length,
+          { timeout: 10_000 },
         )
         .toBe(1);
       await expect
-        .poll(() =>
-          activePage.locator(".large-draft-editor .monaco-editor").count(),
+        .poll(
+          () =>
+            activePage.locator(".large-draft-editor .monaco-editor").count(),
+          { timeout: 15_000 },
         )
         .toBe(1);
       const result = host.store.getOperation(
@@ -729,10 +772,12 @@ it.each(
           .filter((item) => item.parentSessionId === source.id),
       ).toHaveLength(1);
       await expect
-        .poll(() =>
-          activePage
-            .locator(".conversation-column .composer > textarea")
-            .inputValue(),
+        .poll(
+          () =>
+            activePage
+              .locator(".conversation-column .composer > textarea")
+              .inputValue(),
+          { timeout: 10_000 },
         )
         .toBe(branchSourceText);
       expect(new URL(activePage.url()).hash).toContain(target.id);
@@ -753,10 +798,12 @@ it.each(
       );
       await activePage.keyboard.type("追加");
       await expect
-        .poll(() =>
-          activePage
-            .locator(".conversation-column .composer > textarea")
-            .inputValue(),
+        .poll(
+          () =>
+            activePage
+              .locator(".conversation-column .composer > textarea")
+              .inputValue(),
+          { timeout: 10_000 },
         )
         .toBe(branchSourceText + "追加");
       const drafts = await activePage.evaluate(

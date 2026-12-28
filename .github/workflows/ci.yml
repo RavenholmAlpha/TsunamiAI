@@ -31,6 +31,8 @@ jobs:
         run: npm --prefix engine ci --ignore-scripts && npm --prefix engine run build:offline
 
       - name: Install dependencies
+        env:
+          ELECTRON_SKIP_BINARY_DOWNLOAD: "1"
         run: npm ci
 
       - name: Lint
@@ -115,7 +117,18 @@ jobs:
         run: npm --prefix engine ci --ignore-scripts && npm --prefix engine run build:offline
 
       - name: Install dependencies
-        run: npm ci
+        run: >-
+          node -e "const { spawnSync } = require('node:child_process');
+          const npm = process.platform === 'win32' ? 'npm.cmd' : 'npm';
+          for (let i = 1; i <= 3; i++) {
+            const r = spawnSync(npm, ['ci'], { stdio: 'inherit', shell: process.platform === 'win32' });
+            if (r.status === 0) process.exit(0);
+            if (i < 3) {
+              console.error('npm ci failed on attempt ' + i + '; retrying in 15s...');
+              Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 15000);
+            }
+          }
+          process.exit(1);"
 
       - name: Ensure ripgrep is installed (macOS)
         if: runner.os == 'macOS'
