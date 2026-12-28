@@ -236,6 +236,8 @@ interface ActiveRun {
   settled: Promise<EngineAdapterEvent | EngineProcessExitEvent>;
   resolveSettled: (event: EngineAdapterEvent | EngineProcessExitEvent) => void;
   aborted: boolean;
+  /** True once Engine acknowledged the prompt command and began the turn. */
+  promptAccepted: boolean;
   /** Timestamp of the last Engine event, used by the idle watchdog. */
   lastActivity: number;
   /** Outstanding human approval prompts; the watchdog pauses while non-zero. */
@@ -488,6 +490,7 @@ export class EngineAdapter {
             : "Engine rejected the prompt";
         return this.finishRun(run, false, false, error);
       }
+      run.promptAccepted = true;
 
       // Fail closed when Engine goes silent: awaiting run.settled alone hung the
       // host forever whenever Engine kept its process alive without emitting
@@ -548,14 +551,23 @@ export class EngineAdapter {
     let settled = false;
     if (acknowledged && child.exitCode === null) {
       // If abort raced prompt preflight, Engine can acknowledge while still idle
-      // and then start executing the prompt right afterward; verify the run
-      // actually settled before trusting the ack.
-      settled = await Promise.race([
-        run.settled.then(() => true),
-        new Promise<boolean>((resolve) =>
-          setTimeout(() => resolve(false), 250),
-        ),
-      ]);
+      // and then start executing the prompt right afterward; cap preflight waits
+      // tightly (250ms), while giving in-flight tool aborts (e.g. Windows shell
+      // tree termination) enough time to flush tool_execution_end and settle.
+      const settleMs = run.promptAccepted
+        ? Math.max(timeoutMs ?? 2_000, 3_000)
+        : 250;
+      let settleTimer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        settled = await Promise.race([
+          run.settled.then(() => true),
+          new Promise<boolean>((resolve) => {
+            settleTimer = setTimeout(() => resolve(false), settleMs);
+          }),
+        ]);
+      } finally {
+        if (settleTimer) clearTimeout(settleTimer);
+      }
     }
     if ((!acknowledged || !settled) && child.exitCode === null) {
       await terminateOwnedProcess(child);
@@ -1090,6 +1102,7 @@ export class EngineAdapter {
       settled,
       resolveSettled,
       aborted: false,
+      promptAccepted: false,
       lastActivity: Date.now(),
       awaitingApproval: 0,
       compacting: false,
