@@ -2361,6 +2361,8 @@ export default function App() {
     [],
   );
   const branchInFlight = useRef(false);
+  const branchRecoveryDeferredRef = useRef(false);
+  const [branchRecoveryTick, setBranchRecoveryTick] = useState(0);
   const branchMessagesRef = useRef(messages);
   branchMessagesRef.current = messages;
   const restoreBranchTarget = useCallback(
@@ -2613,18 +2615,23 @@ export default function App() {
         setError(reason instanceof Error ? reason.message : String(reason));
       } finally {
         branchInFlight.current = false;
+        if (branchRecoveryDeferredRef.current) {
+          branchRecoveryDeferredRef.current = false;
+          setBranchRecoveryTick((tick) => tick + 1);
+        }
       }
     },
     [session, messages, restoreBranchTarget, reconcileBranch, language],
   );
   branchRef.current = (id, text) => void branchFromMessage(id, text);
   useEffect(() => {
-    if (
-      !session ||
-      branchInFlight.current ||
-      (standaloneSessionId && standaloneSessionId !== session.id)
-    )
+    if (!session || (standaloneSessionId && standaloneSessionId !== session.id))
       return;
+    if (branchInFlight.current) {
+      branchRecoveryDeferredRef.current = true;
+      return;
+    }
+    branchRecoveryDeferredRef.current = false;
     let active = true;
     void (async () => {
       let pending: PendingBranch[];
@@ -2647,6 +2654,7 @@ export default function App() {
           found.content?.state === "partial"
             ? found.content.sha256
             : await branchBodySha256(found.text);
+        if (!active) return;
         if (sourceVersion !== record.bodySha256) {
           setError(
             language === "zh-CN"
@@ -2654,6 +2662,10 @@ export default function App() {
               : "The source message changed since this branch operation; its old draft was not applied.",
           );
           continue;
+        }
+        if (branchInFlight.current) {
+          branchRecoveryDeferredRef.current = true;
+          return;
         }
         branchInFlight.current = true;
         try {
@@ -2675,6 +2687,7 @@ export default function App() {
     restoreBranchTarget,
     reconcileBranch,
     standaloneSessionId,
+    branchRecoveryTick,
   ]);
   const rewindRun = useCallback(
     async (runId: string, undo?: string) => {
