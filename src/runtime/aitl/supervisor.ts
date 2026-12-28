@@ -31,6 +31,7 @@ import { recordReview, recordVerification } from "../goal-quality.js";
 import { getInteractions } from "../interactions.js";
 import { canonicalPath } from "../paths.js";
 import { terminateOwnedProcess } from "../process-lifecycle.js";
+import { processTreeSpawnOptions } from "../process-tree.js";
 import { readSciReport, saveSciReport } from "../sci/sci-report-store.js";
 import type { SciRuntimeManager } from "../sci/sci-runtime.js";
 import { truncateSessionBeforeBifurcation } from "../session-fork.js";
@@ -2194,6 +2195,7 @@ export class AitlSupervisorService {
 
     return new Promise((resolvePromise) => {
       const child = spawn(shell, args, {
+        ...processTreeSpawnOptions(),
         cwd,
         stdio: ["ignore", "pipe", "pipe"],
         windowsHide: true,

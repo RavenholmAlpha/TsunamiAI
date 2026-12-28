@@ -19,7 +19,9 @@ import {
   evaluateAitlShellCommand,
 } from "../src/runtime/aitl/shell-guard.js";
 import { AitlSnapshotVault } from "../src/runtime/aitl/snapshot-vault.js";
+import { resolveRelativeForWitness } from "../src/runtime/aitl/witness-verifier.js";
 import { buildPermissionExtension } from "../src/runtime/engine-adapter.js";
+import { canonicalPath } from "../src/runtime/paths.js";
 import { truncateSessionBeforeBifurcation } from "../src/runtime/session-fork.js";
 import { RuntimeStore } from "../src/runtime/store.js";
 
@@ -102,6 +104,40 @@ describe("AITL cross-platform path-lease geometry & symlink safety", () => {
       canonicalizeWorkspacePath(workspace, "src/escape.txt"),
     ).toThrow(/Symbolic link/i);
   });
+
+  it("handles macOS-style symlinked root aliases (/var <-> /private/var) for absolute paths while still blocking internal symlinks", () => {
+    const parent = makeTempDir("tsunami-aitl-alias-");
+    const realRoot = path.join(parent, "private_root");
+    const aliasRoot = path.join(parent, "var_alias");
+    fs.mkdirSync(path.join(realRoot, "src"), { recursive: true });
+    fs.writeFileSync(path.join(realRoot, "src", "file.ts"), "export {};\n");
+    try {
+      fs.symlinkSync(
+        realRoot,
+        aliasRoot,
+        process.platform === "win32" ? "junction" : "dir",
+      );
+    } catch {
+      return;
+    }
+
+    // Passing alias absolute path against canonicalized realRoot (macOS /var vs /private/var)
+    const targetViaAlias = path.join(aliasRoot, "src", "file.ts");
+    const resolved = canonicalizeWorkspacePath(
+      canonicalPath(realRoot),
+      targetViaAlias,
+    );
+    expect(resolved.relPath).toBe("src/file.ts");
+    expect(
+      resolveRelativeForWitness(canonicalPath(realRoot), targetViaAlias),
+    ).toBe("src/file.ts");
+
+    // Passing non-existent new file through alias still resolves cleanly
+    const newViaAlias = path.join(aliasRoot, "src", "new_file.ts");
+    expect(
+      canonicalizeWorkspacePath(canonicalPath(realRoot), newViaAlias).relPath,
+    ).toBe("src/new_file.ts");
+  });
 });
 
 describe("AITL dual-platform L0 shell write-side-channel guard & permissions extension", () => {
@@ -130,6 +166,7 @@ describe("AITL dual-platform L0 shell write-side-channel guard & permissions ext
       "echo line >> src/other.ts",
       "cat a.txt | tee src/other.ts",
       "sed -i 's/a/b/g' src/other.ts",
+      "sed -i '' 's/a/b/g' src/other.ts",
       "perl -pi -e 's/a/b/' src/other.ts",
       "rm -f src/other.ts",
       "mv src/a.ts src/b.ts",
@@ -212,12 +249,17 @@ describe("AITL dual-platform L0 shell write-side-channel guard & permissions ext
     expect(manifestGuard?.block).toBe(true);
     expect(manifestGuard?.reason).toContain("AITL_L0_MANIFEST_REDIRECT");
 
-    // PowerShell / Bash side channel -> blocked
+    // PowerShell & macOS Bash side channels -> both blocked
     const psDecision = mod.decision({
       toolName: "powershell",
       input: { command: "Set-Content src/ui/other.ts 'hack'" },
     });
     expect(mod.checkAitlGuardSync(psDecision)?.block).toBe(true);
+    const bashDecision = mod.decision({
+      toolName: "bash",
+      input: { command: "sed -i '' 's/a/b/g' src/ui/other.ts" },
+    });
+    expect(mod.checkAitlGuardSync(bashDecision)?.block).toBe(true);
 
     // In-flight Freeze flag -> immediately returns AITL_PREEMPTED_IN_FLIGHT
     fs.writeFileSync(freezeFile, "frozen", "utf8");

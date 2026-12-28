@@ -6,6 +6,7 @@ import type {
   AitlWitness,
   AitlWitnessType,
 } from "../../shared/aitl-contracts.js";
+import { canonicalPath } from "../paths.js";
 import { canonicalizeWorkspacePath, normalizeLeasePath } from "./path-lease.js";
 
 /**
@@ -447,5 +448,7 @@ export function resolveRelativeForWitness(
   filePath: string,
 ): string {
   if (!path.isAbsolute(filePath)) return normalizeLeasePath(filePath);
-  return normalizeLeasePath(path.relative(workspaceRoot, filePath));
+  return normalizeLeasePath(
+    path.relative(canonicalPath(workspaceRoot), canonicalPath(filePath)),
+  );
 }

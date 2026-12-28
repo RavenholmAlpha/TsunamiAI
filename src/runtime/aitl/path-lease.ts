@@ -104,10 +104,72 @@ export interface ResolvedWorkspaceTarget {
   relPath: string;
 }
 
+function resolveRelativeInsideWorkspace(
+  workspaceRoot: string,
+  canonicalRoot: string,
+  targetPath: string,
+): string {
+  if (!path.isAbsolute(targetPath)) {
+    const candidate = path.resolve(canonicalRoot, targetPath);
+    const rel = path.relative(canonicalRoot, candidate);
+    if (
+      rel === ".." ||
+      rel.startsWith(`..${path.sep}`) ||
+      path.isAbsolute(rel)
+    ) {
+      throw new Error(`Path escapes workspace root: ${targetPath}`);
+    }
+    return rel;
+  }
+
+  const resolvedTarget = path.resolve(targetPath);
+  // 1. Direct match against canonicalRoot (e.g. /private/var/...)
+  const relCanonical = path.relative(canonicalRoot, resolvedTarget);
+  if (
+    relCanonical !== ".." &&
+    !relCanonical.startsWith(`..${path.sep}`) &&
+    !path.isAbsolute(relCanonical)
+  ) {
+    return relCanonical;
+  }
+
+  // 2. Direct match against un-canonicalized alias root (e.g. macOS /var/... or /tmp/...)
+  const resolvedRootAlias = path.resolve(workspaceRoot);
+  const relAlias = path.relative(resolvedRootAlias, resolvedTarget);
+  if (
+    relAlias !== ".." &&
+    !relAlias.startsWith(`..${path.sep}`) &&
+    !path.isAbsolute(relAlias)
+  ) {
+    return relAlias;
+  }
+
+  // 3. Cross-alias match (e.g. workspaceRoot is /private/var/... while targetPath is /var/...):
+  //    walk ancestors of resolvedTarget until one canonicalizes to canonicalRoot, preserving
+  //    trailing segments verbatim so internal symlinks inside the workspace are still caught.
+  const trailing: string[] = [];
+  let probe = resolvedTarget;
+  for (;;) {
+    try {
+      if (canonicalPath(probe) === canonicalRoot) {
+        return trailing.join(path.sep);
+      }
+    } catch {
+      // keep walking up
+    }
+    const parent = path.dirname(probe);
+    if (parent === probe) break;
+    trailing.unshift(path.basename(probe));
+    probe = parent;
+  }
+
+  throw new Error(`Path escapes workspace root: ${targetPath}`);
+}
+
 /**
  * Resolve a target path against `workspaceRoot`, rejecting symlink escapes,
  * NUL bytes, and paths leaving the canonical workspace root (handling macOS
- * `/private/var` and Windows 8.3 short paths).
+ * `/var` <-> `/private/var`, `/tmp` <-> `/private/tmp`, and Windows 8.3 short paths).
  */
 export function canonicalizeWorkspacePath(
   workspaceRoot: string,
@@ -120,20 +182,14 @@ export function canonicalizeWorkspacePath(
     throw new Error("Target path contains NUL byte");
   }
   const canonicalRoot = canonicalPath(workspaceRoot);
-  const candidate = path.isAbsolute(targetPath)
-    ? path.resolve(targetPath)
-    : path.resolve(canonicalRoot, targetPath);
+  const relCandidate = resolveRelativeInsideWorkspace(
+    workspaceRoot,
+    canonicalRoot,
+    targetPath,
+  );
+  const candidate = path.resolve(canonicalRoot, relCandidate);
 
   // Walk existing ancestors inside workspace to catch any intermediate symlink escape.
-  const relCandidate = path.relative(canonicalRoot, candidate);
-  if (
-    relCandidate === ".." ||
-    relCandidate.startsWith(`..${path.sep}`) ||
-    path.isAbsolute(relCandidate)
-  ) {
-    throw new Error(`Path escapes workspace root: ${targetPath}`);
-  }
-
   const segments = relCandidate.split(path.sep).filter(Boolean);
   let cursor = canonicalRoot;
   for (const segment of segments) {
