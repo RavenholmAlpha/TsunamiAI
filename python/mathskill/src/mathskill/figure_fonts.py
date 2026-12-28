@@ -44,7 +44,12 @@ def use_chinese_fonts():
     from matplotlib.font_manager import fontManager
 
     installed = {font.name for font in fontManager.ttflist}
-    family = next((name for name in CHINESE_FONTS if name in installed), None)
+    normal_weight = {
+        font.name for font in fontManager.ttflist if font.weight in (400, "normal", "regular")
+    }
+    family = next((name for name in CHINESE_FONTS if name in normal_weight), None) or next(
+        (name for name in CHINESE_FONTS if name in installed), None
+    )
     validators = matplotlib.rcParams.validate
     if not family or hasattr(validators["font.family"], "chinese"):
         return
@@ -58,6 +63,9 @@ def use_chinese_fonts():
     def once(record, _seen=set()):
         # Matplotlib says with every text it draws that a font is not installed.
         message = record.getMessage()
+        # Some system CJK fonts (e.g. macOS Hiragino Sans GB) ship W3=300 rather than normal=400.
+        if message.startswith("findfont: Failed to find font weight ") and f"for {family}," in message:
+            return False
         return not message.startswith("findfont:") or not (message in _seen or _seen.add(message))
 
     with_chinese.chinese = family

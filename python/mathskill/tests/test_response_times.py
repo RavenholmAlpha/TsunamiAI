@@ -5,12 +5,15 @@ They are loose, but a machine that is busy with other work can still break one: 
 
 from __future__ import annotations
 
+import sys
 import time
 
 from test_background_tasks import Sidecar, sidecar, write_papers  # noqa: F401
 
 # Seen beside the import below, of 6 to 9 s, on a machine with other work: 1.3 s at most.
-MAX_WAIT_SECONDS = 5.0
+# Windows CI runners have slower virtual disk I/O (import ~30-35 s), so allow 10 s there
+# while still requiring waits to stay well below half the import duration.
+MAX_WAIT_SECONDS = 10.0 if sys.platform == "win32" else 5.0
 
 
 def test_requests_wait_only_briefly_while_many_papers_are_imported(sidecar: Sidecar, tmp_path):
@@ -27,7 +30,10 @@ def test_requests_wait_only_briefly_while_many_papers_are_imported(sidecar: Side
                 waits.append(time.monotonic() - asked)
 
     finished = sidecar.wait_for_job(job["job_id"], use_library)
+    elapsed = time.monotonic() - started
 
     assert finished["status"] == "succeeded" and finished["result"]["ingested_count"] == 240
     assert len(waits) >= 9, "the import was over before the library was used beside it"
-    assert max(waits) < MAX_WAIT_SECONDS, f"import took {time.monotonic() - started:.1f} s, waits {sorted(waits)[-3:]}"
+    assert max(waits) < MAX_WAIT_SECONDS and max(waits) < elapsed / 2, (
+        f"import took {elapsed:.1f} s, waits {sorted(waits)[-3:]}"
+    )
