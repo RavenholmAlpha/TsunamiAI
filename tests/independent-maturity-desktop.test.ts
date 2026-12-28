@@ -509,12 +509,25 @@ it("reads a real oversized UTF-8 message in main and Dock without copying the ma
   } finally {
     external.close();
   }
-  const draft = await bounded(
+  let draft = await bounded(
     page
       .locator(".conversation-column .composer textarea")
       .first()
       .inputValue({ timeout: 1000 }),
   );
+  const draftDeadline = performance.now() + 8_000;
+  while (
+    !("value" in draft && draft.value === full) &&
+    performance.now() < draftDeadline
+  ) {
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    draft = await bounded(
+      page
+        .locator(".conversation-column .composer textarea")
+        .first()
+        .inputValue({ timeout: 1000 }),
+    );
+  }
   const branchComposerExact = "value" in draft && draft.value === full;
   await fs.writeFile(
     independentEvidencePath("desktop-branch-responsiveness.json"),

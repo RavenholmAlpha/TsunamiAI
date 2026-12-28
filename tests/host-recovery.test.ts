@@ -16,7 +16,7 @@ import { hostLog } from "../src/runtime/host-log.js";
 import type { HostConnectionState, RunEvent } from "../src/shared/contracts.js";
 import { parseHostRequestFailure } from "../src/shared/request-policy.js";
 
-vi.setConfig({ testTimeout: 60_000, hookTimeout: 30_000 });
+vi.setConfig({ testTimeout: 60_000, hookTimeout: 60_000 });
 const posix = it.skipIf(process.platform === "win32");
 
 let root: string;
@@ -427,6 +427,13 @@ posix(
     const pid = await leftBehind();
     await fs.writeFile(path.join(root, "slow-finish"), "");
     process.kill(pid, "SIGTERM");
+    await vi.waitFor(
+      async () =>
+        expect((await log()).join("\n")).toContain(
+          `[host ${pid}] stopping: SIGTERM`,
+        ),
+      10_000,
+    );
     // It turns everybody away at once, which is not the same as a Host that hangs.
     const { connection, states } = open();
     expect(

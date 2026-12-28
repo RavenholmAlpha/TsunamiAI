@@ -51,7 +51,7 @@ async function open(width = 1440, height = 900, zoom = 1, english = false) {
         : {}),
     },
   });
-  await page.goto(url);
+  await page.goto(url, { timeout: 25_000 });
   await page.locator(".composer textarea").first().waitFor();
   await page
     .getByRole("button", {

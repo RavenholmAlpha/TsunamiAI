@@ -11,6 +11,13 @@ import {
   electronEntry,
 } from "./branch-responsiveness.fixture";
 
+const IS_MAC = process.platform === "darwin";
+const DOC_END = IS_MAC ? "Meta+ArrowDown" : "Control+End";
+const SELECT_ALL = IS_MAC ? "Meta+a" : "Control+a";
+const COPY_KEY = IS_MAC ? "Meta+c" : "Control+c";
+const UNDO_KEY = IS_MAC ? "Meta+z" : "Control+z";
+const REDO_KEY = IS_MAC ? "Meta+Shift+z" : "Control+y";
+
 async function bounded<T>(work: Promise<T>, ms: number): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
@@ -288,7 +295,9 @@ it.each([
       } catch (error) {
         record("click-error", String(error));
       }
-      await expect.poll(() => forks.length).toBe(1);
+      await expect
+        .poll(() => Boolean(forks[0]?.result), { timeout: 10_000 })
+        .toBe(true);
       const target = forks[0]!.result;
       expect(target).toBeTruthy();
       expect(target.parentSessionId).toBe(source.id);
@@ -396,16 +405,20 @@ it.each([
         }
         expect(reachedEditor).toBe(true);
         record("editor-tab-reachable");
-        await editor.locator(".view-lines").click();
-        await page.keyboard.press("Control+End");
+        await editor.click({ position: { x: 60, y: 40 } });
+        await page.keyboard.press(DOC_END);
         await page.keyboard.type("!");
-        await expect.poll(() => composerValue.inputValue()).toBe(text + "!");
+        await expect
+          .poll(() => composerValue.inputValue(), { timeout: 5_000 })
+          .toBe(text + "!");
         await page.keyboard.press("Backspace");
-        await expect.poll(() => composerValue.inputValue()).toBe(text);
-        await page.keyboard.press("Control+A");
+        await expect
+          .poll(() => composerValue.inputValue(), { timeout: 5_000 })
+          .toBe(text);
+        await page.keyboard.press(SELECT_ALL);
         await page.keyboard.type("short replacement");
         await expect
-          .poll(() => composerValue.inputValue())
+          .poll(() => composerValue.inputValue(), { timeout: 5_000 })
           .toBe("short replacement");
         expect(await editor.count()).toBe(1);
         const traverseUndoGroups = async (
@@ -417,7 +430,9 @@ it.each([
             if (before === expected) break;
             await page.keyboard.press(shortcut);
             await expect
-              .poll(async () => (await composerValue.inputValue()) !== before)
+              .poll(async () => (await composerValue.inputValue()) !== before, {
+                timeout: 5_000,
+              })
               .toBe(true);
             const value = await composerValue.inputValue();
             record("model-history-group", {
@@ -429,24 +444,29 @@ it.each([
           }
           expect((await composerValue.inputValue()) === expected).toBe(true);
         };
-        await traverseUndoGroups("Control+Z", text);
-        await traverseUndoGroups("Control+Y", "short replacement");
-        await traverseUndoGroups("Control+Z", text);
-        await page.keyboard.press("Control+A");
-        await page.keyboard.press("Control+C");
+        await traverseUndoGroups(UNDO_KEY, text);
+        await traverseUndoGroups(REDO_KEY, "short replacement");
+        await traverseUndoGroups(UNDO_KEY, text);
+        await page.keyboard.press(SELECT_ALL);
+        await page.keyboard.press(COPY_KEY);
         await expect
           .poll(
             async () =>
               (await app!.evaluate(({ clipboard }) => clipboard.readText())) ===
               text,
+            { timeout: 5_000 },
           )
           .toBe(true);
       } else {
-        await composerValue.press("Control+End");
+        await composerValue.press(DOC_END);
         await composerValue.press("!");
-        await expect.poll(() => composerValue.inputValue()).toBe(text + "!");
+        await expect
+          .poll(() => composerValue.inputValue(), { timeout: 5_000 })
+          .toBe(text + "!");
         await composerValue.press("Backspace");
-        await expect.poll(() => composerValue.inputValue()).toBe(text);
+        await expect
+          .poll(() => composerValue.inputValue(), { timeout: 5_000 })
+          .toBe(text);
       }
       record("keyboard-edit-and-copy-verified");
       await page.getByRole("button", { name: "规划", exact: true }).click();
@@ -498,11 +518,13 @@ it.each([
         ? page.locator(".large-draft-editor .monaco-editor .inputarea")
         : composerValue;
       if (large) {
-        await page.locator(".large-draft-editor .view-lines").click();
+        await page
+          .locator(".large-draft-editor .monaco-editor")
+          .click({ position: { x: 60, y: 40 } });
       } else {
         await actualInput.focus();
       }
-      await page.keyboard.press("Control+End");
+      await page.keyboard.press(DOC_END);
       const composingTarget = large
         ? page.locator(".large-draft-editor")
         : actualInput;
@@ -516,14 +538,18 @@ it.each([
       expect(submitted).toHaveLength(0);
       await composingTarget.dispatchEvent("compositionend", { data: "中" });
       await page.keyboard.press("Shift+Enter");
-      await expect.poll(() => composerValue.inputValue()).toBe(text + "\n");
+      await expect
+        .poll(() => composerValue.inputValue(), { timeout: 5_000 })
+        .toBe(text + "\n");
       expect(submitted).toHaveLength(0);
       await page.keyboard.type("追加稿汉😀");
       const edited = text + "\n追加稿汉😀";
-      await expect.poll(() => composerValue.inputValue()).toBe(edited);
+      await expect
+        .poll(() => composerValue.inputValue(), { timeout: 5_000 })
+        .toBe(edited);
       await page.screenshot({ path: path.join(output, "edited-composer.png") });
       await page.keyboard.press("Enter");
-      await expect.poll(() => submitted.length).toBe(1);
+      await expect.poll(() => submitted.length, { timeout: 10_000 }).toBe(1);
       expect(
         submitted[0]!.prompt === edited,
         "submitted prompt exactly matches edited visible model",

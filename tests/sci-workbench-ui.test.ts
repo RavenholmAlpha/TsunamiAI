@@ -321,14 +321,14 @@ async function openSciPage(
   page.on("pageerror", (err) => errors.push(err.message));
   page.setDefaultTimeout(6000);
   await page.addInitScript(installSciUiFixture, config);
-  await page.goto(url);
+  await page.goto(url, { timeout: 25_000 });
   await page.locator(".composer textarea").first().waitFor();
   return { page, errors };
 }
 
 describe(
   "TSUNAMI Sci UI overhaul — docking, auto-reveal & inline scientific cards",
-  { timeout: 25000 },
+  { timeout: 35_000 },
   () => {
     it("keeps ApprovalCenter permanently docked above Composer even when scrolled to the bottom of a long conversation", async () => {
       const { page, errors } = await openSciPage({

@@ -252,19 +252,41 @@ def _outlive(group: int, readers: list[_Reader], is_over: Callable[[], bool]) ->
     return False
 
 
+def _hide_open_fds_from_children(keep: set[int]) -> None:
+    """Ensure native-library or parent-inherited FDs are not leaked by macOS posix_spawn."""
+    try:
+        entries = os.listdir("/dev/fd")
+    except OSError:
+        return
+    for entry in entries:
+        try:
+            fd = int(entry)
+        except ValueError:
+            continue
+        if fd < 3 or fd in keep:
+            continue
+        with contextlib.suppress(OSError):
+            if os.get_inheritable(fd):
+                os.set_inheritable(fd, False)
+
+
 def _start(command: list[str], **options: Any) -> subprocess.Popen[bytes]:
     if os.name == "nt":
         no_window = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         if no_window:
             options["creationflags"] = options.get("creationflags", 0) | no_window
     with _STARTING:
+        if sys.platform == "darwin":
+            keep = {0, 1, 2, *(int(fd) for fd in options.get("pass_fds", ()))}
+            _hide_open_fds_from_children(keep)
         return subprocess.Popen(
             command,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             # On macOS this, and no option cwd, is what starts a process without a fork. A fork of a
             # kernel of gigabytes stops all its threads for so long that it answers nobody. Python
-            # opens files in a way that no process inherits them.
+            # opens files in a way that no process inherits them; _hide_open_fds_from_children covers
+            # descriptors opened by native libraries or inherited from parent processes.
             close_fds=sys.platform != "darwin",
             **options,
         )

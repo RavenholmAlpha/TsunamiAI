@@ -610,14 +610,23 @@ function NativeBrowserView({
   useEffect(() => {
     const viewport = viewportRef.current;
     if (!viewport) return;
-    const updateBounds = () => {
+    let rafId: number | undefined;
+    const syncBounds = () => {
       const rect = viewport.getBoundingClientRect();
       if (rect.width < 1 || rect.height < 1) return;
       void surface.setBounds({
-        x: Math.max(0, Math.round(rect.left)),
-        y: Math.max(0, Math.round(rect.top)),
-        width: Math.round(rect.width),
-        height: Math.round(rect.height),
+        x: Math.max(0, rect.left),
+        y: Math.max(0, rect.top),
+        width: rect.width,
+        height: rect.height,
+      });
+    };
+    const updateBounds = () => {
+      syncBounds();
+      if (rafId !== undefined) cancelAnimationFrame(rafId);
+      rafId = requestAnimationFrame(() => {
+        rafId = undefined;
+        syncBounds();
       });
     };
     updateBounds();
@@ -627,10 +636,14 @@ function NativeBrowserView({
         ? new ResizeObserver(updateBounds)
         : undefined;
     observer?.observe(viewport);
+    if (document.documentElement) observer?.observe(document.documentElement);
     window.addEventListener("resize", updateBounds);
+    window.visualViewport?.addEventListener("resize", updateBounds);
     return () => {
+      if (rafId !== undefined) cancelAnimationFrame(rafId);
       observer?.disconnect();
       window.removeEventListener("resize", updateBounds);
+      window.visualViewport?.removeEventListener("resize", updateBounds);
       void surface.setVisible(false);
     };
   }, [surface]);

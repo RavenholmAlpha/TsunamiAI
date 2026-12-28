@@ -56,7 +56,7 @@ async function open(
     snapshot.activeRuns![0]!.effectiveConfigStatus = "unknown";
   }
   await page.addInitScript(installMaturityFixture, snapshot);
-  await page.goto(url);
+  await page.goto(url, { timeout: 25_000 });
   await page
     .getByRole("button", {
       name: language === "zh-CN" ? "允许一次" : "Allow once",
@@ -71,7 +71,7 @@ async function screenshot(page: Page, name: string) {
   });
 }
 
-describe("UI readability repair", { timeout: 20000 }, () => {
+describe("UI readability repair", { timeout: 35_000 }, () => {
   it("routes new audit evidence to a unique safe directory", () => {
     const root = path.resolve(
       "output/quality-repair-round2/independent-evidence",

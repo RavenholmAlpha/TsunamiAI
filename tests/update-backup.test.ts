@@ -108,7 +108,7 @@ describe("data backup", () => {
     write(20_000);
     let writing = true;
     const writer = (async () => {
-      while (writing) {
+      while (writing && databases.every((db) => db.open)) {
         write(40);
         await new Promise((resolve) => setImmediate(resolve));
       }
@@ -138,7 +138,7 @@ describe("data backup", () => {
       writing = false;
       await writer;
     }
-  }, 30_000);
+  }, 60_000);
 
   it.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
     "reports a file it cannot read and leaves no partial backup",

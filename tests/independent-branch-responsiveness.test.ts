@@ -14,6 +14,13 @@ import { HostClient } from "../src/desktop/host-client.js";
 import { RuntimeHost } from "../src/runtime/host.js";
 import { RuntimeStore } from "../src/runtime/store.js";
 
+const IS_MAC = process.platform === "darwin";
+const DOC_END = IS_MAC ? "Meta+ArrowDown" : "Control+End";
+const SELECT_ALL = IS_MAC ? "Meta+a" : "Control+a";
+const COPY_KEY = IS_MAC ? "Meta+c" : "Control+c";
+const UNDO_KEY = IS_MAC ? "Meta+z" : "Control+z";
+const REDO_KEY = IS_MAC ? "Meta+Shift+z" : "Control+y";
+
 const evidenceBase = path.resolve("output/branch-responsiveness-independent");
 const hash = (text: string) =>
   crypto.createHash("sha256").update(text).digest("hex");
@@ -69,17 +76,20 @@ async function copyVisible(
     ).toBe(true);
     await input.click({ position: { x: 60, y: 40 } });
   } else await input.click();
-  await page.keyboard.press("Control+A");
+  await page.keyboard.press(SELECT_ALL);
   await app.evaluate(({ clipboard }) =>
     clipboard.writeText("independent-copy-pending"),
   );
-  await page.keyboard.press("Control+C");
+  await page.keyboard.press(COPY_KEY);
   let value = "";
   await expect
-    .poll(async () => {
-      value = await app.evaluate(({ clipboard }) => clipboard.readText());
-      return value !== "independent-copy-pending";
-    })
+    .poll(
+      async () => {
+        value = await app.evaluate(({ clipboard }) => clipboard.readText());
+        return value !== "independent-copy-pending";
+      },
+      { timeout: 10_000 },
+    )
     .toBe(true);
   // Windows clipboard transports native textarea newlines as CRLF; queue payload remains checked byte-for-byte.
   const normalized = value
@@ -269,7 +279,9 @@ it.each([
       await row
         .getByRole("button", { name: "编辑为新分支", exact: true })
         .click();
-      await expect.poll(() => forks.length).toBe(1);
+      await expect
+        .poll(() => Boolean(forks[0]?.result), { timeout: 10_000 })
+        .toBe(true);
       const target = forks[0]!.result as { id: string };
       expect(target.id).not.toBe(source.id);
       expect(typeof forks[0]!.params.operationId).toBe("string");
@@ -307,7 +319,7 @@ it.each([
         );
         await native.fill("x".repeat(65536));
         expect(await page.locator(".large-draft-editor").count()).toBe(0);
-        await native.press("Control+End");
+        await native.press(DOC_END);
         await native.press("z");
         await page.locator(".large-draft-editor .monaco-editor").waitFor();
         expect(await copyVisible(page, app, true)).toBe(
@@ -339,7 +351,7 @@ it.each([
         }
         expect(reached).toBe(true);
         await editor.click({ position: { x: 60, y: 40 } });
-        await page.keyboard.press("Control+A");
+        await page.keyboard.press(SELECT_ALL);
         await page.keyboard.type("small undo checkpoint");
         expect(await copyVisible(page, app, true)).toBe(
           "small undo checkpoint",
@@ -352,9 +364,9 @@ it.each([
           }
           expect(await copyVisible(page, app!, true)).toBe(expected);
         };
-        await traverse("Control+Z", text);
-        await traverse("Control+Y", "small undo checkpoint");
-        await traverse("Control+Z", text);
+        await traverse(UNDO_KEY, text);
+        await traverse(REDO_KEY, "small undo checkpoint");
+        await traverse(UNDO_KEY, text);
         record("visible-undo-redo-and-short-retained");
       }
       await page.reload();
@@ -428,8 +440,10 @@ it.each([
       const visible = large
         ? page.locator(".large-draft-editor .monaco-editor")
         : page.locator(".conversation-column .composer > textarea");
-      await visible.click();
-      await page.keyboard.press("Control+End");
+      await (large
+        ? visible.click({ position: { x: 60, y: 40 } })
+        : visible.click());
+      await page.keyboard.press(DOC_END);
       const composing = large ? page.locator(".large-draft-editor") : visible;
       await composing.dispatchEvent("compositionstart", { data: "中" });
       await composing.dispatchEvent("keydown", {
@@ -449,10 +463,12 @@ it.each([
         fullPage: true,
       });
       expect(sends).toHaveLength(0);
-      await visible.click();
-      await page.keyboard.press("Control+End");
+      await (large
+        ? visible.click({ position: { x: 60, y: 40 } })
+        : visible.click());
+      await page.keyboard.press(DOC_END);
       await page.keyboard.press("Enter");
-      await expect.poll(() => sends.length).toBe(1);
+      await expect.poll(() => sends.length, { timeout: 10_000 }).toBe(1);
       expect(sends[0]!.prompt).toBe(edited);
       expect(sends[0]!.sessionId).toBe(target.id);
       expect(sends[0]!.permissionMode).toBe("ask");

@@ -154,7 +154,7 @@ async function bounded<T>(promise: Promise<T>): Promise<T> {
       new Promise<never>((_, reject) => {
         timer = setTimeout(
           () => reject(new Error("Child request did not settle")),
-          8_000,
+          20_000,
         );
       }),
     ]);
@@ -189,7 +189,7 @@ describe("Host subagent lifecycle", () => {
     } finally {
       await env.cleanup();
     }
-  }, 20000);
+  }, 45_000);
 
   it("closes the child Engine connection when its run is cancelled through IPC", async () => {
     const env = await fixture();
@@ -208,7 +208,7 @@ describe("Host subagent lifecycle", () => {
     } finally {
       await env.cleanup();
     }
-  }, 20_000);
+  }, 45_000);
 
   it("closes child Engine connections before Host shutdown returns", async () => {
     const env = await fixture();

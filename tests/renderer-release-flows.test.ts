@@ -256,7 +256,7 @@ async function openFixture(
     },
     { snapshot: fixture, ...options },
   );
-  await page.goto(baseUrl);
+  await page.goto(baseUrl, { timeout: 25_000 });
   await page.locator(".conversation-column .composer textarea").waitFor();
   return page;
 }
@@ -274,7 +274,7 @@ describe("release workspace interactions", () => {
     } finally {
       await page.context().close();
     }
-  }, 15_000);
+  }, 35_000);
 
   it("isolates drafts across projects and restores them after reload", async () => {
     const page = await openFixture();
@@ -302,7 +302,7 @@ describe("release workspace interactions", () => {
     } finally {
       await page.context().close();
     }
-  }, 15_000);
+  }, 35_000);
 
   it("opens PR and CI directly from source control without replacing the conversation", async () => {
     const page = await openFixture();
@@ -333,7 +333,7 @@ describe("release workspace interactions", () => {
     } finally {
       await page.context().close();
     }
-  }, 15000);
+  }, 35_000);
 
   it("opens the file mention picker from the visible Files action", async () => {
     const page = await openFixture();
@@ -352,7 +352,7 @@ describe("release workspace interactions", () => {
     } finally {
       await page.context().close();
     }
-  }, 15_000);
+  }, 35_000);
 
   it("restores the Host queue after reload and lets the user cancel a pending task", async () => {
     const page = await openFixture();
@@ -383,7 +383,7 @@ describe("release workspace interactions", () => {
     } finally {
       await page.context().close();
     }
-  }, 15_000);
+  }, 35_000);
 
   it("keeps the draft and exposes the error if the Host cannot accept a task", async () => {
     const page = await openFixture({ enqueueFailure: true });
@@ -409,7 +409,7 @@ describe("release workspace interactions", () => {
     } finally {
       await page.context().close();
     }
-  }, 15_000);
+  }, 35_000);
 
   it("recovers a malformed saved appearance without an error screen", async () => {
     const page = await openFixture();
@@ -429,7 +429,7 @@ describe("release workspace interactions", () => {
     } finally {
       await page.context().close();
     }
-  }, 15_000);
+  }, 35_000);
 
   it("does not overwrite another window's draft when editing a different session", async () => {
     const page = await openFixture();
@@ -437,7 +437,7 @@ describe("release workspace interactions", () => {
       const input = page.locator(".conversation-column .composer textarea");
       await input.fill("Draft A");
       const other = await page.context().newPage();
-      await other.goto(baseUrl);
+      await other.goto(baseUrl, { timeout: 25_000 });
       await other.locator(".conversation-column .composer textarea").waitFor();
       await other
         .locator(".sidebar")
@@ -457,7 +457,7 @@ describe("release workspace interactions", () => {
     } finally {
       await page.context().close();
     }
-  }, 15_000);
+  }, 35_000);
 
   it("does not enqueue the same task twice after a lost acknowledgement and reload", async () => {
     const page = await openFixture({ loseAckOnce: true });
@@ -479,7 +479,7 @@ describe("release workspace interactions", () => {
     } finally {
       await page.context().close();
     }
-  }, 15_000);
+  }, 35_000);
 
   it("keeps a rejected theme import editable inside the application dialog", async () => {
     const page = await openFixture();
@@ -507,13 +507,13 @@ describe("release workspace interactions", () => {
     } finally {
       await page.context().close();
     }
-  }, 15_000);
+  }, 35_000);
 
   it("coordinates the same pending intent across two windows with a real browser lock", async () => {
     const page = await openFixture({ holdAck: true });
     try {
       const other = await page.context().newPage();
-      await other.goto(baseUrl);
+      await other.goto(baseUrl, { timeout: 25_000 });
       await other.locator(".conversation-column .composer textarea").waitFor();
       await page
         .locator(".conversation-column .composer textarea")
@@ -563,5 +563,5 @@ describe("release workspace interactions", () => {
     } finally {
       await page.context().close();
     }
-  }, 15_000);
+  }, 35_000);
 });

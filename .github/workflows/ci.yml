@@ -117,6 +117,14 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
+      - name: Ensure ripgrep is installed (macOS)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          if ! command -v rg >/dev/null 2>&1; then
+            brew install ripgrep
+          fi
+
       - name: Install regression browser
         run: npx playwright install chromium
 

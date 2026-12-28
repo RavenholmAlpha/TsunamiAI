@@ -8,7 +8,7 @@ import {
   _electron as electron,
   type Page,
 } from "playwright";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { RuntimeHost } from "../src/runtime/host";
 import { createGroundedSolveReport } from "../src/runtime/sci/sci-report-store";
 import type { RunEvent } from "../src/shared/contracts";
@@ -199,21 +199,22 @@ describe("windows of the desktop app", () => {
         for (const win of BrowserWindow.getAllWindows())
           win.webContents.setZoomLevel(zoom);
       }, level);
-      await settle();
-      const panel = await main
-        .locator(".browser-native-viewport")
-        .evaluate((element) => element.getBoundingClientRect().toJSON());
-      const view = await app.evaluate(({ BrowserWindow }) =>
-        BrowserWindow.getAllWindows()
-          .flatMap((win) => win.contentView.children)
-          .map((child) => child.getBounds())
-          .at(-1),
-      );
-      for (const side of ["x", "y", "width", "height"] as const)
-        expect(
-          Math.abs(view![side] - panel[side] * 1.2 ** level),
-          `${side} at zoom level ${level}`,
-        ).toBeLessThan(2);
+      await vi.waitFor(async () => {
+        const panel = await main
+          .locator(".browser-native-viewport")
+          .evaluate((element) => element.getBoundingClientRect().toJSON());
+        const view = await app.evaluate(({ BrowserWindow }) =>
+          BrowserWindow.getAllWindows()
+            .flatMap((win) => win.contentView.children)
+            .map((child) => child.getBounds())
+            .at(-1),
+        );
+        for (const side of ["x", "y", "width", "height"] as const)
+          expect(
+            Math.abs(view![side] - panel[side] * 1.2 ** level),
+            `${side} at zoom level ${level}`,
+          ).toBeLessThan(2);
+      }, 5_000);
     }
     await app.evaluate(({ BrowserWindow }) => {
       for (const win of BrowserWindow.getAllWindows())

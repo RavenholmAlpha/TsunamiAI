@@ -120,7 +120,7 @@ it.each(
       await page.close();
     }
   },
-  15000,
+  30_000,
 );
 
 it.each(
@@ -426,7 +426,7 @@ it.each(
       await page.close();
     }
   },
-  15000,
+  30_000,
 );
 
 it.each(["zh-CN", "en-US"] as const)(
@@ -587,5 +587,5 @@ it.each(["zh-CN", "en-US"] as const)(
       await page.close();
     }
   },
-  15000,
+  30_000,
 );

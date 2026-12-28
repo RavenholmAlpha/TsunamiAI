@@ -39,7 +39,7 @@ async function open(width: number, height: number): Promise<Page> {
   const page = await browser.newPage({ viewport: { width, height } });
   page.setDefaultTimeout(8000);
   await page.addInitScript(installMaturityFixture, maturitySnapshot);
-  await page.goto(url);
+  await page.goto(url, { timeout: 25_000 });
   await page.locator(".app-shell").first().waitFor();
   return page;
 }

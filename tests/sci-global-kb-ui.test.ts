@@ -392,7 +392,7 @@ describe("TSUNAMI Sci Global Knowledge Base UI & Auto-Grounding E2E", () => {
     const page = await context.newPage();
     page.setDefaultTimeout(8_000);
     await page.addInitScript(installGlobalKbFixture, theme);
-    await page.goto(url);
+    await page.goto(url, { timeout: 25_000 });
     await page.locator(".composer textarea").first().waitFor();
     return page;
   }

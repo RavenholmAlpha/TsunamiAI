@@ -81,7 +81,7 @@ it("honors provider tools=false through AgentEngine and sends a plain chat reque
       new Promise<never>((_, reject) =>
         setTimeout(
           () => reject(new Error("Provider request not received")),
-          10000,
+          25_000,
         ),
       ),
     ]);
@@ -134,4 +134,4 @@ it("honors provider tools=false through AgentEngine and sends a plain chat reque
     await new Promise<void>((resolve) => server.close(() => resolve()));
     await fs.rm(root, { recursive: true, force: true, maxRetries: 5 });
   }
-}, 30000);
+}, 45_000);

@@ -124,9 +124,13 @@ export function runHostProcess(
       app.exit(0);
       return;
     }
+    // Flip host.stopping synchronously before awaiting disk I/O for the log line,
+    // so no client connecting right after SIGTERM can slip in a request.
+    const stoppingHost = host.stop();
+    stoppingHost.catch(() => {});
     await log(`stopping: ${reason}`);
     try {
-      await host.stop();
+      await stoppingHost;
       await log("stopped");
     } catch (error) {
       await log(`stopped with errors: ${describe(error)}`);

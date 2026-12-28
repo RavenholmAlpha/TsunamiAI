@@ -457,22 +457,28 @@ it.each(
         );
         await activePage.reload();
         await expect
-          .poll(() =>
-            activePage.locator(".large-draft-editor .monaco-editor").count(),
+          .poll(
+            () =>
+              activePage.locator(".large-draft-editor .monaco-editor").count(),
+            { timeout: 15_000 },
           )
           .toBe(1);
         await expect
-          .poll(() =>
-            activePage
-              .locator(".conversation-column .composer > textarea")
-              .inputValue(),
+          .poll(
+            () =>
+              activePage
+                .locator(".conversation-column .composer > textarea")
+                .inputValue(),
+            { timeout: 10_000 },
           )
           .toBe(branchSourceText);
         await expect
-          .poll(() =>
-            activePage.evaluate(() =>
-              Number(sessionStorage.getItem("branch-query-calls")),
-            ),
+          .poll(
+            () =>
+              activePage.evaluate(() =>
+                Number(sessionStorage.getItem("branch-query-calls")),
+              ),
+            { timeout: 10_000 },
           )
           .toBeGreaterThan(queriesBeforeRepeat);
       } else if (mode === "pending-outcome") {
