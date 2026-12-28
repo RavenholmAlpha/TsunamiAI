@@ -333,6 +333,22 @@ export function projectTaskMarker(projectId: string): string {
   return `[TSUNAMI_PROJECT] ${projectId}`;
 }
 
+function withSqliteRetry<T>(work: () => T): T {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return work();
+    } catch (error) {
+      const code = (error as { code?: string }).code ?? "";
+      if (
+        attempt >= 10 ||
+        (!code.startsWith("SQLITE_IOERR") && code !== "SQLITE_BUSY")
+      )
+        throw error;
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50);
+    }
+  }
+}
+
 export class VaultAdapter implements MemoryService {
   private services?: VaultServices;
   private contextBySession = new Map<string, VaultRunContext>();
@@ -515,42 +531,47 @@ export class VaultAdapter implements MemoryService {
     collaborationParent?: { projectId: string; rootPath: string },
   ): VaultRunContext | undefined {
     if (!this.services) return undefined;
-    // Leases, snapshots and commits are all partitioned by Vault task, so
-    // every session of a project must share one task. Each session still gets
-    // its own run, which is what makes parallel sessions conflict on a scope.
-    const shared = collaborationParent
-      ? (() => {
-          const parent = this.ensureProjectTask(
-            collaborationParent.projectId,
-            collaborationParent.rootPath,
-            title,
-          );
-          return {
-            taskId: parent.taskId,
-            workspaceId: this.ensureWorkspace(parent.taskId, projectRoot),
-          };
-        })()
-      : this.ensureProjectTask(projectId, projectRoot, title);
-    const run = this.services.run.registerRun({
-      task_id: shared.taskId,
-      workspace_id: shared.workspaceId,
-      logical_agent_id: "tsunami-main",
-      session_id: sessionId,
+    // Upstream Vault enables WAL before setting busy_timeout; retry transient
+    // lock errors right after an abrupt Host restart on Windows.
+    return withSqliteRetry(() => {
+      const services = this.services!;
+      // Leases, snapshots and commits are all partitioned by Vault task, so
+      // every session of a project must share one task. Each session still gets
+      // its own run, which is what makes parallel sessions conflict on a scope.
+      const shared = collaborationParent
+        ? (() => {
+            const parent = this.ensureProjectTask(
+              collaborationParent.projectId,
+              collaborationParent.rootPath,
+              title,
+            );
+            return {
+              taskId: parent.taskId,
+              workspaceId: this.ensureWorkspace(parent.taskId, projectRoot),
+            };
+          })()
+        : this.ensureProjectTask(projectId, projectRoot, title);
+      const run = services.run.registerRun({
+        task_id: shared.taskId,
+        workspace_id: shared.workspaceId,
+        logical_agent_id: "tsunami-main",
+        session_id: sessionId,
+      });
+      const snapshot = services.snapshot.getSnapshot({
+        task_id: shared.taskId,
+        run_id: run.id,
+        workspace_id: shared.workspaceId,
+      }) as { snapshot_version?: number };
+      const context: VaultRunContext = {
+        taskId: shared.taskId,
+        workspaceId: shared.workspaceId,
+        runId: run.id,
+        snapshotVersion: snapshot.snapshot_version ?? 0,
+      };
+      this.contextBySession.set(sessionId, context);
+      void objective;
+      return context;
     });
-    const snapshot = this.services.snapshot.getSnapshot({
-      task_id: shared.taskId,
-      run_id: run.id,
-      workspace_id: shared.workspaceId,
-    }) as { snapshot_version?: number };
-    const context: VaultRunContext = {
-      taskId: shared.taskId,
-      workspaceId: shared.workspaceId,
-      runId: run.id,
-      snapshotVersion: snapshot.snapshot_version ?? 0,
-    };
-    this.contextBySession.set(sessionId, context);
-    void objective;
-    return context;
   }
 
   /**
