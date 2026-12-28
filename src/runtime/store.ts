@@ -587,6 +587,189 @@ export class RuntimeStore {
         id TEXT PRIMARY KEY, parent_session_id TEXT NOT NULL,
         status TEXT NOT NULL, data TEXT NOT NULL, updated_at TEXT NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS aitl_runs (
+        run_id TEXT PRIMARY KEY,
+        project_id TEXT NOT NULL,
+        root_session_id TEXT,
+        goal_id TEXT,
+        report_id TEXT,
+        objective TEXT NOT NULL,
+        domain TEXT NOT NULL DEFAULT 'code',
+        isolation TEXT NOT NULL DEFAULT 'leased',
+        status TEXT NOT NULL DEFAULT 'active',
+        max_retries_n INTEGER NOT NULL DEFAULT 3,
+        max_redecompose_d INTEGER NOT NULL DEFAULT 1,
+        poisoning_threshold REAL NOT NULL DEFAULT 0.42,
+        case_insensitive_fs INTEGER NOT NULL DEFAULT 0,
+        hitl_reason TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_aitl_runs_project ON aitl_runs(project_id, updated_at DESC);
+      CREATE TABLE IF NOT EXISTS aitl_agent_bindings (
+        session_id TEXT PRIMARY KEY,
+        run_id TEXT NOT NULL,
+        team_id TEXT,
+        task_id TEXT,
+        tier INTEGER NOT NULL,
+        role TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        FOREIGN KEY (run_id) REFERENCES aitl_runs(run_id) ON DELETE CASCADE
+      );
+      CREATE TABLE IF NOT EXISTS aitl_global_contracts (
+        run_id TEXT NOT NULL,
+        contract_id TEXT NOT NULL,
+        version INTEGER NOT NULL,
+        domain TEXT NOT NULL DEFAULT 'code',
+        producer_team TEXT NOT NULL,
+        consumer_teams_json TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'active',
+        spec_json TEXT NOT NULL,
+        compiled_hash TEXT NOT NULL,
+        mock_artifact_path TEXT,
+        audit_artifact_path TEXT,
+        mock_code TEXT,
+        audit_code TEXT,
+        audit_sci_payloads_json TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (run_id, contract_id),
+        FOREIGN KEY (run_id) REFERENCES aitl_runs(run_id) ON DELETE CASCADE
+      );
+      CREATE TABLE IF NOT EXISTS aitl_contract_rfcs (
+        rfc_id TEXT PRIMARY KEY,
+        run_id TEXT NOT NULL,
+        contract_id TEXT NOT NULL,
+        proposer_team TEXT NOT NULL,
+        base_version INTEGER NOT NULL,
+        target_version INTEGER NOT NULL,
+        reason TEXT NOT NULL,
+        proposed_spec_json TEXT NOT NULL,
+        is_safe_subtyping INTEGER NOT NULL DEFAULT 0,
+        breaking_fields_json TEXT NOT NULL DEFAULT '[]',
+        state TEXT NOT NULL DEFAULT 'pending',
+        preempted_task_ids_json TEXT NOT NULL DEFAULT '[]',
+        created_at TEXT NOT NULL,
+        decided_at TEXT,
+        FOREIGN KEY (run_id) REFERENCES aitl_runs(run_id) ON DELETE CASCADE
+      );
+      CREATE INDEX IF NOT EXISTS idx_aitl_rfcs_run ON aitl_contract_rfcs(run_id, created_at DESC);
+      CREATE TABLE IF NOT EXISTS aitl_teams (
+        run_id TEXT NOT NULL,
+        team_id TEXT NOT NULL,
+        name TEXT NOT NULL,
+        domain TEXT NOT NULL DEFAULT 'code',
+        isolation TEXT NOT NULL DEFAULT 'leased',
+        territory_globs_json TEXT NOT NULL,
+        shared_manifests_json TEXT NOT NULL DEFAULT '[]',
+        worktree_path TEXT,
+        worktree_branch TEXT,
+        status TEXT NOT NULL DEFAULT 'active',
+        lead_session_id TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (run_id, team_id),
+        FOREIGN KEY (run_id) REFERENCES aitl_runs(run_id) ON DELETE CASCADE
+      );
+      CREATE TABLE IF NOT EXISTS aitl_team_tasks (
+        run_id TEXT NOT NULL,
+        task_id TEXT NOT NULL,
+        team_id TEXT NOT NULL,
+        title TEXT NOT NULL,
+        prompt TEXT NOT NULL,
+        state TEXT NOT NULL DEFAULT 'PENDING',
+        allow_paths_json TEXT NOT NULL,
+        depends_on_json TEXT NOT NULL DEFAULT '[]',
+        pinned_contracts_json TEXT NOT NULL DEFAULT '{}',
+        uses_fields_json TEXT NOT NULL DEFAULT '{}',
+        verify_cmd TEXT,
+        verify_sci_contracts_json TEXT NOT NULL DEFAULT '[]',
+        retry_count INTEGER NOT NULL DEFAULT 0,
+        max_retries INTEGER NOT NULL DEFAULT 3,
+        redecompose_gen INTEGER NOT NULL DEFAULT 0,
+        parent_task_id TEXT,
+        attempt INTEGER NOT NULL DEFAULT 1,
+        worker_session_id TEXT,
+        worker_run_id TEXT,
+        bifurcation_entry_id TEXT,
+        bifurcation_timestamp TEXT,
+        poisoning_score REAL NOT NULL DEFAULT 0,
+        last_failure_reason TEXT,
+        last_verified_at TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (run_id, task_id),
+        FOREIGN KEY (run_id, team_id) REFERENCES aitl_teams(run_id, team_id) ON DELETE CASCADE
+      );
+      CREATE INDEX IF NOT EXISTS idx_aitl_tasks_team ON aitl_team_tasks(run_id, team_id, state);
+      CREATE TABLE IF NOT EXISTS aitl_path_leases (
+        lease_id TEXT PRIMARY KEY,
+        run_id TEXT NOT NULL,
+        team_id TEXT NOT NULL,
+        task_id TEXT NOT NULL,
+        pattern TEXT NOT NULL,
+        normalized_pattern TEXT NOT NULL,
+        workspace_root TEXT NOT NULL,
+        vault_lease_id TEXT,
+        acquired_at TEXT NOT NULL,
+        FOREIGN KEY (run_id) REFERENCES aitl_runs(run_id) ON DELETE CASCADE
+      );
+      CREATE INDEX IF NOT EXISTS idx_aitl_leases_run ON aitl_path_leases(run_id, workspace_root);
+      CREATE TABLE IF NOT EXISTS aitl_task_snapshots (
+        run_id TEXT NOT NULL,
+        task_id TEXT NOT NULL,
+        attempt INTEGER NOT NULL,
+        rel_path TEXT NOT NULL,
+        existed_before INTEGER NOT NULL,
+        blob_sha256 TEXT,
+        file_mode INTEGER,
+        captured_at TEXT NOT NULL,
+        PRIMARY KEY (run_id, task_id, attempt, rel_path)
+      );
+      CREATE TABLE IF NOT EXISTS aitl_manifest_intents (
+        intent_id TEXT PRIMARY KEY,
+        run_id TEXT NOT NULL,
+        team_id TEXT NOT NULL,
+        task_id TEXT NOT NULL,
+        attempt INTEGER NOT NULL,
+        manifest_path TEXT NOT NULL,
+        symbol_key TEXT NOT NULL,
+        declaration TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'buffered',
+        created_at TEXT NOT NULL,
+        FOREIGN KEY (run_id) REFERENCES aitl_runs(run_id) ON DELETE CASCADE
+      );
+      CREATE INDEX IF NOT EXISTS idx_aitl_intents_run ON aitl_manifest_intents(run_id, manifest_path, status);
+      CREATE TABLE IF NOT EXISTS aitl_immunization_rules (
+        rule_id TEXT PRIMARY KEY,
+        run_id TEXT NOT NULL,
+        scope TEXT NOT NULL,
+        team_id TEXT,
+        task_id TEXT,
+        category TEXT NOT NULL,
+        rule_text TEXT NOT NULL,
+        source_witness_type TEXT,
+        vault_memory_id TEXT,
+        created_at TEXT NOT NULL,
+        FOREIGN KEY (run_id) REFERENCES aitl_runs(run_id) ON DELETE CASCADE
+      );
+      CREATE TABLE IF NOT EXISTS aitl_interventions (
+        id TEXT PRIMARY KEY,
+        run_id TEXT NOT NULL,
+        team_id TEXT,
+        task_id TEXT,
+        layer TEXT NOT NULL,
+        action TEXT NOT NULL,
+        witness_type TEXT,
+        witness_verified INTEGER NOT NULL DEFAULT 1,
+        poisoning_score REAL NOT NULL DEFAULT 0,
+        counts_toward_retry INTEGER NOT NULL DEFAULT 0,
+        reason TEXT NOT NULL,
+        fix_guidance TEXT,
+        created_at TEXT NOT NULL,
+        FOREIGN KEY (run_id) REFERENCES aitl_runs(run_id) ON DELETE CASCADE
+      );
+      CREATE INDEX IF NOT EXISTS idx_aitl_interventions_run ON aitl_interventions(run_id, created_at DESC);
     `);
     this.db
       .prepare(

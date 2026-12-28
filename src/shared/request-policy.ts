@@ -59,6 +59,9 @@ const READ_METHODS = new Set([
   "oauthStatus",
   "workstationBoard",
   "vaultProjectGraph",
+  "aitlListRuns",
+  "aitlSnapshot",
+  "aitlTaskDiff",
 ]);
 export function isReadOnlyRequest(method: string): boolean {
   return READ_METHODS.has(method);

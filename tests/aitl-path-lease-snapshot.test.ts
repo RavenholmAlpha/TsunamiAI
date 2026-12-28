@@ -1,0 +1,508 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+import { afterEach, describe, expect, it } from "vitest";
+import { AitlBlackboardStore } from "../src/runtime/aitl/blackboard-store.js";
+import {
+  canonicalizeWorkspacePath,
+  detectCaseInsensitiveFs,
+  isPatternContainedInTerritory,
+  isSharedManifestPath,
+  matchPathPattern,
+  normalizeLeasePath,
+  patternsOverlap,
+} from "../src/runtime/aitl/path-lease.js";
+import {
+  captureWorkspaceStatMap,
+  detectUnleasedShellMutations,
+  evaluateAitlShellCommand,
+} from "../src/runtime/aitl/shell-guard.js";
+import { AitlSnapshotVault } from "../src/runtime/aitl/snapshot-vault.js";
+import { buildPermissionExtension } from "../src/runtime/engine-adapter.js";
+import { truncateSessionBeforeBifurcation } from "../src/runtime/session-fork.js";
+import { RuntimeStore } from "../src/runtime/store.js";
+
+const tmpDirs: string[] = [];
+
+function makeTempDir(prefix: string): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  tmpDirs.push(dir);
+  return dir;
+}
+
+afterEach(() => {
+  while (tmpDirs.length > 0) {
+    const dir = tmpDirs.pop()!;
+    try {
+      fs.rmSync(dir, { recursive: true, force: true });
+    } catch {
+      // ignore Windows transient locks
+    }
+  }
+});
+
+describe("AITL cross-platform path-lease geometry & symlink safety", () => {
+  it("normalizes Windows backslashes, macOS NFD Unicode, and rejects traversal/.git", () => {
+    expect(normalizeLeasePath(".\\src\\core\\\\auth.ts")).toBe(
+      "src/core/auth.ts",
+    );
+    // macOS APFS NFD decomposed e + combining acute vs NFC composed é
+    const nfd = "docs/cafe\u0301/theory.tex";
+    const nfc = "docs/caf\u00e9/theory.tex";
+    expect(normalizeLeasePath(nfd)).toBe(normalizeLeasePath(nfc));
+    expect(matchPathPattern(nfd, nfc, false)).toBe(true);
+
+    expect(() => normalizeLeasePath("../secret.env")).toThrow(/traversal/i);
+    expect(() => normalizeLeasePath(".git/config")).toThrow(/forbidden/i);
+    expect(() => normalizeLeasePath("C:\\Windows\\System32")).toThrow(
+      /workspace-relative/i,
+    );
+  });
+
+  it("detects case-insensitive lease collisions (NTFS/APFS) while preserving case-sensitive separation", () => {
+    expect(patternsOverlap("src/Auth.ts", "src/auth.ts", true)).toBe(true);
+    expect(patternsOverlap("src/Auth.ts", "src/auth.ts", false)).toBe(false);
+    expect(patternsOverlap("src/core/**", "src/Core/login.ts", true)).toBe(
+      true,
+    );
+    expect(patternsOverlap("src/core/**", "src/ui/**", true)).toBe(false);
+    expect(patternsOverlap("src/a/*.ts", "src/a/*.css", true)).toBe(false);
+    expect(
+      isPatternContainedInTerritory("src/core/auth.ts", ["src/core/**"], true),
+    ).toBe(true);
+    expect(
+      isPatternContainedInTerritory("src/ui/app.tsx", ["src/core/**"], true),
+    ).toBe(false);
+    expect(isSharedManifestPath("SRC/INDEX.TS", ["src/index.ts"], true)).toBe(
+      true,
+    );
+
+    const probeDir = makeTempDir("tsunami-aitl-ci-");
+    fs.writeFileSync(path.join(probeDir, "ProbeFile.txt"), "ok", "utf8");
+    const probed = detectCaseInsensitiveFs(probeDir);
+    expect(typeof probed).toBe("boolean");
+    if (process.platform === "win32") expect(probed).toBe(true);
+  });
+
+  it("blocks symlink escapes inside leased workspace", () => {
+    const workspace = makeTempDir("tsunami-aitl-sym-");
+    const outside = makeTempDir("tsunami-aitl-out-");
+    const secretFile = path.join(outside, "secret.txt");
+    fs.writeFileSync(secretFile, "secret", "utf8");
+    const linkPath = path.join(workspace, "src", "escape.txt");
+    fs.mkdirSync(path.dirname(linkPath), { recursive: true });
+    try {
+      fs.symlinkSync(secretFile, linkPath);
+    } catch {
+      // Unprivileged Windows environments without Developer Mode may forbid symlinks; skip assertion cleanly.
+      return;
+    }
+    expect(() =>
+      canonicalizeWorkspacePath(workspace, "src/escape.txt"),
+    ).toThrow(/Symbolic link/i);
+  });
+});
+
+describe("AITL dual-platform L0 shell write-side-channel guard & permissions extension", () => {
+  it("blocks Windows PowerShell and macOS/POSIX Bash file-mutating side channels while allowing tests", () => {
+    // Chief (Tier 0) is banned from all shell commands
+    expect(evaluateAitlShellCommand("npm test", 0).allowed).toBe(false);
+
+    // Allowed read/verify commands for Tier 1/2
+    for (const safeCmd of [
+      "npx vitest run tests/auth.test.ts",
+      "pytest -q tests/test_solver.py",
+      "git status --short",
+      "git diff src/core/auth.ts",
+      "npm run typecheck 2>&1",
+      "tsc --noEmit > /dev/null",
+      "tsc --noEmit > $null",
+      "tsc --noEmit > NUL",
+    ]) {
+      expect(evaluateAitlShellCommand(safeCmd, 2).allowed, safeCmd).toBe(true);
+    }
+
+    // Blocked Windows PowerShell & macOS/POSIX Bash write side channels
+    for (const badCmd of [
+      "echo hacked > src/other.ts",
+      "echo sneak > /dev/null.txt",
+      "echo line >> src/other.ts",
+      "cat a.txt | tee src/other.ts",
+      "sed -i 's/a/b/g' src/other.ts",
+      "perl -pi -e 's/a/b/' src/other.ts",
+      "rm -f src/other.ts",
+      "mv src/a.ts src/b.ts",
+      "git checkout -- .",
+      "git reset --hard HEAD",
+      "Set-Content -Path src/other.ts -Value 'x'",
+      "Add-Content src/other.ts 'x'",
+      "Get-Process | Out-File src/other.ts",
+      "Remove-Item src/other.ts -Force",
+      "sc src/other.ts 'x'",
+      "[System.IO.File]::WriteAllText('src/other.ts', 'x')",
+      `python -c "open('src/other.ts','w').write('x')"`,
+      `node -e "require('fs').writeFileSync('src/other.ts','x')"`,
+    ]) {
+      expect(evaluateAitlShellCommand(badCmd, 2).allowed, badCmd).toBe(false);
+    }
+  });
+
+  it("enforces L0 RBAC, freeze flag, lease bounds, manifest redirect, and shell guard inside generated tsunami-permissions.mjs", async () => {
+    const workspace = makeTempDir("tsunami-aitl-ext-");
+    const extDir = makeTempDir("tsunami-aitl-extmod-");
+    fs.mkdirSync(path.join(workspace, "src", "core"), { recursive: true });
+    fs.writeFileSync(path.join(workspace, "src", "core", "a.ts"), "export {};");
+    const freezeFile = path.join(extDir, "worker.frozen");
+
+    const source = buildPermissionExtension({
+      projectRoot: workspace,
+      permissionMode: "yolo",
+      includeCompatibilityTools: false,
+      mutatingVaultTools: [],
+      aitlGuard: {
+        runId: "aitl_test",
+        teamId: "team-a",
+        taskId: "task-1",
+        attempt: 1,
+        tier: 2,
+        role: "worker",
+        isolation: "leased",
+        allowPaths: ["src/core/a.ts"],
+        sharedManifests: ["src/index.ts"],
+        caseInsensitive: true,
+        freezeFlagFile: freezeFile,
+      },
+    });
+    const extFile = path.join(extDir, "tsunami-permissions.mjs");
+    fs.writeFileSync(extFile, source, "utf8");
+    const mod = (await import(pathToFileURL(extFile).href)) as {
+      decision: (event: Record<string, unknown>) => Record<string, unknown>;
+      checkAitlGuardSync: (
+        current: Record<string, unknown>,
+      ) =>
+        | { block?: boolean; reason?: string; needsCowSnapshot?: boolean }
+        | undefined;
+    };
+
+    // Inside exclusive lease (even with differing case on caseInsensitive volume) -> requires CoW snapshot, allowed
+    const okDecision = mod.decision({
+      toolName: "write",
+      input: { path: "src/core/A.ts", content: "export const x = 1;" },
+    });
+    const okGuard = mod.checkAitlGuardSync(okDecision);
+    expect(okGuard?.block).toBeUndefined();
+    expect(okGuard?.needsCowSnapshot).toBe(true);
+
+    // Outside lease -> blocked with AITL_L0_LEASE_DENIED
+    const outsideDecision = mod.decision({
+      toolName: "write",
+      input: { path: "src/ui/other.ts", content: "bad" },
+    });
+    const outsideGuard = mod.checkAitlGuardSync(outsideDecision);
+    expect(outsideGuard?.block).toBe(true);
+    expect(outsideGuard?.reason).toContain("AITL_L0_LEASE_DENIED");
+
+    // Shared manifest -> redirected to aitl_reg_intent
+    const manifestDecision = mod.decision({
+      toolName: "edit",
+      input: { path: "src/index.ts" },
+    });
+    const manifestGuard = mod.checkAitlGuardSync(manifestDecision);
+    expect(manifestGuard?.block).toBe(true);
+    expect(manifestGuard?.reason).toContain("AITL_L0_MANIFEST_REDIRECT");
+
+    // PowerShell / Bash side channel -> blocked
+    const psDecision = mod.decision({
+      toolName: "powershell",
+      input: { command: "Set-Content src/ui/other.ts 'hack'" },
+    });
+    expect(mod.checkAitlGuardSync(psDecision)?.block).toBe(true);
+
+    // In-flight Freeze flag -> immediately returns AITL_PREEMPTED_IN_FLIGHT
+    fs.writeFileSync(freezeFile, "frozen", "utf8");
+    const frozenGuard = mod.checkAitlGuardSync(okDecision);
+    expect(frozenGuard?.block).toBe(true);
+    expect(frozenGuard?.reason).toContain("AITL_PREEMPTED_IN_FLIGHT");
+  });
+
+  it("detects covert unleased shell mutations via post-tool lstat comparison", () => {
+    const workspace = makeTempDir("tsunami-aitl-dirty-");
+    fs.mkdirSync(path.join(workspace, "src"), { recursive: true });
+    fs.writeFileSync(path.join(workspace, "src", "leased.ts"), "v1");
+    fs.writeFileSync(path.join(workspace, "src", "sibling.ts"), "v1");
+
+    const before = captureWorkspaceStatMap(workspace);
+    fs.writeFileSync(path.join(workspace, "src", "leased.ts"), "v2-longer");
+    fs.writeFileSync(path.join(workspace, "src", "sibling.ts"), "clobbered!!");
+    const after = captureWorkspaceStatMap(workspace);
+
+    const dirty = detectUnleasedShellMutations(
+      before,
+      after,
+      ["src/leased.ts"],
+      true,
+    );
+    expect(dirty).toEqual(["src/sibling.ts"]);
+  });
+});
+
+describe("AITL out-of-tree CoW SnapshotVault, CRDT manifests, & t_bif-1 rewind", () => {
+  it("rolls back ONLY the failed task attempt with zero sibling corruption (Theorem 3.2)", () => {
+    const dataDir = makeTempDir("tsunami-aitl-data-");
+    const workspace = makeTempDir("tsunami-aitl-ws-");
+    const store = new RuntimeStore(dataDir);
+    const vault = new AitlSnapshotVault(store.db, dataDir);
+
+    const fileA = path.join(workspace, "src", "taskA.ts");
+    const fileNew = path.join(workspace, "src", "nested", "newByA.ts");
+    const siblingB = path.join(workspace, "src", "siblingB.ts");
+    fs.mkdirSync(path.dirname(fileA), { recursive: true });
+    fs.writeFileSync(fileA, "export const a = 1;\n", "utf8");
+    fs.writeFileSync(siblingB, "export const b = 1;\n", "utf8");
+
+    // Task A captures CoW snapshots before mutating existing fileA and creating fileNew
+    vault.captureBeforeMutate({
+      runId: "run_1",
+      taskId: "taskA",
+      attempt: 1,
+      workspaceRoot: workspace,
+      targetPath: "src/taskA.ts",
+    });
+    vault.captureBeforeMutate({
+      runId: "run_1",
+      taskId: "taskA",
+      attempt: 1,
+      workspaceRoot: workspace,
+      targetPath: "src/nested/newByA.ts",
+    });
+
+    // Task A mutates its files while concurrent sibling Task B mutates siblingB.ts
+    fs.writeFileSync(fileA, "export const a = 999; // broken\n", "utf8");
+    fs.mkdirSync(path.dirname(fileNew), { recursive: true });
+    fs.writeFileSync(fileNew, "export const temp = true;\n", "utf8");
+    fs.writeFileSync(
+      siblingB,
+      "export const b = 42; // sibling progress\n",
+      "utf8",
+    );
+
+    // Attempt diff works without Git
+    const diff = vault.computeAttemptDiff({
+      runId: "run_1",
+      taskId: "taskA",
+      attempt: 1,
+      workspaceRoot: workspace,
+    });
+    expect(diff.changedFiles).toEqual(["src/nested/newByA.ts", "src/taskA.ts"]);
+    expect(diff.diffText).toContain("+export const a = 999;");
+
+    // Surgical rollback of Task A
+    const rolled = vault.rollbackAttempt({
+      runId: "run_1",
+      taskId: "taskA",
+      attempt: 1,
+      workspaceRoot: workspace,
+    });
+    expect(rolled.restoredPaths).toEqual(["src/taskA.ts"]);
+    expect(rolled.deletedPaths).toEqual(["src/nested/newByA.ts"]);
+
+    // Verify Task A reverted, empty nested dir pruned, and Sibling B untouched!
+    expect(fs.readFileSync(fileA, "utf8")).toBe("export const a = 1;\n");
+    expect(fs.existsSync(fileNew)).toBe(false);
+    expect(fs.existsSync(path.dirname(fileNew))).toBe(false);
+    expect(fs.readFileSync(siblingB, "utf8")).toBe(
+      "export const b = 42; // sibling progress\n",
+    );
+
+    // Snapshots live strictly out-of-tree under dataDir (zero workspace pollution)
+    expect(fs.existsSync(path.join(workspace, ".aitl"))).toBe(false);
+    vault.cleanupRun("run_1");
+    store.close();
+  });
+
+  it("synthesizes CRDT manifest intents commutatively, idempotently, and drops failed attempts cleanly", () => {
+    const dataDir = makeTempDir("tsunami-aitl-crdt-data-");
+    const ws1 = makeTempDir("tsunami-aitl-crdt-ws1-");
+    const ws2 = makeTempDir("tsunami-aitl-crdt-ws2-");
+    const runtimeStore = new RuntimeStore(dataDir);
+    const bb = new AitlBlackboardStore(runtimeStore.db);
+
+    const run1 = bb.createRun({
+      projectId: "p1",
+      objective: "CRDT order 1",
+      caseInsensitiveFs: true,
+    });
+    bb.createTeam({
+      runId: run1.runId,
+      teamId: "t1",
+      name: "Core",
+      territoryGlobs: ["src/**"],
+      sharedManifests: ["src/index.ts"],
+    });
+    // Buffer B then A, plus a failed attempt C that gets dropped
+    bb.bufferManifestIntent({
+      runId: run1.runId,
+      teamId: "t1",
+      taskId: "taskB",
+      attempt: 1,
+      manifestPath: "src/index.ts",
+      symbolKey: "zeta",
+      declaration: 'export * from "./zeta.js";',
+    });
+    bb.bufferManifestIntent({
+      runId: run1.runId,
+      teamId: "t1",
+      taskId: "taskA",
+      attempt: 1,
+      manifestPath: "src/index.ts",
+      symbolKey: "alpha",
+      declaration: 'export * from "./alpha.js";',
+    });
+    bb.bufferManifestIntent({
+      runId: run1.runId,
+      teamId: "t1",
+      taskId: "taskC",
+      attempt: 1,
+      manifestPath: "src/index.ts",
+      symbolKey: "broken",
+      declaration: 'export * from "./broken.js";',
+    });
+    bb.dropAttemptManifestIntents(run1.runId, "taskC", 1);
+    bb.commitManifestIntentsAtomic({
+      runId: run1.runId,
+      taskId: "taskB",
+      attempt: 1,
+      workspaceRoot: ws1,
+    });
+    bb.commitManifestIntentsAtomic({
+      runId: run1.runId,
+      taskId: "taskA",
+      attempt: 1,
+      workspaceRoot: ws1,
+    });
+
+    // Reverse commit order (A then B) in run2 must yield byte-identical file!
+    const run2 = bb.createRun({
+      projectId: "p1",
+      objective: "CRDT order 2",
+      caseInsensitiveFs: true,
+    });
+    bb.createTeam({
+      runId: run2.runId,
+      teamId: "t1",
+      name: "Core",
+      territoryGlobs: ["src/**"],
+      sharedManifests: ["src/index.ts"],
+    });
+    bb.bufferManifestIntent({
+      runId: run2.runId,
+      teamId: "t1",
+      taskId: "taskA",
+      attempt: 1,
+      manifestPath: "src/index.ts",
+      symbolKey: "alpha",
+      declaration: 'export * from "./alpha.js";',
+    });
+    bb.bufferManifestIntent({
+      runId: run2.runId,
+      teamId: "t1",
+      taskId: "taskB",
+      attempt: 1,
+      manifestPath: "src/index.ts",
+      symbolKey: "zeta",
+      declaration: 'export * from "./zeta.js";',
+    });
+    bb.commitManifestIntentsAtomic({
+      runId: run2.runId,
+      taskId: "taskA",
+      attempt: 1,
+      workspaceRoot: ws2,
+    });
+    bb.commitManifestIntentsAtomic({
+      runId: run2.runId,
+      taskId: "taskB",
+      attempt: 1,
+      workspaceRoot: ws2,
+    });
+
+    const content1 = fs.readFileSync(path.join(ws1, "src", "index.ts"), "utf8");
+    const content2 = fs.readFileSync(path.join(ws2, "src", "index.ts"), "utf8");
+    expect(content1).toBe(
+      'export * from "./alpha.js";\nexport * from "./zeta.js";\n',
+    );
+    expect(content1).toBe(content2);
+    runtimeStore.close();
+  });
+
+  it("truncates Engine JSONL transcript at t_bif - 1 preserving read-only exploration prefix", async () => {
+    const dir = makeTempDir("tsunami-aitl-fork-");
+    const sessionId = "sess_worker_1";
+    const file = path.join(dir, `2026-12-28T00-00-00-000Z_${sessionId}.jsonl`);
+    const lines = [
+      JSON.stringify({
+        type: "session",
+        id: sessionId,
+        cwd: dir,
+        timestamp: "2026-12-28T00:00:00.000Z",
+      }),
+      JSON.stringify({
+        type: "message",
+        id: "e1",
+        timestamp: "2026-12-28T00:00:01.000Z",
+        message: { role: "user", content: "Inspect codebase then implement" },
+      }),
+      JSON.stringify({
+        type: "message",
+        id: "e2",
+        timestamp: "2026-12-28T00:00:02.000Z",
+        message: {
+          role: "assistant",
+          content: [
+            { type: "toolCall", name: "read", arguments: { path: "a.ts" } },
+          ],
+        },
+      }),
+      JSON.stringify({
+        type: "message",
+        id: "e3",
+        timestamp: "2026-12-28T00:00:03.000Z",
+        message: { role: "toolResult", content: "file content of a.ts" },
+      }),
+      JSON.stringify({
+        type: "message",
+        id: "e4_write",
+        timestamp: "2026-12-28T00:00:04.000Z",
+        message: {
+          role: "assistant",
+          content: [
+            { type: "toolCall", name: "write", arguments: { path: "b.ts" } },
+          ],
+        },
+      }),
+      JSON.stringify({
+        type: "message",
+        id: "e5_bad",
+        timestamp: "2026-12-28T00:00:05.000Z",
+        message: { role: "toolResult", content: "poisoned failure trace" },
+      }),
+    ];
+    fs.writeFileSync(file, `${lines.join("\n")}\n`, "utf8");
+
+    const res = await truncateSessionBeforeBifurcation({
+      sourceDir: dir,
+      sourceSessionId: sessionId,
+    });
+    expect(res.rewound).toBe(true);
+    expect(res.preservedReadPrefix).toBe(true);
+    expect(res.keptEntries).toBe(4); // session header + e1 + e2 + e3
+    expect(res.droppedEntries).toBe(2); // e4_write + e5_bad
+
+    const keptIds = fs
+      .readFileSync(file, "utf8")
+      .trim()
+      .split("\n")
+      .map((l) => (JSON.parse(l) as { id?: string }).id);
+    expect(keptIds).toEqual([sessionId, "e1", "e2", "e3"]);
+  });
+});

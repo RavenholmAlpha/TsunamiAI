@@ -64,6 +64,8 @@ export interface SpawnInput {
   run_in_background?: boolean;
   permission_mode?: PermissionMode;
   depends_on?: string[];
+  /** Optional AITL / Team-Worktree run overrides passed by AitlSupervisorService. */
+  overrides?: RunOverrides;
 }
 
 export interface ParentContext {
@@ -263,7 +265,10 @@ export class SubagentService {
       parent.sessionId,
       input.depends_on ?? [],
     );
-    const release = await this.reserveSlot(parent.sessionId);
+    const release = await this.reserveSlot(
+      parent.sessionId,
+      role.name === "aitl-team-lead",
+    );
     try {
       const id = `agent_${crypto.randomUUID().slice(0, 8)}`;
       let projectId = project.id;
@@ -292,6 +297,8 @@ export class SubagentService {
         scratchPath = path.join(this.deps.dataDir, "scratch", id);
         await fs.mkdir(scratchPath, { recursive: true });
       }
+      // role.isolation === "leased" runs zero-copy on project root (or team worktree override)
+      // under L0 exclusive Path Leases + CoW SnapshotVault.
       const baseline = worktreePath
         ? await this.git.snapshot(worktreePath, `${id}-review-base`)
         : undefined;
@@ -316,6 +323,7 @@ export class SubagentService {
         {
           readOnly: role.readOnly,
           ...(allowedTools ? { allowedTools } : {}),
+          ...(input.overrides ?? {}),
         },
         role.model,
       );
@@ -796,14 +804,25 @@ export class SubagentService {
     return `\n\n## Results from dependencies\n${sections.join("\n\n")}`;
   }
 
-  /** Reserve before any asynchronous workspace preparation can race another spawn. */
-  private async reserveSlot(parentSessionId: string): Promise<() => void> {
+  /**
+   * Reserve before any asynchronous workspace preparation can race another spawn.
+   * When `maxConcurrent >= 2`, reserves 1 slot for Depth-1 supervisor resumes
+   * (`isSupervisor = true`) so Depth-2 workers can never starve a Team Lead.
+   */
+  private async reserveSlot(
+    parentSessionId: string,
+    isSupervisor = false,
+  ): Promise<() => void> {
     let slots = this.slots.get(parentSessionId);
     if (!slots) {
       slots = new Set();
       this.slots.set(parentSessionId, slots);
     }
-    while (slots.size >= this.maxConcurrent) await Promise.race(slots);
+    const effectiveLimit =
+      !isSupervisor && this.maxConcurrent >= 2
+        ? this.maxConcurrent - 1
+        : this.maxConcurrent;
+    while (slots.size >= effectiveLimit) await Promise.race(slots);
     let resolve!: () => void;
     const done = new Promise<void>((complete) => {
       resolve = complete;

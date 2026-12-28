@@ -8,6 +8,7 @@ import {
   useRef,
   useState,
 } from "react";
+import type { AitlDomain } from "../shared/aitl-contracts.js";
 import type {
   AppSnapshot,
   Language,
@@ -18,6 +19,7 @@ import type {
 import type { SciSolveReportListItem } from "../shared/sci-report-contracts.js";
 import { AppIcon, type AppIconName } from "./AppIcons";
 import { ArtifactPanel } from "./ArtifactPanel";
+import { AitlSwarmPanel } from "./aitl/AitlSwarmPanel";
 import { BrowserPanel } from "./BrowserPanel";
 import type { DockFocusHint, PanelActivityState } from "./dockOrchestrator";
 import { FileExplorer } from "./FileExplorer";
@@ -99,6 +101,7 @@ export interface RightDockProps {
   reportExpanded?: boolean;
   onReportExpandedChange?: (expanded: boolean) => void;
   onOpenSourceBlock?: (blockId: string) => void;
+  swarmDraft?: { objective?: string; domain?: AitlDomain };
 }
 
 const ICONS: Record<DockPanelId, AppIconName> = {
@@ -113,6 +116,7 @@ const ICONS: Record<DockPanelId, AppIconName> = {
   changes: "changes",
   "pull-requests": "gitBranch",
   runs: "runs",
+  swarm: "layers",
   agents: "agents",
   artifacts: "artifacts",
 };
@@ -1064,6 +1068,7 @@ export function RightDock({
   reportExpanded,
   onReportExpandedChange,
   onOpenSourceBlock,
+  swarmDraft,
 }: RightDockProps) {
   const docked = Boolean(activePanel) && !isNarrow;
   const [dragEndToken, setDragEndToken] = useState(0);
@@ -1274,6 +1279,19 @@ export function RightDock({
           request={request}
         />
       );
+    if (activePanel === "swarm")
+      return (
+        <AitlSwarmPanel
+          projectId={projectId}
+          sessionId={sessionId}
+          language={language}
+          request={request}
+          subscribe={subscribe}
+          onOpenSession={onOpenSession}
+          initialObjective={swarmDraft?.objective}
+          initialDomain={swarmDraft?.domain}
+        />
+      );
     if (activePanel === "agents")
       return (
         <AgentsPanel
@@ -1413,6 +1431,7 @@ export function RightDock({
                 {!isNarrow &&
                   (activePanel === "compute" ||
                     activePanel === "literature" ||
+                    activePanel === "swarm" ||
                     activePanel === "files" ||
                     activePanel === "browser") && (
                     <button

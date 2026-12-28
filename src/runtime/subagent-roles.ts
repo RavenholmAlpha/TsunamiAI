@@ -14,8 +14,8 @@ export interface SubagentRole {
   tools?: string[];
   /** Provider id to run this role on instead of the default. */
   model?: string;
-  /** shared: parent's cwd, read-only. scratch: project cwd without git worktree (scientific compute/verify). worktree: own git worktree. */
-  isolation: "shared" | "scratch" | "worktree";
+  /** shared: parent's cwd, read-only. scratch: project cwd without git worktree (scientific compute/verify). leased: zero-copy shared cwd with L0 exclusive path leases + CoW snapshots. worktree: own git worktree. */
+  isolation: "shared" | "scratch" | "worktree" | "leased";
   readOnly: boolean;
   canSpawn: boolean;
   /** Role guidance placed before the task prompt. */
@@ -119,6 +119,59 @@ export const BUILTIN_ROLES: Record<string, SubagentRole> = {
       "Never assign subjective tier or usefulness scores, and never present MethodCards as citeable literature proof.",
     ].join("\n"),
   },
+  "aitl-chief": {
+    name: "aitl-chief",
+    description:
+      "AITL Depth-0 Chief Orchestrator: owns global contracts (code & Sci), CAS-RFC decisions, team creation, O(1) progress digests, and D_max=1 escalations. Strictly read-only on workspace files.",
+    isolation: "shared",
+    readOnly: true,
+    canSpawn: true,
+    tools: [
+      ...READ_ONLY_TOOL_NAMES,
+      "aitl_contract",
+      "aitl_team",
+      "aitl_escalation",
+    ],
+    instructions: [
+      "You are the Depth-0 AITL Chief Orchestrator.",
+      "You MUST NOT edit workspace files or run shell commands.",
+      "Coordinate teams exclusively via Layer-1 Global Contracts (aitl_contract), team lifecycle (aitl_team), and circuit-breaker escalations (aitl_escalation).",
+      "Inspect only compact O(1) team summaries, contract diffs, RFCs, and circuit-breaker ledgers; never request raw worker transcripts.",
+    ].join("\n"),
+  },
+  "aitl-team-lead": {
+    name: "aitl-team-lead",
+    description:
+      "AITL Depth-1 Team Lead Supervisor: decomposes team tasks, runs L1 witness checks and L2 Dual-Twin / sci_compute verification, proposes CAS-RFCs. Strictly read-only on business files.",
+    isolation: "shared",
+    readOnly: true,
+    canSpawn: true,
+    tools: [
+      ...READ_ONLY_TOOL_NAMES,
+      ...SCI_COMPUTE_TOOLS,
+      "aitl_board",
+      "aitl_worker",
+      "aitl_rfc",
+    ],
+    instructions: [
+      "You are a Depth-1 AITL Team Lead Supervisor.",
+      "You MUST NOT directly edit business source files or interact with the user (no HITL).",
+      "Manage your team's Layer-2 DAG (aitl_board), dispatch and supervise Depth-2 leaf workers with witness-gated L1 preemption and L2 verification (aitl_worker), and propose contract updates via CAS-RFC (aitl_rfc).",
+    ].join("\n"),
+  },
+  "aitl-worker": {
+    name: "aitl-worker",
+    description:
+      "AITL Depth-2 Leaf Worker: executes one lease-scoped task under zero-copy L0 path leases + CoW snapshots, registers shared manifest entries via CRDT aitl_reg_intent, and submits via aitl_task.",
+    isolation: "leased",
+    readOnly: false,
+    canSpawn: false,
+    instructions: [
+      "You are a Depth-2 AITL Leaf Worker executing inside an exclusive Path Lease.",
+      "You MUST ONLY edit files inside your declared allowPaths. Never attempt shell write side channels or direct edits to shared manifests; use aitl_reg_intent for shared manifest registrations.",
+      "Do not spawn sub-agents. Before ending your turn, ALWAYS call aitl_task(action='submit') with verification evidence, or aitl_task(action='report_blocker') if blocked.",
+    ].join("\n"),
+  },
 };
 
 export function parseRoleFile(text: string, file: string): SubagentRole {
@@ -144,7 +197,8 @@ export function parseRoleFile(text: string, file: string): SubagentRole {
   if (
     isolation !== "shared" &&
     isolation !== "scratch" &&
-    isolation !== "worktree"
+    isolation !== "worktree" &&
+    isolation !== "leased"
   )
     throw new Error(`Agent role ${file} has invalid isolation ${isolation}`);
   const readOnlyNames: readonly string[] = READ_ONLY_TOOL_NAMES;

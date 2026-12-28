@@ -136,6 +136,7 @@ import {
   filterSlashCommands,
   parseModePrompt,
   parseSlashQuery,
+  parseSwarmPrompt,
   type SlashCommand,
 } from "./slashCommands";
 import {
@@ -1590,6 +1591,10 @@ export default function App() {
     ProviderConfig | undefined
   >();
   const [showGoal, setShowGoal] = useState(false);
+  const [swarmDraft, setSwarmDraft] = useState<{
+    objective?: string;
+    domain?: "code" | "sci";
+  }>();
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [windowSize, setWindowSize] = useState(INITIAL_WINDOW);
   const { confirm, dialog: confirmDialog } = useConfirm();
@@ -2928,6 +2933,17 @@ export default function App() {
 
   async function send(): Promise<void> {
     if ((!input.trim() && attachedFiles.length === 0) || !session) return;
+    const swarmCmd = parseSwarmPrompt(input);
+    if (swarmCmd) {
+      setSwarmDraft({
+        objective: swarmCmd.objective || undefined,
+        domain: swarmCmd.domain ?? (mode === "solve" ? "sci" : "code"),
+      });
+      setInput("");
+      setView("workspace");
+      setRightPanel("swarm");
+      return;
+    }
     const command = parseModePrompt(input);
     if ((command?.mode ?? mode) === "goal") {
       if (command) setInput(command.prompt);
@@ -4779,7 +4795,10 @@ export default function App() {
                 if (id === "plan" || id === "execute" || id === "solve")
                   handleModeChange(id);
                 else if (id === "goal") setShowGoal(true);
-                else if (id === "attach") void attachFile();
+                else if (id === "swarm") {
+                  setView("workspace");
+                  setRightPanel("swarm");
+                } else if (id === "attach") void attachFile();
                 else if (id === "reset-context") void resetSmoothContext();
                 else if (
                   id === "ask" ||
@@ -5849,6 +5868,7 @@ export default function App() {
                   onReportChange={chooseReport}
                   reportExpanded={reportExpanded}
                   onReportExpandedChange={setReportExpanded}
+                  swarmDraft={swarmDraft}
                   onOpenSourceBlock={(blockId) => {
                     setReportExpanded(false);
                     openDockTarget("literature", {
@@ -7070,6 +7090,9 @@ function Composer({
     switch (command.id) {
       case "goal":
         onGoal();
+        break;
+      case "swarm":
+        onOpenDockPanel?.("swarm");
         break;
       case "plan":
         setMode("plan");

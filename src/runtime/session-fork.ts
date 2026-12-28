@@ -2,12 +2,48 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { samePath } from "./paths.js";
 
+const MUTATING_BIFURCATION_TOOLS = new Set([
+  "write",
+  "edit",
+  "write_file",
+  "bash",
+  "powershell",
+  "run_command",
+  "aitl_reg_intent",
+  "sci_run_script",
+]);
+
+function entryCallsMutatingTool(entry: Record<string, unknown>): boolean {
+  if (entry.type !== "message") return false;
+  const msg = entry.message;
+  if (!msg || typeof msg !== "object") return false;
+  const record = msg as Record<string, unknown>;
+  if (record.role !== "assistant") return false;
+  const content = record.content;
+  if (!Array.isArray(content)) return false;
+  return content.some((block) => {
+    if (!block || typeof block !== "object") return false;
+    const item = block as Record<string, unknown>;
+    const type = item.type;
+    const name =
+      typeof item.name === "string"
+        ? item.name
+        : typeof item.toolName === "string"
+          ? item.toolName
+          : "";
+    return (
+      (type === "toolCall" || type === "tool_use" || type === "tool-call") &&
+      MUTATING_BIFURCATION_TOOLS.has(name)
+    );
+  });
+}
+
 /**
  * Copy a Engine session file into a new session, keeping only the history before
- * the first user message that the new session leaves out. Engine appends entries
- * linearly and treats the last entry as the leaf, so truncating the file rewinds
- * the conversation to that point. Returns the new file path, or undefined when the
- * source session has no Engine history yet (the fork then starts empty in Engine).
+ * the first user message that the new session leaves out, or before an explicit
+ * AITL bifurcation entry (`t_bif - 1`). Engine appends entries linearly and
+ * treats the last entry as the leaf, so truncating the file rewinds the
+ * conversation while preserving the read-only exploration KV-cache prefix.
  */
 export async function forkEngineSessionFile(options: {
   sourceDir: string;
@@ -19,6 +55,10 @@ export async function forkEngineSessionFile(options: {
    * given its message to the Engine, and one that was interrupted has given it a second one.
    */
   before?: string;
+  /** Explicit Engine entry ID (`t_bif`); entries from this ID onward are dropped. */
+  beforeEntryId?: string;
+  /** When true, stops immediately before the first assistant message invoking a mutating tool. */
+  beforeFirstWriteTool?: boolean;
 }): Promise<string | undefined> {
   const source = await findSessionFile(
     options.sourceDir,
@@ -28,7 +68,7 @@ export async function forkEngineSessionFile(options: {
   const lines = (await fs.readFile(source, "utf8"))
     .split("\n")
     .filter((line) => line.trim());
-  const { before } = options;
+  const { before, beforeEntryId, beforeFirstWriteTool } = options;
   const kept: string[] = [];
   for (const line of lines) {
     let entry: Record<string, unknown>;
@@ -49,6 +89,8 @@ export async function forkEngineSessionFile(options: {
       );
       continue;
     }
+    if (beforeEntryId && String(entry.id ?? "") === beforeEntryId) break;
+    if (beforeFirstWriteTool && entryCallsMutatingTool(entry)) break;
     if (before && isUserMessage(entry) && String(entry.timestamp) >= before)
       break;
     kept.push(line);
@@ -62,6 +104,138 @@ export async function forkEngineSessionFile(options: {
   );
   await fs.writeFile(target, `${kept.join("\n")}\n`, "utf8");
   return target;
+}
+
+export interface BifurcationRewindResult {
+  rewound: boolean;
+  sessionFile?: string;
+  keptEntries: number;
+  droppedEntries: number;
+  preservedReadPrefix: boolean;
+}
+
+/**
+ * Prefix-Preserving Bifurcation Rewind (`t_bif - 1`) for AITL Tier-2 recovery.
+ *
+ * Slices an Engine JSONL transcript in-place (or into a new target session)
+ * right before the first mutating tool call (or explicit `beforeEntryId` /
+ * `beforeTimestamp`), preserving the read-only exploration prefix (`read`,
+ * `grep`, `find`, `ls`, `sci_route`, `sci_show`) so the resumed attempt hits
+ * the prompt KV-cache without re-reading the codebase or literature.
+ */
+export async function truncateSessionBeforeBifurcation(options: {
+  sourceDir: string;
+  sourceSessionId: string;
+  targetDir?: string;
+  targetSessionId?: string;
+  beforeEntryId?: string;
+  beforeTimestamp?: string;
+  projectRoot?: string;
+}): Promise<BifurcationRewindResult> {
+  const source = await findSessionFile(
+    options.sourceDir,
+    options.sourceSessionId,
+    options.projectRoot,
+  );
+  if (!source) {
+    return {
+      rewound: false,
+      keptEntries: 0,
+      droppedEntries: 0,
+      preservedReadPrefix: false,
+    };
+  }
+  const lines = (await fs.readFile(source, "utf8"))
+    .split("\n")
+    .filter((line) => line.trim());
+  const kept: string[] = [];
+  let cutFound = false;
+  let readPrefixMessages = 0;
+
+  for (const line of lines) {
+    let entry: Record<string, unknown>;
+    try {
+      entry = JSON.parse(line) as Record<string, unknown>;
+    } catch {
+      continue;
+    }
+    if (entry.type === "session") {
+      if (
+        options.targetSessionId &&
+        options.targetSessionId !== options.sourceSessionId
+      ) {
+        kept.push(
+          JSON.stringify({
+            ...entry,
+            id: options.targetSessionId,
+            timestamp: new Date().toISOString(),
+            parentSession: source,
+          }),
+        );
+      } else {
+        kept.push(line);
+      }
+      continue;
+    }
+    if (
+      options.beforeEntryId &&
+      String(entry.id ?? "") === options.beforeEntryId
+    ) {
+      cutFound = true;
+      break;
+    }
+    if (
+      options.beforeTimestamp &&
+      typeof entry.timestamp === "string" &&
+      entry.timestamp >= options.beforeTimestamp
+    ) {
+      cutFound = true;
+      break;
+    }
+    if (
+      !options.beforeEntryId &&
+      !options.beforeTimestamp &&
+      entryCallsMutatingTool(entry)
+    ) {
+      cutFound = true;
+      break;
+    }
+    if (entry.type === "message") readPrefixMessages += 1;
+    kept.push(line);
+  }
+
+  const droppedEntries = Math.max(0, lines.length - kept.length);
+  if (kept.length === 0) {
+    return {
+      rewound: false,
+      keptEntries: 0,
+      droppedEntries,
+      preservedReadPrefix: false,
+    };
+  }
+
+  const targetDir = options.targetDir ?? options.sourceDir;
+  const targetSessionId = options.targetSessionId ?? options.sourceSessionId;
+  await fs.mkdir(targetDir, { recursive: true });
+  const targetFile =
+    targetSessionId === options.sourceSessionId &&
+    targetDir === options.sourceDir
+      ? source
+      : path.join(
+          targetDir,
+          `${new Date().toISOString().replace(/[:.]/g, "-")}_${targetSessionId}.jsonl`,
+        );
+
+  const tmpFile = `${targetFile}.rewind.tmp`;
+  await fs.writeFile(tmpFile, `${kept.join("\n")}\n`, "utf8");
+  await fs.rename(tmpFile, targetFile);
+  return {
+    rewound: cutFound || droppedEntries > 0,
+    sessionFile: targetFile,
+    keptEntries: kept.length,
+    droppedEntries,
+    preservedReadPrefix: readPrefixMessages > 0,
+  };
 }
 
 function isUserMessage(entry: Record<string, unknown>): boolean {

@@ -11,6 +11,7 @@ import type {
   ProviderProtocol,
 } from "../shared/contracts.js";
 import { contextWindowOf } from "../shared/contracts.js";
+import { SHELL_GUARD_EXTENSION_SOURCE } from "./aitl/shell-guard.js";
 import { scrubbedEnv } from "./child-environment.js";
 import {
   type ExecutionMode,
@@ -138,6 +139,31 @@ export interface EngineAdapterOptions {
    * per-run loopback endpoint started by `startMcpToolEndpoint`.
    */
   mcpTools?: Pick<McpToolEndpoint, "url" | "token" | "tools" | "busy">;
+  /**
+   * Optional AITL L0 runtime guard injected into `tsunami-permissions.mjs`:
+   * enforces 3-tier RBAC hard write-ban, exclusive path leases, shared manifest
+   * redirect to `aitl_reg_intent`, dual-platform shell side-channel blocking,
+   * in-flight freeze flag, and fail-closed write-before-mutate CoW snapshots.
+   */
+  aitlGuard?: EngineAitlGuardOptions;
+}
+
+export interface EngineAitlGuardOptions {
+  runId: string;
+  teamId?: string;
+  taskId?: string;
+  attempt?: number;
+  tier: 0 | 1 | 2;
+  role: "chief" | "team_lead" | "worker";
+  isolation: "leased" | "team-worktree";
+  allowPaths: readonly string[];
+  sharedManifests: readonly string[];
+  caseInsensitive: boolean;
+  /** Optional sentinel file whose existence synchronously triggers AITL_PREEMPTED_IN_FLIGHT. */
+  freezeFlagFile?: string;
+  /** Optional loopback Host endpoint invoked before any file mutation to capture CoW snapshot. */
+  snapshotHookUrl?: string;
+  snapshotHookToken?: string;
 }
 
 export interface EngineVaultToolsOptions {
@@ -583,6 +609,84 @@ export class EngineAdapter {
     return response.data;
   }
 
+  /**
+   * Inject an in-flight Tier-1 Supervisor steering message into a running
+   * Engine process via its native `steer` RPC (zero modifications to engine/).
+   */
+  async steer(
+    message: string,
+    timeoutMs = this.options.commandTimeoutMs,
+  ): Promise<boolean> {
+    if (!this.process || this.process.exitCode !== null) return false;
+    const response = await this.sendCommand(
+      { type: "steer", message },
+      timeoutMs,
+    );
+    return response.success === true;
+  }
+
+  /** Clear queued steering / follow-up messages via native `clear_queue` RPC. */
+  async clearQueue(
+    timeoutMs = this.options.commandTimeoutMs,
+  ): Promise<{ steering: string[]; followUp: string[] } | undefined> {
+    if (!this.process || this.process.exitCode !== null) return undefined;
+    const response = await this.sendCommand({ type: "clear_queue" }, timeoutMs);
+    if (response.success !== true || !isRecord(response.data)) return undefined;
+    const steering = Array.isArray(response.data.steering)
+      ? response.data.steering.filter((s): s is string => typeof s === "string")
+      : [];
+    const followUp = Array.isArray(response.data.followUp)
+      ? response.data.followUp.filter((s): s is string => typeof s === "string")
+      : [];
+    return { steering, followUp };
+  }
+
+  /** Read structured Engine session entries via native `get_entries` RPC. */
+  async getEntries(
+    since?: string,
+    timeoutMs = this.options.commandTimeoutMs,
+  ): Promise<EngineJsonRecord[]> {
+    if (!this.process || this.process.exitCode !== null) return [];
+    const response = await this.sendCommand(
+      { type: "get_entries", ...(since ? { since } : {}) },
+      timeoutMs,
+    );
+    if (
+      response.success !== true ||
+      !isRecord(response.data) ||
+      !Array.isArray(response.data.entries)
+    )
+      return [];
+    return response.data.entries.filter(isRecord);
+  }
+
+  /** Fork Engine's live session at a specific entry ID via native `fork` RPC. */
+  async forkSession(
+    entryId: string,
+    timeoutMs = this.options.commandTimeoutMs,
+  ): Promise<EngineJsonRecord | undefined> {
+    if (!this.process || this.process.exitCode !== null) return undefined;
+    const response = await this.sendCommand(
+      { type: "fork", entryId },
+      timeoutMs,
+    );
+    if (response.success !== true) return undefined;
+    return isRecord(response.data) ? response.data : {};
+  }
+
+  /** Switch Engine to another persisted session JSONL via native `switch_session` RPC. */
+  async switchSession(
+    sessionPath: string,
+    timeoutMs = this.options.commandTimeoutMs,
+  ): Promise<boolean> {
+    if (!this.process || this.process.exitCode !== null) return false;
+    const response = await this.sendCommand(
+      { type: "switch_session", sessionPath },
+      timeoutMs,
+    );
+    return response.success === true;
+  }
+
   /** A read-only (plan) run gets those of them that READ_ONLY_TOOL_NAMES lists. */
   private hasMcpTools(): boolean {
     return (
@@ -844,6 +948,9 @@ export class EngineAdapter {
         mutatingVaultTools: this.options.vaultTools
           ? mutatingVaultTools(this.options.vaultTools.config)
           : [],
+        ...(this.options.aitlGuard
+          ? { aitlGuard: this.options.aitlGuard }
+          : {}),
       }),
       "utf8",
     );
@@ -1600,6 +1707,8 @@ interface PermissionExtensionOptions {
    * so shell tools spawned by Engine never inherit it.
    */
   apiKeyProviderId?: string;
+  /** Optional AITL 3-Tier L0 runtime guard configuration. */
+  aitlGuard?: EngineAitlGuardOptions;
 }
 
 /**
@@ -1631,6 +1740,7 @@ const MODE = ${mode};
 const VAULT_MUTATIONS = ${vaultMutations};
 const READ_ONLY_TOOLS = ${readOnlyTools};
 const ALLOWED_TOOLS = ${JSON.stringify(options.allowedTools ?? null)};
+const AITL_GUARD = ${JSON.stringify(options.aitlGuard ?? null)};
 const API_KEY_PROVIDER = ${JSON.stringify(options.apiKeyProviderId ?? null)};
 // Captured once at load, then scrubbed: tool subprocesses copy process.env.
 const API_KEY = process.env[${JSON.stringify(API_KEY_ENV)}];
@@ -1644,6 +1754,122 @@ export function escapeConfigLiteral(value) {
 }
 
 ${PATH_PERMISSION_SOURCE}
+
+${SHELL_GUARD_EXTENSION_SOURCE}
+
+const AITL_FILE_WRITE_TOOLS = ["write", "edit", "write_file"];
+
+function aitlNormRel(rel) {
+  return String(rel || "").normalize("NFC").replaceAll("\\\\", "/").replace(/^\\.\\/+/, "").replace(/^\\/+/, "").replace(/\\/{2,}/g, "/").replace(/\\/+$/, "");
+}
+
+function aitlGlobToRegExp(pat, ci) {
+  let rx = "^";
+  let i = 0;
+  while (i < pat.length) {
+    const ch = pat[i];
+    if (ch === "*") {
+      if (pat[i + 1] === "*") {
+        if (pat[i + 2] === "/") { rx += "(?:.*/)?"; i += 3; continue; }
+        rx += ".*"; i += 2; continue;
+      }
+      rx += "[^/]*"; i += 1; continue;
+    }
+    if (ch === "?") { rx += "[^/]"; i += 1; continue; }
+    rx += "\\\\^$.|+()[]{}".includes(ch) ? "\\\\" + ch : ch;
+    i += 1;
+  }
+  rx += "$";
+  return new RegExp(rx, ci ? "i" : "");
+}
+
+function aitlMatchesAny(rel, patterns, ci) {
+  const norm = aitlNormRel(rel);
+  for (const raw of patterns || []) {
+    const pat = aitlNormRel(raw);
+    if (!pat) continue;
+    if (pat === "*" || pat === "**") return true;
+    if (!pat.includes("*") && !pat.includes("?")) {
+      if ((ci ? norm.toLowerCase() : norm) === (ci ? pat.toLowerCase() : pat)) return true;
+    } else if (aitlGlobToRegExp(pat, ci).test(norm)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function checkAitlGuardSync(current) {
+  if (!AITL_GUARD) return undefined;
+  if (AITL_GUARD.freezeFlagFile && existsSync(AITL_GUARD.freezeFlagFile)) {
+    return { block: true, reason: "AITL_PREEMPTED_IN_FLIGHT: worker frozen by supervisor preemption." };
+  }
+  const name = current.name;
+  const isWriteTool = AITL_FILE_WRITE_TOOLS.includes(name);
+  const isShellTool = SHELL_TOOLS.includes(name);
+
+  if (AITL_GUARD.tier < 2) {
+    if (isWriteTool) {
+      return { block: true, reason: "AITL_L0_RBAC_DENIED: Depth-" + AITL_GUARD.tier + " (" + AITL_GUARD.role + ") is forbidden from mutating workspace files (" + name + ")." };
+    }
+    if (isShellTool) {
+      const cmd = current.input.command ?? current.input.cmd ?? "";
+      const err = checkAitlShellCommand(cmd, AITL_GUARD.tier);
+      if (err) return { block: true, reason: "AITL_L0_SHELL_DENIED: " + err };
+    }
+    return undefined;
+  }
+
+  // Depth 2 Worker L0 guards
+  if (isShellTool) {
+    const cmd = current.input.command ?? current.input.cmd ?? "";
+    const err = checkAitlShellCommand(cmd, 2);
+    if (err) return { block: true, reason: "AITL_L0_SHELL_DENIED: " + err };
+  }
+
+  if (isWriteTool) {
+    if (!current.target) {
+      return { block: true, reason: "AITL_L0_LEASE_DENIED: cannot resolve canonical write target." };
+    }
+    const rootReal = realPath(ROOT);
+    let place;
+    try {
+      place = physicalPath(current.target);
+    } catch {
+      return { block: true, reason: "AITL_L0_LEASE_DENIED: cannot resolve canonical write target." };
+    }
+    if (!contained(rootReal, place)) {
+      return { block: true, reason: "AITL_L0_LEASE_DENIED: write target escapes leased workspace root." };
+    }
+    const relRaw = path.relative(rootReal, place);
+    if (!relRaw) {
+      return { block: true, reason: "AITL_L0_LEASE_DENIED: write target must reference a file inside the workspace." };
+    }
+    // Walk both typed path segments (under ROOT) and canonical segments to catch symlinks even when pointing inside ROOT.
+    const typedRel = path.relative(path.resolve(ROOT), path.resolve(ROOT, current.target));
+    const walkRel = !typedRel.startsWith("..") && !path.isAbsolute(typedRel) ? typedRel : relRaw;
+    let cursor = rootReal;
+    for (const seg of walkRel.split(path.sep).filter(Boolean)) {
+      cursor = path.join(cursor, seg);
+      try {
+        if (lstatSync(cursor).isSymbolicLink()) {
+          return { block: true, reason: "AITL_L0_SYMLINK_DENIED: symbolic link traversal is blocked for leased writes." };
+        }
+      } catch (e) {
+        if (e && e.code === "ENOENT") break;
+        return { block: true, reason: "AITL_L0_LEASE_DENIED: cannot inspect path safety." };
+      }
+    }
+    const rel = aitlNormRel(relRaw);
+    if (aitlMatchesAny(rel, AITL_GUARD.sharedManifests, Boolean(AITL_GUARD.caseInsensitive))) {
+      return { block: true, reason: "AITL_L0_MANIFEST_REDIRECT: " + rel + " is a shared manifest; submit changes via aitl_reg_intent instead of direct edits." };
+    }
+    if (!aitlMatchesAny(rel, AITL_GUARD.allowPaths, Boolean(AITL_GUARD.caseInsensitive))) {
+      return { block: true, reason: "AITL_L0_LEASE_DENIED: " + rel + " is outside your exclusive Path Lease (" + (AITL_GUARD.allowPaths || []).join(", ") + ")." };
+    }
+    return { needsCowSnapshot: true, relPath: rel };
+  }
+  return undefined;
+}
 
 // Command words are matched at the start of the command or after a shell
 // separator (; & | newline, subshell/grouping openers), ignoring whitespace.
@@ -1720,13 +1946,42 @@ export default function tsunamiPermissionExtension(engine) {
       return { block: true, reason: "Plan mode is read-only; " + current.name + " is not available until the plan is executed." };
     }
     if (current.invalid) return { block: true, reason: current.invalid };
-    const allow = () => {
-      if (!current.enginePath) return;
+    const aitlVerdict = checkAitlGuardSync(current);
+    if (aitlVerdict?.block) return { block: true, reason: aitlVerdict.reason };
+    const allow = async () => {
+      if (aitlVerdict?.needsCowSnapshot && AITL_GUARD?.snapshotHookUrl) {
+        try {
+          const res = await fetch(AITL_GUARD.snapshotHookUrl, {
+            method: "POST",
+            headers: {
+              "content-type": "application/json",
+              ...(AITL_GUARD.snapshotHookToken ? { authorization: "Bearer " + AITL_GUARD.snapshotHookToken } : {}),
+            },
+            body: JSON.stringify({
+              runId: AITL_GUARD.runId,
+              teamId: AITL_GUARD.teamId,
+              taskId: AITL_GUARD.taskId,
+              attempt: AITL_GUARD.attempt ?? 1,
+              relPath: aitlVerdict.relPath,
+              toolName: current.name,
+              toolCallId: event.toolCallId,
+            }),
+          });
+          if (!res.ok) {
+            const detail = await res.text().catch(() => "");
+            return { block: true, reason: detail || "AITL_L0_COW_FAILED: Host refused pre-mutation CoW snapshot." };
+          }
+        } catch (err) {
+          return { block: true, reason: "AITL_L0_COW_FAILED: Could not capture write-before-mutate snapshot (" + (err?.message || String(err)) + ")." };
+        }
+      }
+      if (!current.enginePath) return undefined;
       const typed = event.input.path;
       redirected.set(event.toolCallId, [current.enginePath, path.isAbsolute(typed) ? current.target : path.relative(ROOT, current.target) || "."]);
       event.input.path = current.enginePath;
+      return undefined;
     };
-    if (!current.needsApproval) return allow();
+    if (!current.needsApproval) return await allow();
     if (!ctx.hasUI) return { block: true, terminate: true, reason: "TSUNAMI cannot approve this operation while the UI is unavailable." };
     const request = JSON.stringify({ tool: current.name, args: current.input, risk: current.risk });
     try {
@@ -1735,7 +1990,7 @@ export default function tsunamiPermissionExtension(engine) {
     } catch {
       return { block: true, terminate: true, reason: "TSUNAMI could not obtain approval; the operation was blocked." };
     }
-    allow();
+    return await allow();
   });
   const redirected = new Map();
   engine.on("tool_result", (event) => {

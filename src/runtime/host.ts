@@ -7,6 +7,7 @@ import net, { type Socket } from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { setGlobalDispatcher } from "undici";
+import type { AitlStartSwarmInput } from "../shared/aitl-contracts.js";
 import type {
   AgentMode,
   HostMethod,
@@ -36,6 +37,7 @@ import type {
   SciReviewProposal,
 } from "../shared/sci-contracts.js";
 import { AgentEngine, type ApprovalRequest } from "./agent-engine.js";
+import { AitlSupervisorService } from "./aitl/supervisor.js";
 import { AttachmentService, resolveMessageImages } from "./attachments.js";
 import { type BrowserActionInput, BrowserManager } from "./browser.js";
 import { readSessionContextUsage } from "./context-meter.js";
@@ -335,6 +337,15 @@ const HOST_METHODS = [
   "runMultiAgent",
   "mergeAgent",
   "discardAgent",
+  "aitlListRuns",
+  "aitlSnapshot",
+  "aitlTaskDiff",
+  "aitlStartSwarm",
+  "aitlCancelRun",
+  "aitlHumanPreempt",
+  "aitlHumanTeamControl",
+  "aitlHumanResolveBreaker",
+  "aitlHumanDecideRfc",
   "resumeRun",
   "hostStatus",
   "shutdownHost",
@@ -442,6 +453,7 @@ export class RuntimeHost {
   private readonly interactions: InteractionService;
   private readonly coordinator: MultiAgentCoordinator;
   private readonly subagents: SubagentService;
+  private readonly aitl: AitlSupervisorService;
   private subagentRunner?: AgentEngine;
   private readonly updates: UpdateManager;
   private readonly diagnostics: DiagnosticsService;
@@ -568,6 +580,40 @@ export class RuntimeHost {
           return { runId: run.id };
         },
         abort: (runId) => this.subagentEngine().abort(runId),
+      },
+      emit: (event) => this.emit(event),
+    });
+    this.aitl = new AitlSupervisorService({
+      runtimeStore: this.store,
+      dataDir,
+      vault: this.vault,
+      goals: this.goals,
+      sciRuntime: this.sci,
+      driver: {
+        start: ({
+          sessionId,
+          prompt,
+          permissionMode,
+          overrides,
+          providerId,
+        }) => {
+          const engine = this.subagentEngine();
+          const run = engine.start(
+            sessionId,
+            prompt,
+            "execute",
+            permissionMode,
+            providerId,
+            undefined,
+            overrides,
+          );
+          this.activeAgents.set(run.id, engine);
+          return { runId: run.id };
+        },
+        abort: (runId) => this.subagentEngine().abort(runId),
+        steer: (runId, message) =>
+          this.subagentEngine().steerRun(runId, message),
+        getEntries: (runId) => this.subagentEngine().getRunEngineEntries(runId),
       },
       emit: (event) => this.emit(event),
     });
@@ -799,6 +845,7 @@ export class RuntimeHost {
         engine.resume(runId);
         this.activeAgents.set(runId, engine);
       });
+      await this.aitl.recover();
     } catch (error) {
       this.emit({
         type: "multi_agent.recovery_failed",
@@ -860,6 +907,7 @@ export class RuntimeHost {
       AgentEngine.drainStore(this.store),
       this.coordinator.shutdown(),
       this.subagents.shutdown(),
+      this.aitl.shutdown(),
     ]);
     await Promise.allSettled([...this.queueDrains.values()]);
     await this.drainTasks();
@@ -2181,6 +2229,82 @@ export class RuntimeHost {
         this.subagentIdParam(params),
         true,
       );
+    if (method === "aitlListRuns")
+      return this.aitl.store.listRuns(optionalString(params, "projectId"));
+    if (method === "aitlSnapshot")
+      return this.aitl.store.getSnapshot(stringParam(params, "runId"));
+    if (method === "aitlTaskDiff")
+      return this.aitl.getTaskAttemptDiff(
+        stringParam(params, "runId"),
+        stringParam(params, "taskId"),
+      );
+    if (method === "aitlStartSwarm") {
+      const startInput = params as unknown as AitlStartSwarmInput;
+      return this.aitl.startSwarm({
+        projectId: stringParam(params, "projectId"),
+        rootSessionId: optionalString(params, "rootSessionId"),
+        goalId: optionalString(params, "goalId"),
+        reportId: optionalString(params, "reportId"),
+        objective: stringParam(params, "objective"),
+        domain: startInput.domain === "sci" ? "sci" : "code",
+        isolation:
+          startInput.isolation === "team-worktree" ? "team-worktree" : "leased",
+        ...(typeof startInput.maxRetriesN === "number"
+          ? { maxRetriesN: startInput.maxRetriesN }
+          : {}),
+        ...(typeof startInput.maxRedecomposeDepthD === "number"
+          ? { maxRedecomposeDepthD: startInput.maxRedecomposeDepthD }
+          : {}),
+        ...(typeof startInput.poisoningThresholdDStar === "number"
+          ? { poisoningThresholdDStar: startInput.poisoningThresholdDStar }
+          : {}),
+        ...(Array.isArray(startInput.contracts)
+          ? { contracts: startInput.contracts }
+          : {}),
+        ...(Array.isArray(startInput.teams) ? { teams: startInput.teams } : {}),
+        autoExecute: startInput.autoExecute === true,
+      });
+    }
+    if (method === "aitlCancelRun")
+      return this.aitl.cancelRun(stringParam(params, "runId"));
+    if (method === "aitlHumanPreempt")
+      return this.aitl.humanPreempt({
+        runId: stringParam(params, "runId"),
+        taskId: stringParam(params, "taskId"),
+        mode: params.mode === "rewind" ? "rewind" : "steer",
+        message: stringParam(params, "message"),
+        actor: optionalString(params, "actor"),
+      });
+    if (method === "aitlHumanTeamControl")
+      return this.aitl.humanTeamControl({
+        runId: stringParam(params, "runId"),
+        teamId: stringParam(params, "teamId"),
+        action: params.action === "pause" ? "pause" : "resume",
+      });
+    if (method === "aitlHumanResolveBreaker")
+      return this.aitl.humanResolveBreaker({
+        runId: stringParam(params, "runId"),
+        taskId: stringParam(params, "taskId"),
+        action:
+          params.action === "redecompose"
+            ? "redecompose"
+            : params.action === "cancel"
+              ? "cancel"
+              : "reset_retries",
+        guidance: optionalString(params, "guidance"),
+        children: Array.isArray(params.children)
+          ? (params.children as Parameters<
+              AitlSupervisorService["humanResolveBreaker"]
+            >[0]["children"])
+          : undefined,
+        actor: optionalString(params, "actor"),
+      });
+    if (method === "aitlHumanDecideRfc")
+      return this.aitl.decideRfc({
+        rfcId: stringParam(params, "rfcId"),
+        approve: params.approve === true,
+        actorNote: optionalString(params, "actor") ?? "desktop-user",
+      });
     if (method === "pickProject") return undefined;
     throw new Error(`Unsupported host method: ${method}`);
   }
@@ -6821,6 +6945,44 @@ function validateParams(
       requireString("parentSessionId");
       if (params.agentId === undefined) requireString("childSessionId");
       else requireString("agentId");
+      return;
+    case "aitlListRuns":
+      if (params.projectId !== undefined) requireString("projectId");
+      return;
+    case "aitlSnapshot":
+    case "aitlCancelRun":
+      requireString("runId");
+      return;
+    case "aitlTaskDiff":
+      requireString("runId");
+      requireString("taskId");
+      return;
+    case "aitlStartSwarm":
+      requireString("projectId");
+      requireString("objective");
+      optionalEnum("domain", ["code", "sci"]);
+      optionalEnum("isolation", ["leased", "team-worktree"]);
+      return;
+    case "aitlHumanPreempt":
+      requireString("runId");
+      requireString("taskId");
+      requireString("message");
+      optionalEnum("mode", ["steer", "rewind"]);
+      return;
+    case "aitlHumanTeamControl":
+      requireString("runId");
+      requireString("teamId");
+      optionalEnum("action", ["pause", "resume"]);
+      return;
+    case "aitlHumanResolveBreaker":
+      requireString("runId");
+      requireString("taskId");
+      optionalEnum("action", ["reset_retries", "redecompose", "cancel"]);
+      return;
+    case "aitlHumanDecideRfc":
+      requireString("rfcId");
+      if (typeof params.approve !== "boolean")
+        throw new Error("Invalid parameter: approve must be boolean");
       return;
     default:
       return;

@@ -308,6 +308,53 @@ export function resolveDockReveal(
     };
   }
 
+  if (event.type === "aitl.run.started") {
+    return {
+      panel: "swarm",
+      autoOpen: true,
+      activityKind: "running",
+      preferredWidth: 520,
+      reasonZh: "已启动 3-Tier AITL 多组编排，展开三层黑板控制台",
+      reasonEn: "3-Tier AITL Swarm started — opened Blackboard console",
+    };
+  }
+
+  if (
+    event.type === "aitl.circuit_breaker.tripped" ||
+    event.type === "aitl.hitl.required"
+  ) {
+    return {
+      panel: "swarm",
+      autoOpen: true,
+      activityKind: "attention",
+      preferredWidth: 520,
+      reasonZh: "AITL 局部熔断器触发，需要查看或人工介入",
+      reasonEn: "AITL local circuit breaker tripped — attention required",
+    };
+  }
+
+  if (
+    event.type === "aitl.rfc.proposed" ||
+    event.type === "aitl.intervention" ||
+    event.type === "aitl.task.completed"
+  ) {
+    return {
+      panel: "swarm",
+      autoOpen: event.type === "aitl.rfc.proposed",
+      activityKind:
+        event.type === "aitl.rfc.proposed" ? "attention" : "updated",
+      preferredWidth: 520,
+      reasonZh:
+        event.type === "aitl.rfc.proposed"
+          ? "收到新的契约 CAS-RFC 提案"
+          : "AITL 三层黑板状态已更新",
+      reasonEn:
+        event.type === "aitl.rfc.proposed"
+          ? "New contract CAS-RFC proposal received"
+          : "AITL Blackboard updated",
+    };
+  }
+
   if (event.type === "multi_agent.started") {
     return {
       panel: "agents",

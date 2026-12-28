@@ -59,7 +59,8 @@ export type AppIconName =
   | "shieldCheck"
   | "fileText"
   | "maximize"
-  | "printer";
+  | "printer"
+  | "layers";
 
 // SVG paths sourced from the official Lucide icon set; see the bundled license.
 const iconPaths: Record<AppIconName, ReactNode> = {
@@ -353,6 +354,13 @@ const iconPaths: Record<AppIconName, ReactNode> = {
       <polyline points="6 9 6 2 18 2 18 9" />
       <path d="M6 18H4a2 2 0 0 1-2-2v-5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2h-2" />
       <rect width="12" height="8" x="6" y="14" />
+    </>
+  ),
+  layers: (
+    <>
+      <polygon points="12 2 2 7 12 12 22 7 12 2" />
+      <polyline points="2 12 12 17 22 12" />
+      <polyline points="2 17 12 22 22 17" />
     </>
   ),
 };

@@ -32,6 +32,16 @@ export const SLASH_COMMANDS: readonly SlashCommand[] = [
     group: "action",
   },
   {
+    id: "swarm",
+    name: "swarm",
+    aliases: ["team", "aitl"],
+    label: {
+      "zh-CN": "启动 3-Tier AITL 多组蜂群编排",
+      "en-US": "Launch 3-Tier AITL multi-team swarm",
+    },
+    group: "action",
+  },
+  {
     id: "plan",
     name: "plan",
     label: { "zh-CN": "切换到计划模式", "en-US": "Switch to plan mode" },
@@ -222,6 +232,28 @@ export function parseModePrompt(
   );
   const mode = AGENT_MODES.find((item) => item === command?.id);
   return mode && { mode, prompt };
+}
+
+/**
+ * Parse an explicit `/swarm <objective>` (or `/team` / `/aitl`) invocation so
+ * users can kick off 3-Tier AITL directly from the composer while leaving
+ * Plan / Execute / single-question Solve untouched.
+ */
+export function parseSwarmPrompt(
+  input: string,
+): { objective: string; domain?: "code" | "sci" } | undefined {
+  const trimmed = input.trim();
+  const match = /^\/(swarm|team|aitl)(?![!-~])\s*([\s\S]*)$/i.exec(trimmed);
+  if (!match) return undefined;
+  const rest = (match[2] ?? "").trim();
+  if (!rest) return { objective: "" };
+  const sciHint = /^--sci\b\s*/i.test(rest);
+  const codeHint = /^--code\b\s*/i.test(rest);
+  const objective = rest.replace(/^--(?:sci|code)\b\s*/i, "").trim();
+  return {
+    objective,
+    ...(sciHint ? { domain: "sci" } : codeHint ? { domain: "code" } : {}),
+  };
 }
 
 /** Does every character of query appear in order inside value? */

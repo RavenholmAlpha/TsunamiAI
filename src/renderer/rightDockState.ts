@@ -9,6 +9,7 @@ export const DOCK_PANEL_ORDER = [
   "terminal",
   "changes",
   "artifacts",
+  "swarm",
   "agents",
   "runs",
   "pull-requests",
@@ -16,7 +17,7 @@ export const DOCK_PANEL_ORDER = [
 
 export const DOCK_RAIL_DIVIDER_BEFORE: ReadonlySet<DockPanelId> = new Set([
   "browser",
-  "agents",
+  "swarm",
 ]);
 
 export type DockPanelId = (typeof DOCK_PANEL_ORDER)[number];
@@ -27,7 +28,8 @@ export const DOCK_MIN_WIDTH = 280;
 export function dockMaxWidth(panel: DockPanelId | undefined): number {
   if (panel === "files") return 1400;
   if (panel === "report") return 1280;
-  if (panel === "literature" || panel === "compute") return 1100;
+  if (panel === "literature" || panel === "compute" || panel === "swarm")
+    return 1100;
   return 720;
 }
 
@@ -79,6 +81,7 @@ export function dockPanelLabel(
       changes: "变更",
       "pull-requests": "拉取请求",
       runs: "运行详情",
+      swarm: "AITL 蜂群",
       agents: "子代理",
       artifacts: "工件",
     }[panel];
@@ -95,6 +98,7 @@ export function dockPanelLabel(
     changes: "Changes",
     "pull-requests": "Pull requests",
     runs: "Run details",
+    swarm: "AITL Swarm",
     agents: "Sub-agents",
     artifacts: "Artifacts",
   }[panel];

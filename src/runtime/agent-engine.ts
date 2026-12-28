@@ -22,6 +22,7 @@ import {
 import {
   EngineAdapter,
   type EngineAdapterEvent,
+  type EngineAitlGuardOptions,
   type EngineToolExecutionEvent,
 } from "./engine-adapter.js";
 import {
@@ -87,10 +88,32 @@ import {
 import { parentProjectIdFromRoot } from "./workstations.js";
 
 export type AgentEventSink = (event: RunEvent) => void;
-/** Per-run restrictions layered on top of the mode, e.g. for sub-agents. */
+/** Per-run restrictions layered on top of the mode, e.g. for sub-agents or AITL tiers. */
 export interface RunOverrides {
   readOnly?: boolean;
   allowedTools?: readonly string[];
+  /** Optional AITL L0 guard (RBAC write-ban, path leases, shell guard, CoW snapshot hook). */
+  aitlGuard?: EngineAitlGuardOptions;
+  /** Optional tier-restricted AITL blackboard tool provider (not serialized to SQLite). */
+  aitlTools?: McpAgentToolProvider;
+  /** Optional working directory override (e.g. Team-Worktree mode). */
+  cwdOverride?: string;
+  /** Optional async observer for AITL L1 tool_execution_end funnel. */
+  onToolExecutionEnd?: (event: {
+    runId: string;
+    sessionId: string;
+    toolCallId?: string;
+    toolName: string;
+    args?: unknown;
+    resultText: string;
+    isError: boolean;
+  }) => void;
+  /** Optional hook invoked when a run settles with assistant text (AITL turn-stopping guard). */
+  onTurnSettled?: (event: {
+    runId: string;
+    sessionId: string;
+    assistantText: string;
+  }) => void;
 }
 
 export interface ApprovalRequest {
@@ -259,6 +282,34 @@ export class AgentEngine {
     this.getGlobalKbRoot = getGlobalKbRoot;
   }
 
+  /**
+   * Deliver an in-flight Tier-1 Supervisor steering prompt to a live Engine
+   * process via its native `steer` RPC (zero modifications to engine/).
+   */
+  async steerRun(runId: string, message: string): Promise<boolean> {
+    const adapter = this.adapters.get(runId);
+    if (!adapter) return false;
+    try {
+      return await adapter.steer(message);
+    } catch {
+      return false;
+    }
+  }
+
+  /** Read structured Engine session entries for a live run (used to record t_bif entry IDs). */
+  async getRunEngineEntries(
+    runId: string,
+    since?: string,
+  ): Promise<Record<string, unknown>[]> {
+    const adapter = this.adapters.get(runId);
+    if (!adapter) return [];
+    try {
+      return await adapter.getEntries(since);
+    } catch {
+      return [];
+    }
+  }
+
   private resolveGlobalKbRoot(): string | undefined {
     if (this.getGlobalKbRoot) return this.getGlobalKbRoot();
     const configured = this.store.getSettings().sciGlobalKbPath?.trim();
@@ -315,12 +366,28 @@ export class AgentEngine {
           provider?.modelId,
           userMessage.id,
         );
+        const persistedOverrides: RunOverrides | undefined = overrides
+          ? {
+              ...(overrides.readOnly !== undefined
+                ? { readOnly: overrides.readOnly }
+                : {}),
+              ...(overrides.allowedTools
+                ? { allowedTools: [...overrides.allowedTools] }
+                : {}),
+              ...(overrides.aitlGuard
+                ? { aitlGuard: overrides.aitlGuard }
+                : {}),
+              ...(overrides.cwdOverride
+                ? { cwdOverride: overrides.cwdOverride }
+                : {}),
+            }
+          : undefined;
         this.store.setRunConfig(queued.id, {
           effectiveConfig,
           mode,
           permissionMode,
           ...(provider ? { providerId: provider.id } : {}),
-          ...(overrides ? { overrides } : {}),
+          ...(persistedOverrides ? { overrides: persistedOverrides } : {}),
         });
         record?.(queued.id);
         return queued;
@@ -1153,6 +1220,11 @@ export class AgentEngine {
     const durationMs = Date.now() - Date.parse(run.startedAt);
     this.store.updateRun(run.id, "succeeded", { tokens, durationMs });
     this.store.setSessionStatus(session.id, "completed");
+    this.runOverrides.get(run.id)?.onTurnSettled?.({
+      runId: run.id,
+      sessionId: session.id,
+      assistantText: finalText,
+    });
     this.fire({
       type: "assistant.final",
       projectId,
@@ -1372,19 +1444,21 @@ export class AgentEngine {
             },
           })
         : undefined;
-    // In plan/readOnly mode only read-only sci_* tools are exposed; external MCP and subagents stay disabled.
+    // In plan/readOnly mode only read-only sci_* tools (plus any tier-restricted AITL tools) are exposed;
+    // external MCP and legacy subagents stay disabled unless explicitly permitted.
     const toolProvider = !provider.capabilities.tools
       ? undefined
       : readOnly
-        ? sciProvider
+        ? composeToolProviders(sciProvider, overrides?.aitlTools)
         : composeToolProviders(
             this.mcpTools,
             sciProvider,
-            this.subagents
+            overrides?.aitlTools,
+            this.subagents && !overrides?.aitlGuard
               ? createSubagentToolProvider(
                   this.subagents,
                   { sessionId: session.id, permissionMode },
-                  cwd,
+                  overrides?.cwdOverride ?? cwd,
                   (request) =>
                     this.approval({ ...request, runId, sessionId: session.id }),
                 )
@@ -1426,10 +1500,12 @@ export class AgentEngine {
     const thinkingLevel: EngineThinkingLevel | undefined =
       configuredThinking === "auto" ? undefined : configuredThinking;
     const contextWindow = contextWindowOf(provider);
+    const effectiveCwd = overrides?.cwdOverride ?? cwd;
     const adapter = new EngineAdapter({
-      projectRoot: cwd,
+      projectRoot: effectiveCwd,
       ...(thinkingLevel ? { thinkingLevel } : {}),
       ...(mcpEndpoint ? { mcpTools: mcpEndpoint } : {}),
+      ...(overrides?.aitlGuard ? { aitlGuard: overrides.aitlGuard } : {}),
       model: {
         protocol: provider.protocol,
         baseUrl: budgetProxy?.baseUrl ?? provider.baseUrl,
@@ -1839,6 +1915,16 @@ export class AgentEngine {
             isError: toolEvent.isError,
             source: "engine",
           },
+        });
+        const startMeta = this.toolStarts.get(evidenceKey);
+        this.runOverrides.get(runId)?.onToolExecutionEnd?.({
+          runId,
+          sessionId,
+          toolCallId: toolEvent.toolCallId,
+          toolName: tool,
+          args: startMeta?.args,
+          resultText: text,
+          isError: Boolean(toolEvent.isError),
         });
       }
       const durable = this.fire({
