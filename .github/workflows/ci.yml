@@ -2,8 +2,10 @@ name: CI
 
 on:
   push:
-    branches: [main, master]
+    branches: [main, master, sci]
   pull_request:
+    branches: [main, master, sci]
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -14,8 +16,13 @@ concurrency:
 
 jobs:
   check:
-    runs-on: windows-latest
-    timeout-minutes: 45
+    name: CI (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
 
@@ -27,6 +34,8 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+          cache: pip
+          cache-dependency-path: python/mathskill/pyproject.toml
 
       - name: Fetch pinned upstreams
         run: node scripts/fetch-upstream.mjs --build
@@ -34,7 +43,7 @@ jobs:
       - name: Install & build Engine workspace
         run: npm --prefix engine ci --ignore-scripts && npm --prefix engine run build:offline
 
-      - name: Install
+      - name: Install dependencies
         run: npm ci
 
       - name: Lint
@@ -46,14 +55,28 @@ jobs:
       - name: Install regression browser
         run: npx playwright install chromium
 
-      - name: Install Python kernel
-        run: python -m venv python/mathskill/.venv && python/mathskill/.venv/Scripts/python.exe -m pip install -e ./python/mathskill
+      - name: Install Python scientific kernel (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          python -m venv python/mathskill/.venv
+          python/mathskill/.venv/Scripts/python.exe -m pip install -e "./python/mathskill[dev]"
+
+      - name: Install Python scientific kernel (macOS/Linux)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          python3 -m venv python/mathskill/.venv
+          python/mathskill/.venv/bin/python -m pip install -e "./python/mathskill[dev]"
+
+      - name: Python kernel tests
+        run: npm run test:python
 
       - name: Build frontend
         run: npm run build:renderer
 
-      - name: Build desktop program and Vault bundle
-        run: npm run build:electron
+      - name: Build desktop program, Vault bundle, and staged Engine
+        run: npm run build:electron && npm run build:engine
 
-      - name: Unit tests
+      - name: Unit and integration tests
         run: npm test

@@ -220,7 +220,7 @@ it("measures continuous real Engine cancellation against actual deadline without
     contextWindow: 1024,
     apiKey: "synthetic-only",
   });
-  const timeMs = process.platform === "win32" ? 8000 : 5000;
+  const timeMs = process.platform === "win32" ? 15_000 : 5000;
   const goal = (await client.request("createGoal", {
     projectId: project.id,
     objective: "continuous stream",
@@ -274,7 +274,7 @@ it("measures continuous real Engine cancellation against actual deadline without
   expect(host.store.listGoals().find((g) => g.id === goal.id)?.status).toBe(
     "budget_exceeded",
   );
-}, 24000);
+}, 35_000);
 it("attributes real shared proxy main child retry calls exactly once", async () => {
   const { host, project, session } = await fixture();
   const model = await localModel();

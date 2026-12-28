@@ -46,7 +46,7 @@ it.each(
     try {
       const snapshot = statusSnapshot(language, status);
       await page.addInitScript(installMaturityFixture, snapshot);
-      await page.goto(url);
+      await page.goto(url, { timeout: 20_000 });
       const center = page.locator(".approval-center");
       await center
         .getByRole("button", {

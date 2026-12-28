@@ -45,7 +45,10 @@ describe("windows of the desktop app", () => {
     env.TSUNAMI_WINDOWS_DATA = path.join(root, "data");
     app = await electron.launch({
       executablePath: createRequire(import.meta.url)("electron") as string,
-      args: [path.resolve("tests/desktop-windows.fixture.cjs")],
+      args: [
+        path.resolve("tests/desktop-windows.fixture.cjs"),
+        `--user-data-dir=${path.join(root, "data")}`,
+      ],
       env,
     });
     main = await app.firstWindow();

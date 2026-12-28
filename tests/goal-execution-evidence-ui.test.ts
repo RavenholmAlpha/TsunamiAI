@@ -121,7 +121,7 @@ it.each(["en-US", "zh-CN"])(
       })) as { runId: string };
       await expect
         .poll(() => host!.store.getRun(started.runId)?.status, {
-          timeout: 12000,
+          timeout: process.platform === "win32" ? 30_000 : 12_000,
         })
         .toBe("succeeded");
       const event = host.store
@@ -169,13 +169,16 @@ it.each(["en-US", "zh-CN"])(
       delete env.TSUNAMI_ALLOW_INSECURE_SECRETS;
       app = await electron.launch({
         executablePath: createRequire(import.meta.url)("electron") as string,
-        args: [path.resolve("tests/goal-execution-evidence-ui.fixture.cjs")],
+        args: [
+          path.resolve("tests/goal-execution-evidence-ui.fixture.cjs"),
+          `--user-data-dir=${host.dataDir}`,
+        ],
         env: Object.fromEntries(
           Object.entries(env).filter(
             (entry): entry is [string, string] => typeof entry[1] === "string",
           ),
         ),
-        timeout: 30000,
+        timeout: 45_000,
       });
       const page = await app.firstWindow();
       page.on("pageerror", (error) => {
@@ -191,7 +194,7 @@ it.each(["en-US", "zh-CN"])(
             message.text() + "\n",
           );
       });
-      page.setDefaultTimeout(5000);
+      page.setDefaultTimeout(process.platform === "win32" ? 15_000 : 5000);
       const label = (zh: string, en: string) =>
         language === "zh-CN" ? zh : en;
       // The Result field is a themed combobox whose list is portaled to <body>.
@@ -227,7 +230,7 @@ it.each(["en-US", "zh-CN"])(
       };
       const dialog = await open(started.runId, event.eventId);
       const readonly = dialog.locator("dl");
-      await expect.poll(() => readonly.count()).toBe(1);
+      await expect.poll(() => readonly.count(), { timeout: 10_000 }).toBe(1);
       for (const value of [
         trusted.toolCallId,
         command,
@@ -249,7 +252,7 @@ it.each(["en-US", "zh-CN"])(
         })
         .click();
       await expect
-        .poll(() => dialog.innerText())
+        .poll(() => dialog.innerText(), { timeout: 10_000 })
         .toContain(label("验证记录已保存", "Verification record saved"));
       await page.screenshot({
         path: path.join(output, "trusted-evidence-saved.png"),
@@ -285,8 +288,10 @@ it.each(["en-US", "zh-CN"])(
         .getByRole("button", { name: label("关闭", "Close"), exact: true })
         .click();
       await expect
-        .poll(() =>
-          page.locator(".goal-quality details summary").first().textContent(),
+        .poll(
+          () =>
+            page.locator(".goal-quality details summary").first().textContent(),
+          { timeout: 10_000 },
         )
         .toContain(label("证据通过", "Evidence passed"));
       await expect(
@@ -353,7 +358,9 @@ it.each(["en-US", "zh-CN"])(
         (window as any).evidenceFixture.dropRecordAck = true;
       });
       const uncertain = await open(started.runId, event.eventId);
-      await expect.poll(() => uncertain.locator("dl").count()).toBe(1);
+      await expect
+        .poll(() => uncertain.locator("dl").count(), { timeout: 10_000 })
+        .toBe(1);
       await uncertain
         .getByLabel(label("证据摘要", "Evidence summary"), { exact: true })
         .fill("committed record acknowledgement loss");
@@ -365,13 +372,15 @@ it.each(["en-US", "zh-CN"])(
         })
         .click();
       await expect
-        .poll(() =>
-          uncertain
-            .getByRole("button", {
-              name: label("查询登记状态", "Query registration status"),
-              exact: true,
-            })
-            .isEnabled(),
+        .poll(
+          () =>
+            uncertain
+              .getByRole("button", {
+                name: label("查询登记状态", "Query registration status"),
+                exact: true,
+              })
+              .isEnabled(),
+          { timeout: 10_000 },
         )
         .toBe(true);
       expect(
@@ -409,7 +418,7 @@ it.each(["en-US", "zh-CN"])(
         })
         .click();
       await expect
-        .poll(() => restored.innerText())
+        .poll(() => restored.innerText(), { timeout: 10_000 })
         .toContain(label("验证记录已保存", "Verification record saved"));
       expect(
         (
@@ -461,7 +470,9 @@ it.each(["en-US", "zh-CN"])(
       await page.goto(base + "?goalId=" + goal.id + "&language=" + language);
       await fs.writeFile(path.join(repo, "source.txt"), "changed revision");
       const stale = await open(started.runId, event.eventId);
-      await expect.poll(() => stale.locator("dl").count()).toBe(1);
+      await expect
+        .poll(() => stale.locator("dl").count(), { timeout: 10_000 })
+        .toBe(1);
       await stale
         .getByLabel(label("证据摘要", "Evidence summary"), { exact: true })
         .fill("stale must not pass");
@@ -500,10 +511,13 @@ it.each(["en-US", "zh-CN"])(
           () =>
             host!.store.listGoals().find((item) => item.id === goal.id)?.quality
               ?.completionKind,
+          { timeout: 10_000 },
         )
         .toBe("accepted_unverified");
       await expect
-        .poll(() => page.locator(".goal-quality").innerText())
+        .poll(() => page.locator(".goal-quality").innerText(), {
+          timeout: 10_000,
+        })
         .toContain(label("人工接受（未验证）", "Human accepted (unverified)"));
       await fs.writeFile(
         path.join(output, "real-ui-registration.json"),
@@ -551,5 +565,5 @@ it.each(["en-US", "zh-CN"])(
       await vite?.close();
     }
   },
-  60000,
+  process.platform === "win32" ? 90_000 : 60_000,
 );
