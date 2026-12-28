@@ -310,18 +310,20 @@ it("aborts outstanding waits on reload and keeps health capacity after cancellat
   ).resolves.toMatchObject({ status: "ready" });
   release.resolve();
   for (let i = 0; i < 40; i++) {
+    release = deferred();
     const outcome = await page.evaluate(async (id) => {
       const c = new AbortController();
       const p = window.tsunami
         .request(
           "runtimeStats",
-          {},
+          { projectId: "hold" },
           { signal: c.signal, requestId: "bounded-" + id },
         )
         .then(() => "resolved", String);
       c.abort();
       return p;
     }, i);
+    release.resolve();
     expect(outcome).toContain("REQUEST_CANCELLED");
   }
   await expect(
