@@ -180,7 +180,7 @@ it.each(
       delete env.TSUNAMI_ALLOW_INSECURE_SECRETS;
       app = await electron.launch({
         executablePath: createRequire(import.meta.url)("electron") as string,
-        args: [entry],
+        args: [entry, "--user-data-dir=" + root],
         env: Object.fromEntries(
           Object.entries(env).filter(
             (entry): entry is [string, string] => typeof entry[1] === "string",

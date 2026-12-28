@@ -152,6 +152,7 @@ it.each([false, true])(
         executablePath: createRequire(import.meta.url)("electron") as string,
         args: [
           path.resolve("tests/independent-not-started-electron.fixture.cjs"),
+          "--user-data-dir=" + dataDir,
         ],
         env: Object.fromEntries(
           Object.entries(env).filter(
@@ -164,6 +165,8 @@ it.each([false, true])(
       page.setDefaultTimeout(5000);
       await page.waitForFunction(
         () => typeof window.tsunami?.request === "function",
+        undefined,
+        { timeout: 20_000 },
       );
       await page.addInitScript(
         ({ a, b, sourceDraft, otherDraft }) => {

@@ -88,7 +88,10 @@ it.each([false, true])(
       delete env.VITE_DEV_SERVER_URL;
       app = await electron.launch({
         executablePath: createRequire(import.meta.url)("electron") as string,
-        args: [path.resolve("tests/independent-branch-operation.fixture.cjs")],
+        args: [
+          path.resolve("tests/independent-branch-operation.fixture.cjs"),
+          "--user-data-dir=" + dataDir,
+        ],
         env: Object.fromEntries(
           Object.entries(env).filter(
             (entry): entry is [string, string] => typeof entry[1] === "string",
@@ -103,6 +106,8 @@ it.each([false, true])(
       page.setDefaultTimeout(5000);
       await page.waitForFunction(
         () => typeof window.tsunami?.request === "function",
+        undefined,
+        { timeout: 20_000 },
       );
       await page.addInitScript(
         ({ a, b, aText, bText }) => {

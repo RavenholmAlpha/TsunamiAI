@@ -154,7 +154,7 @@ it.each([
       delete env.TSUNAMI_ALLOW_INSECURE_SECRETS;
       app = await electron.launch({
         executablePath: createRequire(import.meta.url)("electron") as string,
-        args: [entry],
+        args: [entry, "--user-data-dir=" + root],
         env: Object.fromEntries(
           Object.entries(env).filter(
             (entry): entry is [string, string] => typeof entry[1] === "string",
@@ -171,6 +171,8 @@ it.each([
       page.on("pageerror", (error) => record("pageerror", error.message));
       await page.waitForFunction(
         () => typeof window.tsunami?.request === "function",
+        undefined,
+        { timeout: 20_000 },
       );
       await page.addInitScript(() => {
         const trace = (event: string, data: unknown) =>

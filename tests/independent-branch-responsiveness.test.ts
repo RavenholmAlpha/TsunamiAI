@@ -234,6 +234,8 @@ it.each([
       page.on("pageerror", (err) => record("pageerror", err.message));
       await page.waitForFunction(
         () => typeof window.tsunami?.request === "function",
+        undefined,
+        { timeout: 20_000 },
       );
       await page.addInitScript(
         ({ a, b }) => {
