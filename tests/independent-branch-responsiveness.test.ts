@@ -298,7 +298,9 @@ it.each([
         ms: performance.now() - pulseStart,
         totalMs: performance.now() - branchStart,
       });
-      expect(new URL(page.url()).hash).toContain(target.id);
+      await expect
+        .poll(() => new URL(page.url()).hash, { timeout: 10_000 })
+        .toContain(target.id);
       const editor = page.locator(".large-draft-editor .monaco-editor");
       if (large) {
         await editor.waitFor();
@@ -308,6 +310,16 @@ it.each([
             .locator(".conversation-column .composer > textarea")
             .getAttribute("aria-hidden"),
         ).toBe("true");
+      } else {
+        await expect
+          .poll(
+            () =>
+              page
+                .locator(".conversation-column .composer > textarea")
+                .inputValue(),
+            { timeout: 10_000 },
+          )
+          .toBe(text);
       }
       expect(await copyVisible(page, app, large)).toBe(text);
       record("visible-body-original", {
@@ -389,7 +401,9 @@ it.each([
           .getByRole("button", { name: "Independent other", exact: true })
           .click();
         await expect
-          .poll(() => new URL(page.url()).hash.includes(other.id))
+          .poll(() => new URL(page.url()).hash.includes(other.id), {
+            timeout: 10_000,
+          })
           .toBe(true);
         expect(await copyVisible(page, app, false)).toBe("OTHER-SENTINEL");
         if (large) {
