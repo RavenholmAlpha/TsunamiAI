@@ -149,7 +149,22 @@ async function startHost() {
     timeout: 30_000,
     interval: 100,
   });
-  return { client, lose };
+  const toolStarts = new Map<string, number>();
+  const toolEnds = new Map<string, number>();
+  const deltas = new Map<string, number>();
+  client.onEvent(({ type, runId }) => {
+    if (!runId) return;
+    if (type === "engine.tool_execution_start")
+      toolStarts.set(runId, (toolStarts.get(runId) ?? 0) + 1);
+    else if (type === "engine.tool_execution_end")
+      toolEnds.set(runId, (toolEnds.get(runId) ?? 0) + 1);
+    else if (type === "assistant.delta")
+      deltas.set(runId, (deltas.get(runId) ?? 0) + 1);
+  });
+  const settled = (runId: string) =>
+    (deltas.get(runId) ?? 0) > 0 &&
+    (toolEnds.get(runId) ?? 0) >= (toolStarts.get(runId) ?? 0);
+  return { client, lose, settled };
 }
 
 /** A conversation with the model in a project of its own. */
@@ -315,10 +330,13 @@ it("goes on where the Host was lost, once the model has taken the question up", 
       ? call("write", { path: "notes.md", content: "phase" })
       : undefined,
   );
-  const { client, lose } = await startHost();
+  const { client, lose, settled } = await startHost();
   const { sessionId } = await converse(client, baseUrl);
   const runId = await ask(client, sessionId, question);
-  await vi.waitFor(() => expect(requests).toHaveLength(2), 45_000);
+  await vi.waitFor(
+    () => expect(requests.length === 2 && settled(runId)).toBe(true),
+    45_000,
+  );
   await lose();
   const { client: next } = await startHost();
   await next.request("resumeRun", { runId, note: "The folder is writable." });
@@ -343,7 +361,7 @@ it("asks a question that the version before has resumed without it", async () =>
       ? call("write", { path: "notes.md", content: "Which task?" })
       : undefined,
   );
-  let { client, lose } = await startHost();
+  let { client, lose, settled } = await startHost();
   const { sessionId } = await converse(client, baseUrl);
   const runId = await ask(client, sessionId, question);
   // It did not look for the message of the run, as if there were none.
@@ -351,7 +369,10 @@ it("asks a question that the version before has resumed without it", async () =>
     [1, false],
     [3, true],
   ] as const) {
-    await vi.waitFor(() => expect(requests).toHaveLength(times), 45_000);
+    await vi.waitFor(
+      () => expect(requests.length === times && settled(runId)).toBe(true),
+      45_000,
+    );
     await lose();
     const store = new RuntimeStore(dataDir);
     const [message] = store.listMessages(sessionId);
@@ -359,7 +380,7 @@ it("asks a question that the version before has resumed without it", async () =>
       .prepare("UPDATE runs SET user_message_id = ?")
       .run(known ? message!.id : null);
     store.close();
-    ({ client, lose } = await startHost());
+    ({ client, lose, settled } = await startHost());
     await client.request("resumeRun", { runId });
   }
   await vi.waitFor(() => expect(requests).toHaveLength(4), 45_000);
@@ -398,7 +419,7 @@ it("goes on with the problem and the report of a solve run", async () => {
     { content: "E = n + 1/2" },
   ];
   const { requests, baseUrl } = await model(() => answers.shift());
-  let { client, lose } = await startHost();
+  let { client, lose, settled } = await startHost();
   const { sessionId, rootPath } = await converse(client, baseUrl);
   const reports = () =>
     listSciReports(rootPath)
@@ -406,12 +427,15 @@ it("goes on with the problem and the report of a solve run", async () => {
       .map(({ reportId }) => readSciReport(rootPath, reportId)!);
   const resume = async (runId: string) => {
     await lose();
-    ({ client, lose } = await startHost());
+    ({ client, lose, settled } = await startHost());
     await client.request("resumeRun", { runId });
   };
   /** The last message of the n-th request to the model and of the one after the Host was lost. */
   const told = async (runId: string, n: number) => {
-    await vi.waitFor(() => expect(requests).toHaveLength(n), 45_000);
+    await vi.waitFor(
+      () => expect(requests.length === n && settled(runId)).toBe(true),
+      45_000,
+    );
     await resume(runId);
     await vi.waitFor(() => expect(requests.length).toBeGreaterThan(n), 45_000);
     return requests

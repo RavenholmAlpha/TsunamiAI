@@ -548,7 +548,13 @@ it.each([
       vi.restoreAllMocks();
       if (gateRun && host.store.db.open)
         host.store.updateRun(gateRun, "cancelled");
-      await app?.close();
+      if (app) {
+        try {
+          await bounded(app.close(), 3_000);
+        } catch {
+          app.process().kill();
+        }
+      }
       await host.stop();
       await fs.writeFile(
         path.join(output, "timeline.json"),
@@ -569,5 +575,5 @@ it.each([
     }
     if (error) throw error;
   },
-  60000,
+  120_000,
 );

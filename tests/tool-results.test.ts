@@ -43,6 +43,7 @@ async function fixture(projectName = "project", allowed = false) {
     await fs.mkdtemp(path.join(os.tmpdir(), "ts-")),
   );
   let plan: Call[] = [];
+  let planDelayMs = 0;
   let results: string[] = [];
   /** What the model was sent, request by request. */
   const requests: ModelMessage[][] = [];
@@ -72,14 +73,19 @@ async function fixture(projectName = "project", allowed = false) {
             ],
           }
         : { content: "done" };
-      response.writeHead(200, { "content-type": "text/event-stream" });
-      response.end(
-        `data: ${JSON.stringify({
-          choices: [
-            { index: 0, delta, finish_reason: call ? "tool_calls" : "stop" },
-          ],
-        })}\n\ndata: [DONE]\n\n`,
-      );
+      const reply = () => {
+        if (response.destroyed || response.writableEnded) return;
+        response.writeHead(200, { "content-type": "text/event-stream" });
+        response.end(
+          `data: ${JSON.stringify({
+            choices: [
+              { index: 0, delta, finish_reason: call ? "tool_calls" : "stop" },
+            ],
+          })}\n\ndata: [DONE]\n\n`,
+        );
+      };
+      if (planDelayMs > 0) setTimeout(reply, planDelayMs);
+      else reply();
     });
   });
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
@@ -121,8 +127,9 @@ async function fixture(projectName = "project", allowed = false) {
     permissionMode: "yolo",
   });
   const session = host.store.createSession(projectId, "tools");
-  const willCall = (calls: Call[]) => {
+  const willCall = (calls: Call[], delayMs = 0) => {
     plan = calls;
+    planDelayMs = delayMs;
     results = [];
   };
   /** Let the model make these calls, one after the other, and wait until the run has ended. */
@@ -344,7 +351,12 @@ describe("the end of a run", () => {
             budget: { tokens: 400_000 },
           })
         : {};
-      willCall([{ name: "write", args: { path: "late.md", content: "x" } }]);
+      // Hold the model's tool call past `delay` so abortRun is guaranteed to arrive
+      // before write("late.md") could run on fast CPUs, yet well before the 1.5s check.
+      willCall(
+        [{ name: "write", args: { path: "late.md", content: "x" } }],
+        400,
+      );
       const { runId } = (await client.request("sendMessage", {
         sessionId: session.id,
         prompt: "go",

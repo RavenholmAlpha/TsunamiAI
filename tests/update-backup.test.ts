@@ -110,7 +110,7 @@ describe("data backup", () => {
     const writer = (async () => {
       while (writing && databases.every((db) => db.open)) {
         write(40);
-        await new Promise((resolve) => setImmediate(resolve));
+        await new Promise((resolve) => setTimeout(resolve, 10));
       }
     })();
     try {

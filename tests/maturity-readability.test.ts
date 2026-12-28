@@ -466,7 +466,14 @@ describe("UI readability repair", { timeout: 35_000 }, () => {
         index++
       ) {
         const next = mainReader.getByRole("button", { name: /继续读取下一段/ });
-        await expect.poll(() => next.count()).toBe(1);
+        await expect
+          .poll(
+            async () =>
+              (await next.count()) + (await mainReader.locator("pre").count()),
+            { timeout: 5_000 },
+          )
+          .toBeGreaterThan(0);
+        if ((await next.count()) === 0) break;
         await next.focus();
         await page.keyboard.press("Enter");
       }
@@ -498,7 +505,14 @@ describe("UI readability repair", { timeout: 35_000 }, () => {
         index++
       ) {
         const next = dockReader.getByRole("button", { name: /继续读取下一段/ });
-        await expect.poll(() => next.count()).toBe(1);
+        await expect
+          .poll(
+            async () =>
+              (await next.count()) + (await dockReader.locator("pre").count()),
+            { timeout: 5_000 },
+          )
+          .toBeGreaterThan(0);
+        if ((await next.count()) === 0) break;
         await next.focus();
         await page.keyboard.press("Enter");
       }

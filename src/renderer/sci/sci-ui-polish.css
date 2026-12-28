@@ -142,14 +142,15 @@
 
 @media (max-height: 660px) {
   .conversation-column:has(.approval-dock) .conversation-scroll-wrapper {
-    min-height: 0;
+    min-height: 44px;
   }
   .approval-dock {
-    max-height: min(190px, 34vh);
+    min-height: 112px;
+    max-height: min(140px, 25vh);
     padding: 3px 12px 3px;
   }
   .approval-dock .approval-center {
-    max-height: min(184px, 33vh);
+    max-height: min(134px, 24vh);
   }
   .approval-dock .approval-center .approval-banner {
     padding: 7px 10px;

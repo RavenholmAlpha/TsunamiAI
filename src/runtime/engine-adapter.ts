@@ -713,6 +713,10 @@ export class EngineAdapter {
     this.processExit = new Promise<EngineProcessExitEvent>((resolveExit) => {
       this.resolveProcessExit = resolveExit;
     });
+    child.stdin.on("error", () => {
+      // EPIPE / broken pipe when the Engine exits mid-write is handled via
+      // child exit/error listeners and pending command rejection.
+    });
     child.stdout.on("data", (chunk: Buffer) => this.consumeStdout(chunk));
     child.stdout.on("end", () => this.flushStdout());
     child.stderr.on("data", (chunk: Buffer) => {
@@ -1190,7 +1194,14 @@ export class EngineAdapter {
       };
       this.pending.set(id, pending);
       try {
-        child.stdin.write(`${JSON.stringify(fullCommand)}\n`);
+        child.stdin.write(`${JSON.stringify(fullCommand)}\n`, (error) => {
+          if (!error) return;
+          const active = this.pending.get(id);
+          if (!active) return;
+          clearTimeout(active.timer);
+          this.pending.delete(id);
+          active.reject(error);
+        });
       } catch (error) {
         clearTimeout(pending.timer);
         this.pending.delete(id);

@@ -392,10 +392,13 @@ async function copyEntries(
 /** Copies the data directory while the Host is using it. */
 async function copyRunningData(dataDir: string, target: string): Promise<void> {
   const entries = await userData(dataDir);
-  // SQLite holds Windows byte-range locks on active -shm files, and -wal/-shm
-  // are replaced below by a consistent online SQLite backup anyway.
+  // SQLite holds Windows byte-range locks on active -shm files, and active WAL
+  // databases (plus their -wal/-shm sidecars) are replaced below by a consistent
+  // online SQLite backup rather than copied twice with fs.cp.
   const skipWalSidecars = (source: string) =>
-    !source.endsWith(".db-wal") && !source.endsWith(".db-shm");
+    !source.endsWith(".db-wal") &&
+    !source.endsWith(".db-shm") &&
+    !(source.endsWith(".db") && fsSync.existsSync(`${source}-wal`));
   if (process.platform === "darwin" && entries.length) {
     // Clones the files on APFS, which Node cannot do: a library of several
     // gigabytes takes a second and no disk space. Fall back to a normal copy
