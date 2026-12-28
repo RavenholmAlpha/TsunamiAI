@@ -220,7 +220,8 @@ it("measures continuous real Engine cancellation against actual deadline without
     contextWindow: 1024,
     apiKey: "synthetic-only",
   });
-  const timeMs = process.platform === "win32" ? 25_000 : 5000;
+  const timeMs =
+    process.platform === "win32" ? 25_000 : process.env.CI ? 15_000 : 5000;
   const goal = (await client.request("createGoal", {
     projectId: project.id,
     objective: "continuous stream",

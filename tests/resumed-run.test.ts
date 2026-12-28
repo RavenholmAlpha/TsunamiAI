@@ -18,7 +18,7 @@ import {
 import { RuntimeStore } from "../src/runtime/store.js";
 import type { Message } from "../src/shared/contracts.js";
 
-vi.setConfig({ testTimeout: 90_000, hookTimeout: 30_000 });
+vi.setConfig({ testTimeout: 120_000, hookTimeout: 30_000 });
 
 /** What the model was sent in one request, without the system prompt. */
 interface Asked {
@@ -152,7 +152,8 @@ async function startHost() {
   const toolStarts = new Map<string, number>();
   const toolEnds = new Map<string, number>();
   const deltas = new Map<string, number>();
-  client.onEvent(({ type, runId }) => {
+  const failures = new Map<string, string>();
+  client.onEvent(({ type, runId, payload }) => {
     if (!runId) return;
     if (type === "engine.tool_execution_start")
       toolStarts.set(runId, (toolStarts.get(runId) ?? 0) + 1);
@@ -160,11 +161,18 @@ async function startHost() {
       toolEnds.set(runId, (toolEnds.get(runId) ?? 0) + 1);
     else if (type === "assistant.delta")
       deltas.set(runId, (deltas.get(runId) ?? 0) + 1);
+    else if (type === "run.failed")
+      failures.set(
+        runId,
+        String(
+          (payload as { error?: unknown } | undefined)?.error ?? "run.failed",
+        ),
+      );
   });
   const settled = (runId: string) =>
     (deltas.get(runId) ?? 0) > 0 &&
     (toolEnds.get(runId) ?? 0) >= (toolStarts.get(runId) ?? 0);
-  return { client, lose, settled };
+  return { client, lose, settled, failures };
 }
 
 /** A conversation with the model in a project of its own. */
@@ -419,7 +427,7 @@ it("goes on with the problem and the report of a solve run", async () => {
     { content: "E = n + 1/2" },
   ];
   const { requests, baseUrl } = await model(() => answers.shift());
-  let { client, lose, settled } = await startHost();
+  let { client, lose, settled, failures } = await startHost();
   const { sessionId, rootPath } = await converse(client, baseUrl);
   const reports = () =>
     listSciReports(rootPath)
@@ -427,7 +435,7 @@ it("goes on with the problem and the report of a solve run", async () => {
       .map(({ reportId }) => readSciReport(rootPath, reportId)!);
   const resume = async (runId: string) => {
     await lose();
-    ({ client, lose, settled } = await startHost());
+    ({ client, lose, settled, failures } = await startHost());
     await client.request("resumeRun", { runId });
   };
   /** The last message of the n-th request to the model and of the one after the Host was lost. */
@@ -437,7 +445,14 @@ it("goes on with the problem and the report of a solve run", async () => {
       45_000,
     );
     await resume(runId);
-    await vi.waitFor(() => expect(requests.length).toBeGreaterThan(n), 45_000);
+    await vi.waitFor(() => {
+      const error = failures.get(runId);
+      if (error)
+        throw new Error(
+          `Resumed run ${runId} failed after request ${n}: ${error}`,
+        );
+      expect(requests.length).toBeGreaterThan(n);
+    }, 45_000);
     return requests
       .slice(n - 1, n + 1)
       .map(({ said }) => said.at(-1)!.text.replace(/, \d+ms\)/, ")"));

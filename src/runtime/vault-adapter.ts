@@ -371,6 +371,7 @@ export class VaultAdapter implements MemoryService {
     if (!dbPath || !fs.existsSync(dbPath)) return 0;
     const db = new Database(dbPath);
     try {
+      db.pragma("busy_timeout = 5000");
       const result = db
         .prepare(
           "UPDATE leases SET status = 'expired', released_at = ? WHERE status = 'active' AND expires_at <= ?",
