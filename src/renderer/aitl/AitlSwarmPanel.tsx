@@ -292,7 +292,7 @@ export function AitlSwarmPanel({
               runs.map((r) => (
                 <option key={r.runId} value={r.runId}>
                   [{r.domain.toUpperCase()} · {r.status}]{" "}
-                  {r.objective.slice(0, 42)}
+                  {String(r.objective ?? "").slice(0, 42)}
                 </option>
               ))
             )}
@@ -838,7 +838,7 @@ export function AitlSwarmPanel({
                       </div>
                     )}
                     <pre className="aitl-schema-preview">
-                      {c.spec.schemaText.slice(0, 480)}
+                      {String(c.spec?.schemaText ?? "").slice(0, 480)}
                     </pre>
                   </article>
                 ))

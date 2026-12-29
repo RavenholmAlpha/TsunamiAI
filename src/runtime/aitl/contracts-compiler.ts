@@ -4,7 +4,13 @@ import path from "node:path";
 import type {
   AitlContract,
   AitlContractSpec,
+  AitlDomain,
+  AitlEndpointSpec,
   AitlSciAuditPayload,
+  AitlSciContractSpec,
+  AitlSciIdentityAssertion,
+  AitlSciLimitAssertion,
+  AitlSciSymbolSpec,
 } from "../../shared/aitl-contracts.js";
 
 /**
@@ -21,8 +27,406 @@ export interface SubtypingClassification {
   summary: string;
 }
 
-function normStr(value?: string): string {
-  return (value ?? "").replace(/\s+/g, "").trim();
+function normStr(value?: unknown): string {
+  return String(value ?? "")
+    .replace(/\s+/g, "")
+    .trim();
+}
+
+function asRecord(value: unknown): Record<string, unknown> | undefined {
+  return value && typeof value === "object" && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : undefined;
+}
+
+function toStringList(value: unknown): string[] {
+  if (Array.isArray(value)) {
+    return value
+      .map((item) => (typeof item === "string" ? item.trim() : ""))
+      .filter(Boolean);
+  }
+  if (typeof value === "string" && value.trim()) return [value.trim()];
+  return [];
+}
+
+function normalizeSymbols(raw: unknown): Record<string, AitlSciSymbolSpec> {
+  const out: Record<string, AitlSciSymbolSpec> = {};
+  if (Array.isArray(raw)) {
+    for (const [idx, item] of raw.entries()) {
+      const rec = asRecord(item);
+      if (rec) {
+        const name =
+          String(rec.name ?? rec.symbol ?? rec.id ?? `sym_${idx + 1}`).trim() ||
+          `sym_${idx + 1}`;
+        out[name] = {
+          dimension: String(rec.dimension ?? rec.dim ?? rec.unit ?? "1").trim(),
+          ...(rec.unit ? { unit: String(rec.unit).trim() } : {}),
+          ...(rec.domain ? { domain: String(rec.domain).trim() } : {}),
+          ...(rec.description
+            ? { description: String(rec.description).trim() }
+            : {}),
+        };
+      } else if (typeof item === "string" && item.trim()) {
+        out[item.trim()] = { dimension: "1" };
+      }
+    }
+    return out;
+  }
+  const obj = asRecord(raw);
+  if (!obj) return out;
+  for (const [key, val] of Object.entries(obj)) {
+    if (!key.trim()) continue;
+    const rec = asRecord(val);
+    if (rec) {
+      out[key] = {
+        dimension: String(rec.dimension ?? rec.dim ?? rec.unit ?? "1").trim(),
+        ...(rec.unit ? { unit: String(rec.unit).trim() } : {}),
+        ...(rec.domain ? { domain: String(rec.domain).trim() } : {}),
+        ...(rec.description
+          ? { description: String(rec.description).trim() }
+          : {}),
+      };
+    } else if (typeof val === "string") {
+      out[key] = { dimension: val.trim() || "1" };
+    } else {
+      out[key] = { dimension: "1" };
+    }
+  }
+  return out;
+}
+
+function normalizeDimensionalEquations(
+  raw: unknown,
+): NonNullable<AitlSciContractSpec["dimensionalEquations"]> {
+  const out: NonNullable<AitlSciContractSpec["dimensionalEquations"]> = [];
+  if (Array.isArray(raw)) {
+    for (const [idx, item] of raw.entries()) {
+      if (typeof item === "string" && item.trim()) {
+        out.push({
+          name: `eq_${idx + 1}`,
+          expression: item.trim(),
+          expectedDimension: "1",
+        });
+        continue;
+      }
+      const rec = asRecord(item);
+      if (!rec) continue;
+      const name = String(
+        rec.name ?? rec.id ?? rec.label ?? `eq_${idx + 1}`,
+      ).trim();
+      const expression = String(
+        rec.expression ?? rec.expr ?? rec.equation ?? rec.lhs ?? "",
+      ).trim();
+      const expectedDimension = String(
+        rec.expectedDimension ??
+          rec.expected_dimension ??
+          rec.dimension ??
+          rec.dim ??
+          rec.rhs ??
+          "1",
+      ).trim();
+      if (expression) {
+        out.push({
+          name: name || `eq_${idx + 1}`,
+          expression,
+          expectedDimension: expectedDimension || "1",
+        });
+      }
+    }
+    return out;
+  }
+  const obj = asRecord(raw);
+  if (!obj) return out;
+  for (const [key, val] of Object.entries(obj)) {
+    const rec = asRecord(val);
+    if (rec) {
+      out.push({
+        name: key.trim() || `eq_${out.length + 1}`,
+        expression: String(
+          rec.expression ?? rec.expr ?? rec.equation ?? key,
+        ).trim(),
+        expectedDimension: String(
+          rec.expectedDimension ??
+            rec.expected_dimension ??
+            rec.dimension ??
+            rec.dim ??
+            "1",
+        ).trim(),
+      });
+    } else if (typeof val === "string" && val.trim()) {
+      out.push({
+        name: key.trim() || `eq_${out.length + 1}`,
+        expression: key.trim(),
+        expectedDimension: val.trim(),
+      });
+    }
+  }
+  return out;
+}
+
+function normalizeAsymptoticLimits(raw: unknown): AitlSciLimitAssertion[] {
+  const out: AitlSciLimitAssertion[] = [];
+  const parseArrowKey = (key: string): { variable: string; point: string } => {
+    const arrow = /^([a-zA-Z0-9_\\]+)\s*(?:->|→|to)\s*(.+)$/i.exec(key.trim());
+    if (arrow) {
+      return { variable: arrow[1]!.trim(), point: arrow[2]!.trim() };
+    }
+    return { variable: key.trim() || "x", point: "oo" };
+  };
+
+  if (Array.isArray(raw)) {
+    for (const [idx, item] of raw.entries()) {
+      if (typeof item === "string" && item.trim()) {
+        out.push({
+          expression: item.trim(),
+          variable: `var_${idx + 1}`,
+          point: "oo",
+          expected: "0",
+        });
+        continue;
+      }
+      const rec = asRecord(item);
+      if (!rec) continue;
+      const expression = String(
+        rec.expression ?? rec.expr ?? rec.formula ?? rec.lhs ?? "",
+      ).trim();
+      const variable = String(
+        rec.variable ?? rec.var ?? rec.symbol ?? rec.param ?? `var_${idx + 1}`,
+      ).trim();
+      const point = String(
+        rec.point ?? rec.at ?? rec.limit_point ?? rec.target ?? "oo",
+      ).trim();
+      const expected = String(
+        rec.expected ?? rec.value ?? rec.rhs ?? rec.result ?? "0",
+      ).trim();
+      const tol =
+        typeof rec.tolerance === "number" && Number.isFinite(rec.tolerance)
+          ? rec.tolerance
+          : undefined;
+      if (expression || expected) {
+        out.push({
+          expression: expression || variable,
+          variable: variable || `var_${idx + 1}`,
+          point: point || "oo",
+          expected,
+          ...(tol !== undefined ? { tolerance: tol } : {}),
+        });
+      }
+    }
+    return out;
+  }
+
+  const obj = asRecord(raw);
+  if (!obj) return out;
+  for (const [key, val] of Object.entries(obj)) {
+    const rec = asRecord(val);
+    if (rec) {
+      const parsed = parseArrowKey(key);
+      out.push({
+        expression: String(
+          rec.expression ?? rec.expr ?? rec.formula ?? key,
+        ).trim(),
+        variable: String(rec.variable ?? rec.var ?? parsed.variable).trim(),
+        point: String(rec.point ?? rec.at ?? parsed.point).trim(),
+        expected: String(rec.expected ?? rec.value ?? rec.result ?? "").trim(),
+        ...(typeof rec.tolerance === "number"
+          ? { tolerance: rec.tolerance }
+          : {}),
+      });
+    } else if (typeof val === "string" && val.trim()) {
+      const parsed = parseArrowKey(key);
+      out.push({
+        expression: key.trim(),
+        variable: parsed.variable,
+        point: parsed.point,
+        expected: val.trim(),
+      });
+    }
+  }
+  return out;
+}
+
+function normalizeIdentities(raw: unknown): AitlSciIdentityAssertion[] {
+  const out: AitlSciIdentityAssertion[] = [];
+  if (Array.isArray(raw)) {
+    for (const item of raw) {
+      if (typeof item === "string" && item.trim()) {
+        const parts = item.split(/==|=/);
+        if (parts.length >= 2) {
+          out.push({
+            lhs: parts[0]!.trim(),
+            rhs: parts.slice(1).join("=").trim(),
+          });
+        }
+        continue;
+      }
+      const rec = asRecord(item);
+      if (!rec) continue;
+      const lhs = String(rec.lhs ?? rec.left ?? rec.expression ?? "").trim();
+      const rhs = String(rec.rhs ?? rec.right ?? rec.expected ?? "0").trim();
+      if (lhs) {
+        out.push({
+          lhs,
+          rhs,
+          ...(rec.domain ? { domain: String(rec.domain).trim() } : {}),
+        });
+      }
+    }
+    return out;
+  }
+  const obj = asRecord(raw);
+  if (!obj) return out;
+  for (const [lhs, rhs] of Object.entries(obj)) {
+    if (lhs.trim() && typeof rhs === "string") {
+      out.push({ lhs: lhs.trim(), rhs: rhs.trim() });
+    }
+  }
+  return out;
+}
+
+/**
+ * Coerce any loosely-shaped LLM contract spec payload (missing `schemaText`,
+ * snake_case keys, top-level Sci fields, object-valued limits/equations) into
+ * a canonical, crash-free `AitlContractSpec`.
+ */
+export function normalizeContractSpec(
+  raw: unknown,
+  defaultDomain: AitlDomain = "code",
+): AitlContractSpec {
+  if (typeof raw === "string") {
+    return { domain: defaultDomain, schemaText: raw.trim() };
+  }
+  const obj = asRecord(raw) ?? {};
+  const rawSci = asRecord(obj.sciSpec ?? obj.sci_spec);
+  const hasTopLevelSci = Boolean(
+    obj.metricSignature ??
+      obj.metric_signature ??
+      obj.fourierConvention ??
+      obj.fourier_convention ??
+      obj.symbols ??
+      obj.dimensionalEquations ??
+      obj.dimensional_equations ??
+      obj.asymptoticLimits ??
+      obj.asymptotic_limits ??
+      obj.identities ??
+      obj.variableDomains ??
+      obj.variable_domains,
+  );
+  const domain: AitlDomain =
+    obj.domain === "sci" ||
+    rawSci ||
+    (defaultDomain === "sci" && hasTopLevelSci)
+      ? "sci"
+      : obj.domain === "code"
+        ? "code"
+        : defaultDomain;
+
+  const sciSource = rawSci ?? (hasTopLevelSci ? obj : undefined);
+  let sciSpec: AitlSciContractSpec | undefined;
+  if (sciSource || domain === "sci") {
+    const s = sciSource ?? {};
+    const metric = s.metricSignature ?? s.metric_signature;
+    const fourier = s.fourierConvention ?? s.fourier_convention;
+    const rawDomains = asRecord(s.variableDomains ?? s.variable_domains);
+    const variableDomains = rawDomains
+      ? Object.fromEntries(
+          Object.entries(rawDomains).map(([k, v]) => [k, String(v ?? "")]),
+        )
+      : undefined;
+    const dimEqs = normalizeDimensionalEquations(
+      s.dimensionalEquations ?? s.dimensional_equations,
+    );
+    const limits = normalizeAsymptoticLimits(
+      s.asymptoticLimits ?? s.asymptotic_limits,
+    );
+    const idents = normalizeIdentities(s.identities);
+    const surrogate = s.surrogateExpression ?? s.surrogate_expression;
+    const anchors = toStringList(s.referenceAnchors ?? s.reference_anchors);
+    sciSpec = {
+      symbols: normalizeSymbols(s.symbols),
+      ...(metric ? { metricSignature: String(metric).trim() } : {}),
+      ...(fourier ? { fourierConvention: String(fourier).trim() } : {}),
+      ...(variableDomains && Object.keys(variableDomains).length > 0
+        ? { variableDomains }
+        : {}),
+      ...(dimEqs.length > 0 ? { dimensionalEquations: dimEqs } : {}),
+      ...(limits.length > 0 ? { asymptoticLimits: limits } : {}),
+      ...(idents.length > 0 ? { identities: idents } : {}),
+      ...(surrogate ? { surrogateExpression: String(surrogate).trim() } : {}),
+      ...(anchors.length > 0 ? { referenceAnchors: anchors } : {}),
+    };
+  }
+
+  const requiredFields = toStringList(
+    obj.requiredFields ?? obj.required_fields,
+  );
+  const optionalFields = toStringList(
+    obj.optionalFields ?? obj.optional_fields,
+  );
+  const rawFieldTypes = asRecord(obj.fieldTypes ?? obj.field_types);
+  const fieldTypes = rawFieldTypes
+    ? Object.fromEntries(
+        Object.entries(rawFieldTypes).map(([k, v]) => [k, String(v ?? "any")]),
+      )
+    : undefined;
+  const exports = toStringList(obj.exports);
+  const endpoints: AitlEndpointSpec[] = Array.isArray(obj.endpoints)
+    ? obj.endpoints
+        .map((ep) => asRecord(ep))
+        .filter((ep): ep is Record<string, unknown> => Boolean(ep))
+        .map((ep) => ({
+          method: String(ep.method ?? "GET").toUpperCase(),
+          path: String(ep.path ?? "/"),
+          ...(ep.requestFields || ep.request_fields
+            ? {
+                requestFields: toStringList(
+                  ep.requestFields ?? ep.request_fields,
+                ),
+              }
+            : {}),
+          ...(ep.responseFields || ep.response_fields
+            ? {
+                responseFields: toStringList(
+                  ep.responseFields ?? ep.response_fields,
+                ),
+              }
+            : {}),
+        }))
+    : [];
+
+  const rawSchemaText =
+    obj.schemaText ??
+    obj.schema_text ??
+    obj.schema ??
+    obj.description ??
+    obj.summary;
+  const schemaText =
+    typeof rawSchemaText === "string" && rawSchemaText.trim()
+      ? rawSchemaText.trim()
+      : sciSpec
+        ? JSON.stringify(sciSpec, null, 2)
+        : JSON.stringify(
+            {
+              requiredFields,
+              optionalFields,
+              fieldTypes: fieldTypes ?? {},
+              exports,
+              endpoints,
+            },
+            null,
+            2,
+          );
+
+  return {
+    domain,
+    schemaText,
+    ...(requiredFields.length > 0 ? { requiredFields } : {}),
+    ...(optionalFields.length > 0 ? { optionalFields } : {}),
+    ...(fieldTypes && Object.keys(fieldTypes).length > 0 ? { fieldTypes } : {}),
+    ...(exports.length > 0 ? { exports } : {}),
+    ...(endpoints.length > 0 ? { endpoints } : {}),
+    ...(sciSpec ? { sciSpec } : {}),
+  };
 }
 
 /**
@@ -31,9 +435,17 @@ function normStr(value?: string): string {
  * `BREAKING_CHANGE`, extracting the exact affected slice `breakingFields`.
  */
 export function classifyContractSubtyping(
-  current: AitlContractSpec,
-  next: AitlContractSpec,
+  currentRaw: AitlContractSpec,
+  nextRaw: AitlContractSpec,
 ): SubtypingClassification {
+  const current = normalizeContractSpec(
+    currentRaw,
+    currentRaw?.domain ?? "code",
+  );
+  const next = normalizeContractSpec(
+    nextRaw,
+    nextRaw?.domain ?? current.domain,
+  );
   const breaking = new Set<string>();
 
   if (current.domain !== next.domain) {
@@ -202,8 +614,12 @@ export interface CompiledDualTwins {
   auditArtifactPath?: string;
 }
 
-function safeFileSegment(value: string): string {
-  return value.replace(/[^a-zA-Z0-9_-]+/g, "_");
+function safeFileSegment(value: unknown, fallback = "item"): string {
+  const cleaned = String(value ?? "")
+    .trim()
+    .replace(/[^a-zA-Z0-9_-]+/g, "_")
+    .replace(/^_+|_+$/g, "");
+  return cleaned || fallback;
 }
 
 function defaultMockValueForType(typeStr: string | undefined, field: string) {
@@ -231,9 +647,11 @@ export function compileDualTwins(
   >,
   artifactDir?: string,
 ): CompiledDualTwins {
-  const spec = contract.spec;
+  const spec = normalizeContractSpec(contract.spec, contract.domain);
+  const contractId =
+    String(contract.contractId ?? "contract").trim() || "contract";
   const canonicalPayload = JSON.stringify({
-    contractId: contract.contractId,
+    contractId,
     version: contract.version,
     domain: contract.domain,
     spec,
@@ -284,48 +702,70 @@ export function compileDualTwins(
 
     // Compile deterministic sci_compute Audit_c payloads
     const symbolDims = Object.fromEntries(
-      Object.entries(sci.symbols ?? {}).map(([k, v]) => [k, v.dimension]),
+      Object.entries(sci.symbols ?? {}).map(([k, v]) => [
+        k,
+        String(v?.dimension ?? "1"),
+      ]),
     );
 
-    for (const [idx, eq] of (sci.dimensionalEquations ?? []).entries()) {
+    const dimEquations = Array.isArray(sci.dimensionalEquations)
+      ? sci.dimensionalEquations
+      : [];
+    for (const [idx, eq] of dimEquations.entries()) {
+      const eqName = String(eq?.name ?? `eq_${idx + 1}`);
+      const eqExpr = String(eq?.expression ?? "").trim();
+      const eqDim = String(eq?.expectedDimension ?? "1").trim();
+      if (!eqExpr) continue;
       auditSciPayloads.push({
-        id: `dim_${idx + 1}_${safeFileSegment(eq.name)}`,
+        id: `dim_${idx + 1}_${safeFileSegment(eqName, `eq_${idx + 1}`)}`,
         kind: "dimensional_check",
-        description: `Dimensional homogeneity for ${eq.name}: ${eq.expression} == [${eq.expectedDimension}]`,
+        description: `Dimensional homogeneity for ${eqName}: ${eqExpr} == [${eqDim}]`,
         computeTask: {
           operation: "dimensional_check",
-          expression: eq.expression,
+          expression: eqExpr,
           dimensions: symbolDims,
-          expected_dimension: eq.expectedDimension,
+          expected_dimension: eqDim,
         },
-        expected: eq.expectedDimension,
+        expected: eqDim,
       });
     }
 
-    for (const [idx, lim] of (sci.asymptoticLimits ?? []).entries()) {
+    const asymLimits = Array.isArray(sci.asymptoticLimits)
+      ? sci.asymptoticLimits
+      : [];
+    for (const [idx, lim] of asymLimits.entries()) {
+      const limVar = String(lim?.variable ?? `var_${idx + 1}`);
+      const limExpr = String(lim?.expression ?? "").trim();
+      const limPoint = String(lim?.point ?? "oo").trim();
+      const limExpected = String(lim?.expected ?? "0").trim();
+      if (!limExpr) continue;
       auditSciPayloads.push({
-        id: `limit_${idx + 1}_${safeFileSegment(lim.variable)}`,
+        id: `limit_${idx + 1}_${safeFileSegment(limVar, `var_${idx + 1}`)}`,
         kind: "limit_check",
-        description: `Asymptotic limit ${lim.expression} as ${lim.variable} -> ${lim.point} == ${lim.expected}`,
+        description: `Asymptotic limit ${limExpr} as ${limVar} -> ${limPoint} == ${limExpected}`,
         computeTask: {
           operation: "limit",
-          expression: lim.expression,
-          variable: lim.variable,
-          point: lim.point,
+          expression: limExpr,
+          variable: limVar,
+          point: limPoint,
         },
-        expected: lim.expected,
-        ...(lim.tolerance !== undefined ? { tolerance: lim.tolerance } : {}),
+        expected: limExpected,
+        ...(lim?.tolerance !== undefined ? { tolerance: lim.tolerance } : {}),
       });
     }
 
-    for (const [idx, ident] of (sci.identities ?? []).entries()) {
+    const identities = Array.isArray(sci.identities) ? sci.identities : [];
+    for (const [idx, ident] of identities.entries()) {
+      const lhs = String(ident?.lhs ?? "").trim();
+      const rhs = String(ident?.rhs ?? "0").trim();
+      if (!lhs) continue;
       auditSciPayloads.push({
         id: `identity_${idx + 1}`,
         kind: "identity_check",
-        description: `Identity check: (${ident.lhs}) - (${ident.rhs}) == 0`,
+        description: `Identity check: (${lhs}) - (${rhs}) == 0`,
         computeTask: {
           operation: "simplify",
-          expression: `(${ident.lhs}) - (${ident.rhs})`,
+          expression: `(${lhs}) - (${rhs})`,
         },
         expected: "0",
       });

@@ -30,6 +30,7 @@ import {
 import {
   classifyContractSubtyping,
   compileDualTwins,
+  normalizeContractSpec,
 } from "./contracts-compiler.js";
 import {
   canonicalizeWorkspacePath,
@@ -292,14 +293,15 @@ export class AitlBlackboardStore {
     const run = this.requireRun(params.runId);
     const existing = this.getContract(params.runId, params.contractId);
     const version = params.version ?? (existing ? existing.version + 1 : 1);
-    const domain = params.spec.domain ?? run.domain;
+    const normalizedSpec = normalizeContractSpec(params.spec, run.domain);
+    const domain = normalizedSpec.domain ?? run.domain;
     const compiled = compileDualTwins(
       {
         runId: params.runId,
         contractId: params.contractId,
         version,
         domain,
-        spec: params.spec,
+        spec: normalizedSpec,
       },
       params.artifactDir,
     );
@@ -312,7 +314,7 @@ export class AitlBlackboardStore {
       producerTeam: params.producerTeam,
       consumerTeams: [...new Set(params.consumerTeams)],
       status: "active",
-      spec: params.spec,
+      spec: normalizedSpec,
       compiledHash: compiled.compiledHash,
       ...(compiled.mockArtifactPath
         ? { mockArtifactPath: compiled.mockArtifactPath }
@@ -402,9 +404,13 @@ export class AitlBlackboardStore {
     if (!current) {
       throw new Error(`Contract not found: ${params.contractId}`);
     }
+    const normalizedProposed = normalizeContractSpec(
+      params.proposedSpec,
+      current.domain,
+    );
     const classification = classifyContractSubtyping(
       current.spec,
-      params.proposedSpec,
+      normalizedProposed,
     );
     const rfcId = `rfc_${crypto.randomUUID().slice(0, 10)}`;
     const now = new Date().toISOString();
@@ -416,7 +422,7 @@ export class AitlBlackboardStore {
       baseVersion: params.baseVersion,
       targetVersion: params.baseVersion + 1,
       reason: params.reason.trim(),
-      proposedSpec: params.proposedSpec,
+      proposedSpec: normalizedProposed,
       isSafeSubtyping: classification.isSafeSub,
       breakingFields: classification.breakingFields,
       state: "pending",
@@ -1813,15 +1819,15 @@ function estimateChiefContextTokens(
     contracts: contracts.map((c) => ({
       id: c.contractId,
       v: c.version,
-      s: c.spec.schemaText.slice(0, 400),
+      s: String(c.spec?.schemaText ?? "").slice(0, 400),
     })),
     teams: teams.map((t) => ({ id: t.teamId, p: t.summary })),
     rfcs: pendingRfcs.map((r) => ({
       id: r.rfcId,
       b: r.breakingFields,
-      r: r.reason.slice(0, 200),
+      r: String(r.reason ?? "").slice(0, 200),
     })),
-    rules: globalRules.map((g) => g.ruleText.slice(0, 200)),
+    rules: globalRules.map((g) => String(g.ruleText ?? "").slice(0, 200)),
   });
   return Math.ceil(compact.length / 4);
 }
@@ -1850,15 +1856,17 @@ function mapRunRow(row: Record<string, unknown>): AitlRun {
 }
 
 function mapContractRow(row: Record<string, unknown>): AitlContract {
+  const domain = String(row.domain) as AitlDomain;
+  const rawSpec = JSON.parse(String(row.spec_json)) as AitlContractSpec;
   return {
     contractId: String(row.contract_id),
     runId: String(row.run_id),
     version: Number(row.version),
-    domain: String(row.domain) as AitlDomain,
+    domain,
     producerTeam: String(row.producer_team),
     consumerTeams: JSON.parse(String(row.consumer_teams_json)) as string[],
     status: String(row.status) as AitlContract["status"],
-    spec: JSON.parse(String(row.spec_json)) as AitlContractSpec,
+    spec: normalizeContractSpec(rawSpec, domain),
     compiledHash: String(row.compiled_hash),
     ...(row.mock_artifact_path
       ? { mockArtifactPath: String(row.mock_artifact_path) }

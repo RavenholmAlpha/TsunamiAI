@@ -644,7 +644,7 @@ export class AitlSupervisorService {
         ? `Shared Manifests (workers must register via aitl_reg_intent): ${team.sharedManifests.join(", ")}`
         : "",
       contracts.length
-        ? `## Active Layer-1 Contracts\n${contracts.map((c) => `- ${c.contractId}@v${c.version} (${c.domain}, producer=${c.producerTeam}): ${c.spec.schemaText.slice(0, 260)}`).join("\n")}`
+        ? `## Active Layer-1 Contracts\n${contracts.map((c) => `- ${c.contractId}@v${c.version} (${c.domain}, producer=${c.producerTeam}): ${String(c.spec?.schemaText ?? "").slice(0, 260)}`).join("\n")}`
         : "",
       existingTasks.length
         ? `## Current Team Tasks\n${existingTasks.map((t) => `- ${t.taskId} [${t.state}]: ${t.title} (${t.allowPaths.join(", ")})`).join("\n")}`

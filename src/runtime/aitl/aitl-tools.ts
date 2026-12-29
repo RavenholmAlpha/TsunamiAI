@@ -59,6 +59,7 @@ function optStr(
 }
 
 function strArr(value: unknown): string[] {
+  if (typeof value === "string" && value.trim()) return [value.trim()];
   return Array.isArray(value)
     ? value.filter(
         (v): v is string => typeof v === "string" && v.trim().length > 0,
@@ -108,7 +109,67 @@ export function createAitlToolProvider(
                 contract_id: { type: "string" },
                 producer_team: { type: "string" },
                 consumer_teams: { type: "array", items: { type: "string" } },
-                spec: { type: "object" },
+                spec: {
+                  type: "object",
+                  description:
+                    "Contract spec. Include domain ('code' | 'sci'), schemaText (human-readable summary), plus code fields (requiredFields, optionalFields, fieldTypes, exports) or sciSpec ({ metricSignature, fourierConvention, symbols: { sym: { dimension, unit, domain } }, dimensionalEquations: [{ name, expression, expectedDimension }], asymptoticLimits: [{ expression, variable, point, expected }], identities: [{ lhs, rhs }], surrogateExpression }).",
+                  properties: {
+                    domain: { type: "string", enum: ["code", "sci"] },
+                    schemaText: { type: "string" },
+                    requiredFields: {
+                      type: "array",
+                      items: { type: "string" },
+                    },
+                    optionalFields: {
+                      type: "array",
+                      items: { type: "string" },
+                    },
+                    fieldTypes: { type: "object" },
+                    exports: { type: "array", items: { type: "string" } },
+                    sciSpec: {
+                      type: "object",
+                      properties: {
+                        metricSignature: { type: "string" },
+                        fourierConvention: { type: "string" },
+                        symbols: { type: "object" },
+                        dimensionalEquations: {
+                          type: "array",
+                          items: {
+                            type: "object",
+                            properties: {
+                              name: { type: "string" },
+                              expression: { type: "string" },
+                              expectedDimension: { type: "string" },
+                            },
+                          },
+                        },
+                        asymptoticLimits: {
+                          type: "array",
+                          items: {
+                            type: "object",
+                            properties: {
+                              expression: { type: "string" },
+                              variable: { type: "string" },
+                              point: { type: "string" },
+                              expected: { type: "string" },
+                            },
+                          },
+                        },
+                        identities: {
+                          type: "array",
+                          items: {
+                            type: "object",
+                            properties: {
+                              lhs: { type: "string" },
+                              rhs: { type: "string" },
+                            },
+                          },
+                        },
+                        surrogateExpression: { type: "string" },
+                      },
+                    },
+                  },
+                },
                 rfc_id: { type: "string" },
               },
               required: ["action"],

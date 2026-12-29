@@ -6,6 +6,7 @@ import { AitlBlackboardStore } from "../src/runtime/aitl/blackboard-store.js";
 import {
   classifyContractSubtyping,
   compileDualTwins,
+  normalizeContractSpec,
 } from "../src/runtime/aitl/contracts-compiler.js";
 import {
   computePoisoningScore,
@@ -106,6 +107,34 @@ describe("AITL Dual Twins compiler (Code + Sci) & Subtyping-Guided CAS-RFC", () 
       "identity_check",
       "convention_check",
     ]);
+
+    // Loose / creative LLM payloads (missing schemaText, object-valued asymptoticLimits,
+    // missing name/variable, top-level snake_case Sci fields) must normalize cleanly without throwing!
+    const looseSpec = normalizeContractSpec(
+      {
+        metric_signature: "(+,-,-,-)",
+        symbols: { omega: "1/T", gamma: { dim: "1/T", unit: "rad/s" } },
+        dimensionalEquations: [{ equation: "gamma / omega", dimension: "1" }],
+        asymptoticLimits: {
+          "omega -> 0": "1 / omega_0**2",
+          "omega -> oo": "-1 / omega**2",
+        },
+        identities: ["G(-omega) = conj(G(omega))"],
+      },
+      "sci",
+    );
+    expect(looseSpec.domain).toBe("sci");
+    expect(looseSpec.schemaText.length).toBeGreaterThan(0);
+    expect(looseSpec.sciSpec?.asymptoticLimits).toHaveLength(2);
+    expect(looseSpec.sciSpec?.dimensionalEquations?.[0]?.name).toBe("eq_1");
+    const compiledLoose = compileDualTwins({
+      runId: "r1",
+      contractId: "LooseOscillator",
+      version: 1,
+      domain: "sci",
+      spec: looseSpec,
+    });
+    expect(compiledLoose.auditSciPayloads.length).toBeGreaterThanOrEqual(4);
   });
 
   it("classifies SAFE_REFINEMENT (0 preemptions) vs BREAKING_CHANGE field-sliced cascade (Delta k = 0) and rejects CAS conflicts", () => {
