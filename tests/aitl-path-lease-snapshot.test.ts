@@ -22,7 +22,10 @@ import { AitlSnapshotVault } from "../src/runtime/aitl/snapshot-vault.js";
 import { resolveRelativeForWitness } from "../src/runtime/aitl/witness-verifier.js";
 import { buildPermissionExtension } from "../src/runtime/engine-adapter.js";
 import { canonicalPath } from "../src/runtime/paths.js";
-import { truncateSessionBeforeBifurcation } from "../src/runtime/session-fork.js";
+import {
+  selectBifurcationAssistantEntryId,
+  truncateSessionBeforeBifurcation,
+} from "../src/runtime/session-fork.js";
 import { RuntimeStore } from "../src/runtime/store.js";
 
 const tmpDirs: string[] = [];
@@ -70,9 +73,36 @@ describe("AITL cross-platform path-lease geometry & symlink safety", () => {
     );
     expect(patternsOverlap("src/core/**", "src/ui/**", true)).toBe(false);
     expect(patternsOverlap("src/a/*.ts", "src/a/*.css", true)).toBe(false);
+    // P2-1: inline `**` overlap detection & recursive territory containment
+    expect(patternsOverlap("src/**.ts", "src/a/b/*.ts", true)).toBe(true);
+    expect(patternsOverlap("src/**.ts", "src/a/b/*.css", true)).toBe(false);
+    expect(patternsOverlap("src/a**b.ts", "src/a/x/yb.ts", true)).toBe(true);
     expect(
       isPatternContainedInTerritory("src/core/auth.ts", ["src/core/**"], true),
     ).toBe(true);
+    expect(
+      isPatternContainedInTerritory("src/foo/*.ts", ["src/**/*.ts"], true),
+    ).toBe(true);
+    expect(
+      isPatternContainedInTerritory("src/foo/**/*.ts", ["src/**/*.ts"], true),
+    ).toBe(true);
+    expect(
+      isPatternContainedInTerritory("src/foo/*.js", ["src/**/*.ts"], true),
+    ).toBe(false);
+    expect(
+      isPatternContainedInTerritory(
+        "src/core/auth_*.ts",
+        ["src/core/*.ts"],
+        true,
+      ),
+    ).toBe(true);
+    expect(
+      isPatternContainedInTerritory(
+        "src/core/sub/auth.ts",
+        ["src/core/*.ts"],
+        true,
+      ),
+    ).toBe(false);
     expect(
       isPatternContainedInTerritory("src/ui/app.tsx", ["src/core/**"], true),
     ).toBe(false);
@@ -155,6 +185,12 @@ describe("AITL dual-platform L0 shell write-side-channel guard & permissions ext
       "tsc --noEmit > /dev/null",
       "tsc --noEmit > $null",
       "tsc --noEmit > NUL",
+      // P2-2: quoted `>` comparisons must NOT trigger redirection false positives
+      'python -c "assert x > 0"',
+      "node -e 'if (a > b) console.log(1)'",
+      'grep "x > 0" src/core/auth.ts',
+      "git -C . status --short",
+      'find . -name "*.ts"',
     ]) {
       expect(evaluateAitlShellCommand(safeCmd, 2).allowed, safeCmd).toBe(true);
     }
@@ -172,6 +208,15 @@ describe("AITL dual-platform L0 shell write-side-channel guard & permissions ext
       "mv src/a.ts src/b.ts",
       "git checkout -- .",
       "git reset --hard HEAD",
+      // P2-2: git global flags, find -delete / -exec / xargs, nested shells, multiline scripts
+      "git -C . reset --hard",
+      'git -C "my repo" checkout -- .',
+      "find . -delete",
+      "find . -type f -exec rm -f {} +",
+      "find . -name '*.tmp' | xargs rm",
+      'sh -c "echo hacked > src/other.ts"',
+      "powershell -EncodedCommand ZQBjAGgAbwA=",
+      "python -c \"assert x > 0\nopen('src/other.ts', 'w').write('x')\"",
       "Set-Content -Path src/other.ts -Value 'x'",
       "Add-Content src/other.ts 'x'",
       "Get-Process | Out-File src/other.ts",
@@ -260,6 +305,43 @@ describe("AITL dual-platform L0 shell write-side-channel guard & permissions ext
       input: { command: "sed -i '' 's/a/b/g' src/ui/other.ts" },
     });
     expect(mod.checkAitlGuardSync(bashDecision)?.block).toBe(true);
+
+    // P2-2 in generated extension: quoted `>` allowed, git -C / find -delete / multiline blocked
+    expect(
+      mod.checkAitlGuardSync(
+        mod.decision({
+          toolName: "bash",
+          input: { command: 'python -c "assert x > 0"' },
+        }),
+      )?.block,
+    ).toBeUndefined();
+    expect(
+      mod.checkAitlGuardSync(
+        mod.decision({
+          toolName: "bash",
+          input: { command: "git -C . reset --hard" },
+        }),
+      )?.block,
+    ).toBe(true);
+    expect(
+      mod.checkAitlGuardSync(
+        mod.decision({
+          toolName: "bash",
+          input: { command: "find . -delete" },
+        }),
+      )?.block,
+    ).toBe(true);
+    expect(
+      mod.checkAitlGuardSync(
+        mod.decision({
+          toolName: "bash",
+          input: {
+            command:
+              "python -c \"assert 1 > 0\nopen('src/ui/other.ts','w').write('x')\"",
+          },
+        }),
+      )?.block,
+    ).toBe(true);
 
     // In-flight Freeze flag -> immediately returns AITL_PREEMPTED_IN_FLIGHT
     fs.writeFileSync(freezeFile, "frozen", "utf8");
@@ -471,9 +553,203 @@ describe("AITL out-of-tree CoW SnapshotVault, CRDT manifests, & t_bif-1 rewind",
     const content1 = fs.readFileSync(path.join(ws1, "src", "index.ts"), "utf8");
     const content2 = fs.readFileSync(path.join(ws2, "src", "index.ts"), "utf8");
     expect(content1).toBe(
-      'export * from "./alpha.js";\nexport * from "./zeta.js";\n',
+      '// <AITL_CRDT_BEGIN>\nexport * from "./alpha.js";\nexport * from "./zeta.js";\n// <AITL_CRDT_END>\n',
     );
     expect(content1).toBe(content2);
+    runtimeStore.close();
+  });
+
+  it("preserves existing manifest content outside CRDT fences (.ts and .py) and snapshots before first synthesis (P0-4)", () => {
+    const dataDir = makeTempDir("tsunami-aitl-crdt-preserve-data-");
+    const ws = makeTempDir("tsunami-aitl-crdt-preserve-ws-");
+    const runtimeStore = new RuntimeStore(dataDir);
+    const bb = new AitlBlackboardStore(runtimeStore.db);
+    const vault = new AitlSnapshotVault(runtimeStore.db, dataDir);
+
+    const tsManifest = path.join(ws, "src", "index.ts");
+    const pyManifest = path.join(ws, "derivations", "manifest.py");
+    fs.mkdirSync(path.dirname(tsManifest), { recursive: true });
+    fs.mkdirSync(path.dirname(pyManifest), { recursive: true });
+    const originalTs =
+      'export const EXISTING_HEADER = "keep-me";\n// <AITL_CRDT_BEGIN>\n// old\n// <AITL_CRDT_END>\nexport const EXISTING_FOOTER = "also-keep";\n';
+    const originalPy = '"""Existing scientific registry."""\nCORE_CONST = 42\n';
+    fs.writeFileSync(tsManifest, originalTs, "utf8");
+    fs.writeFileSync(pyManifest, originalPy, "utf8");
+
+    const run = bb.createRun({
+      projectId: "p1",
+      objective: "Preserve existing manifests",
+      caseInsensitiveFs: true,
+    });
+    bb.createTeam({
+      runId: run.runId,
+      teamId: "t1",
+      name: "Core",
+      territoryGlobs: ["src/**", "derivations/**"],
+      sharedManifests: ["src/index.ts", "derivations/manifest.py"],
+    });
+
+    bb.bufferManifestIntent({
+      runId: run.runId,
+      teamId: "t1",
+      taskId: "task1",
+      attempt: 1,
+      manifestPath: "src/index.ts",
+      symbolKey: "beta",
+      declaration: 'export * from "./beta.js";',
+    });
+    bb.bufferManifestIntent({
+      runId: run.runId,
+      teamId: "t1",
+      taskId: "task1",
+      attempt: 1,
+      manifestPath: "derivations/manifest.py",
+      symbolKey: "field",
+      declaration: "from .field import METRIC",
+    });
+
+    const snapHook = (manifestPath: string) => {
+      vault.captureBeforeMutate({
+        runId: run.runId,
+        taskId: "__manifest__",
+        attempt: 0,
+        workspaceRoot: ws,
+        targetPath: manifestPath,
+      });
+    };
+
+    bb.commitManifestIntentsAtomic({
+      runId: run.runId,
+      taskId: "task1",
+      attempt: 1,
+      workspaceRoot: ws,
+      beforeFirstSynthesis: snapHook,
+    });
+
+    // Second task commits another symbol into the same manifests
+    bb.bufferManifestIntent({
+      runId: run.runId,
+      teamId: "t1",
+      taskId: "task2",
+      attempt: 1,
+      manifestPath: "src/index.ts",
+      symbolKey: "alpha",
+      declaration: 'export * from "./alpha.js";',
+    });
+    bb.commitManifestIntentsAtomic({
+      runId: run.runId,
+      taskId: "task2",
+      attempt: 1,
+      workspaceRoot: ws,
+      beforeFirstSynthesis: snapHook,
+    });
+
+    const afterTs = fs.readFileSync(tsManifest, "utf8");
+    expect(afterTs).toBe(
+      'export const EXISTING_HEADER = "keep-me";\n// <AITL_CRDT_BEGIN>\nexport * from "./alpha.js";\nexport * from "./beta.js";\n// <AITL_CRDT_END>\nexport const EXISTING_FOOTER = "also-keep";\n',
+    );
+    const afterPy = fs.readFileSync(pyManifest, "utf8");
+    expect(afterPy).toContain(
+      '"""Existing scientific registry."""\nCORE_CONST = 42\n',
+    );
+    expect(afterPy).toContain(
+      "# <AITL_CRDT_BEGIN>\nfrom .field import METRIC\n# <AITL_CRDT_END>\n",
+    );
+
+    // Pre-synthesis CoW snapshot can restore the original manifests cleanly!
+    vault.rollbackAttempt({
+      runId: run.runId,
+      taskId: "__manifest__",
+      attempt: 0,
+      workspaceRoot: ws,
+    });
+    expect(fs.readFileSync(tsManifest, "utf8")).toBe(originalTs);
+    expect(fs.readFileSync(pyManifest, "utf8")).toBe(originalPy);
+    vault.cleanupRun(run.runId);
+    runtimeStore.close();
+  });
+
+  it("keeps identical CRDT declarations idempotent while rejecting conflicting declarations for the same symbol_key (Gap 3)", () => {
+    const dataDir = makeTempDir("tsunami-aitl-crdt-conflict-data-");
+    const ws = makeTempDir("tsunami-aitl-crdt-conflict-ws-");
+    const runtimeStore = new RuntimeStore(dataDir);
+    const bb = new AitlBlackboardStore(runtimeStore.db);
+
+    const run = bb.createRun({
+      projectId: "p1",
+      objective: "CRDT conflict detection",
+      caseInsensitiveFs: true,
+    });
+    bb.createTeam({
+      runId: run.runId,
+      teamId: "t1",
+      name: "Core",
+      territoryGlobs: ["src/**"],
+      sharedManifests: ["src/index.ts"],
+    });
+
+    // Task 1 commits symbol `auth`
+    bb.bufferManifestIntent({
+      runId: run.runId,
+      teamId: "t1",
+      taskId: "task1",
+      attempt: 1,
+      manifestPath: "src/index.ts",
+      symbolKey: "auth",
+      declaration: 'export { auth } from "./auth-v1.js";',
+    });
+    bb.commitManifestIntentsAtomic({
+      runId: run.runId,
+      taskId: "task1",
+      attempt: 1,
+      workspaceRoot: ws,
+    });
+
+    // Task 2 registers IDENTICAL declaration for `auth` -> idempotent!
+    bb.bufferManifestIntent({
+      runId: run.runId,
+      teamId: "t1",
+      taskId: "task2",
+      attempt: 1,
+      manifestPath: "src/index.ts",
+      symbolKey: "auth",
+      declaration: 'export { auth } from "./auth-v1.js";',
+    });
+    bb.commitManifestIntentsAtomic({
+      runId: run.runId,
+      taskId: "task2",
+      attempt: 1,
+      workspaceRoot: ws,
+    });
+    const manifestAfterIdempotent = fs.readFileSync(
+      path.join(ws, "src", "index.ts"),
+      "utf8",
+    );
+    expect(manifestAfterIdempotent).toBe(
+      '// <AITL_CRDT_BEGIN>\nexport { auth } from "./auth-v1.js";\n// <AITL_CRDT_END>\n',
+    );
+
+    // Task 3 registers CONFLICTING declaration for `auth` -> throws AITL_CRDT_SYMBOL_CONFLICT and keeps manifest intact!
+    bb.bufferManifestIntent({
+      runId: run.runId,
+      teamId: "t1",
+      taskId: "task3",
+      attempt: 1,
+      manifestPath: "src/index.ts",
+      symbolKey: "auth",
+      declaration: 'export { auth } from "./auth-v2-conflict.js";',
+    });
+    expect(() =>
+      bb.commitManifestIntentsAtomic({
+        runId: run.runId,
+        taskId: "task3",
+        attempt: 1,
+        workspaceRoot: ws,
+      }),
+    ).toThrow(/AITL_CRDT_SYMBOL_CONFLICT/);
+    expect(fs.readFileSync(path.join(ws, "src", "index.ts"), "utf8")).toBe(
+      manifestAfterIdempotent,
+    );
     runtimeStore.close();
   });
 
@@ -546,5 +822,86 @@ describe("AITL out-of-tree CoW SnapshotVault, CRDT manifests, & t_bif-1 rewind",
       .split("\n")
       .map((l) => (JSON.parse(l) as { id?: string }).id);
     expect(keptIds).toEqual([sessionId, "e1", "e2", "e3"]);
+  });
+
+  it("preserves assistant/toolResult pairing on mixed [read, write] turns and selects assistant bifurcation ID (P1-7)", async () => {
+    const dir = makeTempDir("tsunami-aitl-pair-");
+    const sessionId = "sess_worker_pair";
+    const file = path.join(dir, `2026-12-28T00-00-00-000Z_${sessionId}.jsonl`);
+    const entries = [
+      {
+        type: "session",
+        id: sessionId,
+        cwd: dir,
+        timestamp: "2026-12-28T00:00:00.000Z",
+      },
+      {
+        type: "message",
+        id: "u1",
+        timestamp: "2026-12-28T00:00:01.000Z",
+        message: { role: "user", content: "Inspect then write" },
+      },
+      {
+        type: "message",
+        id: "a_read",
+        timestamp: "2026-12-28T00:00:02.000Z",
+        message: {
+          role: "assistant",
+          content: [
+            { type: "toolCall", id: "call_1", name: "read", arguments: {} },
+          ],
+        },
+      },
+      {
+        type: "message",
+        id: "tr_1",
+        timestamp: "2026-12-28T00:00:03.000Z",
+        message: { role: "toolResult", toolCallId: "call_1", content: "ok" },
+      },
+      // Mixed turn containing BOTH read and write toolCalls:
+      {
+        type: "message",
+        id: "a_mixed",
+        timestamp: "2026-12-28T00:00:04.000Z",
+        message: {
+          role: "assistant",
+          content: [
+            { type: "toolCall", id: "call_2", name: "read", arguments: {} },
+            { type: "toolCall", id: "call_3", name: "write", arguments: {} },
+          ],
+        },
+      },
+      {
+        type: "message",
+        id: "tr_2",
+        timestamp: "2026-12-28T00:00:05.000Z",
+        message: { role: "toolResult", toolCallId: "call_2", content: "ok2" },
+      },
+    ];
+
+    // selectBifurcationAssistantEntryId picks a_mixed instead of trailing toolResult tr_2!
+    expect(selectBifurcationAssistantEntryId(entries)).toBe("a_mixed");
+
+    fs.writeFileSync(
+      file,
+      `${entries.map((e) => JSON.stringify(e)).join("\n")}\n`,
+      "utf8",
+    );
+
+    // Even if beforeTimestamp is later than tr_2 (captured inside write tool hook),
+    // entryCallsMutatingTool + pair-trimming cuts cleanly before a_mixed leaving valid pairs!
+    const res = await truncateSessionBeforeBifurcation({
+      sourceDir: dir,
+      sourceSessionId: sessionId,
+      beforeTimestamp: "2026-12-28T00:00:09.000Z",
+    });
+    expect(res.rewound).toBe(true);
+    expect(res.preservedReadPrefix).toBe(true);
+    const keptIds = fs
+      .readFileSync(file, "utf8")
+      .trim()
+      .split("\n")
+      .map((l) => (JSON.parse(l) as { id?: string }).id);
+    expect(keptIds).toEqual([sessionId, "u1", "a_read", "tr_1"]);
   });
 });

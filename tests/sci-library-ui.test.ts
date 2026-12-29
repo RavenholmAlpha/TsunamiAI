@@ -247,7 +247,7 @@ describe("library tasks in the literature panel", () => {
     });
 
     await togglePanel(page);
-    await page.locator(".sci-global-banner").waitFor({ state: "detached" });
+    await page.locator(".sci-global-banner").waitFor({ state: "hidden" });
     await togglePanel(page);
     await card.getByText("4 / 10").waitFor();
 
@@ -406,7 +406,7 @@ describe("library tasks in the literature panel", () => {
       .poll(() => button.getAttribute("class"))
       .toContain("has-activity");
     expect(await button.getAttribute("title")).toContain("重建索引：已完成");
-    expect(await page.locator(".sci-global-banner").count()).toBe(0);
+    expect(await page.locator(".sci-global-banner").isVisible()).toBe(false);
 
     // By the time the panel is opened again, the kernel has been restarted.
     await library(page).set({ jobs: [] });

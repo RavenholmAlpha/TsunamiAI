@@ -13,6 +13,7 @@ import json
 import math
 import os
 from pathlib import Path
+import threading
 from typing import Any
 from urllib import request as url_request
 from urllib.parse import urlparse
@@ -21,12 +22,27 @@ from .core import MathSkillError
 
 # In-process LRU-like model cache for the persistent Sidecar (prevents cold-reloading every 32 items!)
 _MODEL_CACHE: dict[tuple[str, str, str], Any] = {}
+_MODEL_CACHE_LOCK = threading.RLock()
 MAX_CACHED_MODELS = 2
+MAX_EMBED_RESPONSE_BYTES = 16 * 1024 * 1024
+
+
+class _NoRedirectHandler(url_request.HTTPRedirectHandler):
+    """Reject all HTTP 3xx redirects to prevent loopback bypass and bearer credential leakage."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise MathSkillError(f"HTTP redirects are disabled for embedding requests (HTTP {code})")
+
+    def http_error_302(self, req, fp, code, msg, headers):
+        raise MathSkillError(f"HTTP redirects are disabled for embedding requests (HTTP {code})")
+
+    http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
 
 
 def clear_embedding_cache() -> None:
     """Release cached in-memory embedding model instances."""
-    _MODEL_CACHE.clear()
+    with _MODEL_CACHE_LOCK:
+        _MODEL_CACHE.clear()
 
 
 def _resolve_model_dir(project, raw_path: str) -> Path:
@@ -88,20 +104,21 @@ def _embed_sentence_transformers(project, profile: dict, texts: list[str], *, qu
 
     device = _resolve_device(profile.get("device"))
     cache_key = ("st", str(model_path), device)
-    model = _MODEL_CACHE.get(cache_key)
-    if model is None:
-        if len(_MODEL_CACHE) >= MAX_CACHED_MODELS:
-            _MODEL_CACHE.pop(next(iter(_MODEL_CACHE)))
-        try:
-            model = SentenceTransformer(
-                str(model_path),
-                local_files_only=True,
-                trust_remote_code=False,
-                device=device,
-            )
+    with _MODEL_CACHE_LOCK:
+        model = _MODEL_CACHE.get(cache_key)
+        if model is None:
+            try:
+                model = SentenceTransformer(
+                    str(model_path),
+                    local_files_only=True,
+                    trust_remote_code=False,
+                    device=device,
+                )
+            except Exception as exc:
+                raise MathSkillError(f"Local embedding failed without network fallback: {exc}") from exc
+            if len(_MODEL_CACHE) >= MAX_CACHED_MODELS:
+                _MODEL_CACHE.pop(next(iter(_MODEL_CACHE)))
             _MODEL_CACHE[cache_key] = model
-        except Exception as exc:
-            raise MathSkillError(f"Local embedding failed without network fallback: {exc}") from exc
 
     prefix = profile["query_prefix" if query else "document_prefix"]
     try:
@@ -130,27 +147,28 @@ def _embed_local_onnx(project, profile: dict, texts: list[str], *, query: bool) 
         ) from exc
 
     cache_key = ("onnx", str(model_path), "cpu")
-    bundle = _MODEL_CACHE.get(cache_key)
-    if bundle is None:
-        onnx_candidates = [
-            model_path / "model.onnx",
-            model_path / "onnx" / "model.onnx",
-            model_path / "model_quantized.onnx",
-        ]
-        onnx_file = next((p for p in onnx_candidates if p.is_file()), None)
-        tok_file = model_path / "tokenizer.json"
-        if onnx_file is None or not tok_file.is_file():
-            raise MathSkillError(
-                f"local_onnx model directory must contain model.onnx and tokenizer.json: {model_path}"
-            )
-        if len(_MODEL_CACHE) >= MAX_CACHED_MODELS:
-            _MODEL_CACHE.pop(next(iter(_MODEL_CACHE)))
-        session = ort.InferenceSession(str(onnx_file), providers=["CPUExecutionProvider"])
-        tokenizer = Tokenizer.from_file(str(tok_file))
-        tokenizer.enable_padding(pad_id=0, pad_token="[PAD]")
-        tokenizer.enable_truncation(max_length=int(profile.get("max_length", 512)))
-        bundle = (session, tokenizer)
-        _MODEL_CACHE[cache_key] = bundle
+    with _MODEL_CACHE_LOCK:
+        bundle = _MODEL_CACHE.get(cache_key)
+        if bundle is None:
+            onnx_candidates = [
+                model_path / "model.onnx",
+                model_path / "onnx" / "model.onnx",
+                model_path / "model_quantized.onnx",
+            ]
+            onnx_file = next((p for p in onnx_candidates if p.is_file()), None)
+            tok_file = model_path / "tokenizer.json"
+            if onnx_file is None or not tok_file.is_file():
+                raise MathSkillError(
+                    f"local_onnx model directory must contain model.onnx and tokenizer.json: {model_path}"
+                )
+            session = ort.InferenceSession(str(onnx_file), providers=["CPUExecutionProvider"])
+            tokenizer = Tokenizer.from_file(str(tok_file))
+            tokenizer.enable_padding(pad_id=0, pad_token="[PAD]")
+            tokenizer.enable_truncation(max_length=int(profile.get("max_length", 512)))
+            bundle = (session, tokenizer)
+            if len(_MODEL_CACHE) >= MAX_CACHED_MODELS:
+                _MODEL_CACHE.pop(next(iter(_MODEL_CACHE)))
+            _MODEL_CACHE[cache_key] = bundle
 
     session, tokenizer = bundle
     prefix = profile["query_prefix" if query else "document_prefix"]
@@ -188,6 +206,11 @@ def _embed_openai_compatible(
     base_url = str(profile.get("base_url", "")).strip().rstrip("/")
     if not base_url:
         raise MathSkillError("openai_compatible embedding profile requires base_url")
+    parsed = urlparse(base_url)
+    if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+        raise MathSkillError(
+            f"Unsupported embedding endpoint URL scheme {parsed.scheme!r}; only http and https are allowed"
+        )
     if not _is_loopback_url(base_url) and not allow_remote:
         raise MathSkillError(
             "Remote embedding endpoint blocked by local_only policy; only loopback (Ollama/LM Studio) is allowed unless explicitly authorized"
@@ -203,9 +226,20 @@ def _embed_openai_compatible(
     if effective_key:
         headers["Authorization"] = f"Bearer {effective_key}"
     req = url_request.Request(endpoint, data=payload, headers=headers, method="POST")
+    opener = url_request.build_opener(_NoRedirectHandler())
     try:
-        with url_request.urlopen(req, timeout=60) as resp:
-            body = json.loads(resp.read().decode("utf-8"))
+        with opener.open(req, timeout=60) as resp:
+            status = getattr(resp, "status", None)
+            if isinstance(status, int) and 300 <= status < 400:
+                raise MathSkillError(f"HTTP redirects are disabled for embedding requests (HTTP {status})")
+            raw = resp.read(MAX_EMBED_RESPONSE_BYTES + 1)
+            if len(raw) > MAX_EMBED_RESPONSE_BYTES:
+                raise MathSkillError(
+                    f"OpenAI-compatible embedding response exceeded maximum allowed size ({MAX_EMBED_RESPONSE_BYTES} bytes)"
+                )
+            body = json.loads(raw.decode("utf-8"))
+    except MathSkillError:
+        raise
     except Exception as exc:
         raise MathSkillError(f"OpenAI-compatible embedding request failed: {exc}") from exc
 

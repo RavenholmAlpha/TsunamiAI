@@ -10,7 +10,7 @@
   },
   "scripts": {
     "postinstall": "node scripts/prepare-node-pty.mjs",
-    "dev": "concurrently -k \"vite --host 127.0.0.1\" \"tsc -p tsconfig.electron.json --watch\" \"wait-on http://127.0.0.1:5173 dist-electron/desktop/main.js && electron .\"",
+    "dev": "npm run build:electron && concurrently -k \"vite --host 127.0.0.1\" \"tsc -p tsconfig.electron.json --watch\" \"npm run build:preload -- --watch\" \"wait-on http://127.0.0.1:5173 dist-electron/desktop/main.js dist-electron/desktop/preload.cjs dist-electron/vault-bundle.cjs && electron .\"",
     "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.electron.json --noEmit",
     "lint": "biome check src tests --error-on-warnings",
     "check:upstream": "node scripts/fetch-upstream.mjs --check",
@@ -32,7 +32,7 @@
     "package:win": "npm run build:search-tools && npm run build:python && npm run build:update-key && npm run rebuild:electron && npm run build && electron-builder --win nsis --publish never",
     "package:mac": "npm run build:search-tools && npm run build:python && npm run build:update-key && npm run rebuild:electron && npm run build && electron-builder --mac dmg zip --publish never",
     "start": "electron .",
-    "rebuild:electron": "npx --yes @electron/rebuild -f -o better-sqlite3 -v 38.3.0 && node scripts/prepare-node-pty.mjs",
+    "rebuild:electron": "node scripts/rebuild-electron.mjs",
     "rebuild:node": "npm rebuild better-sqlite3 node-pty && node scripts/prepare-node-pty.mjs",
     "verify:host": "tsx tests/host-smoke.ts",
     "verify:providers": "tsx tests/provider-fixture.ts",
@@ -94,6 +94,7 @@
     "productName": "TSUNAMI Sci",
     "artifactName": "TSUNAMI-Sci-${version}-${os}-${arch}.${ext}",
     "npmRebuild": false,
+    "afterPack": "./scripts/sign-win.mjs",
     "afterSign": "./scripts/after-sign.mjs",
     "asar": true,
     "files": [

@@ -63,6 +63,13 @@ export const COMPUTE_EXAMPLES: Array<
     order: 6,
   },
   {
+    operation: "limit",
+    symbols: { x: real },
+    expression: "sin(x)/x",
+    variable: "x",
+    point: "0",
+  },
+  {
     operation: "solve_equation",
     mode: "numeric",
     symbols: { x: real },

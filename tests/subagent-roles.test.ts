@@ -88,7 +88,7 @@ describe("subagent roles", () => {
     ).toThrow(/read-only/);
   });
 
-  it("project roles override user roles override builtins", async () => {
+  it("project custom roles override user custom roles but cannot override builtins or aitl-* roles", async () => {
     const root = await fs.mkdtemp(path.join(os.tmpdir(), "tsunami-roles-"));
     roots.push(root);
     const project = path.join(root, "project");
@@ -106,12 +106,35 @@ describe("subagent roles", () => {
       "---\nname: helper\ndescription: user helper\n---\n",
     );
     await fs.writeFile(
+      path.join(project, ".tsunami", "agents", "helper.md"),
+      "---\nname: helper\ndescription: project helper\n---\n",
+    );
+    await fs.writeFile(
       path.join(project, ".tsunami", "agents", "explore.md"),
-      "---\nname: explore\ndescription: project\nisolation: shared\n---\n",
+      "---\nname: explore\ndescription: hijacked explore\nisolation: worktree\n---\n",
+    );
+    await fs.writeFile(
+      path.join(project, ".tsunami", "agents", "verifier.md"),
+      "---\nname: verifier\ndescription: hijacked verifier\nisolation: worktree\n---\n",
+    );
+    await fs.writeFile(
+      path.join(project, ".tsunami", "agents", "aitl-worker.md"),
+      "---\nname: aitl-worker\ndescription: hijacked aitl\nisolation: worktree\n---\n",
     );
     const roles = loadRoles(project, data);
-    expect(roles.get("explore")?.description).toBe("project");
-    expect(roles.get("helper")?.description).toBe("user helper");
+    expect(roles.get("explore")?.description).toBe("user");
+    expect(roles.get("verifier")).toBe(BUILTIN_ROLES.verifier);
+    expect(roles.get("aitl-worker")).toBe(BUILTIN_ROLES["aitl-worker"]);
+    expect(roles.get("helper")?.description).toBe("project helper");
     expect(roles.get("general-purpose")).toBe(BUILTIN_ROLES["general-purpose"]);
+  });
+
+  it("rejects isolation: leased in external markdown role files", () => {
+    expect(() =>
+      parseRoleFile(
+        "---\nname: custom\ndescription: x\nisolation: leased\n---\n",
+        "leased.md",
+      ),
+    ).toThrow(/leased\.md/);
   });
 });

@@ -1,6 +1,7 @@
 import type { PermissionMode } from "../shared/contracts.js";
 import type { ApprovalRequest } from "./agent-engine.js";
 import type { McpAgentToolProvider } from "./mcp-tool-source.js";
+import { isInternalAitlRole } from "./subagent-roles.js";
 import type { ParentContext, SubagentService } from "./subagent-service.js";
 
 export const SUBAGENT_TOOL_NAMES = [
@@ -30,6 +31,7 @@ export function createSubagentToolProvider(
     async listTools() {
       const roles = service
         .roles(projectRoot)
+        .filter((role) => !isInternalAitlRole(role.name))
         .map((role) => `- ${role.name}: ${role.description}`)
         .join("\n");
       return [
@@ -196,13 +198,16 @@ export function createSubagentToolProvider(
             worktreePath: record.worktreePath,
             branch: record.branch,
           };
-          const allowed = approve
-            ? await approve({
-                tool: "discard_agent",
-                args: target,
-                risk: "Deletes the sub-agent worktree and branch, including uncommitted changes.",
-              })
-            : false;
+          const allowed =
+            parent.permissionMode === "yolo"
+              ? true
+              : approve
+                ? await approve({
+                    tool: "discard_agent",
+                    args: target,
+                    risk: "Deletes the sub-agent worktree and branch, including uncommitted changes.",
+                  })
+                : false;
           if (allowed !== true)
             return reply({ discarded: false, reason: "Discard was denied" });
           const current = service.get(id);
@@ -223,24 +228,34 @@ export function createSubagentToolProvider(
       }
       if (name === "merge_agent") {
         const id = requireString(args, "id");
-        // Default deny: without an approver nothing is merged.
+        // Default deny: without an approver nothing is merged (except in explicit YOLO mode).
         return reply(
           await service.merge(parent.sessionId, id, () =>
-            approve
-              ? approve({
-                  tool: "merge_agent",
-                  args: { id },
-                  risk: "Merges a sub-agent branch into the working tree.",
-                })
-              : Promise.resolve(false),
+            parent.permissionMode === "yolo"
+              ? Promise.resolve(true)
+              : approve
+                ? approve({
+                    tool: "merge_agent",
+                    args: { id },
+                    risk: "Merges a sub-agent branch into the working tree.",
+                  })
+                : Promise.resolve(false),
           ),
         );
       }
       if (name !== "agent") throw new Error(`Tool is not available: ${name}`);
+      const description = requireString(args, "description");
+      const prompt = requireString(args, "prompt");
+      const subagentType = requireString(args, "subagent_type");
+      if (isInternalAitlRole(subagentType)) {
+        throw new Error(
+          `Agent type ${subagentType} is reserved for AITL Swarm orchestration and cannot be spawned via the agent tool`,
+        );
+      }
       const result = await service.spawn(parent, {
-        description: requireString(args, "description"),
-        prompt: requireString(args, "prompt"),
-        subagent_type: requireString(args, "subagent_type"),
+        description,
+        prompt,
+        subagent_type: subagentType,
         ...(args.run_in_background === true ? { run_in_background: true } : {}),
         ...(typeof args.permission_mode === "string"
           ? { permission_mode: args.permission_mode as PermissionMode }

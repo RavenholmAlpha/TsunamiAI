@@ -27,6 +27,9 @@ jobs:
           node-version-file: .nvmrc
           cache: npm
 
+      - name: Fetch & check pinned upstreams
+        run: node scripts/fetch-upstream.mjs && npm run check:upstream
+
       - name: Install & build Engine workspace
         run: npm --prefix engine ci --ignore-scripts && npm --prefix engine run build:offline
 
@@ -111,7 +114,7 @@ jobs:
           cache-dependency-path: python/mathskill/pyproject.toml
 
       - name: Fetch pinned upstreams
-        run: node scripts/fetch-upstream.mjs --build
+        run: node scripts/fetch-upstream.mjs --build && npm run check:upstream
 
       - name: Install & build Engine workspace
         run: npm --prefix engine ci --ignore-scripts && npm --prefix engine run build:offline
@@ -139,7 +142,7 @@ jobs:
           fi
 
       - name: Install regression browser
-        run: npx playwright install chromium
+        run: npx playwright install --only-shell chromium
 
       - name: Install Python scientific kernel (Windows)
         if: runner.os == 'Windows'
@@ -163,3 +166,6 @@ jobs:
 
       - name: Run Vitest suite
         run: npm test
+
+      - name: Rebuild native modules for Electron & verify built Host
+        run: npm run rebuild:electron && npm run verify:built-host

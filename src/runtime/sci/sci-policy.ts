@@ -45,7 +45,7 @@ export const SCI_MUTATION_RISKS: Record<
   string
 > = {
   sci_ingest:
-    "Copies source files into an immutable project snapshot and updates the LanceDB index.",
+    "Reads source files from the project or authorized external folders, copies them into the Global or Project Knowledge Base snapshot, and updates the LanceDB index.",
   sci_radar_scan: "Scans files in read-only mode to update L0 discovery radar.",
   sci_card_extract: "Updates derived MethodCards in the project catalog.",
   sci_card_add: "Updates derived MethodCards in the project catalog.",

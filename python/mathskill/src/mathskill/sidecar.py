@@ -335,6 +335,15 @@ def _resolve_read_kbs(params: dict[str, Any]) -> list[tuple[str, Project, Knowle
     return targets
 
 
+def _resolve_existing_kb_for_scope(params: dict[str, Any], scope: str) -> tuple[str, Project, KnowledgeBase] | None:
+    """Resolve an initialized KB matching explicit scope ('global' or 'project') without auto-initializing."""
+    root = params.get("global_kb_root") if scope == "global" else params.get("project_root")
+    if not isinstance(root, str) or not root.strip() or not _is_initialized_root(root):
+        return None
+    proj, kb = _get_project_kb(root, auto_init=False)
+    return scope, proj, kb
+
+
 def _resolve_write_kb(params: dict[str, Any], *, default_to_global: bool = False) -> tuple[str, Project, KnowledgeBase]:
     """Resolve the single target (kb_scope, Project, KnowledgeBase) for a write operation."""
     project_root = params.get("project_root")
@@ -767,11 +776,22 @@ def handle_rpc(
         wanted_id = raw_doc_id if isinstance(raw_doc_id, str) and raw_doc_id.strip() else None
         source = params["source"]
         allow_external_source = bool(params.get("allow_external_source", scope_label == "global"))
+        allowed_external_roots = params.get("allowed_external_roots")
         try:
-            content = target_kb.content_of(source, allow_external_source=allow_external_source)
+            content = target_kb.content_of(
+                source,
+                allow_external_source=allow_external_source,
+                allowed_external_roots=allowed_external_roots,
+            )
             target_kb.bring_back(content, control)
             document_id, held = control.run_exclusive(
-                lambda: target_kb.place_for(source, content, wanted_id, allow_external_source=allow_external_source)
+                lambda: target_kb.place_for(
+                    source,
+                    content,
+                    wanted_id,
+                    allow_external_source=allow_external_source,
+                    allowed_external_roots=allowed_external_roots,
+                )
             )
             if held is not None:
                 raise AlreadyStored(held)
@@ -786,6 +806,7 @@ def handle_rpc(
                 doc_role=params.get("doc_role", "auto"),
                 rebuild_index=not bool(params.get("defer_index", False)),
                 allow_external_source=allow_external_source,
+                allowed_external_roots=allowed_external_roots,
                 auto_extract_cards=bool(params.get("auto_extract_cards", True)),
                 control=control,
             )
@@ -802,6 +823,22 @@ def handle_rpc(
         )
         return {**doc, "kb_scope": scope_label, "cards_created": len(cards), **embed_info}
 
+    if method == "delete_document":
+        doc_id = params.get("document_id")
+        if not isinstance(doc_id, str) or not doc_id.strip():
+            raise MathSkillError("document_id is required")
+        raw_scope = params.get("scope")
+        if isinstance(raw_scope, str) and raw_scope.strip().lower() in {"global", "project"}:
+            target = _resolve_existing_kb_for_scope(params, raw_scope.strip().lower())
+            if target is None:
+                raise MathSkillError(f"Unknown document_id: {doc_id}")
+            scope_label, _, target_kb = target
+            return {**target_kb.delete_document(doc_id), "kb_scope": scope_label}
+        for scope_label, _, kb in _resolve_read_kbs(params):
+            if kb._doc(doc_id).exists() or doc_id in kb._faults().paper_ids:
+                return {**kb.delete_document(doc_id), "kb_scope": scope_label}
+        raise MathSkillError(f"Unknown document_id: {doc_id}")
+
     if method == "batch_ingest":
         scope_label, target_proj, target_kb = _resolve_write_kb(params, default_to_global=True)
         sources = params.get("sources")
@@ -812,6 +849,7 @@ def handle_rpc(
             doc_role=params.get("doc_role", "auto"),
             origin_kind=params.get("origin_kind", "literature"),
             allow_external_source=bool(params.get("allow_external_source", True)),
+            allowed_external_roots=params.get("allowed_external_roots"),
             auto_extract_cards=bool(params.get("auto_extract_cards", True)),
             control=control,
         )
@@ -1032,6 +1070,28 @@ def handle_rpc(
             _auto_embed_if_available, target_proj, target_kb, saved["document_id"], params, control
         )
         return {**saved, "kb_scope": scope_label}
+
+    if method in {"delete_method_card", "delete_card"}:
+        card_id = params.get("card_id")
+        if not isinstance(card_id, str) or not card_id.strip():
+            raise MathSkillError("card_id is required")
+        raw_doc_id = params.get("document_id")
+        doc_id = raw_doc_id.strip() if isinstance(raw_doc_id, str) and raw_doc_id.strip() else None
+        raw_scope = params.get("scope")
+        if isinstance(raw_scope, str) and raw_scope.strip().lower() in {"global", "project"}:
+            target = _resolve_existing_kb_for_scope(params, raw_scope.strip().lower())
+            if target is None:
+                raise MathSkillError(f"Unknown method card: {card_id}")
+            scope_label, _, target_kb = target
+            return {**target_kb.delete_method_card(card_id, document_id=doc_id), "kb_scope": scope_label}
+        for scope_label, _, kb in _resolve_read_kbs(params):
+            try:
+                return {**kb.delete_method_card(card_id, document_id=doc_id), "kb_scope": scope_label}
+            except MathSkillError as exc:
+                if "Unknown method card" in str(exc):
+                    continue
+                raise
+        raise MathSkillError(f"Unknown method card: {card_id}")
 
     if method == "show":
         block_id = params["block_id"]
@@ -1411,9 +1471,8 @@ def main() -> int:
 
     # Announce readiness to parent Runtime Host
     write({"event": "ready", "versions": versions()})
-    if hasattr(os, "killpg"):
-        # Workers have process groups of their own, which the Host has to end if this kernel crashes.
-        workers.report_worker = lambda pid, running: write({"event": "worker", "pid": pid, "running": running})
+    # Report spawned worker PIDs on all platforms (including Windows) so Host can clean up on kernel crash.
+    workers.report_worker = lambda pid, running: write({"event": "worker", "pid": pid, "running": running})
 
     def serve() -> None:
         for raw_line in sys.stdin:

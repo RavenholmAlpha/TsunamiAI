@@ -32,25 +32,56 @@ LEFT_BEHIND = {
 
 # Minimal helper preamble injected only via env path, never modifying user script text
 PREAMBLE_HELPER = """
-import json as _sci_json, os as _sci_os
+import json as _sci_json, os as _sci_os, re as _sci_re
 from pathlib import Path as _SciPath
 
 SCI_ARTIFACT_DIR = _SciPath(_sci_os.environ["TSUNAMI_SCI_ARTIFACT_DIR"])
 SCI_PROJECT_ROOT = _SciPath(_sci_os.environ["TSUNAMI_SCI_PROJECT_ROOT"])
 _sci_os.chdir(SCI_PROJECT_ROOT)
 
+_SCI_BASENAME_RE = _sci_re.compile(r"^[\\w.-]{1,80}$")
+_SCI_RESERVED_NAMES = {"con", "prn", "aux", "nul", *(f"com{i}" for i in range(1, 10)), *(f"lpt{i}" for i in range(1, 10))}
+
+def _sci_validate_name(raw: str, strip_suffix: str = "") -> str:
+    \"\"\"Ensure artifact basename stays strictly inside SCI_ARTIFACT_DIR with no traversal or separators.\"\"\"
+    if not isinstance(raw, str):
+        raise ValueError("artifact name must be a string")
+    if "/" in raw or "\\\\" in raw or ".." in raw or "\\x00" in raw:
+        raise ValueError(f"Invalid artifact name {raw!r}: path separators and '..' are forbidden")
+    cleaned = raw.removesuffix(strip_suffix) if strip_suffix else raw
+    if (
+        not cleaned
+        or cleaned in {".", ".."}
+        or cleaned.startswith(".")
+        or cleaned.endswith(".")
+        or not _SCI_BASENAME_RE.fullmatch(cleaned)
+        or cleaned.split(".")[0].lower() in _SCI_RESERVED_NAMES
+    ):
+        raise ValueError(
+            f"Invalid artifact name {raw!r}: must be a 1-80 character basename without path separators or '..'"
+        )
+    return cleaned
+
+def _sci_safe_artifact_path(stem: str, suffix: str) -> _SciPath:
+    root = SCI_ARTIFACT_DIR.resolve()
+    target = (root / f"{stem}{suffix}").resolve()
+    if target.parent != root:
+        raise ValueError(f"Artifact path escapes run directory: {stem}{suffix}")
+    return target
+
 def _sci_unused(name: str, *suffixes: str) -> str:
     \"\"\"Return the name, with a number once this run has saved a figure under it: a later one must not replace it.\"\"\"
     number, unused = 1, name
-    while any((SCI_ARTIFACT_DIR / f"{unused}{suffix}").exists() for suffix in suffixes):
+    while any(_sci_safe_artifact_path(unused, suffix).exists() for suffix in suffixes):
         number += 1
         unused = f"{name}_{number}"
     return unused
 
 def emit_plot_spec(spec: dict, name: str = "plot.sci-plot.json") -> str:
     \"\"\"Save an interactive ECharts SciPlotSpec JSON artifact for inline rendering.\"\"\"
-    name = _sci_unused(name.removesuffix(".sci-plot.json"), ".sci-plot.json")
-    target = SCI_ARTIFACT_DIR / f"{name}.sci-plot.json"
+    stem = _sci_validate_name(name, ".sci-plot.json")
+    stem = _sci_unused(stem, ".sci-plot.json")
+    target = _sci_safe_artifact_path(stem, ".sci-plot.json")
     # JSON has no NaN or infinity; a plot shows a gap where a value is null.
     spec = _sci_json.loads(_sci_json.dumps(spec), parse_constant=lambda _: None)
     target.write_text(_sci_json.dumps(spec, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -59,10 +90,11 @@ def emit_plot_spec(spec: dict, name: str = "plot.sci-plot.json") -> str:
 def save_figure(fig=None, name: str = "figure", dpi: int = 180) -> dict:
     \"\"\"Save both PNG and SVG publication figures into the run's artifact directory.\"\"\"
     import matplotlib.pyplot as _plt
+    stem = _sci_validate_name(name)
     target_fig = fig if fig is not None else _plt.gcf()
-    name = _sci_unused(name, ".png", ".svg")
-    png = SCI_ARTIFACT_DIR / f"{name}.png"
-    svg = SCI_ARTIFACT_DIR / f"{name}.svg"
+    stem = _sci_unused(stem, ".png", ".svg")
+    png = _sci_safe_artifact_path(stem, ".png")
+    svg = _sci_safe_artifact_path(stem, ".svg")
     target_fig.savefig(png, format="png", dpi=dpi, bbox_inches="tight")
     target_fig.savefig(svg, format="svg", bbox_inches="tight")
     return {"png": str(png), "svg": str(svg)}
@@ -107,26 +139,42 @@ def run_scientific_script(
     artifact_dir = project.path(artifact_rel)
     artifact_dir.mkdir(parents=True, exist_ok=True)
 
-    # Write helper module & user script inside isolated run artifact dir
+    # Write helper module, untouched user script, and bootstrap runner inside isolated run artifact dir.
+    # Running user code through exec(compile(..., dont_inherit=True)) preserves line 1 for `from __future__ import ...`.
     helper_path = artifact_dir / "_tsunami_sci_helpers.py"
+    bootstrap_path = artifact_dir / "_tsunami_sci_bootstrap.py"
     script_path = artifact_dir / "experiment.py"
     helpers = PREAMBLE_HELPER + "\n"
     if "plot" in code:  # also in "matplotlib"; others need not wait while Matplotlib makes its first list of fonts
         helpers += "\n\n" + Path(figure_fonts.__file__).read_text(encoding="utf-8") + "\n\nuse_chinese_fonts()\n"
     helper_path.write_text(helpers, encoding="utf-8")
-    wrapped_code = (
-        f"{OWN_PROCESS_GROUP}; import sys as _ts_sys\n"
+    script_path.write_text(code if code.endswith("\n") else code + "\n", encoding="utf-8")
+    bootstrap_code = (
+        f"{OWN_PROCESS_GROUP}; import sys as _ts_sys, types as _ts_types\n"
         "for _ts_stream in (_ts_sys.stdout, _ts_sys.stderr):\n"
         "    if hasattr(_ts_stream, 'reconfigure'):\n"
         "        _ts_stream.reconfigure(newline='\\n')\n"
         f"_ts_sys.path.insert(0, {str(artifact_dir)!r})\n"
         "from _tsunami_sci_helpers import SCI_ARTIFACT_DIR, SCI_PROJECT_ROOT, emit_plot_spec, save_figure\n"
         "import matplotlib as _ts_mpl\n"
-        "_ts_mpl.use('Agg', force=True)\n\n"
-        + code
-        + "\n"
+        "_ts_mpl.use('Agg', force=True)\n"
+        f"_ts_script = {str(script_path)!r}\n"
+        "with open(_ts_script, encoding='utf-8') as _ts_fh:\n"
+        "    _ts_user_code = _ts_fh.read()\n"
+        "_ts_main = _ts_types.ModuleType('__main__')\n"
+        "_ts_main.__dict__.update({\n"
+        "    '__file__': _ts_script,\n"
+        "    '__builtins__': __builtins__,\n"
+        "    'SCI_ARTIFACT_DIR': SCI_ARTIFACT_DIR,\n"
+        "    'SCI_PROJECT_ROOT': SCI_PROJECT_ROOT,\n"
+        "    'emit_plot_spec': emit_plot_spec,\n"
+        "    'save_figure': save_figure,\n"
+        "})\n"
+        "_ts_sys.modules['__main__'] = _ts_main\n"
+        "_ts_sys.argv = [_ts_script]\n"
+        "exec(compile(_ts_user_code, _ts_script, 'exec', dont_inherit=True), _ts_main.__dict__)\n"
     )
-    script_path.write_text(wrapped_code, encoding="utf-8")
+    bootstrap_path.write_text(bootstrap_code, encoding="utf-8")
 
     # Scrubbed environment: offline-first, headless Matplotlib, UTF-8
     env = {
@@ -154,7 +202,7 @@ def run_scientific_script(
     ending = ""
     try:
         finished = run_process(
-            [sys.executable, str(script_path)],
+            [sys.executable, str(bootstrap_path)],
             timeout=timeout,
             should_stop=should_stop,
             max_output=MAX_CAPTURE_BYTES,
@@ -177,7 +225,7 @@ def run_scientific_script(
     plot_specs: list[dict] = []
     image_previews: list[dict] = []
     for entry in sorted(artifact_dir.iterdir()):
-        if entry.name in {"_tsunami_sci_helpers.py", "experiment.py"} or not entry.is_file():
+        if entry.name in {"_tsunami_sci_helpers.py", "_tsunami_sci_bootstrap.py", "experiment.py"} or not entry.is_file():
             continue
         rel = entry.relative_to(project.root).as_posix()
         size = entry.stat().st_size

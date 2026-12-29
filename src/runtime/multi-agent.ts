@@ -187,6 +187,9 @@ export class MultiAgentCoordinator {
     private readonly emit: (event: CoordinatorEvent) => void,
     options: CoordinatorOptions = {},
     private readonly oauth?: CodexOAuthBridge,
+    private readonly getOAuthBridge?: (
+      credentialRef?: string,
+    ) => CodexOAuthBridge,
   ) {
     this.options = {
       maxConcurrency: Math.max(
@@ -216,7 +219,7 @@ export class MultiAgentCoordinator {
   private async runOwned(
     projectId: string,
     tasks: AgentTaskSpec[],
-    permissionMode: PermissionMode = "ask",
+    permissionMode?: PermissionMode,
     /** Session that dispatched this batch; each worker becomes its child. */
     parentSessionId?: string,
     batchId = `multi_${cryptoRandomId()}`,
@@ -228,7 +231,7 @@ export class MultiAgentCoordinator {
       permissionMode,
       parentSessionId,
     });
-    permissionMode = config.permissionMode;
+    const effectivePermissionMode = config.permissionMode;
     tasks = tasks.map((task) => ({
       ...task,
       executionConfig: task.executionConfig ?? config,
@@ -255,7 +258,7 @@ export class MultiAgentCoordinator {
       id: batchId,
       projectId,
       ...(parentSessionId ? { parentSessionId } : {}),
-      permissionMode,
+      permissionMode: effectivePermissionMode,
       depth,
       status: "running",
       tasks,
@@ -364,7 +367,7 @@ export class MultiAgentCoordinator {
             parent,
             this.withDependencyContext(task, records),
             projectId,
-            permissionMode,
+            effectivePermissionMode,
             batchId,
             parentSessionId,
           );
@@ -484,13 +487,22 @@ export class MultiAgentCoordinator {
 
   private sciRuntime?: SciRuntimeManager;
   private getGlobalKbRoot?: () => string;
+  private resolveEmbeddingApiKey?: (
+    projectRoot: string,
+    profileId?: string,
+  ) => Promise<string | undefined>;
 
   setSciRuntime(
     runtime: SciRuntimeManager | undefined,
     getGlobalKbRoot?: () => string,
+    resolveEmbeddingApiKey?: (
+      projectRoot: string,
+      profileId?: string,
+    ) => Promise<string | undefined>,
   ): void {
     this.sciRuntime = runtime;
     this.getGlobalKbRoot = getGlobalKbRoot;
+    this.resolveEmbeddingApiKey = resolveEmbeddingApiKey;
   }
 
   private createEngine(): AgentEngine {
@@ -503,8 +515,15 @@ export class MultiAgentCoordinator {
       (event) => this.emit(event),
       this.dataDir,
       this.oauth,
+      undefined,
+      undefined,
+      this.getOAuthBridge,
     );
-    engine.setSciRuntime(this.sciRuntime, this.getGlobalKbRoot);
+    engine.setSciRuntime(
+      this.sciRuntime,
+      this.getGlobalKbRoot,
+      this.resolveEmbeddingApiKey,
+    );
     return engine;
   }
 
@@ -538,7 +557,7 @@ export class MultiAgentCoordinator {
   start(
     projectId: string,
     tasks: AgentTaskSpec[],
-    permissionMode: PermissionMode = "ask",
+    permissionMode?: PermissionMode,
     parentSessionId?: string,
   ): { batchId: string; taskIds: string[] } {
     if (this.stopping) throw new Error("Coordinator stopping");

@@ -2,6 +2,7 @@ import fs from "node:fs";
 import { createRequire } from "node:module";
 import path from "node:path";
 import { marked } from "marked";
+import type { Language } from "../../shared/contracts.js";
 import { copyFormulasAsTex } from "../../shared/copy-formulas.js";
 import { isSafeExternalUrl, withoutLinks } from "../../shared/safe-url.js";
 import {
@@ -134,28 +135,43 @@ function renderAcademicMarkdown(source: string): string {
   return html;
 }
 
+const MAX_INLINE_IMAGE_BYTES = 15 * 1024 * 1024;
+const INLINE_IMAGE_MIMES: Record<string, string> = {
+  ".png": "image/png",
+  ".svg": "image/svg+xml",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".webp": "image/webp",
+};
+
 function inlineStaticImage(
   projectRoot: string,
   relativePath: string | undefined,
 ): string | undefined {
-  if (!relativePath) return undefined;
-  const root = path.resolve(projectRoot);
-  const abs = path.resolve(root, relativePath);
-  const rel = path.relative(root, abs);
-  if (rel.startsWith("..") || path.isAbsolute(rel) || !fs.existsSync(abs)) {
+  if (!relativePath || relativePath.includes("\0")) return undefined;
+  let realRoot: string;
+  let realTarget: string;
+  try {
+    realRoot = fs.realpathSync(projectRoot);
+    realTarget = fs.realpathSync(path.resolve(realRoot, relativePath));
+  } catch {
     return undefined;
   }
-  const ext = path.extname(abs).toLowerCase();
-  const mime =
-    ext === ".svg"
-      ? "image/svg+xml"
-      : ext === ".jpg" || ext === ".jpeg"
-        ? "image/jpeg"
-        : ext === ".webp"
-          ? "image/webp"
-          : "image/png";
-  const b64 = fs.readFileSync(abs).toString("base64");
-  return `data:${mime};base64,${b64}`;
+  const rel = path.relative(realRoot, realTarget);
+  if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) {
+    return undefined;
+  }
+  const ext = path.extname(realTarget).toLowerCase();
+  const mime = INLINE_IMAGE_MIMES[ext];
+  if (!mime) return undefined;
+  try {
+    const stat = fs.statSync(realTarget);
+    if (!stat.isFile() || stat.size > MAX_INLINE_IMAGE_BYTES) return undefined;
+    const b64 = fs.readFileSync(realTarget).toString("base64");
+    return `data:${mime};base64,${b64}`;
+  } catch {
+    return undefined;
+  }
 }
 
 export function slugifyReportFilename(title: string, reportId: string): string {
@@ -176,10 +192,11 @@ export function slugifyReportFilename(title: string, reportId: string): string {
 export function compileSolveReportToHtml(
   projectRoot: string,
   rawReport: SciSolveReport,
-  options: { defaultTheme?: "light" | "dark" } = {},
+  options: { defaultTheme?: "light" | "dark"; language?: Language } = {},
 ): string {
   const report = hydrateReportRuns(projectRoot, rawReport);
   const theme = options.defaultTheme ?? "light";
+  const zh = (options.language ?? "zh-CN") !== "en-US";
   const katexCss = loadBundledKatexCss();
 
   const chartPayloads: Array<{ domId: string; spec: unknown }> = [];
@@ -203,11 +220,13 @@ export function compileSolveReportToHtml(
     inHeader.length > 0
       ? inHeader.join("  ·  ") +
         (inHeader.length < report.goal.conventions.length ? " …" : "")
-      : "未说明";
+      : zh
+        ? "未说明"
+        : "Not stated";
 
   const sourceConventions = (conventions: string | undefined) =>
     conventions
-      ? `<div class="muted">该文献的约定：${renderInline(conventions)}</div>`
+      ? `<div class="muted">${zh ? "该文献的约定：" : "Source conventions: "}${renderInline(conventions)}</div>`
       : "";
 
   // Build § 1 Knowledge Grounding table rows
@@ -268,27 +287,27 @@ export function compileSolveReportToHtml(
       const fieldRows: string[] = [];
       if (step.inputPremise) {
         fieldRows.push(
-          `<tr><td>输入前提</td><td>${renderAcademicMarkdown(step.inputPremise)}</td></tr>`,
+          `<tr><td>${zh ? "输入前提" : "Input Premise"}</td><td>${renderAcademicMarkdown(step.inputPremise)}</td></tr>`,
         );
       }
       if (step.methodChoiceReason) {
         fieldRows.push(
-          `<tr><td>方法选择理由</td><td>${renderAcademicMarkdown(step.methodChoiceReason)}</td></tr>`,
+          `<tr><td>${zh ? "方法选择理由" : "Method Choice"}</td><td>${renderAcademicMarkdown(step.methodChoiceReason)}</td></tr>`,
         );
       }
       if (step.newAssumptions) {
         fieldRows.push(
-          `<tr><td>新增假设与有效域</td><td>${renderAcademicMarkdown(step.newAssumptions)}</td></tr>`,
+          `<tr><td>${zh ? "新增假设与有效域" : "New Assumptions & Regime"}</td><td>${renderAcademicMarkdown(step.newAssumptions)}</td></tr>`,
         );
       }
       if (step.checksPerformed) {
         fieldRows.push(
-          `<tr><td>独立交叉检验</td><td>${renderAcademicMarkdown(step.checksPerformed)}</td></tr>`,
+          `<tr><td>${zh ? "独立交叉检验" : "Independent Checks"}</td><td>${renderAcademicMarkdown(step.checksPerformed)}</td></tr>`,
         );
       }
       if (step.sourceBlockIds && step.sourceBlockIds.length > 0) {
         fieldRows.push(
-          `<tr><td>原文锚点</td><td class="mono">${step.sourceBlockIds.map((id) => `${escapeHtml(id)}${report.uncheckedBlockIds?.includes(id) ? "（未核对）" : ""}`).join(", ")}</td></tr>`,
+          `<tr><td>${zh ? "原文锚点" : "Source Anchors"}</td><td class="mono">${step.sourceBlockIds.map((id) => `${escapeHtml(id)}${report.uncheckedBlockIds?.includes(id) ? (zh ? "（未核对）" : " (unchecked)") : ""}`).join(", ")}</td></tr>`,
         );
       }
 
@@ -318,8 +337,12 @@ export function compileSolveReportToHtml(
           const hasInteractive = Boolean(fig.plotSpec);
           const hasStatic = Boolean(staticDataUri);
           const missing = fig.staticImagePath
-            ? `图像文件无法读取：${fig.staticImagePath}`
-            : "这张图没有可绘制的数据。";
+            ? zh
+              ? `图像文件无法读取：${fig.staticImagePath}`
+              : `Image file unreadable: ${fig.staticImagePath}`
+            : zh
+              ? "这张图没有可绘制的数据。"
+              : "This figure has no plottable data.";
           return `<figure class="fig-frame" id="fig-${figCounter}">
             <div class="fig-head">
               <div class="fig-title"><span class="sec-num">Fig. ${figCounter}</span> ${renderInline(fig.title)}</div>
@@ -342,8 +365,8 @@ export function compileSolveReportToHtml(
         .map(
           (run) => `<details class="code-details">
             <summary>
-              <span>可复现计算记录 · <span class="mono">${escapeHtml(run.runId)}</span> (${escapeHtml(run.operation)} · ${escapeHtml(runStatusLabel(run.status, true))})</span>
-              ${run.code ? `<button type="button" class="mini-btn copy-code-btn no-print">复制脚本</button>` : ""}
+              <span>${zh ? "可复现计算记录" : "Reproducible Compute Run"} · <span class="mono">${escapeHtml(run.runId)}</span> (${escapeHtml(run.operation)} · ${escapeHtml(runStatusLabel(run.status, zh))})</span>
+              ${run.code ? `<button type="button" class="mini-btn copy-code-btn no-print">${zh ? "复制脚本" : "Copy Script"}</button>` : ""}
             </summary>
             ${run.code ? `<pre class="code-pre"><code>${escapeHtml(run.code)}</code></pre>` : ""}
             ${run.error ? `<pre class="stdout-pre"><code>${escapeHtml(run.error)}</code></pre>` : ""}
@@ -363,12 +386,12 @@ export function compileSolveReportToHtml(
         <div class="step-head">
           <div class="step-title"><span class="step-code">${escapeHtml(step.stepId)}</span> ${renderInline(step.title)}</div>
           <div class="step-badges">
-            <span class="meta-tag ${statusClass}">${escapeHtml(derivationStatusLabel(step.derivationStatus, true))}</span>
-            <span class="meta-tag">${escapeHtml(originKindLabel(step.originKind, true))}</span>
+            <span class="meta-tag ${statusClass}">${escapeHtml(derivationStatusLabel(step.derivationStatus, zh))}</span>
+            <span class="meta-tag">${escapeHtml(originKindLabel(step.originKind, zh))}</span>
             ${(step.runIds ?? [])
               .map((id) => {
                 const status = citedRunStatus(step, id);
-                return `<span class="meta-tag ${status === "success" ? "accent" : "warn"}">计算 ${escapeHtml(citedRunLabel(id.slice(-12), status, true))}</span>`;
+                return `<span class="meta-tag ${status === "success" ? "accent" : "warn"}">${zh ? "计算" : "Run"} ${escapeHtml(citedRunLabel(id.slice(-12), status, zh))}</span>`;
               })
               .join("")}
           </div>
@@ -390,18 +413,18 @@ export function compileSolveReportToHtml(
       : "";
 
   const tocItems = [
-    `<a href="#sec-goal" class="toc-link"><span>§ 0 问题目标与约定</span></a>`,
-    `<a href="#sec-kb" class="toc-link"><span>§ 1 三通道知识库路由</span><span class="toc-st">${kbHits}</span></a>`,
+    `<a href="#sec-goal" class="toc-link"><span>${zh ? "§ 0 问题目标与约定" : "§ 0 Goal &amp; Conventions"}</span></a>`,
+    `<a href="#sec-kb" class="toc-link"><span>${zh ? "§ 1 三通道知识库路由" : "§ 1 3-Channel KB Route"}</span><span class="toc-st">${kbHits}</span></a>`,
     ...report.steps.map(
       (s, i) =>
-        `<a href="#sec-step-${i + 1}" class="toc-link"><span class="toc-title">§ 2.${i + 1} ${escapeHtml(s.stepId)} ${renderInline(s.title)}</span><span class="toc-st">${escapeHtml(derivationStatusLabel(s.derivationStatus, true))}</span></a>`,
+        `<a href="#sec-step-${i + 1}" class="toc-link"><span class="toc-title">§ 2.${i + 1} ${escapeHtml(s.stepId)} ${renderInline(s.title)}</span><span class="toc-st">${escapeHtml(derivationStatusLabel(s.derivationStatus, zh))}</span></a>`,
     ),
-    `<a href="#sec-audit" class="toc-link"><span>§ 3 独立检验与失败路线</span></a>`,
-    `<a href="#sec-summary" class="toc-link"><span>§ 4 最终解答与方法沉淀</span></a>`,
+    `<a href="#sec-audit" class="toc-link"><span>${zh ? "§ 3 独立检验与失败路线" : "§ 3 Checks &amp; Failed Routes"}</span></a>`,
+    `<a href="#sec-summary" class="toc-link"><span>${zh ? "§ 4 最终解答与方法沉淀" : "§ 4 Final Answer &amp; MethodCard"}</span></a>`,
   ].join("");
 
   return `<!doctype html>
-<html lang="zh-CN" data-theme="${theme}">
+<html lang="${zh ? "zh-CN" : "en"}" data-theme="${theme}">
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
@@ -665,7 +688,7 @@ export function compileSolveReportToHtml(
 <body>
 <div class="layout">
   <aside class="toc no-print">
-    <div class="toc-head">Outline · 解题目录</div>
+    <div class="toc-head">${zh ? "Outline · 解题目录" : "Outline"}</div>
     ${tocItems}
   </aside>
 
@@ -678,21 +701,21 @@ export function compileSolveReportToHtml(
       <div class="paper-title-row">
         <h1 class="paper-title">${renderInline(report.title)}</h1>
         <div class="header-actions no-print">
-          <button type="button" class="btn" id="themeToggle">切换主题</button>
-          <button type="button" class="btn primary" onclick="window.print()">打印 PDF</button>
+          <button type="button" class="btn" id="themeToggle">${zh ? "切换主题" : "Toggle Theme"}</button>
+          <button type="button" class="btn primary" onclick="window.print()">${zh ? "打印 PDF" : "Print PDF"}</button>
         </div>
       </div>
       <div class="meta-bar">
-        <span class="meta-tag ${report.status === "completed" ? "ok" : "warn"}">${escapeHtml(reportStatusLabel(report.status, true))}</span>
-        ${report.mode === "review" ? `<span class="meta-tag accent">审稿</span>` : ""}
-        <span class="meta-tag accent">知识库 A(${report.knowledgeRoute.channelA.length}) · M(${report.knowledgeRoute.channelM.length}) · B(${report.knowledgeRoute.channelB.length})</span>
-        <span class="meta-tag">${report.steps.length} 个步骤</span>
-        <span class="meta-tag"><span>约定：${renderInline(conventionsSummary)}</span></span>
+        <span class="meta-tag ${report.status === "completed" ? "ok" : "warn"}">${escapeHtml(reportStatusLabel(report.status, zh))}</span>
+        ${report.mode === "review" ? `<span class="meta-tag accent">${zh ? "审稿" : "Review"}</span>` : ""}
+        <span class="meta-tag accent">${zh ? "知识库" : "KB"} A(${report.knowledgeRoute.channelA.length}) · M(${report.knowledgeRoute.channelM.length}) · B(${report.knowledgeRoute.channelB.length})</span>
+        <span class="meta-tag">${zh ? `${report.steps.length} 个步骤` : `${report.steps.length} ${report.steps.length === 1 ? "step" : "steps"}`}</span>
+        <span class="meta-tag"><span>${zh ? "约定：" : "Conventions: "}${renderInline(conventionsSummary)}</span></span>
       </div>
     </header>
 
     <section class="doc-sec" id="sec-goal">
-      <div class="sec-h"><h2><span class="sec-num">§ 0</span>问题目标、已知条件与符号约定</h2></div>
+      <div class="sec-h"><h2><span class="sec-num">§ 0</span>${zh ? "问题目标、已知条件与符号约定" : "Problem Goal, Known Conditions &amp; Conventions"}</h2></div>
       <div class="prose">${renderAcademicMarkdown(report.goal.question)}</div>
       ${report.goal.targetExpression ? `<div class="eq-block"><div class="eq-math">${renderLatexHtml(report.goal.targetExpression, true)}</div><span class="eq-num">Target</span></div>` : ""}
       ${
@@ -700,9 +723,9 @@ export function compileSolveReportToHtml(
         report.goal.conventions.length > 0 ||
         report.goal.assumptionsAndScope.length > 0
           ? `<table class="field-table"><tbody>
-              ${report.goal.knownConditions.length > 0 ? `<tr><td>已知条件</td><td>${report.goal.knownConditions.map(renderInline).join("；")}</td></tr>` : ""}
-              ${report.goal.conventions.length > 0 ? `<tr><td>单位与符号约定</td><td>${report.goal.conventions.map((c) => `<strong>${renderInline(c.name)}</strong>: ${renderInline(c.value)}`).join(" · ")}</td></tr>` : ""}
-              ${report.goal.assumptionsAndScope.length > 0 ? `<tr><td>适用范围与假设</td><td>${report.goal.assumptionsAndScope.map(renderInline).join("；")}</td></tr>` : ""}
+              ${report.goal.knownConditions.length > 0 ? `<tr><td>${zh ? "已知条件" : "Known Conditions"}</td><td>${report.goal.knownConditions.map(renderInline).join(zh ? "；" : "; ")}</td></tr>` : ""}
+              ${report.goal.conventions.length > 0 ? `<tr><td>${zh ? "单位与符号约定" : "Units &amp; Conventions"}</td><td>${report.goal.conventions.map((c) => `<strong>${renderInline(c.name)}</strong>: ${renderInline(c.value)}`).join(" · ")}</td></tr>` : ""}
+              ${report.goal.assumptionsAndScope.length > 0 ? `<tr><td>${zh ? "适用范围与假设" : "Assumptions &amp; Scope"}</td><td>${report.goal.assumptionsAndScope.map(renderInline).join(zh ? "；" : "; ")}</td></tr>` : ""}
             </tbody></table>`
           : ""
       }
@@ -710,34 +733,34 @@ export function compileSolveReportToHtml(
 
     <section class="doc-sec" id="sec-kb">
       <div class="sec-h">
-        <h2><span class="sec-num">§ 1</span>自动知识库检索依据与方法路由</h2>
-        <span class="mono muted" style="font-size:11px;">${escapeHtml(routeStatusLabel(report.knowledgeRoute.status, true))}${report.knowledgeRoute.durationMs ? ` · ${report.knowledgeRoute.durationMs}ms` : ""}</span>
+        <h2><span class="sec-num">§ 1</span>${zh ? "自动知识库检索依据与方法路由" : "Automatic Knowledge Grounding &amp; Method Route"}</h2>
+        <span class="mono muted" style="font-size:11px;">${escapeHtml(routeStatusLabel(report.knowledgeRoute.status, zh))}${report.knowledgeRoute.durationMs ? ` · ${report.knowledgeRoute.durationMs}ms` : ""}</span>
       </div>
       ${
         kbRows.length > 0
           ? `<div class="table-scroll"><table class="kb-table">
-              <thead><tr><th>通道</th><th>来源 / 标识</th><th>关键依据、约定边界或变换策略</th><th>定位</th></tr></thead>
+              <thead><tr>${zh ? "<th>通道</th><th>来源 / 标识</th><th>关键依据、约定边界或变换策略</th><th>定位</th>" : "<th>Channel</th><th>Source / ID</th><th>Key Evidence, Regime or Transformation</th><th>Anchor</th>"}</tr></thead>
               <tbody>${kbRows.join("")}</tbody>
             </table></div>`
-          : `<p class="muted">${escapeHtml(emptyRouteText(report.knowledgeRoute, true))}</p>`
+          : `<p class="muted">${escapeHtml(emptyRouteText(report.knowledgeRoute, zh))}</p>`
       }
     </section>
 
     <section class="doc-sec" id="sec-steps">
-      <div class="sec-h"><h2><span class="sec-num">§ 2</span>结构化分步推导与数值求解</h2></div>
-      ${stepsHtml || `<p class="muted">暂无步骤记录。</p>`}
+      <div class="sec-h"><h2><span class="sec-num">§ 2</span>${zh ? "结构化分步推导与数值求解" : "Structured Step-by-Step Derivation &amp; Computation"}</h2></div>
+      ${stepsHtml || `<p class="muted">${zh ? "暂无步骤记录。" : "No derivation steps recorded yet."}</p>`}
     </section>
 
     <section class="doc-sec" id="sec-audit">
-      <div class="sec-h"><h2><span class="sec-num">§ 3</span>独立交叉检验、失败路线与适用边界</h2></div>
+      <div class="sec-h"><h2><span class="sec-num">§ 3</span>${zh ? "独立交叉检验、失败路线与适用边界" : "Independent Cross-Checks, Failed Routes &amp; Validity Boundaries"}</h2></div>
       ${
         report.summary.independentChecks.length > 0
           ? `<div class="table-scroll"><table class="data-table">
-              <thead><tr><th>检验类别</th><th>状态</th><th>证据与结果</th></tr></thead>
+              <thead><tr>${zh ? "<th>检验类别</th><th>状态</th><th>证据与结果</th>" : "<th>Check</th><th>Status</th><th>Evidence &amp; Result</th>"}</tr></thead>
               <tbody>${report.summary.independentChecks
                 .map(
                   (chk) =>
-                    `<tr><td class="name-cell"><strong>${renderInline(chk.kind)}</strong></td><td class="mono" style="white-space:nowrap;">${escapeHtml(checkStatusLabel(chk.status, true))}</td><td class="prose-cell">${renderInline(chk.detail)}${chk.runId ? ` <span class="mono muted">[${escapeHtml(citedRunLabel(chk.runId, chk.runStatus, true))}]</span>` : ""}</td></tr>`,
+                    `<tr><td class="name-cell"><strong>${renderInline(chk.kind)}</strong></td><td class="mono" style="white-space:nowrap;">${escapeHtml(checkStatusLabel(chk.status, zh))}</td><td class="prose-cell">${renderInline(chk.detail)}${chk.runId ? ` <span class="mono muted">[${escapeHtml(citedRunLabel(chk.runId, chk.runStatus, zh))}]</span>` : ""}</td></tr>`,
                 )
                 .join("")}</tbody>
             </table></div>`
@@ -745,47 +768,47 @@ export function compileSolveReportToHtml(
       }
       <div class="summary-grid">
         <div class="panel-warn">
-          <div class="box-kicker" style="color:var(--warning);">${reportHeading("failedRoutes", true)}</div>
+          <div class="box-kicker" style="color:var(--warning);">${reportHeading("failedRoutes", zh)}</div>
           ${
             report.summary.failedRoutes.length > 0 ||
             report.summary.openQuestions.length > 0
               ? `<ul>${[
                   ...report.summary.failedRoutes.map(
                     (f) =>
-                      `<li><strong>已排除路线：</strong>${renderInline(f)}</li>`,
+                      `<li><strong>${zh ? "已排除路线：" : "Ruled out: "}</strong>${renderInline(f)}</li>`,
                   ),
                   ...report.summary.openQuestions.map(
                     (q) =>
-                      `<li><strong>适用限制/疑点：</strong>${renderInline(q)}</li>`,
+                      `<li><strong>${zh ? "适用限制/疑点：" : "Limitation / open question: "}</strong>${renderInline(q)}</li>`,
                   ),
                 ].join("")}</ul>`
-              : `<p class="muted">本次推导未记录失败路线或未决疑点。</p>`
+              : `<p class="muted">${zh ? "本次推导未记录失败路线或未决疑点。" : "No failed routes or open questions were recorded."}</p>`
           }
         </div>
         <div class="panel-ans" id="sec-summary">
-          <div class="box-kicker" style="color:var(--accent-strong);">${reportHeading("answer", true)}</div>
+          <div class="box-kicker" style="color:var(--accent-strong);">${reportHeading("answer", zh)}</div>
           ${report.summary.finalFormulaLatex ? `<div class="eq-block" style="margin:6px 0 8px;"><div class="eq-math">${renderLatexHtml(report.summary.finalFormulaLatex, true)}</div><span class="eq-num">Result</span></div>` : ""}
           ${
             report.summary.finalAnswerBullets.length > 0
               ? `<ul>${report.summary.finalAnswerBullets.map((b) => `<li>${renderAcademicMarkdown(b)}</li>`).join("")}</ul>`
-              : `<p class="muted">${report.steps.length === 0 ? "还没有解答。" : "详见上方各推导步骤。"}</p>`
+              : `<p class="muted">${report.steps.length === 0 ? (zh ? "还没有解答。" : "No answer yet.") : zh ? "详见上方各推导步骤。" : "See derivation steps above."}</p>`
           }
         </div>
       </div>
       ${answersApart(report)
         .map(
           ({ question, answer }) =>
-            `<div class="prose"><strong>追问</strong>${renderAcademicMarkdown(question)}${answer ? `<strong>回答</strong>${renderAcademicMarkdown(answer)}` : ""}</div>`,
+            `<div class="prose"><strong>${zh ? "追问" : "Follow-up"}</strong>${renderAcademicMarkdown(question)}${answer ? `<strong>${zh ? "回答" : "Answer"}</strong>${renderAcademicMarkdown(answer)}` : ""}</div>`,
         )
         .join("")}
       ${
         report.summary.candidateMethodCard
           ? `<div class="mc-box">
-              <div class="box-kicker" style="color:var(--accent-strong);">${report.summary.promotedCardId ? `${reportHeading("storedCard", true)} · 已写入知识库（${escapeHtml(report.summary.promotedCardId)}）` : reportHeading("candidateCard", true)}</div>
-              <div><strong>${methodFieldLabel("mathematicalForm", true)}</strong> ${renderInline(report.summary.candidateMethodCard.mathematicalForm)}</div>
-              <div><strong>${methodFieldLabel("coreObstacle", true)}</strong> ${renderInline(report.summary.candidateMethodCard.coreObstacle)}</div>
-              <div><strong>${methodFieldLabel("transformationEffect", true)}</strong> ${renderInline(report.summary.candidateMethodCard.transformationEffect)}</div>
-              <div><strong>${methodFieldLabel("validityRegime", true)}</strong> ${renderInline(report.summary.candidateMethodCard.validityRegime)}</div>
+              <div class="box-kicker" style="color:var(--accent-strong);">${report.summary.promotedCardId ? (zh ? `${reportHeading("storedCard", true)} · 已写入知识库（${escapeHtml(report.summary.promotedCardId)}）` : `${reportHeading("storedCard", false)} · Stored in KB (${escapeHtml(report.summary.promotedCardId)})`) : reportHeading("candidateCard", zh)}</div>
+              <div><strong>${methodFieldLabel("mathematicalForm", zh)}</strong> ${renderInline(report.summary.candidateMethodCard.mathematicalForm)}</div>
+              <div><strong>${methodFieldLabel("coreObstacle", zh)}</strong> ${renderInline(report.summary.candidateMethodCard.coreObstacle)}</div>
+              <div><strong>${methodFieldLabel("transformationEffect", zh)}</strong> ${renderInline(report.summary.candidateMethodCard.transformationEffect)}</div>
+              <div><strong>${methodFieldLabel("validityRegime", zh)}</strong> ${renderInline(report.summary.candidateMethodCard.validityRegime)}</div>
             </div>`
           : ""
       }
@@ -846,7 +869,7 @@ document.addEventListener("copy", ${copyFormulasAsTex.toString()});
       };
       return {
         animation: false,
-        tooltip: { formatter: function(p) { return asText(xLabel || 'x') + ': ' + xs[p.value[0]] + '<br/>' + asText(yLabel || 'y') + ': ' + ys[p.value[1]] + '<br/>z: ' + p.value[2].toPrecision(6); } },
+        tooltip: { formatter: function(p) { return asText(xLabel || 'x') + ': ' + asText(xs[p.value[0]]) + '<br/>' + asText(yLabel || 'y') + ': ' + asText(ys[p.value[1]]) + '<br/>z: ' + asText(typeof p.value[2] === 'number' ? p.value[2].toPrecision(6) : p.value[2]); } },
         grid: { left: 68, right: 84, top: 20, bottom: 44 },
         xAxis: axis(xs, xLabel, 26),
         yAxis: axis(ys, yLabel, 44),
@@ -861,7 +884,7 @@ document.addEventListener("copy", ${copyFormulasAsTex.toString()});
       tooltip: { trigger: 'axis', backgroundColor: isDark ? '#111a1c' : '#ffffff', borderColor: axisColor, textStyle: { color: isDark ? '#e2eeee' : '#102023', fontSize: 11 } },
       legend: { type: 'scroll', top: 4, right: 16, itemWidth: 16, itemHeight: 2, icon: 'rect', textStyle: { color: labelColor, fontSize: 11 } },
       grid: { left: 68, right: 20, top: 36, bottom: 44, show: true, borderColor: axisColor, borderWidth: 1 },
-      dataZoom: [{ type: 'inside' }],
+      dataZoom: [{ type: 'inside', zoomOnMouseWheel: 'ctrl', moveOnMouseWheel: false }],
       xAxis: {
         type: xType,
         name: xLabel, nameLocation: 'middle', nameGap: 26,
@@ -898,7 +921,11 @@ document.addEventListener("copy", ${copyFormulasAsTex.toString()});
           data: pts
         }];
         // [x, lower, upper], as in the chart of the report panel.
-        var band = s.confidenceBand || [];
+        var band = (s.confidenceBand || []).filter(function(p) {
+          if (xType === 'log' && typeof p[0] === 'number' && p[0] <= 0) return false;
+          if (yType === 'log' && ((typeof p[1] === 'number' && p[1] <= 0) || (typeof p[2] === 'number' && p[2] <= 0))) return false;
+          return true;
+        });
         if (band.length >= 2) parts.unshift({
           name: s.name + ' (95% CI)', type: 'custom', silent: true, z: 1, itemStyle: { color: color, opacity: 0.16 }, data: band,
           renderItem: function(params, api) {
@@ -907,8 +934,13 @@ document.addEventListener("copy", ${copyFormulasAsTex.toString()});
             return { type: 'polygon', shape: { points: edge(2).concat(edge(1).reverse()) }, style: { fill: color, opacity: 0.16 } };
           }
         });
-        if ((s.errorBars || []).length > 0) parts.push({
-          name: s.name + ' (±err)', type: 'custom', silent: true, z: 4, itemStyle: { color: color }, data: s.errorBars,
+        var errBars = (s.errorBars || []).filter(function(p) {
+          if (xType === 'log' && typeof p[0] === 'number' && p[0] <= 0) return false;
+          if (yType === 'log' && ((typeof p[1] === 'number' && p[1] <= 0) || (typeof p[2] === 'number' && p[2] <= 0))) return false;
+          return true;
+        });
+        if (errBars.length > 0) parts.push({
+          name: s.name + ' (±err)', type: 'custom', silent: true, z: 4, itemStyle: { color: color }, data: errBars,
           renderItem: function(params, api) {
             var low = api.coord([api.value(0), api.value(1)]);
             var high = api.coord([api.value(0), api.value(2)]);
@@ -925,13 +957,14 @@ document.addEventListener("copy", ${copyFormulasAsTex.toString()});
     var isDark = document.documentElement.getAttribute('data-theme') === 'dark';
     CHARTS.forEach(function(item) {
       var el = document.getElementById(item.domId);
-      if (!el) return;
+      if (!el || typeof echarts === 'undefined') return;
       if (!instances[item.domId]) {
         instances[item.domId] = echarts.init(el, null, { renderer: 'svg' });
         logState[item.domId] = Boolean(item.spec && item.spec.yAxis && item.spec.yAxis.scale === 'log');
       }
       instances[item.domId].setOption(buildOption(item.spec, isDark, logState[item.domId]), true);
     });
+    document.documentElement.dataset.chartsReady = '1';
   }
 
   renderAllCharts();
@@ -985,10 +1018,12 @@ document.addEventListener("copy", ${copyFormulasAsTex.toString()});
         });
       });
       var blob = new Blob([rows.join('\\n')], { type: 'text/csv;charset=utf-8' });
+      var blobUrl = URL.createObjectURL(blob);
       var a = document.createElement('a');
-      a.href = URL.createObjectURL(blob);
+      a.href = blobUrl;
       a.download = id + '.csv';
       a.click();
+      setTimeout(function() { URL.revokeObjectURL(blobUrl); }, 1000);
     });
   });
 
@@ -1011,6 +1046,8 @@ document.addEventListener("copy", ${copyFormulasAsTex.toString()});
     });
   });
 
+  var copyLabel = ${safeJsonForScript(zh ? "复制脚本" : "Copy Script")};
+  var copiedLabel = ${safeJsonForScript(zh ? "已复制" : "Copied")};
   document.querySelectorAll('.copy-code-btn').forEach(function(btn) {
     btn.addEventListener('click', function(ev) {
       ev.preventDefault();
@@ -1018,8 +1055,8 @@ document.addEventListener("copy", ${copyFormulasAsTex.toString()});
       var pre = btn.closest('details') && btn.closest('details').querySelector('.code-pre');
       if (!pre || !navigator.clipboard) return;
       navigator.clipboard.writeText(pre.textContent || '');
-      btn.textContent = '已复制';
-      setTimeout(function() { btn.textContent = '复制脚本'; }, 1400);
+      btn.textContent = copiedLabel;
+      setTimeout(function() { btn.textContent = copyLabel; }, 1400);
     });
   });
 })();
@@ -1028,19 +1065,60 @@ document.addEventListener("copy", ${copyFormulasAsTex.toString()});
 </html>`;
 }
 
+function resolveContainedHtmlTarget(dir: string, targetPath: string): string {
+  if (!targetPath || targetPath.includes("\0")) {
+    throw new Error("Invalid report export targetPath");
+  }
+  const realDir = fs.realpathSync(dir);
+  const candidate = path.isAbsolute(targetPath)
+    ? path.resolve(targetPath)
+    : path.resolve(realDir, targetPath);
+  if (path.extname(candidate).toLowerCase() !== ".html") {
+    throw new Error("Report export targetPath must have a .html extension");
+  }
+  let probe = path.dirname(candidate);
+  const pending: string[] = [];
+  while (!fs.existsSync(probe)) {
+    const parent = path.dirname(probe);
+    if (parent === probe) break;
+    pending.unshift(path.basename(probe));
+    probe = parent;
+  }
+  const realParent = path.join(fs.realpathSync(probe), ...pending);
+  const resolvedTarget = path.join(realParent, path.basename(candidate));
+  const rel = path.relative(realDir, resolvedTarget);
+  if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) {
+    throw new Error(
+      "Report export targetPath must stay inside the report directory",
+    );
+  }
+  if (
+    fs.existsSync(resolvedTarget) &&
+    fs.lstatSync(resolvedTarget).isSymbolicLink()
+  ) {
+    throw new Error("Report export targetPath must not be a symbolic link");
+  }
+  return resolvedTarget;
+}
+
 export function exportSolveReportHtml(
   projectRoot: string,
   report: SciSolveReport,
-  options: { targetPath?: string; defaultTheme?: "light" | "dark" } = {},
+  options: {
+    targetPath?: string;
+    defaultTheme?: "light" | "dark";
+    language?: Language;
+  } = {},
 ): SciSolveReportExportResult {
   const html = compileSolveReportToHtml(projectRoot, report, {
     defaultTheme: options.defaultTheme,
+    language: options.language,
   });
   const dir = reportDir(projectRoot, report.reportId);
   fs.mkdirSync(dir, { recursive: true });
   const filename = `${slugifyReportFilename(report.title, report.reportId)}.html`;
   const absolutePath = options.targetPath
-    ? path.resolve(options.targetPath)
+    ? resolveContainedHtmlTarget(dir, options.targetPath)
     : path.join(dir, filename);
   fs.mkdirSync(path.dirname(absolutePath), { recursive: true });
   fs.writeFileSync(absolutePath, html, "utf8");
@@ -1049,16 +1127,14 @@ export function exportSolveReportHtml(
     .replace(/\\/g, "/");
   saveSciReport(projectRoot, {
     ...report,
-    exportedHtmlPath: relativePath.startsWith("..")
-      ? absolutePath
-      : relativePath,
+    exportedHtmlPath: relativePath,
   });
   return {
     ok: true,
     reportId: report.reportId,
     format: "html",
     absolutePath,
-    relativePath: relativePath.startsWith("..") ? absolutePath : relativePath,
+    relativePath,
     bytes: Buffer.byteLength(html, "utf8"),
   };
 }

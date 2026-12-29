@@ -33,6 +33,7 @@ from .linalg_spinors import execute_dirac_trace, execute_matrix_algebra
 from .plotting import execute_param_sweep
 from .sci_ops import (
     execute_dimensional_check,
+    execute_limit,
     execute_ode_solve,
     execute_qmc_integrate,
     execute_series_expand,
@@ -63,6 +64,7 @@ OPERATIONS = frozenset(
         "two_body_cross_section",
         "solve_equation",
         "series_expand",
+        "limit",
         "ode_solve",
         "dimensional_check",
         "param_sweep",
@@ -1014,6 +1016,8 @@ def execute_task(task: dict) -> dict:
         result = execute_solve_equation(task, names, allow_complex)
     elif operation == "series_expand":
         result = execute_series_expand(task, names, allow_complex)
+    elif operation == "limit":
+        result = execute_limit(task, names, allow_complex)
     elif operation == "ode_solve":
         result = execute_ode_solve(task, names, allow_complex)
     elif operation == "param_sweep":

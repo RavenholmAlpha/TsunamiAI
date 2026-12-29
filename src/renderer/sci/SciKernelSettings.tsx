@@ -150,17 +150,21 @@ export function SciKernelSettings({
     ? (sourceLabels[doctor.pythonSource]?.[zh ? "zh" : "en"] ??
       doctor.pythonSource)
     : "—";
-  const versionsSummary = doctor?.versions
-    ? Object.entries(doctor.versions)
-        .filter(([, v]) => v && v !== "unavailable")
-        .map(([k, v]) => `${k} ${v}`)
-        .join(" · ")
-    : "";
+  const versionsSummary =
+    doctor?.versions && typeof doctor.versions === "object"
+      ? Object.entries(doctor.versions)
+          .filter(([, v]) => v && v !== "unavailable")
+          .map(([k, v]) => `${k} ${v}`)
+          .join(" · ")
+      : "";
   const gStats = doctor?.global_kb_stats;
+  const gDomainsCount = Array.isArray(gStats?.domains)
+    ? gStats.domains.length
+    : 0;
   const globalStatsSummary = gStats
     ? zh
-      ? `${gStats.documents} 篇文献 · ${gStats.blocks} 知识块 · ${gStats.method_cards} 张四元方法卡 · ${gStats.domains.length} 个领域`
-      : `${gStats.documents} docs · ${gStats.blocks} blocks · ${gStats.method_cards} MethodCards · ${gStats.domains.length} domains`
+      ? `${gStats.documents ?? 0} 篇文献 · ${gStats.blocks ?? 0} 知识块 · ${gStats.method_cards ?? 0} 张四元方法卡 · ${gDomainsCount} 个领域`
+      : `${gStats.documents ?? 0} docs · ${gStats.blocks ?? 0} blocks · ${gStats.method_cards ?? 0} MethodCards · ${gDomainsCount} domains`
     : undefined;
 
   return (
@@ -243,7 +247,9 @@ export function SciKernelSettings({
               placeholder={
                 window.tsunami?.platform === "darwin"
                   ? "/opt/homebrew/bin/python3"
-                  : "C:\\path\\to\\python.exe"
+                  : window.tsunami?.platform === "win32"
+                    ? "C:\\path\\to\\python.exe"
+                    : "/usr/bin/python3"
               }
             />
           </label>

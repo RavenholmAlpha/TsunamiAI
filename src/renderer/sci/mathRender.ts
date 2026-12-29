@@ -36,7 +36,7 @@ export function restoreMathPlaceholders(
   if (placeholders.size === 0) return html;
   let output = html;
   for (const [token, rendered] of placeholders) {
-    output = output.replaceAll(token, rendered);
+    output = output.replaceAll(token, () => rendered);
   }
   return output;
 }

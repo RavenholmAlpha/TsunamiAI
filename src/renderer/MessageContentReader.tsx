@@ -4,6 +4,7 @@ import type {
   Message,
   MessageContentChunk,
 } from "../shared/contracts";
+import { MarkdownMessage } from "./MarkdownMessage";
 import {
   describeFailure,
   TechnicalErrorDetails,
@@ -78,6 +79,7 @@ export function MessageContentReader({
   request,
   onContent,
   onRefresh,
+  renderedByParent = false,
 }: {
   message: Message;
   projectId: string;
@@ -85,9 +87,12 @@ export function MessageContentReader({
   request: HistoryRequest;
   onContent?: (text: string) => void;
   onRefresh?: () => void;
+  /** True when the parent renders the verified full text via MarkdownMessage. */
+  renderedByParent?: boolean;
 }) {
   const zh = language === "zh-CN";
   const [state, setState] = useState<ReaderState>({ status: "idle" });
+  const [showRaw, setShowRaw] = useState(false);
   const epoch = useRef(0);
   const inFlight = useRef(false);
   const controller = useRef<AbortController | undefined>(undefined);
@@ -99,6 +104,7 @@ export function MessageContentReader({
   useEffect(() => {
     const current = ++epoch.current;
     setState({ status: "idle" });
+    setShowRaw(false);
     return () => {
       if (epoch.current === current) epoch.current++;
       controller.current?.abort();
@@ -110,69 +116,74 @@ export function MessageContentReader({
   ]);
   if (!partial || partial.state !== "partial") return null;
   const metadata = partial;
-  async function readNext() {
+  async function readAllRemaining() {
     if (state.status === "complete" || inFlight.current) return;
     inFlight.current = true;
     const requestEpoch = epoch.current;
     const requestController = new AbortController();
     controller.current = requestController;
-    const text = state.status === "partial" ? state.text : "";
-    const offset = state.status === "partial" ? state.offset : 0;
-    setState({ status: "loading", text, offset });
+    let combined = state.status === "partial" ? state.text : "";
+    let offset = state.status === "partial" ? state.offset : 0;
+    const chunkLimit = Math.min(65536, metadata.chunkByteLimit);
+    setState({ status: "loading", text: combined, offset });
     try {
-      const result = (await request(
-        "readMessageContent",
-        {
-          projectId,
-          sessionId: message.sessionId,
-          messageId: message.id,
-          byteOffset: offset,
-          byteLimit: Math.min(65536, metadata.chunkByteLimit),
-          expectedSha256: metadata.sha256,
-        },
-        { signal: requestController.signal },
-      )) as MessageContentChunk;
-      if (epoch.current !== requestEpoch) return;
-      const nextOffset = validateMessageContentChunk(
-        message,
-        result,
-        offset,
-        Math.min(65536, metadata.chunkByteLimit),
-      );
-      const combined = text + result.text;
-      if (result.complete) {
-        const digestBytes = new Uint8Array(
-          await crypto.subtle.digest(
-            "SHA-256",
-            new TextEncoder().encode(combined),
-          ),
+      while (true) {
+        const result = (await request(
+          "readMessageContent",
+          {
+            projectId,
+            sessionId: message.sessionId,
+            messageId: message.id,
+            byteOffset: offset,
+            byteLimit: chunkLimit,
+            expectedSha256: metadata.sha256,
+          },
+          { signal: requestController.signal },
+        )) as MessageContentChunk;
+        if (epoch.current !== requestEpoch) return;
+        const nextOffset = validateMessageContentChunk(
+          message,
+          result,
+          offset,
+          chunkLimit,
         );
-        const digest = Array.from(digestBytes, (value) =>
-          value.toString(16).padStart(2, "0"),
-        ).join("");
-        if (
-          nextOffset !== metadata.utf8Bytes ||
-          new TextEncoder().encode(combined).byteLength !==
-            metadata.utf8Bytes ||
-          result.sha256 !== metadata.sha256 ||
-          digest !== metadata.sha256
-        )
-          throw new Error(
-            "MESSAGE_CONTENT_CHANGED: content no longer matches its saved digest",
+        combined += result.text;
+        offset = nextOffset;
+        if (result.complete) {
+          const digestBytes = new Uint8Array(
+            await crypto.subtle.digest(
+              "SHA-256",
+              new TextEncoder().encode(combined),
+            ),
           );
-        setState({ status: "complete", text: combined });
-        onContent?.(combined);
-        return;
+          if (epoch.current !== requestEpoch) return;
+          const digest = Array.from(digestBytes, (value) =>
+            value.toString(16).padStart(2, "0"),
+          ).join("");
+          if (
+            nextOffset !== metadata.utf8Bytes ||
+            new TextEncoder().encode(combined).byteLength !==
+              metadata.utf8Bytes ||
+            result.sha256 !== metadata.sha256 ||
+            digest !== metadata.sha256
+          )
+            throw new Error(
+              "MESSAGE_CONTENT_CHANGED: content no longer matches its saved digest",
+            );
+          setState({ status: "complete", text: combined });
+          onContent?.(combined);
+          return;
+        }
+        if (nextOffset >= metadata.utf8Bytes)
+          throw new Error(
+            "MESSAGE_CONTENT_CHANGED: incomplete response did not match the saved content version",
+          );
+        setState({
+          status: "loading",
+          text: combined,
+          offset: nextOffset,
+        });
       }
-      if (nextOffset >= metadata.utf8Bytes)
-        throw new Error(
-          "MESSAGE_CONTENT_CHANGED: incomplete response did not match the saved content version",
-        );
-      setState({
-        status: "partial",
-        text: combined,
-        offset: nextOffset,
-      });
     } catch (error) {
       if (epoch.current !== requestEpoch) return;
       const diagnostic = error instanceof Error ? error.message : String(error);
@@ -213,7 +224,12 @@ export function MessageContentReader({
       ...(state.offset > 0 ? { text: state.text, offset: state.offset } : {}),
     } as ReaderState);
   }
-  const offset = state.status === "partial" ? state.offset : 0;
+  const offset =
+    state.status === "partial" || state.status === "loading" ? state.offset : 0;
+  const pct =
+    metadata.utf8Bytes > 0
+      ? Math.min(100, Math.round((offset / metadata.utf8Bytes) * 100))
+      : 0;
   return (
     <section
       className="message-content-reader"
@@ -227,7 +243,7 @@ export function MessageContentReader({
       {(state.status === "idle" ||
         state.status === "partial" ||
         (state.status === "error" && state.canRetry)) && (
-        <button type="button" onClick={() => void readNext()}>
+        <button type="button" onClick={() => void readAllRemaining()}>
           {state.status === "idle"
             ? zh
               ? "读取完整消息（" +
@@ -238,22 +254,30 @@ export function MessageContentReader({
                 " bytes)"
             : zh
               ? "继续读取下一段"
-              : "Continue reading next segment"}
+              : "Continue reading"}
         </button>
       )}
       {(state.status === "partial" || state.status === "loading") && (
-        <div role="status" aria-live="polite">
-          {zh
-            ? "已读取 " +
-              offset.toLocaleString() +
-              " / " +
-              metadata.utf8Bytes.toLocaleString() +
-              " 字节；完整校验前不会显示消息正文。"
-            : "Read " +
-              offset.toLocaleString() +
-              " / " +
-              metadata.utf8Bytes.toLocaleString() +
-              " bytes; content stays hidden until fully verified."}
+        <div className="message-content-reader-progress">
+          <progress
+            className="message-content-reader-bar"
+            value={offset}
+            max={metadata.utf8Bytes}
+            aria-label={zh ? "读取进度" : "Reading progress"}
+          />
+          <div role="status" aria-live="polite">
+            {zh
+              ? "已读取 " +
+                offset.toLocaleString() +
+                " / " +
+                metadata.utf8Bytes.toLocaleString() +
+                ` 字节（${pct}%）；完整校验前不会显示消息正文。`
+              : "Read " +
+                offset.toLocaleString() +
+                " / " +
+                metadata.utf8Bytes.toLocaleString() +
+                ` bytes (${pct}%); content stays hidden until fully verified.`}
+          </div>
         </div>
       )}
       {state.status === "error" && (
@@ -284,13 +308,33 @@ export function MessageContentReader({
       )}
       {state.status === "complete" && (
         <>
-          <div role="status">
-            {zh
-              ? "完整内容已通过 SHA-256 校验"
-              : "Full content verified with SHA-256"}
+          <div className="message-content-reader-verified-bar">
+            <div role="status">
+              {zh
+                ? "完整内容已通过 SHA-256 校验"
+                : "Full content verified with SHA-256"}
+            </div>
+            <button
+              type="button"
+              className="message-content-reader-raw-toggle"
+              aria-pressed={showRaw}
+              onClick={() => setShowRaw((current) => !current)}
+            >
+              {showRaw
+                ? zh
+                  ? "隐藏源码"
+                  : "Hide raw"
+                : zh
+                  ? "查看源码"
+                  : "View raw"}
+            </button>
           </div>
+          {!renderedByParent && !showRaw && (
+            <MarkdownMessage content={state.text} language={language} />
+          )}
           <pre
             className="message-content-reader-text"
+            hidden={!showRaw}
             tabIndex={0}
             aria-label={zh ? "完整消息正文" : "Verified full message text"}
           >

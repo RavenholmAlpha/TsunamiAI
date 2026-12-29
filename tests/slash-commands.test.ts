@@ -169,4 +169,27 @@ describe("composer slash commands", () => {
       expect(command.label["en-US"].trim().length).toBeGreaterThan(0);
     }
   });
+
+  it("matches localized Chinese and English command labels", () => {
+    expect(
+      filterSlashCommands("文献", SLASH_COMMANDS, "zh-CN").some(
+        (c) => c.id === "literature" || c.id === "ingest",
+      ),
+    ).toBe(true);
+    expect(
+      filterSlashCommands("解题", SLASH_COMMANDS, "zh-CN").some(
+        (c) => c.id === "solve",
+      ),
+    ).toBe(true);
+    expect(
+      filterSlashCommands("计算", SLASH_COMMANDS, "zh-CN").some(
+        (c) => c.id === "compute",
+      ),
+    ).toBe(true);
+    expect(
+      filterSlashCommands("auto-approve", SLASH_COMMANDS, "en-US").some(
+        (c) => c.id === "yolo",
+      ),
+    ).toBe(true);
+  });
 });

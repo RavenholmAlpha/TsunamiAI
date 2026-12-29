@@ -174,6 +174,10 @@ export const BUILTIN_ROLES: Record<string, SubagentRole> = {
   },
 };
 
+export function isInternalAitlRole(name: string): boolean {
+  return name.startsWith("aitl-");
+}
+
 export function parseRoleFile(text: string, file: string): SubagentRole {
   const match = /^---\r?\n([\s\S]*?)\r?\n---[ \t]*(?:\r?\n|$)/.exec(text);
   if (!match) throw new Error(`Agent role ${file} has no frontmatter`);
@@ -197,8 +201,7 @@ export function parseRoleFile(text: string, file: string): SubagentRole {
   if (
     isolation !== "shared" &&
     isolation !== "scratch" &&
-    isolation !== "worktree" &&
-    isolation !== "leased"
+    isolation !== "worktree"
   )
     throw new Error(`Agent role ${file} has invalid isolation ${isolation}`);
   const readOnlyNames: readonly string[] = READ_ONLY_TOOL_NAMES;
@@ -223,7 +226,15 @@ export function parseRoleFile(text: string, file: string): SubagentRole {
   };
 }
 
-function readRoleDir(dir: string, into: Map<string, SubagentRole>): void {
+const BUILTIN_ROLE_NAMES: ReadonlySet<string> = new Set(
+  Object.keys(BUILTIN_ROLES),
+);
+
+function readRoleDir(
+  dir: string,
+  into: Map<string, SubagentRole>,
+  protectedNames?: ReadonlySet<string>,
+): void {
   if (!fs.existsSync(dir)) return;
   for (const entry of fs
     .readdirSync(dir)
@@ -231,17 +242,28 @@ function readRoleDir(dir: string, into: Map<string, SubagentRole>): void {
     .sort()) {
     const file = path.join(dir, entry);
     const role = parseRoleFile(fs.readFileSync(file, "utf8"), file);
+    if (isInternalAitlRole(role.name) || protectedNames?.has(role.name)) {
+      continue;
+    }
     into.set(role.name, role);
   }
 }
 
-/** Builtins, then user roles, then project roles; later sources win. */
+/**
+ * Builtins, then user roles, then project roles; later sources win for custom roles,
+ * while project-local `.tsunami/agents/*.md` cannot override `BUILTIN_ROLES` and
+ * external role files can never override internal `aitl-*` roles.
+ */
 export function loadRoles(
   projectRoot: string,
   dataDir: string,
 ): Map<string, SubagentRole> {
   const roles = new Map(Object.entries(BUILTIN_ROLES));
   readRoleDir(path.join(dataDir, "agents"), roles);
-  readRoleDir(path.join(projectRoot, ".tsunami", "agents"), roles);
+  readRoleDir(
+    path.join(projectRoot, ".tsunami", "agents"),
+    roles,
+    BUILTIN_ROLE_NAMES,
+  );
   return roles;
 }

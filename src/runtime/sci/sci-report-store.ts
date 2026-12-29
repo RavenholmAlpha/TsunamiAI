@@ -198,6 +198,8 @@ export function formatKbExcerpt(raw: string | undefined, maxLen = 190): string {
   return `${cut}…`;
 }
 
+const MAX_EXEC_OPEN_SCRIPT_BYTES = 1 * 1024 * 1024;
+
 function resolveExecOpenScript(projectRoot: string, code: string): string {
   const m = code
     .trim()
@@ -205,11 +207,18 @@ function resolveExecOpenScript(projectRoot: string, code: string): string {
       /^exec\s*\(\s*open\(\s*['"]([^'"]+)['"][^)]*\)\.read\(\s*\)\s*\)\s*$/,
     );
   const rel = m?.[1];
-  if (!rel) return code;
+  if (!rel || rel.includes("\0")) return code;
   try {
     const abs = assertInsideRoot(projectRoot, path.resolve(projectRoot, rel));
-    if (fs.existsSync(abs) && fs.statSync(abs).isFile()) {
-      const content = fs.readFileSync(abs, "utf8");
+    const realRoot = fs.realpathSync(projectRoot);
+    const realTarget = fs.realpathSync(abs);
+    const inside = path.relative(realRoot, realTarget);
+    if (!inside || inside.startsWith("..") || path.isAbsolute(inside)) {
+      return code;
+    }
+    const stat = fs.statSync(realTarget);
+    if (stat.isFile() && stat.size <= MAX_EXEC_OPEN_SCRIPT_BYTES) {
+      const content = fs.readFileSync(realTarget, "utf8");
       return `# Source: ${rel}\n${content}`;
     }
   } catch {

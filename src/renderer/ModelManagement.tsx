@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import type {
   AppSnapshot,
   Language,
@@ -17,7 +17,7 @@ import {
   formatPercent,
   formatTokens,
 } from "./format.js";
-import { Button, EmptyState } from "./ui/index.js";
+import { Button, EmptyState, useConfirm } from "./ui/index.js";
 import { describeFailure } from "./ui/TechnicalErrorDetails";
 
 interface ModelManagementProps {
@@ -309,6 +309,7 @@ export function ModelManagement({
     ok: boolean;
     msg: string;
   } | null>(null);
+  const { confirm, dialog: confirmDialog } = useConfirm();
 
   // Group providers by connection: [name, protocol, baseUrl, credentialRef]
   const providerGroups = useMemo(() => {
@@ -350,15 +351,32 @@ export function ModelManagement({
     }
   };
 
-  // Fetch all quotas on mount and on groups change
+  // Stable key of primary connection identities so 15s background snapshot
+  // refreshes do not re-poll upstream quota endpoints unnecessarily.
+  const providerGroupKey = useMemo(
+    () =>
+      providerGroups
+        .map((group) => {
+          const p = group[0];
+          return p
+            ? `${p.id}:${p.protocol}:${p.baseUrl}:${p.credentialRef ?? ""}`
+            : "";
+        })
+        .join("|"),
+    [providerGroups],
+  );
+  const providerGroupsRef = useRef(providerGroups);
+  providerGroupsRef.current = providerGroups;
+
+  // Fetch all quotas on mount and only when the connection set actually changes.
   useEffect(() => {
-    for (const group of providerGroups) {
+    for (const group of providerGroupsRef.current) {
       const primary = group[0];
       if (primary) {
         void fetchQuota(primary.id, primary.protocol === "openai-codex");
       }
     }
-  }, [providerGroups]);
+  }, [providerGroupKey]);
 
   const refreshAll = async () => {
     await onRefresh();
@@ -425,6 +443,7 @@ export function ModelManagement({
 
   return (
     <div className="model-management-view">
+      {confirmDialog}
       {/* ── Header: summary + primary actions (the tab already names the page) ── */}
       <div className="model-mgmt-header">
         <div className="model-mgmt-heading">
@@ -535,31 +554,6 @@ export function ModelManagement({
                   )}
                   <span className="card-badge badge-api">API</span>
                 </div>
-              </div>
-
-              {/* Sub-row: Add to API service link */}
-              <div className="card-links-row">
-                <button
-                  type="button"
-                  className="card-link-btn"
-                  onClick={() => onAddToProvider(primary)}
-                >
-                  <svg
-                    width="12"
-                    height="12"
-                    viewBox="0 0 24 24"
-                    fill="none"
-                    stroke="currentColor"
-                    strokeWidth="2"
-                    strokeLinecap="round"
-                    strokeLinejoin="round"
-                    aria-hidden="true"
-                  >
-                    <path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71" />
-                    <path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71" />
-                  </svg>
-                  <span>{isZh ? "添加至 API 服务" : "Add to API Service"}</span>
-                </button>
               </div>
 
               {/* Key Information Table: fixed label column, monospace values,
@@ -720,12 +714,13 @@ export function ModelManagement({
                   </span>
                 )}
                 <div className="card-toolbar-btns">
-                  {/* 1. Terminal / prompt test */}
+                  {/* 1. Set Active Model */}
                   <button
                     type="button"
-                    className="tool-btn"
+                    className={`tool-btn${isCurrent ? " active" : ""}`}
                     onClick={() => onSetActiveProvider(primary.id)}
                     title={isZh ? "设为当前活动模型" : "Set Active"}
+                    aria-label={isZh ? "设为当前活动模型" : "Set Active"}
                   >
                     <svg
                       width="13"
@@ -733,13 +728,13 @@ export function ModelManagement({
                       viewBox="0 0 24 24"
                       fill="none"
                       stroke="currentColor"
-                      strokeWidth="2"
+                      strokeWidth="2.2"
                       strokeLinecap="round"
                       strokeLinejoin="round"
                       aria-hidden="true"
                     >
-                      <polyline points="4 17 10 11 4 5" />
-                      <line x1="12" y1="19" x2="20" y2="19" />
+                      <circle cx="12" cy="12" r="9" />
+                      <path d="m9 12 2 2 4-4" />
                     </svg>
                   </button>
 
@@ -809,48 +804,30 @@ export function ModelManagement({
                     </svg>
                   </button>
 
-                  {/* 5. Copy the base URL to the clipboard */}
-                  <button
-                    type="button"
-                    className="tool-btn"
-                    onClick={() => void copyBaseUrl(primary)}
-                    title={isZh ? "复制基础地址" : "Copy base URL"}
-                    aria-label={isZh ? "复制基础地址" : "Copy base URL"}
-                  >
-                    <svg
-                      width="13"
-                      height="13"
-                      viewBox="0 0 24 24"
-                      fill="none"
-                      stroke="currentColor"
-                      strokeWidth="2"
-                      strokeLinecap="round"
-                      strokeLinejoin="round"
-                      aria-hidden="true"
-                    >
-                      <rect x="9" y="9" width="12" height="12" rx="2" />
-                      <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
-                    </svg>
-                  </button>
-
-                  {/* 6. Delete Trash */}
+                  {/* 5. Delete Trash */}
                   <button
                     type="button"
                     className="tool-btn danger"
-                    onClick={() => {
-                      if (
-                        confirm(
-                          isZh
-                            ? `确定删除供应商 ${primary.name} 吗？`
-                            : `Delete ${primary.name}?`,
-                        )
-                      ) {
+                    onClick={async () => {
+                      const ok = await confirm({
+                        title: isZh
+                          ? `确定删除供应商「${primary.name}」吗？`
+                          : `Delete provider "${primary.name}"?`,
+                        description: isZh
+                          ? `将移除该连接下的 ${group.length} 个模型配置。`
+                          : `This removes ${group.length} model configuration(s) under this connection.`,
+                        danger: true,
+                        confirmLabel: isZh ? "删除" : "Delete",
+                        cancelLabel: isZh ? "取消" : "Cancel",
+                      });
+                      if (ok) {
                         for (const p of group) {
-                          void onDeleteProvider(p.id);
+                          await onDeleteProvider(p.id);
                         }
                       }
                     }}
                     title={isZh ? "删除供应商" : "Delete Provider"}
+                    aria-label={isZh ? "删除供应商" : "Delete Provider"}
                   >
                     <svg
                       width="13"
@@ -993,13 +970,18 @@ export function ModelManagement({
                   type="button"
                   className="card-link-btn"
                   onClick={async () => {
-                    if (
-                      confirm(
-                        isZh
-                          ? `确定解绑/移除此 OAuth 服务 (${primary.name}) 吗？`
-                          : `Remove OAuth service ${primary.name}?`,
-                      )
-                    ) {
+                    const ok = await confirm({
+                      title: isZh
+                        ? `移除 OAuth 连接「${primary.name}」？`
+                        : `Remove OAuth connection "${primary.name}"?`,
+                      description: isZh
+                        ? "将解绑此账号下的所有模型配置，需要时可重新登录。"
+                        : "Removes all models linked to this OAuth account. You can sign in again anytime.",
+                      danger: true,
+                      confirmLabel: isZh ? "移除" : "Remove",
+                      cancelLabel: isZh ? "取消" : "Cancel",
+                    });
+                    if (ok) {
                       for (const p of group) {
                         await onDeleteProvider(p.id);
                       }
@@ -1071,13 +1053,14 @@ export function ModelManagement({
                 </div>
               </div>
 
-              {/* Reset 0 button */}
+              {/* Refresh Quota button */}
               <div className="card-reset-row">
                 <button
                   type="button"
                   className="reset-zero-btn"
+                  disabled={isLoading}
                   onClick={() => void fetchQuota(primary.id, true)}
-                  title={isZh ? "重新探测并重置统计" : "Reset statistics"}
+                  title={isZh ? "重新探测账号配额" : "Refresh account quota"}
                 >
                   <svg
                     width="11"
@@ -1094,7 +1077,7 @@ export function ModelManagement({
                     <polyline points="1 20 1 14 7 14" />
                     <path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15" />
                   </svg>
-                  <span>{isZh ? "重置 0" : "Reset 0"}</span>
+                  <span>{isZh ? "刷新额度" : "Refresh quota"}</span>
                 </button>
               </div>
 
@@ -1361,19 +1344,25 @@ export function ModelManagement({
                     type="button"
                     className="tool-btn danger"
                     onClick={async () => {
-                      if (
-                        confirm(
-                          isZh
-                            ? `确定删除供应商 ${primary.name} 吗？`
-                            : `Delete ${primary.name}?`,
-                        )
-                      ) {
+                      const ok = await confirm({
+                        title: isZh
+                          ? `确定删除供应商「${primary.name}」吗？`
+                          : `Delete provider "${primary.name}"?`,
+                        description: isZh
+                          ? `将移除该账号下的 ${group.length} 个模型配置。`
+                          : `This removes ${group.length} model configuration(s) under this account.`,
+                        danger: true,
+                        confirmLabel: isZh ? "删除" : "Delete",
+                        cancelLabel: isZh ? "取消" : "Cancel",
+                      });
+                      if (ok) {
                         for (const p of group) {
                           await onDeleteProvider(p.id);
                         }
                       }
                     }}
                     title={isZh ? "删除供应商" : "Delete"}
+                    aria-label={isZh ? "删除供应商" : "Delete"}
                   >
                     <svg
                       width="13"

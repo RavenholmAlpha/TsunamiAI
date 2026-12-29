@@ -3,7 +3,7 @@ import { spawn } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import {
   app,
   BrowserWindow,
@@ -46,6 +46,7 @@ import {
   runHostProcess,
 } from "./host-process.js";
 import {
+  desktopMenuTemplate,
   macMenuTemplate,
   textMenuTemplate,
   trayMenuTemplate,
@@ -98,11 +99,15 @@ const dataDirArg = process.argv
 let mainWindow: BrowserWindow | undefined;
 /** Extra windows opened via "Open in → New window", each pinned to one session. */
 const sessionWindows = new Set<BrowserWindow>();
-let browserSurface: BrowserSurfaceManager | undefined;
+/** Per-window native BrowserSurface managers so standalone windows never collide with mainWindow. */
+const browserSurfaces = new Map<BrowserWindow, BrowserSurfaceManager>();
+let browserSessionHardened = false;
 let tray: Tray | undefined;
 let hostConnection: HostConnection | undefined;
 /** Set while the app waits for the end of the Host in order to quit. */
 let hostEnding: Promise<void> | undefined;
+let pendingBeforeQuit: Promise<void> | undefined;
+let readyToQuit = false;
 let launchedHost: LaunchedHost | undefined;
 let connectedBefore = false;
 let isQuitting = false;
@@ -165,38 +170,90 @@ if (isHostProcess) {
             app.quit();
           }
         });
-        app.on("before-quit", () => {
+        app.on("before-quit", (event) => {
           isQuitting = true;
-          browserSurface?.dispose();
-          browserSurface = undefined;
-          hostConnection?.close();
+          for (const surface of browserSurfaces.values()) surface.dispose();
+          browserSurfaces.clear();
+          if (readyToQuit) {
+            hostConnection?.close();
+            return;
+          }
+          if (pendingBeforeQuit) {
+            event.preventDefault();
+            return;
+          }
           // Hand a prepared, re-verified installer to the OS as we exit.
+          // Stop the Host first so Windows NSIS does not hit file locks on .exe/.pyd/app.asar.
           const pending = app.isPackaged
             ? takePendingInstall(dataDir)
             : undefined;
           if (pending) {
-            const { file, args } = installerCommand(pending.artifactPath);
-            const failed = (error: unknown) =>
-              console.error("[Main] Launching update installer failed:", error);
-            try {
-              spawn(file, args, {
-                detached: true,
-                stdio: "ignore",
-                windowsHide: false,
-              })
-                .on("error", failed)
-                .unref();
-            } catch (error) {
-              failed(error);
-            }
+            event.preventDefault();
+            for (const window of sessionWindows) window.close();
+            hideMainWindow();
+            pendingBeforeQuit = (async () => {
+              try {
+                if (hostEnding) {
+                  await hostEnding;
+                } else if (hostConnection) {
+                  await hostConnection.stopHost();
+                }
+              } catch (error) {
+                console.error(
+                  "[Main] Stopping host before update failed:",
+                  error,
+                );
+              } finally {
+                hostConnection?.close();
+              }
+              const { file, args } = installerCommand(pending.artifactPath);
+              const failed = (error: unknown) =>
+                console.error(
+                  "[Main] Launching update installer failed:",
+                  error,
+                );
+              try {
+                spawn(file, args, {
+                  detached: true,
+                  stdio: "ignore",
+                  windowsHide: false,
+                })
+                  .on("error", failed)
+                  .unref();
+              } catch (error) {
+                failed(error);
+              }
+              readyToQuit = true;
+              app.quit();
+            })();
+            return;
           }
           if (!app.isPackaged && launchedHost?.pid && !launchedHost.ended) {
+            if (process.platform === "win32") {
+              event.preventDefault();
+              launchedHost.requestStop?.();
+              pendingBeforeQuit = (async () => {
+                try {
+                  await hostConnection?.stopHost();
+                } catch {
+                  /* ignore */
+                } finally {
+                  hostConnection?.close();
+                  readyToQuit = true;
+                  app.quit();
+                }
+              })();
+              return;
+            }
+            hostConnection?.close();
             try {
               process.kill(launchedHost.pid);
             } catch {
               /* ignore */
             }
+            return;
           }
+          hostConnection?.close();
         });
       })
       .catch((error) => {
@@ -208,6 +265,39 @@ if (isHostProcess) {
         app.quit();
       });
   }
+}
+
+function attachBrowserSurface(win: BrowserWindow): BrowserSurfaceManager {
+  if (!browserSessionHardened) {
+    browserSessionHardened = true;
+    const browserSession = session.fromPartition("persist:tsunami-browser");
+    browserSession.setPermissionRequestHandler(
+      (_contents, _permission, callback) => callback(false),
+    );
+    browserSession.setPermissionCheckHandler(() => false);
+  }
+  const surface = new BrowserSurfaceManager(
+    win as unknown as BrowserWindowLike,
+    () =>
+      new WebContentsView({
+        webPreferences: {
+          partition: "persist:tsunami-browser",
+          sandbox: true,
+          contextIsolation: true,
+          nodeIntegration: false,
+        },
+      }) as unknown as BrowserViewLike,
+    (state) => {
+      if (!win.isDestroyed())
+        win.webContents.send("tsunami:browser-surface-state", state);
+    },
+  );
+  browserSurfaces.set(win, surface);
+  win.on("closed", () => {
+    surface.dispose();
+    browserSurfaces.delete(win);
+  });
+  return surface;
 }
 
 /** Opens a window that shows the app: the main one or one for a session. */
@@ -225,7 +315,7 @@ function openAppWindow(
           // Tells the page where the window buttons are (titlebar-area-*).
           titleBarOverlay: true,
         }
-      : { frame: false }),
+      : { frame: false, autoHideMenuBar: true }),
     webPreferences: {
       preload: path.join(currentDir, "preload.cjs"),
       contextIsolation: true,
@@ -234,6 +324,15 @@ function openAppWindow(
       spellcheck: true,
     },
     ...options,
+  });
+  attachBrowserSurface(win);
+  win.on("maximize", () => {
+    if (!win.isDestroyed())
+      win.webContents.send("tsunami:window-maximized-change", true);
+  });
+  win.on("unmaximize", () => {
+    if (!win.isDestroyed())
+      win.webContents.send("tsunami:window-maximized-change", false);
   });
   const { webContents } = win;
   webContents.setWindowOpenHandler(({ url }) => {
@@ -302,37 +401,8 @@ function createWindow(): void {
     minHeight: 680,
     show: true,
   });
-  browserSurface = new BrowserSurfaceManager(
-    mainWindow as unknown as BrowserWindowLike,
-    () =>
-      new WebContentsView({
-        webPreferences: {
-          partition: "persist:tsunami-browser",
-          sandbox: true,
-          contextIsolation: true,
-          nodeIntegration: false,
-        },
-      }) as unknown as BrowserViewLike,
-    (state) => {
-      if (mainWindow && !mainWindow.isDestroyed())
-        mainWindow.webContents.send("tsunami:browser-surface-state", state);
-    },
-  );
-  const browserSession = session.fromPartition("persist:tsunami-browser");
-  browserSession.setPermissionRequestHandler(
-    (_contents, _permission, callback) => callback(false),
-  );
-  browserSession.setPermissionCheckHandler(() => false);
   mainWindow.on("closed", () => {
-    browserSurface?.dispose();
-    browserSurface = undefined;
     mainWindow = undefined;
-  });
-  mainWindow.on("maximize", () => {
-    mainWindow?.webContents.send("tsunami:window-maximized-change", true);
-  });
-  mainWindow.on("unmaximize", () => {
-    mainWindow?.webContents.send("tsunami:window-maximized-change", false);
   });
   mainWindow.once("ready-to-show", () => {
     console.log("[Main] Window ready-to-show");
@@ -546,8 +616,10 @@ function registerIpc(): void {
   };
   const requireSurface = (sender: Electron.WebContents) => {
     assertTrustedRenderer(sender);
-    if (!browserSurface) throw new Error("Browser surface is not ready");
-    return browserSurface;
+    const win = BrowserWindow.fromWebContents(sender);
+    const surface = win ? browserSurfaces.get(win) : undefined;
+    if (!surface) throw new Error("Browser surface is not ready");
+    return surface;
   };
   const requireTabId = (value: unknown): string => {
     if (typeof value !== "string" || !value.startsWith("web_"))
@@ -908,16 +980,27 @@ function registerIpc(): void {
   });
   ipcMain.handle(
     "tsunami:export-report-html",
-    async (event, projectId: unknown, reportId: unknown, theme?: unknown) => {
+    async (
+      event,
+      projectId: unknown,
+      reportId: unknown,
+      theme?: unknown,
+      exportLanguage?: unknown,
+    ) => {
       assertTrustedRenderer(event.sender);
       if (typeof projectId !== "string" || typeof reportId !== "string") {
         throw new Error("Invalid projectId or reportId");
       }
       if (!hostConnection) throw new Error("Runtime Host is not ready");
+      const effectiveLanguage: Language =
+        exportLanguage === "en-US" || exportLanguage === "zh-CN"
+          ? exportLanguage
+          : language;
       const exported = (await hostConnection.request("sciReportExportHtml", {
         projectId,
         reportId,
         defaultTheme: theme === "dark" ? "dark" : "light",
+        language: effectiveLanguage,
       })) as { absolutePath: string };
       const parentWin = senderWindow(event.sender);
       const saveOpts = {
@@ -944,16 +1027,26 @@ function registerIpc(): void {
   );
   ipcMain.handle(
     "tsunami:export-report-pdf",
-    async (event, projectId: unknown, reportId: unknown) => {
+    async (
+      event,
+      projectId: unknown,
+      reportId: unknown,
+      exportLanguage?: unknown,
+    ) => {
       assertTrustedRenderer(event.sender);
       if (typeof projectId !== "string" || typeof reportId !== "string") {
         throw new Error("Invalid projectId or reportId");
       }
       if (!hostConnection) throw new Error("Runtime Host is not ready");
+      const effectiveLanguage: Language =
+        exportLanguage === "en-US" || exportLanguage === "zh-CN"
+          ? exportLanguage
+          : language;
       const exported = (await hostConnection.request("sciReportExportHtml", {
         projectId,
         reportId,
         defaultTheme: "light",
+        language: effectiveLanguage,
       })) as { absolutePath: string };
       const defaultPdfPath = exported.absolutePath.replace(/\.html$/i, ".pdf");
       const parentWin = senderWindow(event.sender);
@@ -970,19 +1063,86 @@ function registerIpc(): void {
       if (saveResult.canceled || !saveResult.filePath) {
         return { ok: false, canceled: true };
       }
+      const reportFilePath = path.resolve(exported.absolutePath);
+      const reportFileUrl = pathToFileURL(reportFilePath).href;
+      const exportPartition = `tsunami-pdf-export-${crypto.randomUUID()}`;
+      const exportSession = session.fromPartition(exportPartition, {
+        cache: false,
+      });
+      exportSession.setPermissionRequestHandler(
+        (_contents, _permission, callback) => callback(false),
+      );
+      exportSession.setPermissionCheckHandler(() => false);
+      const isAllowedReportRequest = (requestUrl: string): boolean => {
+        try {
+          const parsed = new URL(requestUrl);
+          if (parsed.protocol === "data:") return true;
+          if (parsed.protocol !== "file:") return false;
+          const requestedPath = path.resolve(fileURLToPath(parsed));
+          return process.platform === "win32"
+            ? requestedPath.toLowerCase() === reportFilePath.toLowerCase()
+            : requestedPath === reportFilePath;
+        } catch {
+          return false;
+        }
+      };
+      exportSession.webRequest.onBeforeRequest((details, callback) => {
+        callback({ cancel: !isAllowedReportRequest(details.url) });
+      });
       const printWin = new BrowserWindow({
         width: 1120,
         height: 1400,
         show: false,
         webPreferences: {
+          partition: exportPartition,
           contextIsolation: true,
           nodeIntegration: false,
           sandbox: true,
         },
       });
+      printWin.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
+      const blockPrintNav = (navEvent: Electron.Event, url: string) => {
+        if (url === reportFileUrl) return;
+        navEvent.preventDefault();
+      };
+      printWin.webContents.on("will-navigate", blockPrintNav);
+      printWin.webContents.on("will-redirect", blockPrintNav);
       try {
-        await printWin.loadFile(exported.absolutePath);
-        await new Promise((resolve) => setTimeout(resolve, 450));
+        await printWin.loadFile(reportFilePath);
+        await printWin.webContents.executeJavaScript(
+          `new Promise((resolve) => {
+            const started = Date.now();
+            const deadline = started + 8000;
+            const finish = () => {
+              const fonts = document.fonts && document.fonts.ready ? document.fonts.ready : Promise.resolve();
+              fonts.then(
+                () => requestAnimationFrame(() => requestAnimationFrame(resolve)),
+                () => requestAnimationFrame(() => requestAnimationFrame(resolve)),
+              );
+            };
+            const check = () => {
+              if (document.documentElement.dataset.chartsReady === "1") {
+                finish();
+                return;
+              }
+              const hosts = document.querySelectorAll(".chart-host");
+              const allChartsPainted =
+                hosts.length > 0 &&
+                Array.prototype.every.call(hosts, (el) => el.querySelector("svg, canvas"));
+              if (
+                Date.now() >= deadline ||
+                (document.readyState === "complete" &&
+                  (hosts.length === 0 ? Date.now() - started >= 450 : allChartsPainted))
+              ) {
+                finish();
+                return;
+              }
+              setTimeout(check, 50);
+            };
+            check();
+          })`,
+          true,
+        );
         const pdfBytes = await printWin.webContents.printToPDF({
           printBackground: true,
           pageSize: "A4",
@@ -992,6 +1152,7 @@ function registerIpc(): void {
         shell.showItemInFolder(saveResult.filePath);
         return { ok: true, path: saveResult.filePath };
       } finally {
+        exportSession.webRequest.onBeforeRequest(null);
         if (!printWin.isDestroyed()) printWin.destroy();
       }
     },
@@ -999,7 +1160,6 @@ function registerIpc(): void {
   ipcMain.handle("tsunami:quit-ui", async (event) => {
     assertTrustedRenderer(event.sender);
     isQuitting = true;
-    hostConnection?.close();
     mainWindow?.destroy();
     app.quit();
   });
@@ -1034,18 +1194,20 @@ function senderWindow(sender: Electron.WebContents): BrowserWindow | undefined {
 }
 
 function installMenus(): void {
-  if (process.platform === "darwin")
-    Menu.setApplicationMenu(
-      Menu.buildFromTemplate(
-        macMenuTemplate(language, {
-          openSettings: () => {
-            showMainWindow();
-            mainWindow?.webContents.send("tsunami:open-settings");
-          },
-          quitAndStopWork,
-        }),
-      ),
-    );
+  const menuActions = {
+    openSettings: () => {
+      showMainWindow();
+      mainWindow?.webContents.send("tsunami:open-settings");
+    },
+    quitAndStopWork,
+  };
+  Menu.setApplicationMenu(
+    Menu.buildFromTemplate(
+      process.platform === "darwin"
+        ? macMenuTemplate(language, menuActions)
+        : desktopMenuTemplate(language, menuActions),
+    ),
+  );
   tray?.setContextMenu(
     Menu.buildFromTemplate(
       trayMenuTemplate(language, {
@@ -1054,9 +1216,7 @@ function installMenus(): void {
           isQuitting = true;
           app.quit();
         },
-        // Windows cannot ask a process without windows to finish in good order.
-        quitAndStopWork:
-          process.platform === "win32" ? undefined : quitAndStopWork,
+        quitAndStopWork,
       }),
     ),
   );

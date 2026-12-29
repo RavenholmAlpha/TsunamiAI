@@ -1,5 +1,5 @@
 import type { FitAddon } from "@xterm/addon-fit";
-import type { Terminal as XTerm } from "@xterm/xterm";
+import type { ITheme, Terminal as XTerm } from "@xterm/xterm";
 import {
   type ComponentProps,
   useCallback,
@@ -9,8 +9,48 @@ import {
 } from "react";
 import type { Language, RunEvent } from "../shared/contracts";
 import { AppIcon } from "./AppIcons";
+import { isImeComposingKeyEvent } from "./composition";
 import { useHostInterruption } from "./HostStatusBanner";
+import { useConfirm } from "./ui/index";
 import { describeFailure } from "./ui/TechnicalErrorDetails";
+
+const DARK_XTERM_THEME: ITheme = {
+  background: "#10151b",
+  foreground: "#d6e1eb",
+  cursor: "#4fd1c5",
+  selectionBackground: "rgba(79, 209, 197, 0.25)",
+};
+
+const LIGHT_XTERM_THEME: ITheme = {
+  background: "#f8fafb",
+  foreground: "#172126",
+  cursor: "#0b7a75",
+  cursorAccent: "#ffffff",
+  selectionBackground: "rgba(11, 122, 117, 0.18)",
+  black: "#172126",
+  red: "#c53030",
+  green: "#2f855a",
+  yellow: "#b7791f",
+  blue: "#2b6cb0",
+  magenta: "#805ad5",
+  cyan: "#0b7a75",
+  white: "#4a5568",
+  brightBlack: "#718096",
+  brightRed: "#e53e3e",
+  brightGreen: "#38a169",
+  brightYellow: "#d69e2e",
+  brightBlue: "#3182ce",
+  brightMagenta: "#9f7aea",
+  brightCyan: "#0d9488",
+  brightWhite: "#1a202c",
+};
+
+function readXtermTheme(): ITheme {
+  if (typeof document === "undefined") return DARK_XTERM_THEME;
+  return document.documentElement.dataset.theme === "dark"
+    ? DARK_XTERM_THEME
+    : LIGHT_XTERM_THEME;
+}
 
 /** Output kept in the fallback view; xterm keeps its own bounded scrollback. */
 export const MAX_VIEW_CHARS = 200_000;
@@ -68,13 +108,20 @@ function ProjectTerminalPanel({
   language,
   request,
   subscribe,
+  active: isPanelActive = true,
 }: {
   projectId?: string;
   language: Language;
   request: Request;
   subscribe: (listener: (event: RunEvent) => void) => () => void;
+  active?: boolean;
 }) {
   const zh = language === "zh-CN";
+  const languageRef = useRef(language);
+  languageRef.current = language;
+  const zhRef = useRef(zh);
+  zhRef.current = zh;
+  const { confirm, dialog: confirmDialog } = useConfirm();
   const [sessions, setSessions] = useState<Session[]>([]);
   const [activeId, setActiveId] = useState<string>();
   const [draft, setDraft] = useState("");
@@ -176,7 +223,29 @@ function ProjectTerminalPanel({
 
   const active = sessions.find((session) => session.id === activeId);
 
+  // Sync xterm color theme dynamically whenever data-theme changes.
   useEffect(() => {
+    if (
+      typeof document === "undefined" ||
+      typeof MutationObserver === "undefined"
+    )
+      return;
+    const syncThemes = () => {
+      const nextTheme = readXtermTheme();
+      for (const entry of entriesRef.current.values()) {
+        entry.terminal.options.theme = nextTheme;
+      }
+    };
+    const observer = new MutationObserver(syncThemes);
+    observer.observe(document.documentElement, {
+      attributes: true,
+      attributeFilter: ["data-theme"],
+    });
+    return () => observer.disconnect();
+  }, []);
+
+  useEffect(() => {
+    if (!isPanelActive) return;
     const host = activeId ? terminalHostsRef.current.get(activeId) : undefined;
     if (!host || !activeId || !runtime) return;
     for (const [id, entry] of entriesRef.current) {
@@ -184,22 +253,31 @@ function ProjectTerminalPanel({
       entry.resize = undefined;
       if (id !== activeId) continue;
     }
+    const safeFitAndResize = (entry: XTermEntry, termId: string) => {
+      try {
+        if (host.clientWidth < 10 || host.clientHeight < 10) return;
+        entry.fit.fit();
+        const dimensions = entry.fit.proposeDimensions();
+        const cols = dimensions?.cols ?? entry.terminal.cols;
+        const rows = dimensions?.rows ?? entry.terminal.rows;
+        if (cols > 0 && rows > 0) {
+          void request("terminalResize", {
+            terminalId: termId,
+            cols,
+            rows,
+          }).catch(() => undefined);
+        }
+      } catch {
+        // The host can be hidden or detached while switching panels.
+      }
+    };
     const existing = entriesRef.current.get(activeId);
     if (existing) {
-      existing.fit.fit();
-      void request("terminalResize", {
-        terminalId: activeId,
-        cols: existing.terminal.cols,
-        rows: existing.terminal.rows,
-      });
+      existing.terminal.options.theme = readXtermTheme();
+      safeFitAndResize(existing, activeId);
       if (typeof ResizeObserver !== "undefined") {
         existing.resize = new ResizeObserver(() => {
-          existing.fit.fit();
-          void request("terminalResize", {
-            terminalId: activeId,
-            cols: existing.terminal.cols,
-            rows: existing.terminal.rows,
-          });
+          safeFitAndResize(existing, activeId);
         });
         existing.resize.observe(host);
       }
@@ -213,16 +291,16 @@ function ProjectTerminalPanel({
         convertEol: false,
         cursorBlink: true,
         scrollback: 5_000,
-        theme: {
-          background: "#10151b",
-          foreground: "#d6e1eb",
-          cursor: "#69c2ff",
-        },
+        theme: readXtermTheme(),
       });
       const fit = new runtime.FitAddon();
       terminal.loadAddon(fit);
       terminal.open(host);
-      fit.fit();
+      try {
+        if (host.clientWidth >= 10 && host.clientHeight >= 10) fit.fit();
+      } catch {
+        // Defer fit until ResizeObserver sees non-zero layout.
+      }
       if (session.output) terminal.write(session.output);
       const entry: XTermEntry = {
         terminal,
@@ -234,20 +312,7 @@ function ProjectTerminalPanel({
           void write(activeId, data).catch(() => undefined);
         }),
       };
-      const resize = () => {
-        try {
-          fit.fit();
-          const dimensions = fit.proposeDimensions();
-          if (dimensions)
-            void request("terminalResize", {
-              terminalId: activeId,
-              cols: dimensions.cols,
-              rows: dimensions.rows,
-            });
-        } catch {
-          // The host can be detached while the panel is closing.
-        }
-      };
+      const resize = () => safeFitAndResize(entry, activeId);
       if (typeof ResizeObserver !== "undefined") {
         entry.resize = new ResizeObserver(resize);
         entry.resize.observe(host);
@@ -259,7 +324,7 @@ function ProjectTerminalPanel({
     } catch (reason) {
       setXtermError(reason instanceof Error ? reason.message : String(reason));
     }
-  }, [activeId, request, runtime, write]);
+  }, [activeId, request, runtime, write, isPanelActive]);
 
   useEffect(
     () => () => {
@@ -275,7 +340,7 @@ function ProjectTerminalPanel({
 
   const openShell = useCallback(async () => {
     if (!projectId) return;
-    const title = (zh ? "终端 " : "Terminal ") + sessionSeq++;
+    const title = (zhRef.current ? "终端 " : "Terminal ") + sessionSeq++;
     try {
       const result = (await request("terminalStart", {
         projectId,
@@ -299,14 +364,14 @@ function ProjectTerminalPanel({
       inputRef.current?.focus();
     } catch (reason) {
       const id = `local-${sessionSeq++}`;
-      const error = describeFailure(reason, language);
+      const error = describeFailure(reason, languageRef.current);
       setSessions((current) => [
         ...current,
         { id, title, output: "", live: false, error },
       ]);
       setActiveId(id);
     }
-  }, [projectId, request, language, zh]);
+  }, [projectId, request]);
 
   useEffect(() => {
     if (!projectId) return;
@@ -324,7 +389,7 @@ function ProjectTerminalPanel({
         setSessions(
           existing.map((item, index) => ({
             id: item.terminalId,
-            title: `${zh ? "终端" : "Terminal"} ${index + 1}`,
+            title: `${zhRef.current ? "终端" : "Terminal"} ${index + 1}`,
             output: item.output,
             live: true,
           })),
@@ -337,7 +402,7 @@ function ProjectTerminalPanel({
     return () => {
       active = false;
     };
-  }, [projectId, request, openShell, zh]);
+  }, [projectId, request, openShell]);
 
   const submitFallback = async () => {
     const value = draft.replace(/\n$/, "");
@@ -358,9 +423,23 @@ function ProjectTerminalPanel({
     }
   };
 
-  const closeSession = (id: string) => {
+  const closeSession = async (id: string) => {
     const session = sessionsRef.current.find((item) => item.id === id);
-    if (session?.live) void request("terminalKill", { terminalId: id });
+    if (session?.live) {
+      const ok = await confirm({
+        title: zh
+          ? `关闭并终止「${session.title}」？`
+          : `Close and stop ${session.title}?`,
+        description: zh
+          ? "正在运行的进程将被终止，未保存的终端状态会丢失。"
+          : "Any running process in this shell will be terminated.",
+        danger: true,
+        confirmLabel: zh ? "终止并关闭" : "Stop & Close",
+        cancelLabel: zh ? "取消" : "Cancel",
+      });
+      if (!ok) return;
+      void request("terminalKill", { terminalId: id });
+    }
     const entry = entriesRef.current.get(id);
     entry?.resize?.disconnect();
     entry?.data.dispose();
@@ -374,8 +453,26 @@ function ProjectTerminalPanel({
     );
   };
 
+  const confirmKillActive = async () => {
+    if (!active?.live) return;
+    const ok = await confirm({
+      title: zh
+        ? `终止运行中的「${active.title}」？`
+        : `Stop running ${active.title}?`,
+      description: zh
+        ? "当前终端内的进程将被强制停止。"
+        : "The active shell process will be terminated.",
+      danger: true,
+      confirmLabel: zh ? "停止终端" : "Stop terminal",
+      cancelLabel: zh ? "取消" : "Cancel",
+    });
+    if (!ok) return;
+    void request("terminalKill", { terminalId: active.id });
+  };
+
   return (
     <section className="terminal-panel" aria-label={zh ? "终端" : "Terminal"}>
+      {confirmDialog}
       <div className="terminal-header">
         <div
           className="terminal-tabs"
@@ -412,7 +509,7 @@ function ProjectTerminalPanel({
                 title={zh ? "关闭终端" : "Close terminal"}
                 onClick={(event) => {
                   event.stopPropagation();
-                  closeSession(session.id);
+                  void closeSession(session.id);
                 }}
               >
                 <AppIcon name="close" size={11} />
@@ -434,8 +531,8 @@ function ProjectTerminalPanel({
           <button
             type="button"
             className="ui-icon-button ui-icon-button-sm"
-            aria-label={zh ? "清空终端" : "Clear terminal"}
-            title={zh ? "清空" : "Clear"}
+            aria-label={zh ? "清空终端输出" : "Clear terminal output"}
+            title={zh ? "清空输出" : "Clear output"}
             onClick={() => {
               if (!active) return;
               entriesRef.current.get(active.id)?.terminal.clear();
@@ -443,17 +540,29 @@ function ProjectTerminalPanel({
             }}
             disabled={!active}
           >
-            <AppIcon name="trash" size={14} />
+            <svg
+              width="14"
+              height="14"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="2"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              aria-hidden="true"
+            >
+              <path d="m7 21-4.3-4.3c-1-1-1-2.5 0-3.4l9.6-9.6c1-1 2.5-1 3.4 0l5.6 5.6c1 1 1 2.5 0 3.4L13 21" />
+              <path d="M22 21H7" />
+              <path d="m5 11 9 9" />
+            </svg>
           </button>
           {active?.live && (
             <button
               type="button"
               className="ui-icon-button ui-icon-button-sm danger"
               aria-label={zh ? "停止终端" : "Kill terminal"}
-              title={zh ? "停止" : "Stop"}
-              onClick={() =>
-                void request("terminalKill", { terminalId: active.id })
-              }
+              title={zh ? "停止终端" : "Stop terminal"}
+              onClick={() => void confirmKillActive()}
             >
               <AppIcon name="stop" size={14} />
             </button>
@@ -534,7 +643,11 @@ function ProjectTerminalPanel({
           rows={1}
           onChange={(event) => setDraft(event.target.value)}
           onKeyDown={(event) => {
-            if (event.key === "Enter" && !event.shiftKey) {
+            if (
+              event.key === "Enter" &&
+              !event.shiftKey &&
+              !isImeComposingKeyEvent(event.nativeEvent)
+            ) {
               event.preventDefault();
               void submitFallback();
               return;

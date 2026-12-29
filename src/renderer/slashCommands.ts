@@ -105,7 +105,10 @@ export const SLASH_COMMANDS: readonly SlashCommand[] = [
   {
     id: "yolo",
     name: "yolo",
-    label: { "zh-CN": "权限：不再确认", "en-US": "Permission: never confirm" },
+    label: {
+      "zh-CN": "权限：YOLO（免确认）",
+      "en-US": "Permission: YOLO (auto-approve)",
+    },
     group: "permission",
   },
   {
@@ -266,7 +269,11 @@ function isSubsequence(value: string, query: string): boolean {
   return query.length === 0;
 }
 
-function scoreCommand(command: SlashCommand, query: string): number {
+function scoreCommand(
+  command: SlashCommand,
+  query: string,
+  language?: Language,
+): number {
   if (!query) return 0;
   const tokens = [command.name, ...(command.aliases ?? [])];
   let best = Number.POSITIVE_INFINITY;
@@ -276,6 +283,18 @@ function scoreCommand(command: SlashCommand, query: string): number {
     if (token.startsWith(query)) best = Math.min(best, position === 0 ? 0 : 1);
     else if (token.includes(query)) best = Math.min(best, 2);
     else if (isSubsequence(token, query)) best = Math.min(best, 3);
+  }
+  const labels = language
+    ? [
+        command.label[language],
+        command.label[language === "zh-CN" ? "en-US" : "zh-CN"],
+      ]
+    : [command.label["zh-CN"], command.label["en-US"]];
+  for (const [position, rawLabel] of labels.entries()) {
+    const label = rawLabel.toLowerCase();
+    if (label.includes(query)) {
+      best = Math.min(best, position === 0 ? 4 : 5);
+    }
   }
   return best;
 }
@@ -287,10 +306,14 @@ function scoreCommand(command: SlashCommand, query: string): number {
 export function filterSlashCommands(
   query: string,
   commands: readonly SlashCommand[] = SLASH_COMMANDS,
+  language?: Language,
 ): SlashCommand[] {
   const normalized = query.trim().toLowerCase();
   return commands
-    .map((command) => ({ command, score: scoreCommand(command, normalized) }))
+    .map((command) => ({
+      command,
+      score: scoreCommand(command, normalized, language),
+    }))
     .filter((entry) => Number.isFinite(entry.score))
     .sort(
       (left, right) =>

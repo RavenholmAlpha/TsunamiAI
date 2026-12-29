@@ -356,6 +356,66 @@
   line-height: 1.4;
 }
 
+.approval-dock.approval-dock-floating {
+  position: fixed;
+  left: 50%;
+  bottom: 14px;
+  transform: translateX(-50%);
+  width: min(760px, calc(100vw - 32px));
+  max-width: min(760px, calc(100vw - 32px));
+  margin: 0;
+  padding: 0;
+  z-index: 1300;
+  pointer-events: auto;
+}
+
+.approval-source-details {
+  font-size: 11px;
+  color: var(--text);
+}
+
+.approval-source-summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  cursor: pointer;
+  user-select: none;
+  list-style: none;
+  padding: 2px 6px;
+  border-radius: 5px;
+  background: var(--surface-2);
+  border: 1px solid color-mix(in srgb, var(--line) 80%, transparent);
+  color: var(--text);
+  font-size: 11px;
+  line-height: 1.4;
+}
+
+.approval-source-summary::-webkit-details-marker {
+  display: none;
+}
+
+.approval-source-compact {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+.approval-source-toggle {
+  flex-shrink: 0;
+  color: var(--muted);
+  font-size: 10px;
+}
+
+.approval-source-details[open] .approval-source-toggle {
+  transform: rotate(180deg);
+}
+
+.approval-source-details .approval-source-line {
+  margin-top: 4px;
+}
+
 .approval-dock .approval-source-line {
   display: flex;
   flex-wrap: wrap;
@@ -614,17 +674,109 @@
   color: var(--text);
 }
 
-/* ── 3. RightDock Grouped Rail, Instant Tooltips, Live Badges & Header ── */
+/* ── 3. RightDock Grouped Rail, Portaled Tooltips, Scroll Fades, Live Badges & Preserved Slots ── */
+.right-dock-rail-wrap {
+  position: relative;
+  display: flex;
+  flex: 0 0 48px;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+  border-right: 1px solid var(--line);
+  background: var(--surface-2);
+}
+
+.right-dock-rail-wrap::before,
+.right-dock-rail-wrap::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  height: 22px;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 150ms var(--ease);
+  z-index: 4;
+}
+
+.right-dock-rail-wrap::before {
+  top: 0;
+  background: linear-gradient(to bottom, var(--surface-2), transparent);
+}
+
+.right-dock-rail-wrap::after {
+  bottom: 0;
+  background: linear-gradient(to top, var(--surface-2), transparent);
+}
+
+.right-dock-rail-wrap.has-scroll-top::before,
+.right-dock-rail-wrap.has-scroll-bottom::after {
+  opacity: 1;
+}
+
 .right-dock-rail {
+  flex: 1 1 0;
+  min-height: 0;
   overflow-y: auto;
-  overflow-x: visible;
+  overflow-x: hidden;
   scrollbar-width: none;
   padding: 6px 0 10px;
   gap: 3px;
+  border-right: none;
 }
 
 .right-dock-rail::-webkit-scrollbar {
   display: none;
+}
+
+.right-dock-portal-tooltip {
+  position: fixed;
+  transform: translate(-100%, -50%);
+  padding: 4px 9px;
+  border-radius: 6px;
+  background: var(--text);
+  color: var(--surface);
+  font-size: 11px;
+  font-weight: 500;
+  white-space: nowrap;
+  pointer-events: none;
+  z-index: 1500;
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.24);
+}
+
+.right-dock-panel[hidden],
+.right-dock-panel-slot[hidden] {
+  display: none !important;
+}
+
+.right-dock-panel-slot {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 0;
+  min-height: 0;
+  height: 100%;
+  overflow: hidden;
+}
+
+.right-dock-back-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 7px;
+  border-radius: 5px;
+  border: 1px solid var(--line);
+  background: var(--surface-2);
+  color: var(--text);
+  font-size: 11px;
+  font-weight: 500;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.right-dock-back-btn:hover {
+  border-color: var(--accent);
+  color: var(--accent-strong);
+  background: var(--accent-soft);
 }
 
 .right-dock-divider {
@@ -652,24 +804,6 @@
   color: var(--accent-strong);
 }
 
-.right-dock-button[data-tooltip]:hover::before {
-  content: attr(data-tooltip);
-  position: absolute;
-  right: calc(100% + 8px);
-  top: 50%;
-  transform: translateY(-50%);
-  padding: 4px 8px;
-  border-radius: 5px;
-  background: var(--text);
-  color: var(--surface);
-  font-size: 11px;
-  font-weight: 500;
-  white-space: nowrap;
-  pointer-events: none;
-  z-index: 200;
-  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.22);
-}
-
 .right-dock-activity-dot {
   position: absolute;
   top: 5px;
@@ -683,7 +817,7 @@
 
 .right-dock-activity-dot.running {
   background: var(--accent);
-  animation: sci-pulse-dot 1.4s ease-in-out infinite;
+  animation: sci-pulse-dot 1.4s ease-in-out 3;
 }
 
 .right-dock-activity-dot.updated {
@@ -692,7 +826,7 @@
 
 .right-dock-activity-dot.attention {
   background: var(--warning);
-  animation: sci-pulse-dot 1.8s ease-in-out infinite;
+  animation: sci-pulse-dot 1.8s ease-in-out 3;
 }
 
 .right-dock-count-badge {
@@ -1247,9 +1381,9 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
-  padding: 7px 20px;
-  min-height: 42px;
+  gap: 10px;
+  padding: 5px 20px;
+  min-height: 36px;
   flex-wrap: nowrap;
 }
 
@@ -1314,10 +1448,17 @@
 
 /* Single-Row Sleek ExecutionPolicyBar (Zero 3-Line Explosion) */
 .app-shell .execution-policy.compact {
-  padding: 3px 20px;
+  padding: 2px 20px;
   gap: 2px;
   background: color-mix(in srgb, var(--surface-2) 55%, var(--bg));
   border-bottom: 1px solid var(--line);
+}
+
+.policy-ceiling-warn {
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--warning);
+  padding-left: 4px;
 }
 
 .app-shell .execution-policy.compact .effective-policy,
@@ -1680,4 +1821,211 @@
 .composer-toolbar .composer-thinking-control .ui-select[data-open="true"] {
   background: transparent;
   color: inherit;
+}
+
+/* ── Composer 1-Click Permission Pill ── */
+.composer-permission-control {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  height: 28px;
+  padding-left: 7px;
+  border-radius: 7px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--muted);
+  transition:
+    background 140ms ease,
+    border-color 140ms ease,
+    color 140ms ease;
+}
+
+.composer-permission-control:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+
+.composer-permission-control.is-elevated {
+  background: color-mix(in srgb, var(--warning) 12%, transparent);
+  border-color: color-mix(in srgb, var(--warning) 36%, transparent);
+  color: var(--warning);
+}
+
+.composer-permission-control[data-mode="yolo"] {
+  background: color-mix(in srgb, var(--warning) 16%, transparent);
+  border-color: color-mix(in srgb, var(--warning) 48%, transparent);
+  color: var(--warning);
+  font-weight: 600;
+}
+
+.composer-permission-icon {
+  flex: none;
+  pointer-events: none;
+}
+
+.composer-toolbar .composer-permission-control .ui-select {
+  min-height: 26px;
+  padding: 0 5px 0 3px;
+  background: transparent;
+  color: inherit;
+  font-size: var(--text-sm);
+  font-weight: 500;
+}
+
+.composer-toolbar .composer-permission-control .ui-select:hover:not(:disabled),
+.composer-toolbar .composer-permission-control .ui-select[data-open="true"] {
+  background: transparent;
+  color: inherit;
+}
+
+.composer-permission-control .ui-select-value {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+@media (max-width: 1100px) {
+  .workspace-body:has(.right-dock.open) .composer-permission-control,
+  .workspace-body:has(.right-dock.open) .composer-thinking-control {
+    padding-left: 3px;
+    max-width: 96px;
+    min-width: 0;
+    overflow: hidden;
+  }
+
+  .workspace-body:has(.right-dock.open) .composer-permission-icon,
+  .workspace-body:has(.right-dock.open) .composer-thinking-icon {
+    display: none;
+  }
+}
+
+/* ── TickScrollbar Floating "Latest" Pill ── */
+.tick-scrollbar-latest-pill {
+  position: absolute;
+  right: 28px;
+  bottom: 14px;
+  z-index: 50;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 5px 12px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--accent) 42%, var(--line));
+  background: var(--surface);
+  color: var(--accent-strong);
+  font-size: 11.5px;
+  font-weight: 600;
+  box-shadow: var(--shadow);
+  cursor: pointer;
+}
+
+.tick-scrollbar-latest-pill:hover {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+}
+
+/* ── RunStatusBar & Working-Row Live Elapsed / Tool Indicators ── */
+.elapsed-clock {
+  font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+  font-variant-numeric: tabular-nums;
+}
+
+.working-row-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.working-row-elapsed {
+  color: var(--muted);
+  font-size: 11.5px;
+}
+
+.run-status-tool {
+  font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+  font-size: 11px;
+}
+
+/* ── MessageContentReader Progress & Verified Raw Toggle ── */
+.message-content-reader-progress {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-top: 6px;
+}
+
+.message-content-reader-bar {
+  width: 100%;
+  max-width: 320px;
+  height: 5px;
+  border-radius: 999px;
+  accent-color: var(--accent);
+}
+
+.message-content-reader-verified-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 6px;
+  font-size: 11.5px;
+  color: var(--muted);
+}
+
+.message-content-reader-raw-toggle {
+  padding: 2px 8px;
+  border-radius: 5px;
+  border: 1px solid var(--line);
+  background: var(--surface-2);
+  color: var(--text);
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.message-content-reader-raw-toggle:hover {
+  border-color: var(--accent);
+  color: var(--accent-strong);
+}
+
+/* ── Dialog Inline Input + Folder Picker Row & Inline Report Export Notice ── */
+.dialog-input-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.dialog-input-row input {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.sci-inline-export-notice {
+  margin-top: 6px;
+  font-size: 11.5px;
+  padding: 3px 8px;
+  border-radius: 5px;
+}
+
+.sci-inline-export-notice.ok {
+  background: var(--success-bg);
+  color: var(--success);
+}
+
+.sci-inline-export-notice.error {
+  background: var(--danger-bg);
+  color: var(--danger);
+}
+
+.split-pane-empty {
+  padding: 18px 12px;
+  font-size: 12px;
+  color: var(--muted);
+  text-align: center;
+}
+
+.model-management-view .tool-btn.active {
+  color: var(--accent-strong);
+  border-color: color-mix(in srgb, var(--accent) 45%, var(--line));
+  background: var(--accent-soft);
 }

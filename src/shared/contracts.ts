@@ -1,3 +1,17 @@
+export type {
+  AitlConcurrencyConfig,
+  AitlModelRoutes,
+  AitlStartSwarmInput,
+} from "./aitl-contracts.js";
+
+export interface SendMessageResult {
+  runId: string;
+  aitlRunId?: string;
+  routedToAitl?: boolean;
+  swarm?: import("./aitl-contracts.js").AitlRun;
+  crossoverReason?: string;
+}
+
 export const PRODUCT = {
   name: "TSUNAMI Sci",
   shortName: "TSUNAMI Sci",
@@ -851,11 +865,13 @@ export type HostMethod =
   | "sciBatchIngest"
   | "sciKbStats"
   | "sciPromoteDocToGlobal"
+  | "sciDeleteDocument"
   | "sciRadarScan"
   | "sciRadarList"
   | "sciCards"
   | "sciCardExtract"
   | "sciCardAdd"
+  | "sciDeleteMethodCard"
   | "sciSearch"
   | "sciRoute"
   | "sciShow"
@@ -1029,11 +1045,13 @@ export interface IpcApi {
   exportReportPdf?(
     projectId: string,
     reportId: string,
+    language?: Language,
   ): Promise<{ ok: boolean; path?: string; canceled?: boolean }>;
   exportReportHtmlDialog?(
     projectId: string,
     reportId: string,
     theme?: "light" | "dark",
+    language?: Language,
   ): Promise<{ ok: boolean; path?: string; canceled?: boolean }>;
   browserSurface?: BrowserSurfaceApi;
 }

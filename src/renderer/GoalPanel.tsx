@@ -263,6 +263,7 @@ export function goalActionForStatus(
 export interface GoalPanelProps {
   goals: Goal[];
   projectId?: string;
+  defaultPermissionMode?: PermissionMode;
   runs?: Record<string, GoalRunSummary[]>;
   onRequest: GoalRequest;
   onMultiAgent?: (
@@ -379,10 +380,10 @@ function badgeStatus(status: string | undefined): Status {
 /** Permission modes are enums; the UI never prints the raw value. */
 function permissionModeLabel(mode: string, zh: boolean): string {
   const labels: Record<string, [string, string]> = {
-    ask: ["每次询问", "Ask every time"],
-    auto: ["自动放行", "Auto allow"],
-    full: ["完全访问", "Full access"],
-    yolo: ["免确认", "Unrestricted"],
+    ask: ["人工审批", "Ask approval"],
+    auto: ["自动审批", "Auto approval"],
+    full: ["完全权限", "Full access"],
+    yolo: ["YOLO（免确认）", "YOLO (auto-approve)"],
   };
   return labels[mode]?.[zh ? 0 : 1] ?? (zh ? "权限未知" : "Unknown permission");
 }
@@ -441,6 +442,7 @@ function subagentStatusLabel(status: string, zh: boolean): string {
 export function GoalPanel({
   goals,
   projectId,
+  defaultPermissionMode = "ask",
   runs = {},
   onRequest,
   onMultiAgent,
@@ -548,7 +550,7 @@ export function GoalPanel({
     fields: GoalScheduleDialogField[];
   }>();
   const [tasksText, setTasksText] = useState("");
-  const [batchTokens, setBatchTokens] = useState(100000);
+  const [batchTokens, setBatchTokens] = useState(500000);
   const [batchConfig, setBatchConfig] = useState<EffectiveExecutionConfig>();
   const [agentBusy, setAgentBusy] = useState(false);
   const [agentResult, setAgentResult] = useState<string>();
@@ -562,9 +564,14 @@ export function GoalPanel({
     setAgentBusy(true);
     setAgentResult(undefined);
     try {
-      const result = await onMultiAgent(projectId, tasks, "ask", {
-        limits: { tokens: batchTokens },
-      });
+      const result = await onMultiAgent(
+        projectId,
+        tasks,
+        defaultPermissionMode,
+        {
+          limits: { tokens: batchTokens },
+        },
+      );
       setBatchConfig(
         (result as { effectiveConfig?: EffectiveExecutionConfig })
           ?.effectiveConfig,
@@ -911,8 +918,8 @@ export function GoalPanel({
           </header>
           <p className="goal-note">
             {zh
-              ? "权限、模型和执行环境由运行时继承父会话或项目，不自动提权。预算按完整模型上下文保守预留；100000 可能不足以启动大上下文模型。"
-              : "Runtime inherits permissions, model and environment from parent/project without escalation. Budget reserves the full model context; 100000 may not admit a large-context model."}
+              ? "权限、模型和执行环境由运行时继承父会话或项目，不自动提权。预算按完整模型上下文保守预留（128k+ 模型建议不低于 500000）。"
+              : "Runtime inherits permissions, model and environment from parent/project without escalation. Budget reserves the full model context (500000+ recommended for 128k+ models)."}
           </p>
           <label className="goal-field">
             <span className="goal-field-label">

@@ -1,6 +1,8 @@
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 import { AitlBlackboardStore } from "../src/runtime/aitl/blackboard-store.js";
 import {
@@ -107,6 +109,36 @@ describe("AITL Dual Twins compiler (Code + Sci) & Subtyping-Guided CAS-RFC", () 
       "identity_check",
       "convention_check",
     ]);
+    // P0-5: verify real mathskill-compatible payloads (unit_system, symbols, equivalence)
+    const dimPayload = sciTwins.auditSciPayloads[0]!.computeTask!;
+    expect(dimPayload.operation).toBe("dimensional_check");
+    expect(dimPayload.unit_system).toBe("si");
+    expect(dimPayload.expected_dimension).toBe("1");
+    expect(dimPayload.symbol_dimensions).toEqual({
+      r: "L",
+      k: "1/L",
+      E0: "M*L/(T^3*I)",
+    });
+
+    const limPayload = sciTwins.auditSciPayloads[1]!.computeTask!;
+    expect(limPayload.operation).toBe("limit");
+    expect(limPayload.expected).toBe("0");
+    expect(
+      (limPayload.symbols as Record<string, Record<string, boolean>>).k
+        ?.positive,
+    ).toBe(true);
+    expect(
+      (limPayload.symbols as Record<string, Record<string, boolean>>).r
+        ?.positive,
+    ).toBe(true);
+
+    const identPayload = sciTwins.auditSciPayloads[2]!.computeTask!;
+    expect(identPayload.operation).toBe("equivalence");
+    expect(identPayload.left).toBe("sin(x)**2 + cos(x)**2");
+    expect(identPayload.right).toBe("1");
+    expect(
+      (identPayload.symbols as Record<string, Record<string, boolean>>).x?.real,
+    ).toBe(true);
 
     // Loose / creative LLM payloads (missing schemaText, object-valued asymptoticLimits,
     // missing name/variable, top-level snake_case Sci fields) must normalize cleanly without throwing!
@@ -249,7 +281,7 @@ describe("AITL Dual Twins compiler (Code + Sci) & Subtyping-Guided CAS-RFC", () 
       bb.getTask(run.runId, tConsMetric.taskId)?.pinnedContracts.DispersionC,
     ).toBe(2);
 
-    // 2. Stale CAS conflict (baseVersion = 1 while contract is now v2) -> rejected!
+    // 2. Stale CAS conflict (baseVersion = 1 while contract is now v2) -> rejected AND persisted as cas_conflict (P1-5)!
     const staleRfc = bb.proposeContractRfc({
       runId: run.runId,
       contractId: "DispersionC",
@@ -261,6 +293,7 @@ describe("AITL Dual Twins compiler (Code + Sci) & Subtyping-Guided CAS-RFC", () 
     expect(() =>
       bb.decideRfcAtomic({ rfcId: staleRfc.rfcId, approve: true }),
     ).toThrow(/CAS_VERSION_CONFLICT/);
+    expect(bb.getRfc(staleRfc.rfcId)?.state).toBe("cas_conflict");
 
     // 3. BREAKING_CHANGE: flipping metricSignature (+,-,-,-) -> (-,+,+,+)
     // Preempts ONLY t_cons_metric (NOT t_cons_amp!), with retryCount unchanged (Delta k = 0)!
@@ -299,6 +332,115 @@ describe("AITL Dual Twins compiler (Code + Sci) & Subtyping-Guided CAS-RFC", () 
     expect(
       bb.getTask(run.runId, tProd.taskId)?.pinnedContracts.DispersionC,
     ).toBe(3);
+
+    // P0-8: updateTask can explicitly clear nullable columns while preserving omitted fields
+    bb.updateTask(run.runId, tProd.taskId, {
+      workerSessionId: "ws_1",
+      workerRunId: "wr_1",
+      bifurcationEntryId: "e_1",
+      bifurcationTimestamp: "2026-12-29T00:00:00.000Z",
+      lastFailureReason: "old fail",
+      pendingGuidance: "fix it",
+      lastVerifiedAt: "2026-12-29T00:00:01.000Z",
+    });
+    bb.updateTask(run.runId, tProd.taskId, { state: "PENDING" });
+    expect(bb.getTask(run.runId, tProd.taskId)?.workerSessionId).toBe("ws_1");
+    const cleared = bb.updateTask(run.runId, tProd.taskId, {
+      workerSessionId: undefined,
+      workerRunId: undefined,
+      bifurcationEntryId: undefined,
+      bifurcationTimestamp: undefined,
+      lastFailureReason: undefined,
+      pendingGuidance: undefined,
+      lastVerifiedAt: undefined,
+    });
+    expect(cleared.workerSessionId).toBeUndefined();
+    expect(cleared.workerRunId).toBeUndefined();
+    expect(cleared.bifurcationEntryId).toBeUndefined();
+    expect(cleared.bifurcationTimestamp).toBeUndefined();
+    expect(cleared.lastFailureReason).toBeUndefined();
+    expect(cleared.pendingGuidance).toBeUndefined();
+    expect(cleared.lastVerifiedAt).toBeUndefined();
+
+    // P1-6: Transitive SUSPENDED_UPSTREAM recovery across A -> B -> C and multi-breaker accuracy
+    const tA = bb.createTask({
+      runId: run.runId,
+      teamId: "derivation",
+      taskId: "t_chain_a",
+      title: "A",
+      prompt: "A",
+      allowPaths: ["derivations/a.py"],
+    });
+    const tX = bb.createTask({
+      runId: run.runId,
+      teamId: "derivation",
+      taskId: "t_chain_x",
+      title: "X",
+      prompt: "X",
+      allowPaths: ["derivations/x.py"],
+    });
+    const tB = bb.createTask({
+      runId: run.runId,
+      teamId: "derivation",
+      taskId: "t_chain_b",
+      title: "B",
+      prompt: "B",
+      allowPaths: ["derivations/b.py"],
+      dependsOn: [tA.taskId],
+    });
+    const tC = bb.createTask({
+      runId: run.runId,
+      teamId: "derivation",
+      taskId: "t_chain_c",
+      title: "C",
+      prompt: "C",
+      allowPaths: ["derivations/c.py"],
+      dependsOn: [tB.taskId],
+    });
+    const tJoin = bb.createTask({
+      runId: run.runId,
+      teamId: "derivation",
+      taskId: "t_chain_join",
+      title: "Join",
+      prompt: "Join",
+      allowPaths: ["derivations/join.py"],
+      dependsOn: [tB.taskId, tX.taskId],
+    });
+    bb.tripCircuitBreakerAtomic({
+      runId: run.runId,
+      taskId: tA.taskId,
+      reason: "fail A",
+    });
+    bb.tripCircuitBreakerAtomic({
+      runId: run.runId,
+      taskId: tX.taskId,
+      reason: "fail X",
+    });
+    expect(bb.getTask(run.runId, tB.taskId)?.state).toBe("SUSPENDED_UPSTREAM");
+    expect(bb.getTask(run.runId, tC.taskId)?.state).toBe("SUSPENDED_UPSTREAM");
+    expect(bb.getTask(run.runId, tJoin.taskId)?.state).toBe(
+      "SUSPENDED_UPSTREAM",
+    );
+
+    // Redecomposing A recovers BOTH direct B AND transitive C, while tJoin stays suspended on X!
+    bb.redecomposeTaskAtomic({
+      runId: run.runId,
+      parentTaskId: tA.taskId,
+      children: [
+        {
+          taskId: "t_chain_a1",
+          title: "A1",
+          prompt: "A1",
+          allowPaths: ["derivations/a.py"],
+        },
+      ],
+    });
+    expect(bb.getTask(run.runId, tB.taskId)?.state).toBe("PENDING");
+    expect(bb.getTask(run.runId, tC.taskId)?.state).toBe("PENDING");
+    expect(bb.getTask(run.runId, tJoin.taskId)?.state).toBe(
+      "SUSPENDED_UPSTREAM",
+    );
+
     store.close();
   });
 });
@@ -458,6 +600,53 @@ describe("AITL deterministic L1 Witness Verification (FPR_L1 = 0) & Poisoning Sc
       ).verified,
     ).toBe(false);
 
+    // P2-6: Omitting targetPath (or missing file) must NEVER verify an unverifiedCitationId (FPR_L1 = 0)
+    expect(
+      verifyWitness(
+        {
+          type: "LAYER_IMPORT_VIOLATION",
+          unverifiedCitationId: "fabricated_block_id",
+          summary: "hallucinated citation without target file",
+        },
+        {
+          workspaceRoot: ws,
+          contracts,
+          verifiedSciShowBlockIds: new Set(),
+        },
+      ).verified,
+    ).toBe(false);
+
+    // P2-6: ACTION_ERROR_CYCLE must ONLY trust host-recorded recentErrorFingerprints (never fabricated witness fingerprints)
+    expect(
+      verifyWitness(
+        {
+          type: "ACTION_ERROR_CYCLE",
+          errorFingerprints: ["fake err", "fake err", "fake err"],
+          summary: "fabricated cycle",
+        },
+        {
+          workspaceRoot: ws,
+          contracts,
+          recentErrorFingerprints: [],
+        },
+      ).verified,
+    ).toBe(false);
+
+    // P1-1: snake_case / loosely-typed witness payloads normalize safely without throwing
+    expect(
+      verifyWitness(
+        {
+          type: "CONTRACT_AST_CLASH",
+          contract_id: "AuthC",
+          target_path: "src/service.ts",
+          symbol_or_field: "issueToken",
+          observed: 123,
+          summary: "snake_case witness",
+        } as unknown as import("../src/shared/aitl-contracts.js").AitlWitness,
+        { workspaceRoot: ws, contracts },
+      ).verified,
+    ).toBe(true);
+
     // 3. ACTION_ERROR_CYCLE: 3 identical normalized errors (despite timestamps/line numbers)
     const fp1 = normalizeErrorFingerprint(
       "2026-12-28T01:02:03Z TypeError at /tmp/a/foo.ts:12:4: cannot read x",
@@ -506,5 +695,181 @@ describe("AITL deterministic L1 Witness Verification (FPR_L1 = 0) & Poisoning Sc
       retryK: 2,
     });
     expect(highD).toBeGreaterThanOrEqual(0.42);
+
+    // Gap 6: Exact Paper Eq.7 calibration (sim_err = min(1, err/2), sev 0.80 vs 0.45, retryBoost = k >= 2 ? 0.25 : 0)
+    expect(
+      computePoisoningScore({
+        readTokens: 1000,
+        mutTokens: 0,
+        consecutiveErrors: 0,
+        witnessType: "CONTRACT_AST_CLASH",
+        retryK: 0,
+      }),
+    ).toBeCloseTo(0.16, 4);
+    expect(
+      computePoisoningScore({
+        readTokens: 1000,
+        mutTokens: 0,
+        consecutiveErrors: 0,
+        witnessType: "CONTRACT_AST_CLASH",
+        retryK: 1,
+      }),
+    ).toBeCloseTo(0.16, 4);
+    expect(
+      computePoisoningScore({
+        readTokens: 1000,
+        mutTokens: 0,
+        consecutiveErrors: 0,
+        witnessType: "CONTRACT_AST_CLASH",
+        retryK: 2,
+      }),
+    ).toBeCloseTo(0.41, 4);
+    expect(
+      computePoisoningScore({
+        readTokens: 0,
+        mutTokens: 0,
+        consecutiveErrors: 2,
+        witnessType: "ACTION_ERROR_CYCLE",
+        retryK: 0,
+      }),
+    ).toBeCloseTo(0.44, 4);
+  });
+
+  it("enforces Wave 2 Eq.7 errorStreakTrigger=2, fail-closed empty forbiddenImportPatterns, executable Code Audit_c, and safe numeric Sci Mock_c", async () => {
+    const ws = makeTempDir("tsunami-aitl-w2-wit-");
+    const artDir = makeTempDir("tsunami-aitl-w2-twins-");
+    fs.mkdirSync(path.join(ws, "src"), { recursive: true });
+    fs.writeFileSync(
+      path.join(ws, "src", "service.ts"),
+      `import { widget } from "../ui/widget.js";\nexport function run() { return widget; }\n`,
+      "utf8",
+    );
+
+    // Gap 6: LAYER_IMPORT_VIOLATION fails closed when forbiddenImportPatterns is empty!
+    expect(
+      verifyWitness(
+        {
+          type: "LAYER_IMPORT_VIOLATION",
+          targetPath: "src/service.ts",
+          forbiddenImport: "ui/widget",
+          summary: "no patterns configured",
+        },
+        {
+          workspaceRoot: ws,
+          contracts: new Map(),
+          forbiddenImportPatterns: [],
+        },
+      ).verified,
+    ).toBe(false);
+
+    // Gap 6: ACTION_ERROR_CYCLE verifies at errorStreakTrigger = 2 consecutive identical host fingerprints
+    const fp = normalizeErrorFingerprint("TypeError at foo.ts:10:2: boom");
+    expect(
+      verifyWitness(
+        { type: "ACTION_ERROR_CYCLE", summary: "2-streak loop" },
+        {
+          workspaceRoot: ws,
+          contracts: new Map(),
+          recentErrorFingerprints: [fp, fp],
+        },
+      ).verified,
+    ).toBe(true);
+
+    // Gap 1: Executable Code Dual-Twin Audit_c (.mjs) validates payloads, runtime exports, and static source!
+    const codeTwins = compileDualTwins(
+      {
+        runId: "r_w2",
+        contractId: "BillingApi",
+        version: 1,
+        domain: "code",
+        spec: {
+          domain: "code",
+          schemaText: "BillingApi contract",
+          requiredFields: ["invoiceId", "amount"],
+          fieldTypes: { invoiceId: "string", amount: "number" },
+          exports: ["createInvoice"],
+          endpoints: [{ method: "POST", path: "/api/invoices" }],
+        },
+      },
+      artDir,
+    );
+    const auditMod = (await import(
+      pathToFileURL(codeTwins.auditArtifactPath!).href
+    )) as {
+      auditPayload: (p: unknown) => { ok: boolean; errors: string[] };
+      auditModuleExports: (m: Record<string, unknown>) => {
+        ok: boolean;
+        errors: string[];
+      };
+      auditSourceText: (s: string) => { ok: boolean; errors: string[] };
+    };
+    expect(auditMod.auditPayload({ invoiceId: "inv_1", amount: 99 }).ok).toBe(
+      true,
+    );
+    expect(
+      auditMod.auditPayload({ invoiceId: "inv_1", amount: "bad" }).ok,
+    ).toBe(false);
+    expect(auditMod.auditModuleExports({ createInvoice: () => null }).ok).toBe(
+      true,
+    );
+    expect(auditMod.auditModuleExports({}).ok).toBe(false);
+    expect(
+      auditMod.auditSourceText(
+        `export function createInvoice() { return { invoiceId: "1", amount: 10, route: "/api/invoices" }; }`,
+      ).ok,
+    ).toBe(true);
+    const badSource = auditMod.auditSourceText(`export function other() {}`);
+    expect(badSource.ok).toBe(false);
+    expect(badSource.errors.length).toBeGreaterThanOrEqual(3);
+
+    // Gap 1: Sci Mock_c evaluates SURROGATE_EXPR safely (no raw eval) and returns numeric value
+    const sciTwins = compileDualTwins(
+      {
+        runId: "r_w2",
+        contractId: "DecayWave",
+        version: 1,
+        domain: "sci",
+        spec: {
+          domain: "sci",
+          schemaText: "Decay wave surrogate",
+          sciSpec: {
+            metricSignature: "(+,-,-,-)",
+            fourierConvention: "exp(-i*k*x)/(2*pi)",
+            symbols: {
+              E0: { dimension: "V/m" },
+              k: { dimension: "1/L" },
+              r: { dimension: "L" },
+            },
+            surrogateExpression: "E0 * exp(-k * r)",
+          },
+        },
+      },
+      artDir,
+    );
+    expect(sciTwins.mockCode).toContain("_evaluate_surrogate");
+    expect(sciTwins.mockCode).not.toMatch(/\beval\s*\(/);
+    const venvPy = path.resolve(
+      process.cwd(),
+      ".venv",
+      "Scripts",
+      "python.exe",
+    );
+    const pyBin = fs.existsSync(venvPy) ? venvPy : null;
+    if (pyBin) {
+      const pyOut = execFileSync(
+        pyBin,
+        [
+          "-c",
+          `import importlib.util, json; spec = importlib.util.spec_from_file_location("m", r"${sciTwins.mockArtifactPath!.replace(/\\/g, "\\\\")}"); mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod); print(json.dumps(mod.mock_evaluate(E0=2.0, k=0.5, r=2.0)))`,
+        ],
+        { encoding: "utf8", timeout: 15_000 },
+      );
+      const parsed = JSON.parse(pyOut.trim()) as {
+        value: number;
+        metric_signature: string;
+      };
+      expect(parsed.value).toBeCloseTo(2 * Math.exp(-1), 6);
+      expect(parsed.metric_signature).toBe("(+,-,-,-)");
+    }
   });
 });

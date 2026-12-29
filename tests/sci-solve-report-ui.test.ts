@@ -1193,7 +1193,7 @@ describe("TSUNAMI Sci Solve Mode — Standalone Report UI & Closed Loop", () => 
     const dockButton = (name: string) =>
       page.locator(".right-dock-rail").getByRole("button", { name });
     await dockButton("计算与绘图").click();
-    await page.getByTestId("sci-report-panel").waitFor({ state: "detached" });
+    await page.getByTestId("sci-report-panel").waitFor({ state: "hidden" });
     await dockButton("解题报告").click();
     await expect.poll(chosen).toEqual(choice("rep_other"));
 

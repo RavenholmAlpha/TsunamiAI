@@ -371,17 +371,22 @@ it.each(
       const row = activePage.locator('[data-message-id="' + message.id + '"]');
       await row.waitFor();
       const reader = row.locator(".message-content-reader");
-      for (let index = 0; index < 10; index++) {
-        await reader
-          .getByRole("button", { name: /读取完整消息|继续读取下一段/ })
-          .click();
+      const complete = reader.locator("pre.message-content-reader-text");
+      for (let index = 0; index < 10 && !(await complete.count()); index++) {
+        const next = reader.getByRole("button", {
+          name: /读取完整消息|继续读取下一段/,
+        });
+        await expect
+          .poll(async () => (await complete.count()) + (await next.count()), {
+            timeout: 10_000,
+          })
+          .toBeGreaterThan(0);
+        if (await complete.count()) break;
+        await next.click();
         await expect
           .poll(
             async () => {
-              if (
-                await reader.locator("pre.message-content-reader-text").count()
-              )
-                return 595018;
+              if (await complete.count()) return 595018;
               const value = await reader
                 .locator('[role="status"]')
                 .first()
@@ -391,13 +396,14 @@ it.each(
                   0,
               );
             },
-            { timeout: 10_000 },
+            { timeout: 15_000 },
           )
           .toBeGreaterThan(index * 65530);
       }
-      expect(
-        await reader.locator("pre.message-content-reader-text").textContent(),
-      ).toBe(branchSourceText);
+      await expect
+        .poll(async () => complete.count(), { timeout: 15_000 })
+        .toBe(1);
+      expect(await complete.textContent()).toBe(branchSourceText);
       const branch = row.getByRole("button", {
         name: "编辑为新分支",
         exact: true,

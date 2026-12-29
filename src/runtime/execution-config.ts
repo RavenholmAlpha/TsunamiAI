@@ -106,10 +106,17 @@ export function resolveExecutionConfig(
   const parent = parentRun
     ? publicEffectiveConfig(store.getRunConfig(parentRun.id)?.effectiveConfig)
     : undefined;
+  const parentProject = parentSession
+    ? policyChain.find((policy) => policy.id === parentSession.projectId)
+    : undefined;
   const ceilings = [
     ...policyChain.map((policy) => policy.permissionMode),
     ...(parentSession
-      ? [parent?.permissionMode ?? ("ask" as PermissionMode)]
+      ? [
+          parentRun
+            ? (parent?.permissionMode ?? ("ask" as PermissionMode))
+            : (parentProject?.permissionMode ?? project.permissionMode),
+        ]
       : []),
   ];
   if (ceilings.some((value) => !Object.hasOwn(ranks, value)))
@@ -125,7 +132,11 @@ export function resolveExecutionConfig(
     ranks[mode as PermissionMode] > ranks[ceiling]
       ? ceiling
       : (mode as PermissionMode);
-  const providerId = parent?.providerId ?? request.providerId;
+  const requestedProviderId =
+    typeof request.providerId === "string" && request.providerId.trim()
+      ? request.providerId.trim()
+      : undefined;
+  const providerId = requestedProviderId ?? parent?.providerId;
   const provider = providerId
     ? store.listProviders().find((p) => p.id === providerId && p.enabled)
     : store.listProviders().find((p) => p.enabled);

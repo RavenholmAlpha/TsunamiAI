@@ -23,7 +23,6 @@ env:
   FD_VERSION: "10.2.0"
   PBS_TAG: "20261210"
   PBS_PY: "3.12.16"
-  SCI_PY_PACKAGES: "lancedb>=0.41,<0.42 sympy>=1.14,<1.15 scipy>=1.17,<1.19 matplotlib>=3.9,<4 pypdf>=6,<7 filelock>=3,<5 PyYAML>=6,<7"
 
 jobs:
   build-windows:
@@ -47,13 +46,13 @@ jobs:
       - name: Install Node dependencies
         run: npm ci
 
-      - name: Install Playwright Chromium
-        run: npx playwright install chromium
+      - name: Install Playwright Chromium headless shell
+        run: npx playwright install --only-shell chromium
 
       - name: Prepare Windows search tools (rg + fd)
         shell: pwsh
         run: |
-          $root = Join-Path $env:RUNNER_TEMP "search-tools-win32-x64"
+          $root = Join-Path $env:RUNNER_TEMP "search-tools-$env:RIPGREP_VERSION-$env:FD_VERSION-win32-x64"
           $tmp = Join-Path $env:RUNNER_TEMP "st-tmp"
           New-Item -ItemType Directory -Force -Path $root, $tmp | Out-Null
           curl.exe -fSL --retry 3 -o "$tmp/rg.zip" "https://github.com/BurntSushi/ripgrep/releases/download/$env:RIPGREP_VERSION/ripgrep-$env:RIPGREP_VERSION-x86_64-pc-windows-msvc.zip"
@@ -69,6 +68,7 @@ jobs:
           $manifest = @{
             platform = "win32"
             arch = "x64"
+            versions = @{ ripgrep = $env:RIPGREP_VERSION; fd = $env:FD_VERSION }
             files = @{
               "rg.exe" = (Get-FileHash "$root/rg.exe" -Algorithm SHA256).Hash.ToLowerInvariant()
               "fd.exe" = (Get-FileHash "$root/fd.exe" -Algorithm SHA256).Hash.ToLowerInvariant()
@@ -81,15 +81,16 @@ jobs:
       - name: Prepare standalone Windows Python scientific kernel
         shell: pwsh
         run: |
-          $pyRoot = Join-Path $env:RUNNER_TEMP "python-win32-x64"
-          $archive = Join-Path $env:RUNNER_TEMP "pbs-win64.tar.gz"
+          $pyRoot = Join-Path $env:RUNNER_TEMP "python-$env:PBS_PY-$env:PBS_TAG-win32-x64"
+          $archive = Join-Path $env:RUNNER_TEMP "cpython-$env:PBS_PY-$env:PBS_TAG-win64.tar.gz"
           New-Item -ItemType Directory -Force -Path $pyRoot | Out-Null
           curl.exe -fSL --retry 3 -o $archive "https://github.com/astral-sh/python-build-standalone/releases/download/$env:PBS_TAG/cpython-$env:PBS_PY+$env:PBS_TAG-x86_64-pc-windows-msvc-install_only_stripped.tar.gz"
           tar.exe -xzf $archive -C $pyRoot
           $pyExe = Join-Path $pyRoot "python/python.exe"
-          & $pyExe -m pip install --no-warn-script-location --upgrade pip
-          & $pyExe -m pip install --no-warn-script-location ($env:SCI_PY_PACKAGES -split " ")
-          & $pyExe -m pip cache purge
+          $kernelProject = Join-Path $PWD "python/mathskill/pyproject.toml"
+          $reqFile = Join-Path $pyRoot "requirements.txt"
+          & $pyExe -I -c "import pathlib, sys, tomllib; pathlib.Path(sys.argv[2]).write_text('\n'.join(tomllib.load(open(sys.argv[1], 'rb'))['project']['dependencies']) + '\n', encoding='utf-8')" $kernelProject $reqFile
+          & $pyExe -I -m pip install --no-cache-dir --no-warn-script-location --only-binary=:all: -r $reqFile
           echo "TSUNAMI_PYTHON_BUNDLE_SOURCE=$(Join-Path $pyRoot 'python')" | Out-File -FilePath $env:GITHUB_ENV -Append
 
       - name: Store the update public key
@@ -151,6 +152,7 @@ jobs:
             echo "TSUNAMI_UPDATE_PUBLIC_KEY_FILE=${RUNNER_TEMP}/update-public.pem" >> "$GITHUB_ENV"
           else
             echo "::warning::The secret TSUNAMI_UPDATE_PUBLIC_KEY is not set. The app will refuse every update."
+            echo "TSUNAMI_ALLOW_MISSING_UPDATE_KEY=1" >> "$GITHUB_ENV"
           fi
 
       - name: Build, check and package macOS ${{ matrix.arch }} DMG & ZIP

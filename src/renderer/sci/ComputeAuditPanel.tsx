@@ -34,6 +34,7 @@ export interface ComputeAuditPanelProps {
   focusRunId?: string;
   focusSeq?: number;
   onChatSend?: (prompt: string) => Promise<boolean>;
+  onInsertPrompt?: (text: string) => void;
 }
 
 function formatSciStatus(status: string | undefined, zh: boolean): string {
@@ -70,6 +71,7 @@ export function ComputeAuditPanel({
   focusRunId,
   focusSeq,
   onChatSend,
+  onInsertPrompt,
 }: ComputeAuditPanelProps) {
   const zh = language === "zh-CN";
   const [tab, setTab] = useState<"runs" | "plot">("runs");
@@ -93,28 +95,22 @@ export function ComputeAuditPanel({
   const [livePlot, setLivePlot] = useState<SciPlotSpec>();
 
   const runs = useLoaded(
-    useCallback(
-      async () =>
-        (
-          (await request("sciRuns", {
-            projectId,
-            limit: LISTED_RUNS,
-          })) as { runs: SciRunSummary[] }
-        ).runs,
-      [projectId, request],
-    ),
+    useCallback(async () => {
+      const res = (await request("sciRuns", {
+        projectId,
+        limit: LISTED_RUNS,
+      })) as { runs?: SciRunSummary[] } | undefined;
+      return Array.isArray(res?.runs) ? res.runs : [];
+    }, [projectId, request]),
     Boolean(projectId),
   );
   const jobs = useLoaded(
-    useCallback(
-      async () =>
-        (
-          (await request("sciJobStatus", { projectId })) as {
-            jobs: SciJobRecord[];
-          }
-        ).jobs,
-      [projectId, request],
-    ),
+    useCallback(async () => {
+      const res = (await request("sciJobStatus", { projectId })) as
+        | { jobs?: SciJobRecord[] }
+        | undefined;
+      return Array.isArray(res?.jobs) ? res.jobs : [];
+    }, [projectId, request]),
     Boolean(projectId),
   );
   const { reload: reloadRuns } = runs;
@@ -191,8 +187,14 @@ export function ComputeAuditPanel({
         const detail = (await request("sciReadRun", {
           projectId,
           runId,
-        })) as SciRunDetail;
-        setSelected(detail);
+        })) as SciRunDetail | undefined;
+        if (detail && typeof detail === "object") {
+          setSelected(detail);
+          setCopiedCode(false);
+          if (typeof detail.task?.code !== "string") {
+            setDetailTab((prev) => (prev === "code" ? "output" : prev));
+          }
+        }
         setTab("runs");
       } catch (err) {
         showFailure(err);
@@ -366,7 +368,13 @@ export function ComputeAuditPanel({
       )}
 
       {tab === "plot" && (
-        <div className="sci-form-stack">
+        <form
+          className="sci-form-stack"
+          onSubmit={(e) => {
+            e.preventDefault();
+            void runQuickPlot();
+          }}
+        >
           <input
             className="sci-input"
             value={plotTitle}
@@ -423,10 +431,9 @@ export function ComputeAuditPanel({
               <option value="log">log</option>
             </select>
             <button
-              type="button"
+              type="submit"
               className="sci-mini-btn primary"
               disabled={busy}
-              onClick={() => void runQuickPlot()}
             >
               {busy
                 ? zh
@@ -445,7 +452,7 @@ export function ComputeAuditPanel({
               publicationFrame
             />
           )}
-        </div>
+        </form>
       )}
 
       {tab === "runs" && (
@@ -477,32 +484,41 @@ export function ComputeAuditPanel({
                     : `Async Compute Jobs (${jobs.data.length})`}
                 </strong>
               </div>
-              {jobs.data.slice(0, 6).map((job) => (
-                <div key={job.job_id} className="sci-row">
-                  <code className="sci-badge-mono">{job.job_id}</code>
-                  <span style={{ flex: 1, fontSize: 11.5 }}>
-                    {job.title ?? job.kind} (
-                    {Math.round(job.elapsed_ms / 100) / 10}s)
-                    {job.error && (
-                      <span className="sci-card-meta">{job.error}</span>
-                    )}
-                  </span>
-                  <span
-                    className={`sci-pill ${job.status === "succeeded" ? "ok" : job.status === "failed" ? "err" : "warn"}`}
-                  >
-                    {JOB_STATUS[job.status][zh ? 0 : 1]}
-                  </span>
-                  {(job.status === "queued" || job.status === "running") && (
-                    <button
-                      type="button"
-                      className="sci-mini-btn"
-                      onClick={() => void cancelJob(job.job_id)}
+              {jobs.data.slice(0, 6).map((job) => {
+                const statusLabel =
+                  JOB_STATUS[job.status]?.[zh ? 0 : 1] ??
+                  String(job.status ?? "unknown");
+                const elapsedSec =
+                  typeof job.elapsed_ms === "number" &&
+                  Number.isFinite(job.elapsed_ms)
+                    ? Math.round(job.elapsed_ms / 100) / 10
+                    : 0;
+                return (
+                  <div key={job.job_id} className="sci-row">
+                    <code className="sci-badge-mono">{job.job_id}</code>
+                    <span style={{ flex: 1, fontSize: 11.5 }}>
+                      {job.title ?? job.kind} ({elapsedSec}s)
+                      {job.error && (
+                        <span className="sci-card-meta">{job.error}</span>
+                      )}
+                    </span>
+                    <span
+                      className={`sci-pill ${job.status === "succeeded" ? "ok" : job.status === "failed" ? "err" : "warn"}`}
                     >
-                      {zh ? "取消" : "Cancel"}
-                    </button>
-                  )}
-                </div>
-              ))}
+                      {statusLabel}
+                    </span>
+                    {(job.status === "queued" || job.status === "running") && (
+                      <button
+                        type="button"
+                        className="sci-mini-btn"
+                        onClick={() => void cancelJob(job.job_id)}
+                      >
+                        {zh ? "取消" : "Cancel"}
+                      </button>
+                    )}
+                  </div>
+                );
+              })}
             </div>
           )}
 
@@ -521,15 +537,17 @@ export function ComputeAuditPanel({
                   >
                     {zh ? "复跑" : "Re-run"}
                   </button>
-                  {onChatSend && (
+                  {(onInsertPrompt || onChatSend) && (
                     <button
                       type="button"
                       className="sci-mini-btn primary"
-                      onClick={() =>
-                        void onChatSend(
-                          `请派发独立科学核查员 (sci-verifier) 复核计算留档 run_id="${selected.run_id}"，检查量纲一致性、极限情形、误差边界及引用来源约定。`,
-                        )
-                      }
+                      onClick={() => {
+                        const prompt = zh
+                          ? `请派发独立科学核查员 (sci-verifier) 复核计算留档 run_id="${selected.run_id}"，检查量纲一致性、极限情形、误差边界及引用来源约定。`
+                          : `Please dispatch an independent scientific verifier (sci-verifier) to audit calculation run_id="${selected.run_id}", checking dimensional consistency, asymptotic limits, error bounds, and source conventions.`;
+                        if (onInsertPrompt) onInsertPrompt(prompt);
+                        else void onChatSend?.(prompt);
+                      }}
                     >
                       {zh ? "派发独立核查" : "Verify with sci-verifier"}
                     </button>
@@ -640,10 +658,24 @@ export function ComputeAuditPanel({
 
                     {detailTab === "output" && (
                       <div className="sci-prov-body">
-                        {stdoutText ? (
-                          <pre className="sci-verbatim-pre">{stdoutText}</pre>
-                        ) : stderrText ? (
-                          <pre className="sci-verbatim-pre">{stderrText}</pre>
+                        {stdoutText || stderrText ? (
+                          <>
+                            {stdoutText && (
+                              <pre className="sci-verbatim-pre">
+                                {stdoutText}
+                              </pre>
+                            )}
+                            {stderrText && (
+                              <div className="sci-stderr-block">
+                                {stdoutText && (
+                                  <div className="sci-stderr-label">stderr</div>
+                                )}
+                                <pre className="sci-verbatim-pre sci-stderr-pre">
+                                  {stderrText}
+                                </pre>
+                              </div>
+                            )}
+                          </>
                         ) : (
                           <div className="sci-prov-empty">
                             {zh
@@ -678,14 +710,16 @@ export function ComputeAuditPanel({
                               : "View raw JSON provenance"}
                           </summary>
                           <pre className="sci-verbatim-pre">
-                            {JSON.stringify(
-                              {
-                                task: selected.task,
-                                result: selected.result,
-                                environment: selected.environment,
-                              },
-                              null,
-                              2,
+                            {(
+                              JSON.stringify(
+                                {
+                                  task: selected.task,
+                                  result: selected.result,
+                                  environment: selected.environment,
+                                },
+                                null,
+                                2,
+                              ) ?? "{}"
                             ).slice(0, 12_000)}
                           </pre>
                         </details>
@@ -732,11 +766,12 @@ export function ComputeAuditPanel({
                   <code className="sci-badge-mono">{run.run_id}</code>
                   {run.domain && <span>{run.domain}</span>}
                   {run.has_plot && <span className="sci-pill ok">plot</span>}
-                  {(run.source_blocks?.length ?? 0) > 0 && (
-                    <span>
-                      {run.source_blocks!.length} {zh ? "来源锚点" : "sources"}
-                    </span>
-                  )}
+                  {Array.isArray(run.source_blocks) &&
+                    run.source_blocks.length > 0 && (
+                      <span>
+                        {run.source_blocks.length} {zh ? "来源锚点" : "sources"}
+                      </span>
+                    )}
                 </div>
                 {run.result_latex && (
                   <div

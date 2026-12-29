@@ -15,6 +15,7 @@ const ALLOWED_GIT_OVERRIDES = new Set([
   "GIT_AUTHOR_EMAIL",
   "GIT_COMMITTER_NAME",
   "GIT_COMMITTER_EMAIL",
+  "GIT_TERMINAL_PROMPT",
 ]);
 
 export function buildGitEnvironment(

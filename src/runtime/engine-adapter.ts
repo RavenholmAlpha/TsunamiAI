@@ -1838,10 +1838,13 @@ export function checkAitlGuardSync(current) {
   const name = current.name;
   const isWriteTool = AITL_FILE_WRITE_TOOLS.includes(name);
   const isShellTool = SHELL_TOOLS.includes(name);
+  const isExternalMcp = name.startsWith("mcp_");
+  const isMutatingSci = Object.hasOwn(SCI_RISKS, name);
+  const isMutatingVault = VAULT_MUTATIONS.includes(name);
 
   if (AITL_GUARD.tier < 2) {
-    if (isWriteTool) {
-      return { block: true, reason: "AITL_L0_RBAC_DENIED: Depth-" + AITL_GUARD.tier + " (" + AITL_GUARD.role + ") is forbidden from mutating workspace files (" + name + ")." };
+    if (isWriteTool || isMutatingSci || isExternalMcp || isMutatingVault) {
+      return { block: true, reason: "AITL_L0_RBAC_DENIED: Depth-" + AITL_GUARD.tier + " (" + AITL_GUARD.role + ") is forbidden from mutating workspace or external state (" + name + ")." };
     }
     if (isShellTool) {
       const cmd = current.input.command ?? current.input.cmd ?? "";
@@ -1851,7 +1854,10 @@ export function checkAitlGuardSync(current) {
     return undefined;
   }
 
-  // Depth 2 Worker L0 guards
+  // Depth 2 Worker L0 guards: block tools that bypass Path Lease & CoW snapshot isolation
+  if (isMutatingSci || isExternalMcp || isMutatingVault) {
+    return { block: true, reason: "AITL_L0_LEASE_DENIED: " + name + " bypasses AITL Path Lease and CoW snapshot isolation and is blocked for Depth-2 workers." };
+  }
   if (isShellTool) {
     const cmd = current.input.command ?? current.input.cmd ?? "";
     const err = checkAitlShellCommand(cmd, 2);

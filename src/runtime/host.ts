@@ -1,16 +1,23 @@
-import { execFile } from "node:child_process";
 import crypto from "node:crypto";
 import type { Dirent } from "node:fs";
-import { existsSync, mkdirSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import fs from "node:fs/promises";
 import net, { type Socket } from "node:net";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { setGlobalDispatcher } from "undici";
-import type { AitlStartSwarmInput } from "../shared/aitl-contracts.js";
+import {
+  type AitlConcurrencyConfig,
+  type AitlDomain,
+  type AitlModelRoutes,
+  type AitlStartSwarmInput,
+  shouldUseAitlSwarm,
+} from "../shared/aitl-contracts.js";
 import type {
   AgentMode,
   HostMethod,
+  Language,
   PermissionMode,
   ProjectTreeEntry,
   ProviderConfig,
@@ -18,6 +25,7 @@ import type {
   QueuedMessage,
   RunEvent,
   RunSummary,
+  SendMessageResult,
   SessionMetaPatch,
 } from "../shared/contracts.js";
 import {
@@ -52,6 +60,7 @@ import {
   requireExecutionMode,
 } from "./execution-isolation.js";
 import { GitService } from "./git.js";
+import { acquireGitOperationLock } from "./git-operation-lock.js";
 import { createPullRequest, listPullRequests } from "./github.js";
 import {
   assertGoalTokenAdmission,
@@ -120,6 +129,42 @@ import { UpdateManager } from "./update-manager.js";
 import { VaultAdapter } from "./vault-adapter.js";
 import { computeWorkspaceDigest } from "./workspace-digest.js";
 import { buildWorkstationBoard } from "./workstations.js";
+
+const SCI_EMBEDDING_CREDENTIAL_PREFIX = "sci-embedding:";
+const SCI_EMBEDDING_CREDENTIAL_RE = /^sci-embedding:[A-Za-z0-9._-]{1,146}$/;
+
+function assertSciEmbeddingCredentialRef(ref: unknown): void {
+  if (ref === undefined || ref === null || ref === "") return;
+  if (typeof ref !== "string" || !SCI_EMBEDDING_CREDENTIAL_RE.test(ref)) {
+    throw new Error(
+      `Invalid embedding credential_ref: must start with "${SCI_EMBEDDING_CREDENTIAL_PREFIX}" and contain only safe identifier characters`,
+    );
+  }
+}
+
+function readAppVersion(): string {
+  for (const candidate of [
+    path.resolve(
+      path.dirname(fileURLToPath(import.meta.url)),
+      "../../package.json",
+    ),
+    path.resolve(process.cwd(), "package.json"),
+  ]) {
+    try {
+      const parsed = JSON.parse(readFileSync(candidate, "utf8")) as {
+        version?: unknown;
+      };
+      if (typeof parsed.version === "string" && parsed.version.trim()) {
+        return parsed.version.trim();
+      }
+    } catch {
+      // Try next candidate location.
+    }
+  }
+  return PRODUCT.version;
+}
+
+const APP_VERSION = readAppVersion();
 
 interface HostRequest {
   id: string;
@@ -263,11 +308,13 @@ const HOST_METHODS = [
   "sciBatchIngest",
   "sciKbStats",
   "sciPromoteDocToGlobal",
+  "sciDeleteDocument",
   "sciRadarScan",
   "sciRadarList",
   "sciCards",
   "sciCardExtract",
   "sciCardAdd",
+  "sciDeleteMethodCard",
   "sciSearch",
   "sciRoute",
   "sciShow",
@@ -466,6 +513,7 @@ export class RuntimeHost {
   private readonly lastEventSent = new Map<Socket, number>();
   private readonly hostEpoch = crypto.randomUUID();
   private readonly sessionApprovalRules = new Map<string, Set<string>>();
+  private readonly yoloActivatedAt = new Map<string, number>();
   private readonly pendingApprovals = new Map<
     string,
     { resolve: (allowed: boolean) => void }
@@ -560,8 +608,13 @@ export class RuntimeHost {
       // Workers go through the same human approval path as the main agent.
       { approval: (input) => this.requestApproval(input) },
       this.oauth,
+      (ref) => this.getOAuthBridge(ref),
     );
-    this.coordinator.setSciRuntime(this.sci, () => this.sciGlobalKbRoot());
+    this.coordinator.setSciRuntime(
+      this.sci,
+      () => this.sciGlobalKbRoot(),
+      (root, profileId) => this.resolveEmbeddingApiKey(root, profileId),
+    );
     this.subagents = new SubagentService({
       store: this.store,
       dataDir,
@@ -591,6 +644,7 @@ export class RuntimeHost {
       vault: this.vault,
       goals: this.goals,
       sciRuntime: this.sci,
+      mergeTeamWorktree: (input) => this.mergeAitlTeamWorktree(input),
       driver: {
         start: ({
           sessionId,
@@ -619,7 +673,7 @@ export class RuntimeHost {
       },
       emit: (event) => this.emit(event),
     });
-    this.updates = new UpdateManager(dataDir, "0.1.0", options);
+    this.updates = new UpdateManager(dataDir, APP_VERSION, options);
     this.diagnostics = new DiagnosticsService(path.join(dataDir, "logs"));
     const savedSciPython = this.store.getSettings().sciPythonPath;
     if (savedSciPython) this.sci.setCustomPythonPath(savedSciPython);
@@ -661,9 +715,16 @@ export class RuntimeHost {
         },
         this.dataDir,
         this.oauth,
+        undefined,
+        undefined,
+        (ref) => this.getOAuthBridge(ref),
       );
       this.subagentRunner.setSubagents(this.subagents);
-      this.subagentRunner.setSciRuntime(this.sci, () => this.sciGlobalKbRoot());
+      this.subagentRunner.setSciRuntime(
+        this.sci,
+        () => this.sciGlobalKbRoot(),
+        (root, profileId) => this.resolveEmbeddingApiKey(root, profileId),
+      );
     }
     // MCP connections change over time; refresh before each launch.
     this.subagentRunner.setMcpTools(this.mcpAgentTools());
@@ -756,7 +817,7 @@ export class RuntimeHost {
       endpoint,
       token,
       pid: process.pid,
-      version: "0.1.0",
+      version: APP_VERSION,
       build: this.options.build,
       dataDir: canonicalPath(this.dataDir),
     };
@@ -896,7 +957,7 @@ export class RuntimeHost {
 
   private async finishStop(): Promise<void> {
     this.denyPendingApprovals();
-    this.oauth.cancelLogin();
+    for (const bridge of this.oauthBridges.values()) bridge.cancelLogin();
     if (this.scheduler) clearInterval(this.scheduler);
     if (this.budgetMonitor) clearInterval(this.budgetMonitor);
     if (this.heartbeat) clearInterval(this.heartbeat);
@@ -1306,7 +1367,7 @@ export class RuntimeHost {
           status: "ready",
           pid: process.pid,
           endpoint: this.info?.endpoint ?? "",
-          version: "0.1.0",
+          version: APP_VERSION,
           securityWarnings: hostSecurityWarnings(),
         },
         optionalInteger(params, "afterSequence"),
@@ -1385,11 +1446,24 @@ export class RuntimeHost {
           | PermissionMode
           | undefined,
       });
-    if (method === "setProjectPermission")
-      return this.store.setProjectPermission(
-        stringParam(params, "projectId"),
-        stringParam(params, "permissionMode") as PermissionMode,
+    if (method === "setProjectPermission") {
+      const projectId = stringParam(params, "projectId");
+      const permissionMode = stringParam(
+        params,
+        "permissionMode",
+      ) as PermissionMode;
+      const updated = this.store.setProjectPermission(
+        projectId,
+        permissionMode,
       );
+      if (permissionMode === "yolo") {
+        this.yoloActivatedAt.set(projectId, Date.now());
+        this.autoApproveYoloPendingApprovals(projectId);
+      } else {
+        this.yoloActivatedAt.delete(projectId);
+      }
+      return updated;
+    }
     if (method === "createSession")
       return this.store.createSession(
         stringParam(params, "projectId"),
@@ -1777,6 +1851,9 @@ export class RuntimeHost {
           : value,
       );
       if (key === "sciPythonPath") this.sci.setCustomPythonPath(value);
+      if (key === "permissionMode" && value === "yolo") {
+        this.autoApproveYoloPendingApprovals();
+      }
       return this.store.getSettings();
     }
     if (method === "providerQuota") return this.providerQuota(params);
@@ -2242,12 +2319,49 @@ export class RuntimeHost {
       );
     if (method === "aitlStartSwarm") {
       const startInput = params as unknown as AitlStartSwarmInput;
+      const projectId = stringParam(params, "projectId");
+      const objective = stringParam(params, "objective");
+      let rootSessionId = optionalString(params, "rootSessionId");
+      const goalId = optionalString(params, "goalId");
+      if (rootSessionId) {
+        const rootSession = this.store.getSession(rootSessionId);
+        if (!rootSession || rootSession.projectId !== projectId) {
+          throw new Error("Root session does not belong to this project");
+        }
+      }
+      if (goalId) {
+        const goal = this.store.listGoals().find((item) => item.id === goalId);
+        if (!goal || goal.projectId !== projectId) {
+          throw new Error("Goal is not part of this project");
+        }
+        if (!rootSessionId) {
+          const createdRoot = this.store.createSession(
+            projectId,
+            `[AITL] ${objective.slice(0, 48)}`,
+            "goal",
+            "native",
+          );
+          rootSessionId = createdRoot.id;
+        }
+        this.store.saveDocument("session-budget-goal", rootSessionId, goalId);
+        if (
+          startInput.autoExecute === true &&
+          (goal.status === "draft" || goal.status === "paused")
+        ) {
+          const started = this.goals.start(goalId);
+          if (started.status !== "active") {
+            throw new Error(`Goal cannot run from ${started.status}`);
+          }
+        }
+      }
+      const modelRoutes = normalizeAitlModelRoutes(params.modelRoutes);
+      const concurrency = normalizeAitlConcurrency(params.concurrency);
       return this.aitl.startSwarm({
-        projectId: stringParam(params, "projectId"),
-        rootSessionId: optionalString(params, "rootSessionId"),
-        goalId: optionalString(params, "goalId"),
+        projectId,
+        rootSessionId,
+        goalId,
         reportId: optionalString(params, "reportId"),
-        objective: stringParam(params, "objective"),
+        objective,
         domain: startInput.domain === "sci" ? "sci" : "code",
         isolation:
           startInput.isolation === "team-worktree" ? "team-worktree" : "leased",
@@ -2260,6 +2374,8 @@ export class RuntimeHost {
         ...(typeof startInput.poisoningThresholdDStar === "number"
           ? { poisoningThresholdDStar: startInput.poisoningThresholdDStar }
           : {}),
+        ...(modelRoutes ? { modelRoutes } : {}),
+        ...(concurrency ? { concurrency } : {}),
         ...(Array.isArray(startInput.contracts)
           ? { contracts: startInput.contracts }
           : {}),
@@ -2436,7 +2552,7 @@ export class RuntimeHost {
 
   private async sendMessage(
     params: Record<string, unknown>,
-  ): Promise<{ runId: string }> {
+  ): Promise<SendMessageResult> {
     requireExecutionMode(params.executionMode);
     const sessionId = stringParam(params, "sessionId");
     const session = this.store.getSession(sessionId);
@@ -2457,27 +2573,6 @@ export class RuntimeHost {
         throw new Error(
           `Context mode "${session.contextMode}" is experimental and cannot run yet; create the session with context mode "native"`,
         );
-      let prompt = stringParam(params, "prompt");
-      const planId = optionalString(params, "planId");
-      const latestPlan = this.interactions.latestPlan(sessionId);
-      if (
-        optionalString(params, "mode") !== "plan" &&
-        latestPlan &&
-        ["proposed", "approved"].includes(latestPlan.status) &&
-        !planId
-      )
-        throw new Error(
-          "PLAN_APPROVAL_REQUIRED: execute the current approved plan by version and digest",
-        );
-      if (planId) {
-        const plan = this.interactions.approvedPlan(
-          planId,
-          sessionId,
-          optionalInteger(params, "planVersion") ?? -1,
-          stringParam(params, "planDigest"),
-        );
-        prompt = `${prompt}\n\nApproved plan v${plan.version}:\n${plan.text}`;
-      }
       const mode =
         (optionalString(params, "mode") as AgentMode | undefined) ?? "execute";
       const effectiveConfig = resolveExecutionConfig(
@@ -2491,6 +2586,41 @@ export class RuntimeHost {
         },
       );
       const permissionMode = effectiveConfig.permissionMode;
+      let prompt = stringParam(params, "prompt");
+      const planId = optionalString(params, "planId");
+      const latestPlan = this.interactions.latestPlan(sessionId);
+      let autoConsumedPlan:
+        | { id: string; version: number; digest: string; status: string }
+        | undefined;
+      if (
+        mode !== "plan" &&
+        latestPlan &&
+        ["proposed", "approved"].includes(latestPlan.status) &&
+        !planId
+      ) {
+        if (permissionMode === "yolo") {
+          autoConsumedPlan = {
+            id: latestPlan.id,
+            version: latestPlan.version,
+            digest: latestPlan.digest,
+            status: latestPlan.status,
+          };
+          prompt = `${prompt}\n\nApproved plan v${latestPlan.version}:\n${latestPlan.text}`;
+        } else {
+          throw new Error(
+            "PLAN_APPROVAL_REQUIRED: execute the current approved plan by version and digest",
+          );
+        }
+      }
+      if (planId) {
+        const plan = this.interactions.approvedPlan(
+          planId,
+          sessionId,
+          optionalInteger(params, "planVersion") ?? -1,
+          stringParam(params, "planDigest"),
+        );
+        prompt = `${prompt}\n\nApproved plan v${plan.version}:\n${plan.text}`;
+      }
       let goalId = optionalString(params, "goalId");
       if (!goalId && mode === "goal")
         goalId = this.store
@@ -2550,6 +2680,190 @@ export class RuntimeHost {
         throw new Error(
           "BUDGET_CAPABILITY_UNAVAILABLE: Goal requires a declared context bound and a proxyable provider protocol",
         );
+      // M* scale-crossover decision rule: ordinary single-turn Plan / Execute /
+      // Solve and simple Goals (< 2 teams & < 5 coupled criteria) stay on the
+      // lightweight single-agent path; multi-team or >= 5-subtask Goals route
+      // automatically into the 3-Tier AITL Supervisor with shared Goal budget.
+      const explicitSwarm =
+        params.explicitSwarm === true || params.useSwarm === true;
+      const requestedTeamCount = optionalInteger(params, "teamCount");
+      const requestedSubtaskCount = optionalInteger(
+        params,
+        "coupledSubtaskCount",
+      );
+      const requestedDomain =
+        params.domain === "sci" || params.domain === "code"
+          ? (params.domain as AitlDomain)
+          : undefined;
+      const hasSciKb = existsSync(
+        path.join(effectiveConfig.projectRoot, "mathskill.json"),
+      );
+      const swarmEval =
+        mode === "goal"
+          ? goalId
+            ? this.goals.evaluateSwarmCrossover(goalId, {
+                mode,
+                prompt,
+                explicitSwarm,
+                teamCount: requestedTeamCount,
+                coupledSubtaskCount: requestedSubtaskCount,
+                domain: requestedDomain,
+                hasSciKb,
+              })
+            : (() => {
+                const useSwarm = shouldUseAitlSwarm({
+                  explicitSwarm,
+                  mode,
+                  teamCount: requestedTeamCount,
+                  coupledSubtaskCount: requestedSubtaskCount,
+                });
+                return {
+                  useSwarm,
+                  teamCount: requestedTeamCount ?? 1,
+                  coupledSubtaskCount: requestedSubtaskCount ?? 0,
+                  explicitSwarm,
+                  domain: (requestedDomain ??
+                    (hasSciKb ? "sci" : "code")) as AitlDomain,
+                  reason: useSwarm
+                    ? "explicit_or_count_crossover"
+                    : "below_crossover_M*",
+                };
+              })()
+          : undefined;
+      if (swarmEval?.useSwarm) {
+        if (this.stopping) throw new Error("Runtime Host is stopping");
+        const expectedVersion = optionalString(params, "providerVersion");
+        const currentProvider = this.store
+          .listProviders()
+          .find((item) => item.id === provider?.id);
+        if (
+          expectedVersion &&
+          (!currentProvider ||
+            expectedVersion !== providerRevision(currentProvider))
+        )
+          throw new Error(
+            "The model configuration changed while preparing this task.",
+          );
+        if (planId)
+          this.interactions.consumePlan(
+            planId,
+            sessionId,
+            optionalInteger(params, "planVersion") ?? -1,
+            stringParam(params, "planDigest"),
+          );
+        else if (autoConsumedPlan) {
+          const decided =
+            autoConsumedPlan.status === "proposed"
+              ? this.interactions.decidePlan(
+                  autoConsumedPlan.id,
+                  autoConsumedPlan.version,
+                  autoConsumedPlan.digest,
+                  true,
+                  "yolo",
+                )
+              : autoConsumedPlan;
+          this.interactions.consumePlan(
+            decided.id,
+            sessionId,
+            decided.version,
+            decided.digest,
+          );
+        }
+        if (goalId) {
+          this.store.saveDocument("session-budget-goal", sessionId, goalId);
+        }
+        this.store.setSessionMode(sessionId, "goal");
+        this.store.addMessage(sessionId, "user", prompt);
+        const existingSwarm = goalId
+          ? this.aitl.store
+              .listRuns(session.projectId)
+              .find((r) => r.goalId === goalId && r.status === "active")
+          : undefined;
+        if (existingSwarm) {
+          const { workerRunId } = this.aitl.launchChiefOrchestrator(
+            existingSwarm.runId,
+            prompt,
+          );
+          const liveRun =
+            this.aitl.store.getRun(existingSwarm.runId) ?? existingSwarm;
+          return {
+            runId: workerRunId,
+            aitlRunId: liveRun.runId,
+            routedToAitl: true,
+            swarm: liveRun,
+            crossoverReason: swarmEval.reason,
+          };
+        }
+        const explicitRoutes = normalizeAitlModelRoutes(params.modelRoutes);
+        const defaultProvider = effectiveConfig.providerId;
+        const routedModels: AitlModelRoutes | undefined =
+          explicitRoutes || defaultProvider
+            ? {
+                ...((explicitRoutes?.chief ?? defaultProvider)
+                  ? { chief: explicitRoutes?.chief ?? defaultProvider }
+                  : {}),
+                ...((explicitRoutes?.teamLead ?? defaultProvider)
+                  ? { teamLead: explicitRoutes?.teamLead ?? defaultProvider }
+                  : {}),
+                ...((explicitRoutes?.worker ?? defaultProvider)
+                  ? { worker: explicitRoutes?.worker ?? defaultProvider }
+                  : {}),
+              }
+            : undefined;
+        const concurrency = normalizeAitlConcurrency(params.concurrency);
+        const goalRecord = goalId
+          ? this.store.listGoals().find((item) => item.id === goalId)
+          : undefined;
+        const baseObjective = goalRecord
+          ? prompt.trim() && prompt.trim() !== goalRecord.objective.trim()
+            ? `${goalRecord.objective}\n\n${prompt.trim()}`
+            : goalRecord.objective
+          : prompt;
+        const criteriaSuffix =
+          goalRecord && goalRecord.acceptanceCriteria.length > 0
+            ? `\n\nAcceptance Criteria:\n${goalRecord.acceptanceCriteria.map((criterion, index) => `${index + 1}. ${criterion}`).join("\n")}`
+            : "";
+        const snapshot = await this.aitl.startSwarm({
+          projectId: session.projectId,
+          rootSessionId: sessionId,
+          ...(goalId ? { goalId } : {}),
+          objective: `${baseObjective}${criteriaSuffix}`,
+          domain: swarmEval.domain,
+          ...(routedModels ? { modelRoutes: routedModels } : {}),
+          ...(concurrency ? { concurrency } : {}),
+          autoExecute: true,
+        });
+        const liveRun =
+          this.aitl.store.getRun(snapshot.run.runId) ?? snapshot.run;
+        const chiefRunId = liveRun.chiefSessionId
+          ? this.store
+              .listRuns()
+              .find((run) => run.sessionId === liveRun.chiefSessionId)?.id
+          : undefined;
+        const effectiveRunId = chiefRunId ?? liveRun.runId;
+        this.emit({
+          type: "goal.swarm.routed",
+          projectId: session.projectId,
+          sessionId,
+          runId: effectiveRunId,
+          payload: {
+            ...(goalId ? { goalId } : {}),
+            aitlRunId: liveRun.runId,
+            chiefSessionId: liveRun.chiefSessionId,
+            teamCount: swarmEval.teamCount,
+            coupledSubtaskCount: swarmEval.coupledSubtaskCount,
+            domain: swarmEval.domain,
+            reason: swarmEval.reason,
+          },
+        });
+        return {
+          runId: effectiveRunId,
+          aitlRunId: liveRun.runId,
+          routedToAitl: true,
+          swarm: liveRun,
+          crossoverReason: swarmEval.reason,
+        };
+      }
       const smooth =
         session.contextMode === "smooth"
           ? await this.getSmoothController(
@@ -2635,10 +2949,16 @@ export class RuntimeHost {
         this.dataDir,
         this.oauth,
         smooth,
+        undefined,
+        (ref) => this.getOAuthBridge(ref),
       );
       engine.setMcpTools(this.mcpAgentTools());
       engine.setSubagents(this.subagents);
-      engine.setSciRuntime(this.sci, () => this.sciGlobalKbRoot());
+      engine.setSciRuntime(
+        this.sci,
+        () => this.sciGlobalKbRoot(),
+        (root, profileId) => this.resolveEmbeddingApiKey(root, profileId),
+      );
       if (this.stopping) throw new Error("Runtime Host is stopping");
       const expectedVersion = optionalString(params, "providerVersion");
       const currentProvider = this.store
@@ -2675,6 +2995,24 @@ export class RuntimeHost {
               optionalInteger(params, "planVersion") ?? -1,
               stringParam(params, "planDigest"),
             );
+          else if (autoConsumedPlan) {
+            const decided =
+              autoConsumedPlan.status === "proposed"
+                ? this.interactions.decidePlan(
+                    autoConsumedPlan.id,
+                    autoConsumedPlan.version,
+                    autoConsumedPlan.digest,
+                    true,
+                    "yolo",
+                  )
+                : autoConsumedPlan;
+            this.interactions.consumePlan(
+              decided.id,
+              sessionId,
+              decided.version,
+              decided.digest,
+            );
+          }
         },
       );
       this.activeAgents.set(run.id, engine);
@@ -2863,10 +3201,17 @@ export class RuntimeHost {
       },
       this.dataDir,
       this.oauth,
+      undefined,
+      undefined,
+      (ref) => this.getOAuthBridge(ref),
     );
     engine.setMcpTools(this.mcpAgentTools());
     engine.setSubagents(this.subagents);
-    engine.setSciRuntime(this.sci, () => this.sciGlobalKbRoot());
+    engine.setSciRuntime(
+      this.sci,
+      () => this.sciGlobalKbRoot(),
+      (root, profileId) => this.resolveEmbeddingApiKey(root, profileId),
+    );
     engine.resume(runId, { allowUnknown, ...(note ? { note } : {}) });
     this.activeAgents.set(runId, engine);
     return { runId };
@@ -3015,9 +3360,10 @@ export class RuntimeHost {
   ): Promise<string> {
     if (signal.aborted)
       throw new Error("Codex summarization was cancelled before it started");
-    // Read the credential through the bridge, never from the store directly: an
-    // expired token is refreshed (deduplicated by the bridge) before Engine sees it.
-    const credential = await this.oauth.credential(signal);
+    // Read the credential through the account's own bridge, never from the store directly:
+    // an expired token is refreshed (deduplicated by the bridge) before Engine sees it.
+    const oauthBridge = this.getOAuthBridge(provider.credentialRef);
+    const credential = await oauthBridge.credential(signal);
     const adapter = new EngineAdapter({
       // Engine's own coding-agent prompt is added to this instruction, so the
       // process runs in the data dir rather than in the user's project: the
@@ -3082,7 +3428,7 @@ export class RuntimeHost {
         // is never clobbered by this background round.
         const updated = await adapter.readOAuthCredential();
         if (updated)
-          await this.oauth.syncCredential(updated, credential.refresh);
+          await oauthBridge.syncCredential(updated, credential.refresh);
       } finally {
         await aborting;
         await adapter.dispose();
@@ -3471,15 +3817,28 @@ export class RuntimeHost {
       // The panel takes a status without this word for a list of files.
       return stderr.startsWith("fatal:") ? stderr : `fatal: ${stderr}`;
     }
-    if (diff && !stdout.trim() && filePath && !staged) {
+    if (
+      diff &&
+      !stdout.trim() &&
+      filePath &&
+      !staged &&
+      !filePath.includes("\0")
+    ) {
       try {
-        const fullPath = path.resolve(project.rootPath, filePath);
-        const content = await fs.readFile(fullPath, "utf8");
-        const lines = content.split(/\r?\n/);
-        const header = `diff --git a/${filePath} b/${filePath}\nnew file mode 100644\n--- /dev/null\n+++ b/${filePath}\n@@ -0,0 +1,${lines.length} @@\n`;
-        return header + lines.map((l) => `+${l}`).join("\n");
+        const realRoot = await fs.realpath(project.rootPath);
+        const fullPath = await fs.realpath(path.resolve(realRoot, filePath));
+        const rel = path.relative(realRoot, fullPath);
+        if (rel && !rel.startsWith("..") && !path.isAbsolute(rel)) {
+          const stat = await fs.stat(fullPath);
+          if (stat.isFile() && stat.size <= 2 * 1024 * 1024) {
+            const content = await fs.readFile(fullPath, "utf8");
+            const lines = content.split(/\r?\n/);
+            const header = `diff --git a/${filePath} b/${filePath}\nnew file mode 100644\n--- /dev/null\n+++ b/${filePath}\n@@ -0,0 +1,${lines.length} @@\n`;
+            return header + lines.map((l) => `+${l}`).join("\n");
+          }
+        }
       } catch {
-        // file doesn't exist or is binary
+        // file doesn't exist, escapes project root, exceeds cap, or is binary
       }
     }
     return stdout;
@@ -3710,7 +4069,7 @@ export class RuntimeHost {
   ): Promise<{ success: boolean; output: string }> {
     const project = this.projectFor(params);
     if (!project) throw new Error("Project not found");
-    const res = await this.gitService.run(
+    const res = await this.runGitRpc(
       project.rootPath,
       ["fetch", "--all", "--prune"],
       60_000,
@@ -3860,6 +4219,294 @@ export class RuntimeHost {
     return res.ok ? res.stdout : res.stderr;
   }
 
+  private async withGitLock<T>(
+    cwd: string,
+    operation: () => Promise<T>,
+  ): Promise<T> {
+    let release: (() => Promise<void>) | undefined;
+    try {
+      release = await acquireGitOperationLock(cwd);
+    } catch (error) {
+      if (
+        error instanceof Error &&
+        error.message.includes(
+          "Another process is operating on this Git repository",
+        )
+      ) {
+        throw error;
+      }
+    }
+    try {
+      return await operation();
+    } finally {
+      await release?.();
+    }
+  }
+
+  private runGitRpc(cwd: string, args: string[], timeoutMs = 60_000) {
+    return this.gitService.run(cwd, args, timeoutMs, {
+      GIT_TERMINAL_PROMPT: "0",
+      GCM_INTERACTIVE: "never",
+    });
+  }
+
+  private async gitIdentityFallbackEnv(
+    cwd: string,
+  ): Promise<NodeJS.ProcessEnv> {
+    const base: NodeJS.ProcessEnv = {
+      GIT_TERMINAL_PROMPT: "0",
+      GCM_INTERACTIVE: "never",
+    };
+    const [nameRes, emailRes] = await Promise.all([
+      this.runGitRpc(cwd, ["config", "--get", "user.name"]),
+      this.runGitRpc(cwd, ["config", "--get", "user.email"]),
+    ]);
+    if (!nameRes.ok || !nameRes.stdout.trim()) {
+      base.GIT_AUTHOR_NAME = "TSUNAMI AITL";
+      base.GIT_COMMITTER_NAME = "TSUNAMI AITL";
+    }
+    if (!emailRes.ok || !emailRes.stdout.trim()) {
+      base.GIT_AUTHOR_EMAIL = "aitl@tsunami.local";
+      base.GIT_COMMITTER_EMAIL = "aitl@tsunami.local";
+    }
+    return base;
+  }
+
+  /**
+   * Safely commit dirty changes in an AITL team worktree and merge its branch
+   * back into the main project repository under the per-repo Git lock.
+   * On conflict, aborts the merge and preserves the worktree without deleting user work.
+   */
+  async mergeAitlTeamWorktree(input: {
+    projectRoot: string;
+    worktreePath: string;
+    branch: string;
+    teamId: string;
+    runId: string;
+  }): Promise<{
+    merged: boolean;
+    commitSha?: string;
+    conflict?: boolean;
+    reason?: string;
+  }> {
+    const branch = input.branch.trim();
+    if (!branch || branch.startsWith("-") || /[\r\n\0]/.test(branch)) {
+      return {
+        merged: false,
+        conflict: false,
+        reason: "Invalid team worktree branch",
+      };
+    }
+    if (!existsSync(input.worktreePath)) {
+      return {
+        merged: false,
+        conflict: false,
+        reason: `Team worktree path not found: ${input.worktreePath}`,
+      };
+    }
+    return this.withGitLock(input.projectRoot, async () => {
+      const env = await this.gitIdentityFallbackEnv(input.projectRoot);
+      if (!(await this.gitService.isClean(input.worktreePath))) {
+        const staged = await this.gitService.run(
+          input.worktreePath,
+          ["add", "-A", "--", ":/"],
+          120_000,
+          env,
+        );
+        if (!staged.ok) {
+          return {
+            merged: false,
+            conflict: false,
+            reason:
+              staged.stderr.trim() || "Failed to stage team worktree changes",
+          };
+        }
+        const status = await this.gitService.run(
+          input.worktreePath,
+          ["status", "--porcelain"],
+          60_000,
+          env,
+        );
+        if (status.ok && status.stdout.trim().length > 0) {
+          const commit = await this.gitService.run(
+            input.worktreePath,
+            [
+              "commit",
+              "--no-verify",
+              "-qm",
+              `aitl(${input.teamId}): team worktree changes for ${input.runId}`,
+            ],
+            120_000,
+            env,
+          );
+          if (!commit.ok) {
+            return {
+              merged: false,
+              conflict: false,
+              reason:
+                commit.stderr.trim() ||
+                "Failed to commit team worktree changes",
+            };
+          }
+        }
+      }
+
+      const target = await this.gitService.run(
+        input.projectRoot,
+        ["rev-parse", "--verify", "--end-of-options", `${branch}^{commit}`],
+        60_000,
+        env,
+      );
+      if (!target.ok) {
+        return {
+          merged: false,
+          conflict: false,
+          reason:
+            target.stderr.trim() || `Team worktree branch not found: ${branch}`,
+        };
+      }
+      const targetCommit = target.stdout.trim();
+      const ahead = await this.gitService.run(
+        input.projectRoot,
+        ["rev-list", "--count", `HEAD..${targetCommit}`],
+        60_000,
+        env,
+      );
+      if (ahead.ok && Number.parseInt(ahead.stdout.trim(), 10) === 0) {
+        const head = await this.gitService.run(
+          input.projectRoot,
+          ["rev-parse", "HEAD"],
+          60_000,
+          env,
+        );
+        return {
+          merged: true,
+          ...(head.ok && head.stdout.trim()
+            ? { commitSha: head.stdout.trim() }
+            : {}),
+        };
+      }
+
+      const gitDir = await this.gitService.run(
+        input.projectRoot,
+        ["rev-parse", "--absolute-git-dir"],
+        60_000,
+        env,
+      );
+      if (!gitDir.ok) {
+        return {
+          merged: false,
+          conflict: false,
+          reason:
+            gitDir.stderr.trim() || "Cannot resolve project git directory",
+        };
+      }
+      for (const marker of [
+        "MERGE_HEAD",
+        "CHERRY_PICK_HEAD",
+        "REVERT_HEAD",
+        "rebase-merge",
+        "rebase-apply",
+        "sequencer",
+      ]) {
+        try {
+          await fs.lstat(path.join(gitDir.stdout.trim(), marker));
+          return {
+            merged: false,
+            conflict: true,
+            reason:
+              "An existing Git operation is in progress in the project repository; resolve it before merging team worktree",
+          };
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+            return {
+              merged: false,
+              conflict: false,
+              reason: "Cannot inspect existing Git operation state",
+            };
+          }
+        }
+      }
+
+      const mergeRes = await this.gitService.run(
+        input.projectRoot,
+        [
+          "merge",
+          "--no-ff",
+          "--no-edit",
+          "-m",
+          `aitl(${input.teamId}): merge team worktree ${branch} (${input.runId})`,
+          targetCommit,
+        ],
+        120_000,
+        env,
+      );
+      if (!mergeRes.ok) {
+        const unmerged = await this.gitService.run(
+          input.projectRoot,
+          [
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--name-only",
+            "--diff-filter=U",
+          ],
+          60_000,
+          env,
+        );
+        const conflicts = unmerged.stdout
+          .split(/\r?\n/)
+          .map((line) => line.trim())
+          .filter(Boolean);
+        const mergeHead = await this.gitService.run(
+          input.projectRoot,
+          ["rev-parse", "--verify", "-q", "MERGE_HEAD"],
+          60_000,
+          env,
+        );
+        let rollbackError = "";
+        if (mergeHead.ok && mergeHead.stdout.trim() === targetCommit) {
+          const aborted = await this.gitService.run(
+            input.projectRoot,
+            ["merge", "--abort"],
+            60_000,
+            env,
+          );
+          if (!aborted.ok) {
+            rollbackError = `\nMerge abort failed: ${aborted.stderr.trim()}`;
+          }
+        }
+        const combinedOutput = `${mergeRes.stdout}\n${mergeRes.stderr}`.trim();
+        const isConflict =
+          conflicts.length > 0 ||
+          /CONFLICT|would be overwritten by merge|Automatic merge failed|unmerged/i.test(
+            combinedOutput,
+          );
+        const conflictDetail = conflicts.length
+          ? `Merge conflicts in ${conflicts.join(", ")}`
+          : combinedOutput || "Team worktree merge failed";
+        return {
+          merged: false,
+          conflict: isConflict,
+          reason: `${conflictDetail}${rollbackError}`,
+        };
+      }
+
+      const mergedHead = await this.gitService.run(
+        input.projectRoot,
+        ["rev-parse", "HEAD"],
+        60_000,
+        env,
+      );
+      return {
+        merged: true,
+        ...(mergedHead.ok && mergedHead.stdout.trim()
+          ? { commitSha: mergedHead.stdout.trim() }
+          : {}),
+      };
+    });
+  }
+
   private async gitCommit(
     params: Record<string, unknown>,
   ): Promise<{ success: boolean; output: string }> {
@@ -3867,53 +4514,32 @@ export class RuntimeHost {
     if (!project) throw new Error("Project not found");
     const message = stringParam(params, "message");
     const autoStage = Boolean(params.autoStage);
-
-    return new Promise((resolve) => {
-      execFile(
-        process.platform === "win32" ? "git.exe" : "git",
-        ["diff", "--cached", "--name-only"],
-        { cwd: project.rootPath, windowsHide: true },
-        (diffErr, stdout) => {
-          const hasStaged = !diffErr && stdout.trim().length > 0;
-          if (!hasStaged || autoStage) {
-            execFile(
-              process.platform === "win32" ? "git.exe" : "git",
-              ["add", "-A"],
-              { cwd: project.rootPath, windowsHide: true },
-              (addErr, _addOut, addStderr) => {
-                if (addErr) {
-                  return resolve({
-                    success: false,
-                    output: addStderr || addErr.message,
-                  });
-                }
-                this.doCommit(project.rootPath, message, resolve);
-              },
-            );
-          } else {
-            this.doCommit(project.rootPath, message, resolve);
-          }
-        },
-      );
+    return this.withGitLock(project.rootPath, async () => {
+      const staged = await this.runGitRpc(project.rootPath, [
+        "diff",
+        "--cached",
+        "--name-only",
+      ]);
+      const hasStaged = staged.ok && staged.stdout.trim().length > 0;
+      if (!hasStaged || autoStage) {
+        const added = await this.runGitRpc(project.rootPath, ["add", "-A"]);
+        if (!added.ok) {
+          return {
+            success: false,
+            output: added.stderr || "git add failed",
+          };
+        }
+      }
+      const committed = await this.runGitRpc(project.rootPath, [
+        "commit",
+        "-m",
+        message,
+      ]);
+      return {
+        success: committed.ok,
+        output: committed.ok ? committed.stdout : committed.stderr,
+      };
     });
-  }
-
-  private doCommit(
-    cwd: string,
-    message: string,
-    resolve: (val: { success: boolean; output: string }) => void,
-  ) {
-    execFile(
-      process.platform === "win32" ? "git.exe" : "git",
-      ["commit", "-m", message],
-      { cwd, windowsHide: true },
-      (commitErr, stdout, stderr) => {
-        resolve({
-          success: !commitErr,
-          output: commitErr ? stderr || commitErr.message : stdout,
-        });
-      },
-    );
   }
 
   private async gitDiscard(
@@ -3922,47 +4548,39 @@ export class RuntimeHost {
     const project = this.projectFor(params);
     if (!project) throw new Error("Project not found");
     const filePath = stringParam(params, "filePath");
-    return new Promise((resolve) => {
-      execFile(
-        process.platform === "win32" ? "git.exe" : "git",
-        ["restore", "--", filePath],
-        { cwd: project.rootPath, windowsHide: true },
-        (err) => {
-          if (err) {
-            execFile(
-              process.platform === "win32" ? "git.exe" : "git",
-              ["checkout", "--", filePath],
-              { cwd: project.rootPath, windowsHide: true },
-              (coErr, stdout) => {
-                if (coErr) {
-                  execFile(
-                    process.platform === "win32" ? "git.exe" : "git",
-                    ["clean", "-fd", "--", filePath],
-                    { cwd: project.rootPath, windowsHide: true },
-                    (cleanErr, cOut, cErr) => {
-                      resolve({
-                        success: !cleanErr,
-                        output: cleanErr ? cErr || cleanErr.message : cOut,
-                      });
-                    },
-                  );
-                } else {
-                  resolve({ success: true, output: stdout });
-                }
-              },
-            );
-          } else {
-            execFile(
-              process.platform === "win32" ? "git.exe" : "git",
-              ["clean", "-fd", "--", filePath],
-              { cwd: project.rootPath, windowsHide: true },
-              (cleanErr, cOut) => {
-                resolve({ success: true, output: cOut });
-              },
-            );
-          }
-        },
-      );
+    return this.withGitLock(project.rootPath, async () => {
+      const restored = await this.runGitRpc(project.rootPath, [
+        "restore",
+        "--",
+        filePath,
+      ]);
+      if (restored.ok) {
+        const cleaned = await this.runGitRpc(project.rootPath, [
+          "clean",
+          "-fd",
+          "--",
+          filePath,
+        ]);
+        return { success: true, output: cleaned.stdout };
+      }
+      const checkedOut = await this.runGitRpc(project.rootPath, [
+        "checkout",
+        "--",
+        filePath,
+      ]);
+      if (checkedOut.ok) {
+        return { success: true, output: checkedOut.stdout };
+      }
+      const cleaned = await this.runGitRpc(project.rootPath, [
+        "clean",
+        "-fd",
+        "--",
+        filePath,
+      ]);
+      return {
+        success: cleaned.ok,
+        output: cleaned.ok ? cleaned.stdout : cleaned.stderr,
+      };
     });
   }
 
@@ -3971,37 +4589,16 @@ export class RuntimeHost {
   ): Promise<{ success: boolean; output: string }> {
     const project = this.projectFor(params);
     if (!project) throw new Error("Project not found");
-    return new Promise((resolve) => {
-      execFile(
-        process.platform === "win32" ? "git.exe" : "git",
-        ["restore", "."],
-        { cwd: project.rootPath, windowsHide: true },
-        (err) => {
-          const cleanWorktree = () => {
-            execFile(
-              process.platform === "win32" ? "git.exe" : "git",
-              ["clean", "-fd"],
-              { cwd: project.rootPath, windowsHide: true },
-              (cleanErr, cOut, cErr) => {
-                resolve({
-                  success: !cleanErr,
-                  output: cleanErr ? cErr || cleanErr.message : cOut,
-                });
-              },
-            );
-          };
-          if (err) {
-            execFile(
-              process.platform === "win32" ? "git.exe" : "git",
-              ["checkout", "--", "."],
-              { cwd: project.rootPath, windowsHide: true },
-              () => cleanWorktree(),
-            );
-          } else {
-            cleanWorktree();
-          }
-        },
-      );
+    return this.withGitLock(project.rootPath, async () => {
+      const restored = await this.runGitRpc(project.rootPath, ["restore", "."]);
+      if (!restored.ok) {
+        await this.runGitRpc(project.rootPath, ["checkout", "--", "."]);
+      }
+      const cleaned = await this.runGitRpc(project.rootPath, ["clean", "-fd"]);
+      return {
+        success: cleaned.ok,
+        output: cleaned.ok ? cleaned.stdout : cleaned.stderr,
+      };
     });
   }
 
@@ -4010,20 +4607,11 @@ export class RuntimeHost {
   ): Promise<{ success: boolean; output: string }> {
     const project = this.projectFor(params);
     if (!project) throw new Error("Project not found");
-    return new Promise((resolve) => {
-      execFile(
-        process.platform === "win32" ? "git.exe" : "git",
-        ["init"],
-        { cwd: project.rootPath, windowsHide: true },
-        (err, stdout, stderr) => {
-          if (err) {
-            resolve({ success: false, output: stderr || err.message });
-          } else {
-            resolve({ success: true, output: stdout });
-          }
-        },
-      );
-    });
+    const res = await this.runGitRpc(project.rootPath, ["init"]);
+    return {
+      success: res.ok,
+      output: res.ok ? res.stdout : res.stderr,
+    };
   }
 
   /**
@@ -4037,24 +4625,26 @@ export class RuntimeHost {
     if (!project) throw new Error("Project not found");
     const patch = stringParam(params, "patch");
     if (!patch.includes("\n@@ ")) throw new Error("Invalid hunk patch");
-    const dir = await fs.mkdtemp(path.join(os.tmpdir(), "tsunami-hunk-"));
-    const file = path.join(dir, "hunk.patch");
-    try {
-      await fs.writeFile(file, patch, "utf8");
-      const result = await this.gitService.run(project.rootPath, [
-        "apply",
-        "--cached",
-        "--recount",
-        ...(params.reverse === true ? ["--reverse"] : []),
-        file,
-      ]);
-      return {
-        success: result.ok,
-        output: result.ok ? result.stdout : result.stderr,
-      };
-    } finally {
-      await fs.rm(dir, { recursive: true, force: true });
-    }
+    return this.withGitLock(project.rootPath, async () => {
+      const dir = await fs.mkdtemp(path.join(os.tmpdir(), "tsunami-hunk-"));
+      const file = path.join(dir, "hunk.patch");
+      try {
+        await fs.writeFile(file, patch, "utf8");
+        const result = await this.runGitRpc(project.rootPath, [
+          "apply",
+          "--cached",
+          "--recount",
+          ...(params.reverse === true ? ["--reverse"] : []),
+          file,
+        ]);
+        return {
+          success: result.ok,
+          output: result.ok ? result.stdout : result.stderr,
+        };
+      } finally {
+        await fs.rm(dir, { recursive: true, force: true });
+      }
+    });
   }
 
   private async gitStage(
@@ -4063,18 +4653,16 @@ export class RuntimeHost {
     const project = this.projectFor(params);
     if (!project) throw new Error("Project not found");
     const filePath = stringParam(params, "filePath");
-    return new Promise((resolve) => {
-      execFile(
-        process.platform === "win32" ? "git.exe" : "git",
-        ["add", "--", filePath],
-        { cwd: project.rootPath, windowsHide: true },
-        (err, stdout, stderr) => {
-          resolve({
-            success: !err,
-            output: err ? stderr || err.message : stdout,
-          });
-        },
-      );
+    return this.withGitLock(project.rootPath, async () => {
+      const res = await this.runGitRpc(project.rootPath, [
+        "add",
+        "--",
+        filePath,
+      ]);
+      return {
+        success: res.ok,
+        output: res.ok ? res.stdout : res.stderr,
+      };
     });
   }
 
@@ -4083,18 +4671,12 @@ export class RuntimeHost {
   ): Promise<{ success: boolean; output: string }> {
     const project = this.projectFor(params);
     if (!project) throw new Error("Project not found");
-    return new Promise((resolve) => {
-      execFile(
-        process.platform === "win32" ? "git.exe" : "git",
-        ["add", "-A"],
-        { cwd: project.rootPath, windowsHide: true },
-        (err, stdout, stderr) => {
-          resolve({
-            success: !err,
-            output: err ? stderr || err.message : stdout,
-          });
-        },
-      );
+    return this.withGitLock(project.rootPath, async () => {
+      const res = await this.runGitRpc(project.rootPath, ["add", "-A"]);
+      return {
+        success: res.ok,
+        output: res.ok ? res.stdout : res.stderr,
+      };
     });
   }
 
@@ -4104,29 +4686,24 @@ export class RuntimeHost {
     const project = this.projectFor(params);
     if (!project) throw new Error("Project not found");
     const filePath = stringParam(params, "filePath");
-    return new Promise((resolve) => {
-      execFile(
-        process.platform === "win32" ? "git.exe" : "git",
-        ["restore", "--staged", "--", filePath],
-        { cwd: project.rootPath, windowsHide: true },
-        (err, stdout) => {
-          if (err) {
-            execFile(
-              process.platform === "win32" ? "git.exe" : "git",
-              ["reset", "HEAD", "--", filePath],
-              { cwd: project.rootPath, windowsHide: true },
-              (resetErr, rOut, rErr) => {
-                resolve({
-                  success: !resetErr,
-                  output: resetErr ? rErr || resetErr.message : rOut,
-                });
-              },
-            );
-          } else {
-            resolve({ success: true, output: stdout });
-          }
-        },
-      );
+    return this.withGitLock(project.rootPath, async () => {
+      const restored = await this.runGitRpc(project.rootPath, [
+        "restore",
+        "--staged",
+        "--",
+        filePath,
+      ]);
+      if (restored.ok) return { success: true, output: restored.stdout };
+      const reset = await this.runGitRpc(project.rootPath, [
+        "reset",
+        "HEAD",
+        "--",
+        filePath,
+      ]);
+      return {
+        success: reset.ok,
+        output: reset.ok ? reset.stdout : reset.stderr,
+      };
     });
   }
 
@@ -4135,29 +4712,18 @@ export class RuntimeHost {
   ): Promise<{ success: boolean; output: string }> {
     const project = this.projectFor(params);
     if (!project) throw new Error("Project not found");
-    return new Promise((resolve) => {
-      execFile(
-        process.platform === "win32" ? "git.exe" : "git",
-        ["restore", "--staged", "."],
-        { cwd: project.rootPath, windowsHide: true },
-        (err, stdout) => {
-          if (err) {
-            execFile(
-              process.platform === "win32" ? "git.exe" : "git",
-              ["reset", "HEAD"],
-              { cwd: project.rootPath, windowsHide: true },
-              (resetErr, rOut, rErr) => {
-                resolve({
-                  success: !resetErr,
-                  output: resetErr ? rErr || resetErr.message : rOut,
-                });
-              },
-            );
-          } else {
-            resolve({ success: true, output: stdout });
-          }
-        },
-      );
+    return this.withGitLock(project.rootPath, async () => {
+      const restored = await this.runGitRpc(project.rootPath, [
+        "restore",
+        "--staged",
+        ".",
+      ]);
+      if (restored.ok) return { success: true, output: restored.stdout };
+      const reset = await this.runGitRpc(project.rootPath, ["reset", "HEAD"]);
+      return {
+        success: reset.ok,
+        output: reset.ok ? reset.stdout : reset.stderr,
+      };
     });
   }
 
@@ -4166,18 +4732,12 @@ export class RuntimeHost {
   ): Promise<{ success: boolean; output: string }> {
     const project = this.projectFor(params);
     if (!project) throw new Error("Project not found");
-    return new Promise((resolve) => {
-      execFile(
-        process.platform === "win32" ? "git.exe" : "git",
-        ["pull"],
-        { cwd: project.rootPath, windowsHide: true, timeout: 60_000 },
-        (err, stdout, stderr) => {
-          resolve({
-            success: !err,
-            output: err ? stderr || err.message : stdout,
-          });
-        },
-      );
+    return this.withGitLock(project.rootPath, async () => {
+      const res = await this.runGitRpc(project.rootPath, ["pull"], 60_000);
+      return {
+        success: res.ok,
+        output: res.ok ? res.stdout : res.stderr,
+      };
     });
   }
 
@@ -4186,56 +4746,36 @@ export class RuntimeHost {
   ): Promise<{ success: boolean; output: string }> {
     const project = this.projectFor(params);
     if (!project) throw new Error("Project not found");
-    return new Promise((resolve) => {
-      execFile(
-        process.platform === "win32" ? "git.exe" : "git",
-        ["push"],
-        { cwd: project.rootPath, windowsHide: true, timeout: 60_000 },
-        (err, stdout, stderr) => {
-          const combinedErr = stderr || err?.message || "";
-          if (
-            err &&
-            (combinedErr.includes("no upstream branch") ||
-              combinedErr.includes("--set-upstream"))
-          ) {
-            execFile(
-              process.platform === "win32" ? "git.exe" : "git",
-              ["rev-parse", "--abbrev-ref", "HEAD"],
-              { cwd: project.rootPath, windowsHide: true },
-              async (bErr, bStdout) => {
-                const branch = bStdout?.trim();
-                const remote = branch
-                  ? await pushRemote(project.rootPath, branch)
-                  : undefined;
-                if (branch && remote) {
-                  execFile(
-                    process.platform === "win32" ? "git.exe" : "git",
-                    ["push", "-u", remote, branch],
-                    {
-                      cwd: project.rootPath,
-                      windowsHide: true,
-                      timeout: 60_000,
-                    },
-                    (pushErr, pOut, pErr) => {
-                      resolve({
-                        success: !pushErr,
-                        output: pushErr ? pErr || pushErr.message : pOut,
-                      });
-                    },
-                  );
-                } else {
-                  resolve({ success: false, output: combinedErr });
-                }
-              },
-            );
-          } else {
-            resolve({
-              success: !err,
-              output: err ? combinedErr : stdout,
-            });
-          }
-        },
-      );
+    return this.withGitLock(project.rootPath, async () => {
+      const res = await this.runGitRpc(project.rootPath, ["push"], 60_000);
+      if (res.ok) return { success: true, output: res.stdout };
+      const combinedErr = res.stderr;
+      if (
+        combinedErr.includes("no upstream branch") ||
+        combinedErr.includes("--set-upstream")
+      ) {
+        const branchRes = await this.runGitRpc(project.rootPath, [
+          "rev-parse",
+          "--abbrev-ref",
+          "HEAD",
+        ]);
+        const branch = branchRes.ok ? branchRes.stdout.trim() : "";
+        const remote = branch
+          ? await pushRemote(project.rootPath, branch)
+          : undefined;
+        if (branch && remote) {
+          const pushed = await this.runGitRpc(
+            project.rootPath,
+            ["push", "-u", remote, branch],
+            60_000,
+          );
+          return {
+            success: pushed.ok,
+            output: pushed.ok ? pushed.stdout : pushed.stderr,
+          };
+        }
+      }
+      return { success: false, output: combinedErr };
     });
   }
 
@@ -4274,18 +4814,12 @@ export class RuntimeHost {
     const project = this.projectFor(params);
     if (!project) throw new Error("Project not found");
     const branch = branchParam(params);
-    return new Promise((resolve) => {
-      execFile(
-        process.platform === "win32" ? "git.exe" : "git",
-        ["checkout", branch],
-        { cwd: project.rootPath, windowsHide: true },
-        (err, stdout, stderr) => {
-          resolve({
-            success: !err,
-            output: err ? stderr || err.message : stdout,
-          });
-        },
-      );
+    return this.withGitLock(project.rootPath, async () => {
+      const res = await this.runGitRpc(project.rootPath, ["checkout", branch]);
+      return {
+        success: res.ok,
+        output: res.ok ? res.stdout : res.stderr,
+      };
     });
   }
 
@@ -4295,18 +4829,16 @@ export class RuntimeHost {
     const project = this.projectFor(params);
     if (!project) throw new Error("Project not found");
     const branch = branchParam(params);
-    return new Promise((resolve) => {
-      execFile(
-        process.platform === "win32" ? "git.exe" : "git",
-        ["checkout", "-b", branch],
-        { cwd: project.rootPath, windowsHide: true },
-        (err, stdout, stderr) => {
-          resolve({
-            success: !err,
-            output: err ? stderr || err.message : stdout,
-          });
-        },
-      );
+    return this.withGitLock(project.rootPath, async () => {
+      const res = await this.runGitRpc(project.rootPath, [
+        "checkout",
+        "-b",
+        branch,
+      ]);
+      return {
+        success: res.ok,
+        output: res.ok ? res.stdout : res.stderr,
+      };
     });
   }
 
@@ -4924,6 +5456,64 @@ export class RuntimeHost {
     );
   }
 
+  private projectChainAllowsYolo(projectId?: string): boolean {
+    if (!projectId) return false;
+    const chain = this.store.projectPolicyChain(projectId);
+    return chain.length > 0 && chain.every((p) => p.permissionMode === "yolo");
+  }
+
+  private isDynamicYoloForRun(
+    projectId: string | undefined,
+    runId: string,
+  ): boolean {
+    if (!projectId || !this.projectChainAllowsYolo(projectId)) return false;
+    if (this.store.getSettings().permissionMode === "yolo") return true;
+    const runConfig = this.store.getRunConfig(runId);
+    if (runConfig?.effectiveConfig?.permissionMode === "yolo") return true;
+    const run = this.store.getRun(runId);
+    const runStartedAt = run?.startedAt ? Date.parse(run.startedAt) : 0;
+    const chain = this.store.projectPolicyChain(projectId);
+    return chain.some((p) => {
+      const activated = this.yoloActivatedAt.get(p.id);
+      return activated !== undefined && activated >= runStartedAt;
+    });
+  }
+
+  private autoApproveYoloPendingApprovals(targetProjectId?: string): void {
+    for (const approval of this.store.listPendingApprovals()) {
+      if (!this.pendingApprovals.has(approval.id)) continue;
+      if (!this.approvalRunIsActive(approval.runId, approval.sessionId))
+        continue;
+      if (!approval.projectId) continue;
+      if (
+        targetProjectId &&
+        approval.projectId !== targetProjectId &&
+        !this.store
+          .projectPolicyChain(approval.projectId)
+          .some((p) => p.id === targetProjectId)
+      ) {
+        continue;
+      }
+      if (!this.isDynamicYoloForRun(approval.projectId, approval.runId)) {
+        continue;
+      }
+      const approved = this.store.approveActiveApproval(approval.id);
+      if (!approved.approved) continue;
+      this.resolveApproval(approval.id, true);
+      this.emit({
+        type: "approval.auto",
+        projectId: approval.projectId,
+        sessionId: approval.sessionId,
+        runId: approval.runId,
+        payload: {
+          tool: approval.tool,
+          approvalId: approval.id,
+          rule: "permissionMode:yolo",
+        },
+      });
+    }
+  }
+
   private requestApproval(
     input: ApprovalRequest & { runId: string; sessionId: string },
   ): Promise<boolean> {
@@ -4940,6 +5530,16 @@ export class RuntimeHost {
       return Promise.resolve(true);
     }
     const session = this.store.getSession(input.sessionId);
+    if (this.isDynamicYoloForRun(session?.projectId, input.runId)) {
+      this.emit({
+        type: "approval.auto",
+        projectId: session?.projectId,
+        sessionId: input.sessionId,
+        runId: input.runId,
+        payload: { tool: input.tool, rule: "permissionMode:yolo" },
+      });
+      return Promise.resolve(true);
+    }
     // Label sub-agent requests so the user knows which child is asking.
     const subagent = this.subagents?.forSession(input.sessionId);
     const approval = this.store.createApproval({
@@ -5371,6 +5971,27 @@ export class RuntimeHost {
         });
         return res;
       }
+      case "sciDeleteDocument": {
+        const documentId = stringParam(params, "documentId");
+        const res = await this.sci.call<Record<string, unknown>>(
+          "delete_document",
+          {
+            ...kbParams,
+            scope: targetScope,
+            document_id: documentId,
+          },
+          { timeoutMs: SCI_WORK_TIMEOUT_MS },
+        );
+        this.emit({
+          type: "sci.document.deleted",
+          ...(project ? { projectId: project.id } : {}),
+          payload: {
+            documentId,
+            kbScope: targetScope,
+          },
+        });
+        return res;
+      }
       case "sciRadarScan": {
         const globalRoots =
           this.store.getDocument<string[]>(
@@ -5426,6 +6047,30 @@ export class RuntimeHost {
           allow_distilled: params.allowDistilled !== false,
           card: params.card,
         });
+      case "sciDeleteMethodCard": {
+        const cardId = stringParam(params, "cardId");
+        const documentId = optionalString(params, "documentId");
+        const res = await this.sci.call<Record<string, unknown>>(
+          "delete_method_card",
+          {
+            ...kbParams,
+            scope: targetScope,
+            card_id: cardId,
+            ...(documentId ? { document_id: documentId } : {}),
+          },
+          { timeoutMs: SCI_WORK_TIMEOUT_MS },
+        );
+        this.emit({
+          type: "sci.card.deleted",
+          ...(project ? { projectId: project.id } : {}),
+          payload: {
+            cardId,
+            ...(documentId ? { documentId } : {}),
+            kbScope: targetScope,
+          },
+        });
+        return res;
+      }
       case "sciSearch": {
         const profileId =
           optionalString(params, "profileId") ?? settings.sciEmbeddingProfile;
@@ -5538,12 +6183,17 @@ export class RuntimeHost {
       }
       case "sciProfiles":
         return this.sci.call("profiles", kbParams);
-      case "sciProfileAdd":
+      case "sciProfileAdd": {
+        if (!isRecord(params.profile)) {
+          throw new Error("Invalid parameter: profile must be an object");
+        }
+        assertSciEmbeddingCredentialRef(params.profile.credential_ref);
         return this.sci.call("profile_add", {
           ...kbParams,
           scope: targetScope,
           profile: params.profile,
         });
+      }
       case "sciEmbed": {
         const profileId = stringParam(params, "profileId");
         const apiKey = await this.resolveEmbeddingApiKey(embedRoot, profileId);
@@ -5830,6 +6480,11 @@ export class RuntimeHost {
         return { figure };
       }
       case "sciReportExportHtml": {
+        if (params.targetPath !== undefined) {
+          throw new Error(
+            "Invalid parameter: targetPath is not permitted for sciReportExportHtml",
+          );
+        }
         const reportId = stringParam(params, "reportId");
         const report = readSciReport(project.rootPath, reportId, {
           hydrate: true,
@@ -5837,10 +6492,15 @@ export class RuntimeHost {
         });
         if (!report) throw new Error(`Solve report not found: ${reportId}`);
         const theme = params.defaultTheme === "dark" ? "dark" : "light";
-        const targetPath = optionalString(params, "targetPath");
+        const language: Language =
+          params.language === "en-US" || params.language === "zh-CN"
+            ? params.language
+            : settings.language === "en-US"
+              ? "en-US"
+              : "zh-CN";
         return exportSolveReportHtml(project.rootPath, report, {
           defaultTheme: theme,
-          ...(targetPath ? { targetPath } : {}),
+          language,
         });
       }
       case "sciReportPromoteCard": {
@@ -5921,7 +6581,10 @@ export class RuntimeHost {
       const matched = profilesRes.profiles.find(
         (p) => p.profile_id === profileId,
       );
-      if (matched?.credential_ref) {
+      if (
+        matched?.credential_ref &&
+        SCI_EMBEDDING_CREDENTIAL_RE.test(matched.credential_ref)
+      ) {
         return await this.secrets.get(matched.credential_ref);
       }
     } catch {
@@ -6185,15 +6848,12 @@ function stringParam(params: Record<string, unknown>, key: string): string {
     throw new Error(`Missing parameter: ${key}`);
   return value;
 }
-function gitOutput(cwd: string, args: string[]): Promise<string> {
-  return new Promise((resolve) => {
-    execFile(
-      process.platform === "win32" ? "git.exe" : "git",
-      args,
-      { cwd, windowsHide: true },
-      (err, stdout) => resolve(err ? "" : stdout.trim()),
-    );
+async function gitOutput(cwd: string, args: string[]): Promise<string> {
+  const res = await new GitService().run(cwd, args, 15_000, {
+    GIT_TERMINAL_PROMPT: "0",
+    GCM_INTERACTIVE: "never",
   });
+  return res.ok ? res.stdout.trim() : "";
 }
 
 /**
@@ -6464,6 +7124,44 @@ function validateParams(
     case "sciRebuild":
       sciLibrary();
       return;
+    case "sciDeleteDocument":
+      sciLibrary();
+      requireString("documentId");
+      optionalSciId("documentId");
+      return;
+    case "sciDeleteMethodCard":
+      sciLibrary();
+      requireString("cardId");
+      optionalSciId("cardId");
+      optionalSciId("documentId");
+      return;
+    case "sciProfileAdd":
+      sciLibrary();
+      if (!isRecord(params.profile))
+        throw new Error("Invalid parameter: profile");
+      requireStringFrom(params.profile, "profile_id");
+      assertSciEmbeddingCredentialRef(params.profile.credential_ref);
+      return;
+    case "sciReportExportHtml":
+      requireString("projectId");
+      requireString("reportId");
+      optionalEnum("defaultTheme", ["light", "dark"]);
+      optionalEnum("language", ["zh-CN", "en-US"]);
+      if (params.targetPath !== undefined)
+        throw new Error(
+          "Invalid parameter: targetPath is not permitted for sciReportExportHtml",
+        );
+      return;
+    case "gitDiff":
+      if (params.projectId !== undefined) requireString("projectId");
+      if (params.staged !== undefined && typeof params.staged !== "boolean")
+        throw new Error("Invalid parameter: staged");
+      if (
+        params.filePath !== undefined &&
+        (typeof params.filePath !== "string" || params.filePath.includes("\0"))
+      )
+        throw new Error("Invalid parameter: filePath");
+      return;
     case "sciJobSubmit":
       optionalEnum("kind", ["compute", "plot", "run_script"]);
       return;
@@ -6546,6 +7244,26 @@ function validateParams(
           ))
       )
         throw new Error("Invalid parameter: attachmentIds");
+      if (
+        params.explicitSwarm !== undefined &&
+        typeof params.explicitSwarm !== "boolean"
+      )
+        throw new Error("Invalid parameter: explicitSwarm must be boolean");
+      if (params.useSwarm !== undefined && typeof params.useSwarm !== "boolean")
+        throw new Error("Invalid parameter: useSwarm must be boolean");
+      for (const countKey of ["teamCount", "coupledSubtaskCount"] as const) {
+        const val = params[countKey];
+        if (
+          val !== undefined &&
+          (typeof val !== "number" || !Number.isSafeInteger(val) || val < 0)
+        )
+          throw new Error(
+            `Invalid parameter: ${countKey} must be a non-negative integer`,
+          );
+      }
+      optionalEnum("domain", ["code", "sci"]);
+      validateAitlModelRoutes(params.modelRoutes);
+      validateAitlConcurrency(params.concurrency);
       return;
     case "cancelQueuedMessage":
     case "getQueuedMessage":
@@ -6980,6 +7698,8 @@ function validateParams(
       requireString("objective");
       optionalEnum("domain", ["code", "sci"]);
       optionalEnum("isolation", ["leased", "team-worktree"]);
+      validateAitlModelRoutes(params.modelRoutes);
+      validateAitlConcurrency(params.concurrency);
       return;
     case "aitlHumanPreempt":
       requireString("runId");
@@ -7005,4 +7725,78 @@ function validateParams(
     default:
       return;
   }
+}
+
+const AITL_MODEL_ROUTE_KEYS = new Set(["chief", "teamLead", "worker"]);
+const AITL_CONCURRENCY_KEYS = new Set([
+  "maxConcurrentTeams",
+  "maxWorkersPerTeam",
+  "maxTotalWorkers",
+]);
+
+function validateAitlModelRoutes(value: unknown): void {
+  if (value === undefined) return;
+  if (!isRecord(value))
+    throw new Error("Invalid parameter: modelRoutes must be an object");
+  for (const [key, entry] of Object.entries(value)) {
+    if (!AITL_MODEL_ROUTE_KEYS.has(key))
+      throw new Error(`Invalid parameter: unknown modelRoutes key ${key}`);
+    if (entry !== undefined && typeof entry !== "string")
+      throw new Error(`Invalid parameter: modelRoutes.${key} must be a string`);
+  }
+}
+
+function validateAitlConcurrency(value: unknown): void {
+  if (value === undefined) return;
+  if (!isRecord(value))
+    throw new Error("Invalid parameter: concurrency must be an object");
+  for (const [key, entry] of Object.entries(value)) {
+    if (!AITL_CONCURRENCY_KEYS.has(key))
+      throw new Error(`Invalid parameter: unknown concurrency key ${key}`);
+    if (
+      entry !== undefined &&
+      (typeof entry !== "number" ||
+        !Number.isSafeInteger(entry) ||
+        entry < 1 ||
+        entry > 32)
+    )
+      throw new Error(
+        `Invalid parameter: concurrency.${key} must be an integer between 1 and 32`,
+      );
+  }
+}
+
+function normalizeAitlModelRoutes(value: unknown): AitlModelRoutes | undefined {
+  if (!isRecord(value)) return undefined;
+  const routes: AitlModelRoutes = {};
+  for (const key of ["chief", "teamLead", "worker"] as const) {
+    const raw = value[key];
+    if (typeof raw === "string" && raw.trim()) {
+      routes[key] = raw.trim();
+    }
+  }
+  return Object.keys(routes).length > 0 ? routes : undefined;
+}
+
+function normalizeAitlConcurrency(
+  value: unknown,
+): AitlConcurrencyConfig | undefined {
+  if (!isRecord(value)) return undefined;
+  const caps: AitlConcurrencyConfig = {};
+  for (const key of [
+    "maxConcurrentTeams",
+    "maxWorkersPerTeam",
+    "maxTotalWorkers",
+  ] as const) {
+    const raw = value[key];
+    if (
+      typeof raw === "number" &&
+      Number.isSafeInteger(raw) &&
+      raw >= 1 &&
+      raw <= 32
+    ) {
+      caps[key] = raw;
+    }
+  }
+  return Object.keys(caps).length > 0 ? caps : undefined;
 }

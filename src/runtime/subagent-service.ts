@@ -3,11 +3,16 @@ import fs, { realpath } from "node:fs/promises";
 import path from "node:path";
 import type { PermissionMode } from "../shared/contracts.js";
 import type { RunOverrides } from "./agent-engine.js";
+import type { EngineAitlGuardOptions } from "./engine-adapter.js";
 import { GitService } from "./git.js";
 import { acquireGitOperationLock } from "./git-operation-lock.js";
 import type { CoordinatorEvent, MultiAgentCoordinator } from "./multi-agent.js";
 import type { RuntimeStore } from "./store.js";
-import { loadRoles, type SubagentRole } from "./subagent-roles.js";
+import {
+  isInternalAitlRole,
+  loadRoles,
+  type SubagentRole,
+} from "./subagent-roles.js";
 import { captureWorkspaceSnapshot } from "./workspace-digest.js";
 
 export type SubagentStatus =
@@ -40,6 +45,9 @@ export interface SubagentRecord {
   readOnly: boolean;
   allowedTools?: string[];
   model?: string;
+  /** Serializable overrides persisted across restarts for continueRun. */
+  aitlGuard?: EngineAitlGuardOptions;
+  cwdOverride?: string;
   /** Background results reach the parent as a notification, not a return. */
   background: boolean;
   /** The notification, as long as the parent has not had it. */
@@ -183,6 +191,7 @@ export class SubagentService {
   }
   private readonly git = new GitService();
   private readonly records = new Map<string, SubagentRecord>();
+  private readonly recordOverrides = new Map<string, RunOverrides>();
   private readonly completions = new Map<string, Promise<SubagentResult>>();
   private readonly slots = new Map<string, Set<Promise<void>>>();
   private readonly mergingWorkspaces = new Set<string>();
@@ -246,8 +255,13 @@ export class SubagentService {
     const role = roles.get(input.subagent_type);
     if (!role)
       throw new Error(
-        `Unknown agent type: ${input.subagent_type}. Available: ${[...roles.keys()].join(", ")}`,
+        `Unknown agent type: ${input.subagent_type}. Available: ${[...roles.keys()].filter((name) => !isInternalAitlRole(name)).join(", ")}`,
       );
+    if (isInternalAitlRole(role.name) && !input.overrides?.aitlGuard) {
+      throw new Error(
+        `Agent type ${role.name} is reserved for AITL Swarm orchestration and requires aitlGuard overrides`,
+      );
+    }
     const parentRecord = this.forSession(parent.sessionId);
     if (parentRecord && roles.get(parentRecord.role)?.canSpawn === false)
       throw new Error(
@@ -316,15 +330,16 @@ export class SubagentService {
       const scratchNote = scratchPath
         ? `\n\n## Scratch Workspace\nIsolated scratch directory (no Git required): ${scratchPath}\nStore intermediate notes, scripts, and exported figures in this scratch directory; do not overwrite the parent project's curated files unless explicitly instructed.`
         : "";
+      const effectiveOverrides: RunOverrides = {
+        readOnly: role.readOnly,
+        ...(allowedTools ? { allowedTools } : {}),
+        ...(input.overrides ?? {}),
+      };
       const { runId } = this.deps.runs.start(
         session.id,
         `${role.instructions}${scratchNote}\n\n## Task\n${input.prompt}${dependencyContext}`,
         permissionMode,
-        {
-          readOnly: role.readOnly,
-          ...(allowedTools ? { allowedTools } : {}),
-          ...(input.overrides ?? {}),
-        },
+        effectiveOverrides,
         role.model,
       );
       const record: SubagentRecord = {
@@ -340,12 +355,21 @@ export class SubagentService {
         ...(baseline ? { baselineRevision: baseline.commit } : {}),
         status: "running",
         permissionMode,
-        readOnly: role.readOnly,
-        ...(allowedTools ? { allowedTools } : {}),
+        readOnly: effectiveOverrides.readOnly ?? role.readOnly,
+        ...(effectiveOverrides.allowedTools
+          ? { allowedTools: [...effectiveOverrides.allowedTools] }
+          : {}),
+        ...(effectiveOverrides.aitlGuard
+          ? { aitlGuard: effectiveOverrides.aitlGuard }
+          : {}),
+        ...(effectiveOverrides.cwdOverride
+          ? { cwdOverride: effectiveOverrides.cwdOverride }
+          : {}),
         ...(role.model ? { model: role.model } : {}),
         background: input.run_in_background === true,
       };
       this.records.set(id, record);
+      this.recordOverrides.set(id, effectiveOverrides);
       this.deps.store.saveSubagent(record);
       this.deps.emit({
         type: "multi_agent.dispatched",
@@ -753,7 +777,7 @@ export class SubagentService {
     return this.continueRun(record, message);
   }
 
-  private continueRun(
+  private async continueRun(
     record: SubagentRecord,
     message: string,
   ): Promise<SubagentResult> {
@@ -762,23 +786,63 @@ export class SubagentService {
       throw new Error(
         "Sub-agent was already merged; start a new agent for further changes",
       );
-    const { runId } = this.deps.runs.start(
-      record.sessionId,
-      message,
-      record.permissionMode,
-      {
-        readOnly: record.readOnly,
-        ...(record.allowedTools ? { allowedTools: record.allowedTools } : {}),
-      },
-      record.model,
+    const release = await this.reserveSlot(
+      record.parentSessionId,
+      record.role === "aitl-team-lead",
     );
-    record.runId = runId;
-    record.status = "running";
-    delete record.error;
-    this.deps.store.saveSubagent(record);
-    const done = this.own(this.finish(record));
-    this.completions.set(record.id, done);
-    return done;
+    try {
+      if (this.stopping) throw new Error("Subagent service stopping");
+      const savedOverrides = this.recordOverrides.get(record.id);
+      const runConfigOverrides = this.deps.store.getRunConfig(
+        record.runId,
+      )?.overrides;
+      const mergedOverrides: RunOverrides = {
+        ...(runConfigOverrides ?? {}),
+        ...(savedOverrides ?? {}),
+        readOnly: savedOverrides?.readOnly ?? record.readOnly,
+        ...(savedOverrides?.allowedTools
+          ? { allowedTools: [...savedOverrides.allowedTools] }
+          : record.allowedTools
+            ? { allowedTools: [...record.allowedTools] }
+            : {}),
+        ...(savedOverrides?.aitlGuard
+          ? { aitlGuard: savedOverrides.aitlGuard }
+          : record.aitlGuard
+            ? { aitlGuard: record.aitlGuard }
+            : runConfigOverrides?.aitlGuard
+              ? { aitlGuard: runConfigOverrides.aitlGuard }
+              : {}),
+        ...(savedOverrides?.cwdOverride
+          ? { cwdOverride: savedOverrides.cwdOverride }
+          : record.cwdOverride
+            ? { cwdOverride: record.cwdOverride }
+            : runConfigOverrides?.cwdOverride
+              ? { cwdOverride: runConfigOverrides.cwdOverride }
+              : {}),
+      };
+      if (isInternalAitlRole(record.role) && !mergedOverrides.aitlGuard) {
+        throw new Error(
+          `Cannot continue AITL sub-agent ${record.id} without preserved aitlGuard overrides`,
+        );
+      }
+      const { runId } = this.deps.runs.start(
+        record.sessionId,
+        message,
+        record.permissionMode,
+        mergedOverrides,
+        record.model,
+      );
+      record.runId = runId;
+      record.status = "running";
+      delete record.error;
+      this.deps.store.saveSubagent(record);
+      const done = this.own(this.finish(record).finally(release));
+      this.completions.set(record.id, done);
+      return done;
+    } catch (error) {
+      release();
+      throw error;
+    }
   }
 
   /** Wait for dependencies and hand their results to the dependent prompt. */
@@ -787,9 +851,14 @@ export class SubagentService {
     ids: string[],
   ): Promise<string> {
     if (ids.length === 0) return "";
-    for (const id of ids) this.owned(parentSessionId, id);
     const results = await Promise.all(
-      ids.map((id) => this.completions.get(id) as Promise<SubagentResult>),
+      ids.map((id) => {
+        const record = this.owned(parentSessionId, id);
+        const completion = this.completions.get(id);
+        if (completion) return completion;
+        if (record.status !== "running") return this.readResult(record);
+        throw new Error(`Sub-agent ${id} has no active completion handle`);
+      }),
     );
     const failed = results.find((result) => result.status !== "succeeded");
     if (failed)

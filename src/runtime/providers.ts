@@ -66,10 +66,7 @@ export class ProviderRegistry {
       if (afterId) url.searchParams.set("after_id", afterId);
       const response = await fetch(url, {
         headers: anthropic
-          ? {
-              "anthropic-version": "2023-06-01",
-              ...(credential ? { "x-api-key": credential } : {}),
-            }
+          ? anthropicAuthHeaders(credential)
           : credential
             ? { authorization: `Bearer ${credential}` }
             : {},
@@ -345,12 +342,7 @@ export class ProviderRegistry {
         : {}),
       stream: true,
     };
-    const headers = {
-      "anthropic-version": "2023-06-01",
-      ...(credential?.startsWith("sk-ant-")
-        ? { "x-api-key": credential }
-        : { authorization: credential ? `Bearer ${credential}` : undefined }),
-    };
+    const headers = anthropicAuthHeaders(credential);
     const response = await this.request(
       joinEndpoint(config.baseUrl, "/v1/messages"),
       config,
@@ -473,6 +465,7 @@ export class ProviderRegistry {
   ): Promise<ProviderResult> {
     let text = "";
     const calls = new Map<string, ToolCall>();
+    const itemToCallId = new Map<string, string>();
     let usage: ProviderResult["usage"];
     for await (const data of sse(response, signal)) {
       const event = parseJson(data) as Record<string, unknown>;
@@ -483,29 +476,72 @@ export class ProviderRegistry {
         onEvent({ type: "text_delta", text: delta });
       }
       if (type === "response.function_call_arguments.delta") {
-        const id = String(event.item_id ?? event.call_id ?? "call_0");
+        const rawItemId =
+          typeof event.item_id === "string" && event.item_id
+            ? event.item_id
+            : undefined;
+        const rawCallId =
+          typeof event.call_id === "string" && event.call_id
+            ? event.call_id
+            : undefined;
+        const id =
+          (rawItemId ? itemToCallId.get(rawItemId) : undefined) ??
+          rawCallId ??
+          rawItemId ??
+          "call_0";
+        if (rawItemId && !itemToCallId.has(rawItemId)) {
+          itemToCallId.set(rawItemId, id);
+        }
         const current = calls.get(id) ?? {
           id,
           name: String(event.name ?? ""),
           arguments: "",
         };
-        current.arguments += String(event.delta ?? "");
+        if (!current.name && typeof event.name === "string" && event.name) {
+          current.name = event.name;
+        }
+        const delta = String(event.delta ?? "");
+        current.arguments += delta;
         calls.set(id, current);
         onEvent({
           type: "tool_delta",
-          id,
+          id: current.id,
           name: current.name,
-          argumentsDelta: String(event.delta ?? ""),
+          argumentsDelta: delta,
         });
       }
-      if (type === "response.output_item.added") {
+      if (
+        type === "response.output_item.added" ||
+        type === "response.output_item.done"
+      ) {
         const item = event.item as Record<string, unknown> | undefined;
         if (item?.type === "function_call") {
-          const id = String(item.call_id ?? item.id ?? cryptoRandom());
-          calls.set(id, {
-            id,
-            name: String(item.name ?? ""),
-            arguments: String(item.arguments ?? ""),
+          const itemId =
+            typeof item.id === "string" && item.id ? item.id : undefined;
+          const callId =
+            (typeof item.call_id === "string" && item.call_id) ||
+            (itemId ? itemToCallId.get(itemId) : undefined) ||
+            itemId ||
+            cryptoRandom();
+          if (itemId) itemToCallId.set(itemId, callId);
+          const orphaned =
+            itemId && itemId !== callId ? calls.get(itemId) : undefined;
+          if (orphaned && itemId) calls.delete(itemId);
+          const existing = calls.get(callId) ?? orphaned;
+          const itemArgs =
+            typeof item.arguments === "string" ? item.arguments : "";
+          const name =
+            (typeof item.name === "string" && item.name) ||
+            existing?.name ||
+            "";
+          const args =
+            type === "response.output_item.done" && itemArgs
+              ? itemArgs
+              : existing?.arguments || itemArgs;
+          calls.set(callId, {
+            id: callId,
+            name,
+            arguments: args,
           });
         }
       }
@@ -573,14 +609,41 @@ export class ProviderRegistry {
       if (type === "message_delta") {
         const u = event.usage as Record<string, unknown> | undefined;
         if (u) {
-          usage = { outputTokens: Number(u.output_tokens ?? 0) };
+          const outputTokens = Number(
+            u.output_tokens ?? usage?.outputTokens ?? 0,
+          );
+          const inputTokens =
+            u.input_tokens !== undefined
+              ? Number(u.input_tokens)
+              : usage?.inputTokens;
+          const totalTokens =
+            inputTokens !== undefined
+              ? inputTokens + outputTokens
+              : usage?.totalTokens;
+          usage = {
+            ...usage,
+            ...(inputTokens !== undefined ? { inputTokens } : {}),
+            outputTokens,
+            ...(totalTokens !== undefined ? { totalTokens } : {}),
+          };
           onEvent({ type: "usage", usage });
         }
       }
       if (type === "message_start") {
         const message = event.message as Record<string, unknown> | undefined;
         const u = message?.usage as Record<string, unknown> | undefined;
-        if (u) usage = { inputTokens: Number(u.input_tokens ?? 0) };
+        if (u) {
+          const inputTokens = Number(u.input_tokens ?? 0);
+          const cachedTokens =
+            u.cache_read_input_tokens !== undefined
+              ? Number(u.cache_read_input_tokens)
+              : undefined;
+          usage = {
+            ...usage,
+            inputTokens,
+            ...(cachedTokens !== undefined ? { cachedTokens } : {}),
+          };
+        }
       }
     }
     return { text, toolCalls: calls, usage };
@@ -695,6 +758,21 @@ async function* sse(
   } finally {
     reader.releaseLock();
   }
+}
+
+function anthropicAuthHeaders(credential?: string): Record<string, string> {
+  const headers: Record<string, string> = {
+    "anthropic-version": "2023-06-01",
+  };
+  if (!credential) return headers;
+  if (credential.startsWith("sk-ant-oat")) {
+    headers.authorization = `Bearer ${credential}`;
+  } else if (/^bearer\s+/i.test(credential)) {
+    headers.authorization = credential;
+  } else {
+    headers["x-api-key"] = credential;
+  }
+  return headers;
 }
 
 function joinEndpoint(base: string, endpoint: string): string {

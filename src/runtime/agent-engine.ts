@@ -114,6 +114,22 @@ export interface RunOverrides {
     sessionId: string;
     assistantText: string;
   }) => void;
+  /** Optional hook invoked once when a run reaches a terminal state (including failed/cancelled/interrupted). */
+  onRunEnded?: (event: {
+    runId: string;
+    sessionId: string;
+    status: "succeeded" | "failed" | "cancelled" | "interrupted";
+    assistantText?: string;
+    error?: string;
+    usage?: RunEndedUsage;
+  }) => void;
+}
+
+export interface RunEndedUsage {
+  inputTokens?: number;
+  outputTokens?: number;
+  cachedTokens?: number;
+  totalTokens?: number;
 }
 
 export interface ApprovalRequest {
@@ -232,9 +248,14 @@ export class AgentEngine {
     ReturnType<typeof setTimeout>
   >();
   private readonly oauth: CodexOAuthBridge;
+  private readonly localOAuthBridges = new Map<string, CodexOAuthBridge>();
   private mcpTools?: McpAgentToolProvider;
   private sciRuntime?: SciRuntimeManager;
   private getGlobalKbRoot?: () => string;
+  private embeddingApiKeyResolver?: (
+    projectRoot: string,
+    profileId?: string,
+  ) => Promise<string | undefined>;
   private subagents?: SubagentService;
   /** Backoff for transient provider failures; tests shorten the delays. */
   retryPolicy: RetryPolicy = DEFAULT_RETRY_POLICY;
@@ -258,9 +279,15 @@ export class AgentEngine {
     private readonly vaultToolsConfig: VaultToolsConfig = parseVaultToolsConfig(
       undefined,
     ),
+    private readonly oauthBridgeProvider?: (
+      credentialRef?: string,
+    ) => CodexOAuthBridge,
   ) {
     this.approval = approval;
-    this.oauth = oauth ?? new CodexOAuthBridge({ secretStore: secrets });
+    this.oauth =
+      oauth ??
+      oauthBridgeProvider?.(CODEX_CREDENTIAL_REF) ??
+      new CodexOAuthBridge({ secretStore: secrets });
   }
 
   /** Offer the Host's connected MCP tools to the agent on later runs. */
@@ -277,9 +304,42 @@ export class AgentEngine {
   setSciRuntime(
     runtime: SciRuntimeManager | undefined,
     getGlobalKbRoot?: () => string,
+    embeddingApiKeyResolver?: (
+      projectRoot: string,
+      profileId?: string,
+    ) => Promise<string | undefined>,
   ): void {
     this.sciRuntime = runtime;
     this.getGlobalKbRoot = getGlobalKbRoot;
+    this.embeddingApiKeyResolver = embeddingApiKeyResolver;
+  }
+
+  private async resolveEmbeddingApiKey(
+    cwd: string,
+    profileId?: string,
+  ): Promise<string | undefined> {
+    if (!profileId || !this.embeddingApiKeyResolver) return undefined;
+    const globalKbRoot = this.resolveGlobalKbRoot();
+    return (
+      (globalKbRoot
+        ? await this.embeddingApiKeyResolver(globalKbRoot, profileId)
+        : undefined) ?? (await this.embeddingApiKeyResolver(cwd, profileId))
+    );
+  }
+
+  private resolveOAuthBridge(credentialRef?: string): CodexOAuthBridge {
+    const ref = credentialRef || CODEX_CREDENTIAL_REF;
+    if (this.oauthBridgeProvider) return this.oauthBridgeProvider(ref);
+    if (ref === CODEX_CREDENTIAL_REF) return this.oauth;
+    let bridge = this.localOAuthBridges.get(ref);
+    if (!bridge) {
+      bridge = new CodexOAuthBridge({
+        secretStore: this.secrets,
+        credentialRef: ref,
+      });
+      this.localOAuthBridges.set(ref, bridge);
+    }
+    return bridge;
   }
 
   /**
@@ -515,35 +575,64 @@ export class AgentEngine {
     owners.add(this);
     AgentEngine.owners.set(this.store, owners);
     const sessionId = session.id;
+    const effectiveCwd =
+      this.runOverrides.get(run.id)?.cwdOverride ?? project.rootPath;
+    let runEndedNotified = false;
+    let latestUsage: RunEndedUsage | undefined;
+    const notifyRunEnded = (
+      status: "succeeded" | "failed" | "cancelled" | "interrupted",
+      extra?: {
+        assistantText?: string;
+        error?: string;
+        usage?: RunEndedUsage;
+      },
+    ) => {
+      if (runEndedNotified) return;
+      runEndedNotified = true;
+      const usage = extra?.usage ?? latestUsage;
+      try {
+        this.runOverrides.get(run.id)?.onRunEnded?.({
+          runId: run.id,
+          sessionId,
+          status,
+          ...(extra?.assistantText !== undefined
+            ? { assistantText: extra.assistantText }
+            : {}),
+          ...(extra?.error !== undefined ? { error: extra.error } : {}),
+          ...(usage !== undefined ? { usage } : {}),
+        });
+      } catch {
+        // Observer failures must not corrupt run settlement.
+      }
+    };
     // A resumed run reuses its id; stop ignoring events from its earlier end.
     const ignored = this.ignoredRuns.get(run.id);
     if (ignored) clearTimeout(ignored);
     this.ignoredRuns.delete(run.id);
     this.controllers.set(run.id, new AbortController());
-    const gitBaseline = captureRunBaseline(project.rootPath, this.git).catch(
+    const gitBaseline = captureRunBaseline(effectiveCwd, this.git).catch(
       () => undefined,
     );
     const baseline = gitBaseline
       .then(
-        (gitTree) =>
-          gitTree ?? computeWorkspaceDigest(project.rootPath, this.git),
+        (gitTree) => gitTree ?? computeWorkspaceDigest(effectiveCwd, this.git),
       )
-      .catch(() => computeWorkspaceDigest(project.rootPath, this.git));
+      .catch(() => computeWorkspaceDigest(effectiveCwd, this.git));
     const fsBaseline = gitBaseline.then((gitTree) =>
-      gitTree ? undefined : captureWorkspaceSnapshot(project.rootPath),
+      gitTree ? undefined : captureWorkspaceSnapshot(effectiveCwd),
     );
     let changesPromise: Promise<void> | undefined;
     const finishChanges = () => {
       changesPromise ??= (async () => {
         const gitTree = await gitBaseline;
         const changes = gitTree
-          ? await collectRunChanges(project.rootPath, gitTree, this.git).catch(
+          ? await collectRunChanges(effectiveCwd, gitTree, this.git).catch(
               () => [],
             )
           : await (async () => {
               const before = await fsBaseline;
               if (!before) return [];
-              const after = await captureWorkspaceSnapshot(project.rootPath);
+              const after = await captureWorkspaceSnapshot(effectiveCwd);
               return diffWorkspaceSnapshots(before, after);
             })().catch(() => []);
         this.store.recordRunChanges(run.id, changes);
@@ -578,6 +667,7 @@ export class AgentEngine {
         this.controllers.delete(run.id);
         this.adapters.delete(run.id);
         this.cancelledRuns.delete(run.id);
+        notifyRunEnded("cancelled");
         return;
       }
       const message = this.describeEnding(error);
@@ -604,10 +694,13 @@ export class AgentEngine {
             durationMs: ended.durationMs,
           },
         });
+        notifyRunEnded("succeeded");
         return;
       }
       this.store.updateRun(run.id, "failed");
       this.store.setSessionStatus(sessionId, "failed");
+      this.controllers.delete(run.id);
+      this.adapters.delete(run.id);
       try {
         this.store.keepUnfinishedAnswer(run.id, "failed");
         this.store.addMessage(sessionId, "assistant", message);
@@ -621,6 +714,7 @@ export class AgentEngine {
         runId: run.id,
         payload: { error: message },
       });
+      notifyRunEnded("failed", { error: message });
     };
     const execution = queue()
       .then(() =>
@@ -628,7 +722,7 @@ export class AgentEngine {
           run,
           session,
           project.id,
-          project.rootPath,
+          effectiveCwd,
           prompt,
           mode,
           permissionMode,
@@ -637,6 +731,10 @@ export class AgentEngine {
           finishChanges,
           images,
           resumed,
+          notifyRunEnded,
+          (usage) => {
+            if (usage) latestUsage = usage;
+          },
         ),
       )
       .catch(async (error) => {
@@ -656,6 +754,25 @@ export class AgentEngine {
       });
     this.executions.set(run.id, execution);
     const finish = () => {
+      if (!runEndedNotified) {
+        const finalStatus = this.store.getRun(run.id)?.status;
+        notifyRunEnded(
+          finalStatus === "succeeded"
+            ? "succeeded"
+            : finalStatus === "cancelled"
+              ? "cancelled"
+              : finalStatus === "interrupted"
+                ? "interrupted"
+                : "failed",
+        );
+      }
+      const prefix = `${run.id}:`;
+      for (const key of this.toolStarts.keys()) {
+        if (key.startsWith(prefix)) this.toolStarts.delete(key);
+      }
+      this.controllers.delete(run.id);
+      this.adapters.delete(run.id);
+      this.cancelledRuns.delete(run.id);
       this.executions.delete(run.id);
       this.changeFinalizers.delete(run.id);
       this.runOverrides.delete(run.id);
@@ -734,6 +851,15 @@ export class AgentEngine {
     finishChanges: () => Promise<void>,
     images: ImageBlock[],
     resumed?: ResumedRun,
+    notifyRunEnded?: (
+      status: "succeeded" | "failed" | "cancelled" | "interrupted",
+      extra?: {
+        assistantText?: string;
+        error?: string;
+        usage?: RunEndedUsage;
+      },
+    ) => void,
+    recordUsage?: (usage: RunEndedUsage | undefined) => void,
   ): Promise<void> {
     this.executionVersions.set(run.id, await baseline);
     if (!provider)
@@ -936,6 +1062,10 @@ export class AgentEngine {
       if (this.sciRuntime) {
         try {
           const settings = this.store.getSettings();
+          const apiKey = await this.resolveEmbeddingApiKey(
+            cwd,
+            settings.sciEmbeddingProfile,
+          );
           routeResult = await this.sciRuntime.call(
             "route",
             {
@@ -945,6 +1075,7 @@ export class AgentEngine {
               abstract_query: queries.abstractQuery,
               slots: [3, 2, 3],
               profile_id: settings.sciEmbeddingProfile,
+              ...(apiKey ? { api_key: apiKey } : {}),
               include_radar: true,
             },
             { timeoutMs: 20_000, signal: controller.signal },
@@ -1049,6 +1180,10 @@ export class AgentEngine {
       const t0 = Date.now();
       try {
         const settings = this.store.getSettings();
+        const apiKey = await this.resolveEmbeddingApiKey(
+          cwd,
+          settings.sciEmbeddingProfile,
+        );
         const routeResult = await this.sciRuntime.call(
           "route",
           {
@@ -1058,6 +1193,7 @@ export class AgentEngine {
             abstract_query: queries.abstractQuery,
             slots: [3, 2, 3],
             profile_id: settings.sciEmbeddingProfile,
+            ...(apiKey ? { api_key: apiKey } : {}),
             include_radar: true,
           },
           { timeoutMs: 12_000, signal: controller.signal },
@@ -1168,6 +1304,9 @@ export class AgentEngine {
         onSciRunCompleted: (sciRunId) => {
           if (sciRunId) executedSciRunIds.push(sciRunId);
         },
+        onUsageUpdated: (usage, tokens) => {
+          recordUsage?.(toRunEndedUsage(usage, tokens));
+        },
       },
     ).catch((error: unknown) => {
       const status = controller.signal.aborted ? "unfinished" : "failed";
@@ -1185,6 +1324,9 @@ export class AgentEngine {
       this.controllers.delete(run.id);
       this.adapters.delete(run.id);
       this.cancelledRuns.delete(run.id);
+      notifyRunEnded?.("cancelled", {
+        usage: toRunEndedUsage(engineResult.usage, engineResult.tokens),
+      });
       return;
     }
     // A settled run with no assistant text is not a success. Substituting a
@@ -1224,6 +1366,10 @@ export class AgentEngine {
       runId: run.id,
       sessionId: session.id,
       assistantText: finalText,
+    });
+    notifyRunEnded?.("succeeded", {
+      assistantText: finalText,
+      usage: toRunEndedUsage(usage, tokens),
     });
     this.fire({
       type: "assistant.final",
@@ -1349,6 +1495,7 @@ export class AgentEngine {
       prompt?: string;
       onContinued?: SciToolContext["onContinued"];
       onSciRunCompleted?: (sciRunId: string) => void;
+      onUsageUpdated?: (usage: RunUsage, tokens: number) => void;
     },
   ): Promise<{
     text: string;
@@ -1368,14 +1515,7 @@ export class AgentEngine {
     // read from, so the bridge is kept for the finally block below.
     let oauthBridge: CodexOAuthBridge | undefined;
     if (provider.protocol === "openai-codex") {
-      const bridge =
-        provider.credentialRef &&
-        provider.credentialRef !== CODEX_CREDENTIAL_REF
-          ? new CodexOAuthBridge({
-              secretStore: this.secrets,
-              credentialRef: provider.credentialRef,
-            })
-          : this.oauth;
+      const bridge = this.resolveOAuthBridge(provider.credentialRef);
       oauthBridge = bridge;
       oauthCredential = await bridge.credential(
         this.controllers.get(runId)?.signal,
@@ -1384,15 +1524,20 @@ export class AgentEngine {
       apiKey = rawCredential;
     }
     // Plan mode and read-only sub-agents inspect project files and call read-only sci_* lookup tools.
+    // AITL Depth-1 Team Leads stay readOnly on workspace files while accessing verifier Sci tools (sci_compute/sci_plot).
     const overrides = this.runOverrides.get(runId);
+    const effectiveCwd = overrides?.cwdOverride ?? cwd;
     const readOnly = mode === "plan" || overrides?.readOnly === true;
-    const sciTier: SciToolTier = readOnly
-      ? "readonly"
-      : overrides?.allowedTools &&
-          !overrides.allowedTools.includes("write") &&
-          overrides.allowedTools.includes("sci_compute")
+    const sciTier: SciToolTier =
+      overrides?.aitlGuard?.tier === 1
         ? "verifier"
-        : "full";
+        : readOnly
+          ? "readonly"
+          : overrides?.allowedTools &&
+              !overrides.allowedTools.includes("write") &&
+              overrides.allowedTools.includes("sci_compute")
+            ? "verifier"
+            : "full";
     const settings = this.store.getSettings();
     const projectRecord = this.store
       .listProjects()
@@ -1403,7 +1548,7 @@ export class AgentEngine {
       this.sciRuntime && provider.capabilities.tools
         ? createSciToolProvider(this.sciRuntime, {
             projectId,
-            projectRoot: cwd,
+            projectRoot: effectiveCwd,
             globalKbRoot: this.resolveGlobalKbRoot(),
             sessionId: session.id,
             runId,
@@ -1422,6 +1567,8 @@ export class AgentEngine {
               ]),
             ],
             defaultEmbeddingProfile: settings.sciEmbeddingProfile,
+            resolveEmbeddingApiKey: (profileId) =>
+              this.resolveEmbeddingApiKey(effectiveCwd, profileId),
             store: this.store,
             onEvent: (type, payload) => {
               if (
@@ -1500,7 +1647,6 @@ export class AgentEngine {
     const thinkingLevel: EngineThinkingLevel | undefined =
       configuredThinking === "auto" ? undefined : configuredThinking;
     const contextWindow = contextWindowOf(provider);
-    const effectiveCwd = overrides?.cwdOverride ?? cwd;
     const adapter = new EngineAdapter({
       projectRoot: effectiveCwd,
       ...(thinkingLevel ? { thinkingLevel } : {}),
@@ -1648,6 +1794,10 @@ export class AgentEngine {
         });
         await this.drainToolEvidence();
         allEvents.push(...result.events);
+        solveHooks?.onUsageUpdated?.(
+          extractEngineUsage(allEvents),
+          extractEngineTokens(allEvents),
+        );
         if (result.cancelled)
           return {
             text: result.assistantText,
@@ -1814,6 +1964,7 @@ export class AgentEngine {
       const evidenceKey = runId + ":" + toolEvent.toolCallId;
       if (toolEvent.type === "tool_execution_start") {
         const root =
+          this.runOverrides.get(runId)?.cwdOverride ??
           this.store.getRunConfig(runId)?.effectiveConfig?.projectRoot;
         if (
           root &&
@@ -1954,6 +2105,7 @@ export class AgentEngine {
           return;
         if (start) start.ended = true;
         const root =
+          this.runOverrides.get(runId)?.cwdOverride ??
           this.store.getRunConfig(runId)?.effectiveConfig?.projectRoot;
         const endDigest = root
           ? computeWorkspaceDigest(root, this.git)
@@ -2156,10 +2308,40 @@ export function extractEngineUsage(
       isRecord(event.raw.message) ? event.raw.message.usage : undefined,
     ].find(isRecord);
     if (!candidate) continue;
-    const input = count(candidate.input ?? candidate.input_tokens);
-    const output = count(candidate.output ?? candidate.output_tokens);
-    const cacheRead = count(candidate.cacheRead);
-    const cacheWrite = count(candidate.cacheWrite);
+    const promptDetails = isRecord(candidate.prompt_tokens_details)
+      ? candidate.prompt_tokens_details
+      : isRecord(candidate.input_tokens_details)
+        ? candidate.input_tokens_details
+        : undefined;
+    const rawInput = count(
+      candidate.input ??
+        candidate.input_tokens ??
+        candidate.inputTokens ??
+        candidate.prompt_tokens,
+    );
+    const output = count(
+      candidate.output ??
+        candidate.output_tokens ??
+        candidate.outputTokens ??
+        candidate.completion_tokens,
+    );
+    const cacheRead = count(
+      candidate.cacheRead ??
+        candidate.cachedTokens ??
+        candidate.cached_tokens ??
+        candidate.cache_read_input_tokens ??
+        promptDetails?.cached_tokens,
+    );
+    const cacheWrite = count(
+      candidate.cacheWrite ?? candidate.cache_creation_input_tokens,
+    );
+    const inputIncludesCached =
+      candidate.input === undefined &&
+      candidate.cacheRead === undefined &&
+      candidate.cache_read_input_tokens === undefined &&
+      cacheRead > 0 &&
+      rawInput >= cacheRead;
+    const input = inputIncludesCached ? rawInput - cacheRead : rawInput;
     usage.input += input;
     usage.output += output;
     usage.cacheRead += cacheRead;
@@ -2169,6 +2351,28 @@ export function extractEngineUsage(
       input + output + cacheRead + cacheWrite;
   }
   return usage;
+}
+
+/** Map accumulated Engine `RunUsage` into `onRunEnded.usage` telemetry where `inputTokens` is total prompt tokens. */
+export function toRunEndedUsage(
+  usage: RunUsage | undefined,
+  tokens?: number,
+): RunEndedUsage | undefined {
+  if (!usage && tokens === undefined) return undefined;
+  const inputTokens = usage
+    ? usage.input + usage.cacheRead + usage.cacheWrite
+    : 0;
+  const outputTokens = usage?.output ?? 0;
+  const cachedTokens = usage?.cacheRead ?? 0;
+  const totalTokens = Math.max(usage?.total ?? 0, tokens ?? 0);
+  if (
+    inputTokens === 0 &&
+    outputTokens === 0 &&
+    cachedTokens === 0 &&
+    totalTokens === 0
+  )
+    return undefined;
+  return { inputTokens, outputTokens, cachedTokens, totalTokens };
 }
 
 /** Cost in USD, or undefined when the model has no pricing configured. */

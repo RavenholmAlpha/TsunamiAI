@@ -34,6 +34,8 @@ export interface BrowserPanelProps {
   subscribe?: (listener: (event: RunEvent) => void) => () => void;
   focusUrl?: string;
   focusSeq?: number;
+  /** False while hidden inside a kept-alive RightDock slot so native views hide cleanly. */
+  active?: boolean;
   onRequest: (
     method: "browserOpen" | "browserAction" | "browserClose",
     params?: Record<string, unknown>,
@@ -209,6 +211,7 @@ function AgentBrowserPanel({
   subscribe,
   focusUrl,
   focusSeq,
+  active: isPanelActive = true,
   labels,
   copy,
   language = "en-US",
@@ -281,7 +284,7 @@ function AgentBrowserPanel({
   };
 
   useEffect(() => {
-    if (!live) return;
+    if (!live || !isPanelActive) return;
     void refreshFrame();
     const timer = window.setInterval(
       () => void refreshFrame(),
@@ -289,7 +292,7 @@ function AgentBrowserPanel({
     );
     return () => window.clearInterval(timer);
     // refreshFrame only closes over stable refs and onRequest.
-  }, [live, onRequest]);
+  }, [live, isPanelActive, onRequest]);
 
   const run = async (operation: () => Promise<unknown>) => {
     setBusy(true);
@@ -571,16 +574,20 @@ function NativeBrowserView({
   surface,
   projectId,
   language,
+  active: isPanelActive = true,
 }: {
   surface: BrowserSurfaceApi;
   projectId?: string;
   language: Language;
+  active?: boolean;
 }) {
   const zh = language === "zh-CN";
   const [state, setState] = useState<BrowserSurfaceState>({ tabs: [] });
   const [address, setAddress] = useState("");
+  const [creatingNewTab, setCreatingNewTab] = useState(false);
   const [error, setError] = useState<string>();
   const viewportRef = useRef<HTMLDivElement>(null);
+  const addressInputRef = useRef<HTMLInputElement>(null);
   const active = state.tabs.find((tab) => tab.id === state.activeTabId);
 
   useEffect(() => {
@@ -604,12 +611,15 @@ function NativeBrowserView({
   }, [surface]);
 
   useEffect(() => {
-    setAddress(active?.url ?? "");
-  }, [active?.url]);
+    if (!creatingNewTab) setAddress(active?.url ?? "");
+  }, [active?.url, creatingNewTab]);
 
   useEffect(() => {
     const viewport = viewportRef.current;
-    if (!viewport) return;
+    if (!viewport || !isPanelActive) {
+      void surface.setVisible(false);
+      return;
+    }
     let rafId: number | undefined;
     const syncBounds = () => {
       const rect = viewport.getBoundingClientRect();
@@ -646,7 +656,7 @@ function NativeBrowserView({
       window.visualViewport?.removeEventListener("resize", updateBounds);
       void surface.setVisible(false);
     };
-  }, [surface]);
+  }, [surface, isPanelActive]);
 
   const invoke = async (work: () => Promise<BrowserSurfaceState>) => {
     setError(undefined);
@@ -657,16 +667,23 @@ function NativeBrowserView({
     }
   };
 
-  const newTab = () =>
-    void invoke(() => surface.createTab("https://example.com", projectId));
+  const newTab = () => {
+    setCreatingNewTab(true);
+    setAddress("");
+    requestAnimationFrame(() => {
+      addressInputRef.current?.focus();
+    });
+  };
 
   const navigate = () => {
     const url = browserAddress(address);
     if (!url) return;
+    const shouldCreate = creatingNewTab || !active;
+    setCreatingNewTab(false);
     void invoke(() =>
-      active
-        ? surface.navigate(active.id, url)
-        : surface.createTab(url, projectId),
+      shouldCreate
+        ? surface.createTab(url, projectId)
+        : surface.navigate(active.id, url),
     );
   };
 
@@ -690,7 +707,10 @@ function NativeBrowserView({
               role="tab"
               aria-selected={tab.id === active?.id}
               title={tab.url}
-              onClick={() => void invoke(() => surface.selectTab(tab.id))}
+              onClick={() => {
+                setCreatingNewTab(false);
+                void invoke(() => surface.selectTab(tab.id));
+              }}
             >
               {tab.loading && <span className="spinner" />}
               <AppIcon name="browser" size={12} />
@@ -755,11 +775,18 @@ function NativeBrowserView({
         <div className="browser-native-address">
           <AppIcon name="browser" size={13} />
           <input
+            ref={addressInputRef}
             type="text"
             value={address}
             onChange={(event) => setAddress(event.target.value)}
             aria-label={zh ? "网页地址" : "Web address"}
-            placeholder="https://"
+            placeholder={
+              creatingNewTab
+                ? zh
+                  ? "输入新标签页网址后按回车…"
+                  : "Enter URL for new tab and press Enter…"
+                : "https://"
+            }
             spellCheck={false}
           />
         </div>
@@ -828,6 +855,9 @@ export function BrowserPanel(props: BrowserPanelProps) {
     surface && !props.focusUrl ? "web" : "agent",
   );
   useEffect(() => {
+    if (props.focusUrl) setMode("agent");
+  }, [props.focusUrl, props.focusSeq]);
+  useEffect(() => {
     if (!props.subscribe) return;
     return props.subscribe((event) => {
       if (event.type === "browser.activity") {
@@ -857,7 +887,7 @@ export function BrowserPanel(props: BrowserPanelProps) {
           aria-pressed={mode === "agent"}
           onClick={() => setMode("agent")}
         >
-          AI preview
+          {zh ? "AI 预览" : "AI preview"}
         </Button>
       </div>
       {mode === "web" ? (
@@ -865,6 +895,7 @@ export function BrowserPanel(props: BrowserPanelProps) {
           surface={surface}
           projectId={props.projectId}
           language={language}
+          active={props.active}
         />
       ) : (
         <AgentBrowserPanel {...props} language={language} />

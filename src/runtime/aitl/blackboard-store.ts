@@ -5,6 +5,7 @@ import type Database from "better-sqlite3";
 import {
   AITL_DEFAULTS,
   type AitlBlackboardSnapshot,
+  type AitlConcurrencyConfig,
   type AitlContract,
   type AitlContractRfc,
   type AitlContractSpec,
@@ -14,6 +15,7 @@ import {
   type AitlIntervention,
   type AitlIsolationMode,
   type AitlManifestIntent,
+  type AitlModelRoutes,
   type AitlPathLease,
   type AitlRoleName,
   type AitlRun,
@@ -64,6 +66,8 @@ export interface CreateRunParams {
   maxRedecomposeDepthD?: number;
   poisoningThresholdDStar?: number;
   caseInsensitiveFs: boolean;
+  modelRoutes?: AitlModelRoutes;
+  concurrency?: AitlConcurrencyConfig;
 }
 
 export interface UpsertContractParams {
@@ -84,6 +88,7 @@ export interface CreateTeamParams {
   isolation?: AitlIsolationMode;
   territoryGlobs: string[];
   sharedManifests?: string[];
+  forbiddenImportPatterns?: string[];
   worktreePath?: string;
   worktreeBranch?: string;
   leadSessionId?: string;
@@ -97,6 +102,7 @@ export interface CreateTaskParams {
   prompt: string;
   allowPaths: string[];
   dependsOn?: string[];
+  forbiddenImportPatterns?: string[];
   pinnedContracts?: Record<string, number>;
   usesFields?: Record<string, string[]>;
   verifyCmd?: string;
@@ -133,11 +139,81 @@ export interface CircuitBreakResult {
 }
 
 export class AitlBlackboardStore {
-  constructor(private readonly db: SqlDatabase) {}
+  constructor(private readonly db: SqlDatabase) {
+    this.ensureSchemaMigrations();
+  }
+
+  private ensureSchemaMigrations(): void {
+    const runCols = this.db
+      .prepare("PRAGMA table_info(aitl_runs)")
+      .all() as Array<{ name?: string }>;
+    const ensureRunCol = (name: string, ddl: string) => {
+      if (runCols.length > 0 && !runCols.some((c) => c.name === name)) {
+        this.db.exec(`ALTER TABLE aitl_runs ADD COLUMN ${ddl}`);
+      }
+    };
+    ensureRunCol("chief_session_id", "chief_session_id TEXT");
+    ensureRunCol("model_routes_json", "model_routes_json TEXT");
+    ensureRunCol("concurrency_json", "concurrency_json TEXT");
+    ensureRunCol(
+      "chief_peak_prompt_tokens",
+      "chief_peak_prompt_tokens INTEGER NOT NULL DEFAULT 0",
+    );
+    ensureRunCol(
+      "total_input_tokens",
+      "total_input_tokens INTEGER NOT NULL DEFAULT 0",
+    );
+    ensureRunCol(
+      "total_cached_tokens",
+      "total_cached_tokens INTEGER NOT NULL DEFAULT 0",
+    );
+    ensureRunCol(
+      "retry_rewind_attempts",
+      "retry_rewind_attempts INTEGER NOT NULL DEFAULT 0",
+    );
+    ensureRunCol(
+      "retry_bifurcation_hits",
+      "retry_bifurcation_hits INTEGER NOT NULL DEFAULT 0",
+    );
+
+    const teamCols = this.db
+      .prepare("PRAGMA table_info(aitl_teams)")
+      .all() as Array<{ name?: string }>;
+    if (
+      teamCols.length > 0 &&
+      !teamCols.some((c) => c.name === "forbidden_import_patterns_json")
+    ) {
+      this.db.exec(
+        "ALTER TABLE aitl_teams ADD COLUMN forbidden_import_patterns_json TEXT",
+      );
+    }
+
+    const taskCols = this.db
+      .prepare("PRAGMA table_info(aitl_team_tasks)")
+      .all() as Array<{ name?: string }>;
+    if (
+      taskCols.length > 0 &&
+      !taskCols.some((c) => c.name === "pending_guidance")
+    ) {
+      this.db.exec(
+        "ALTER TABLE aitl_team_tasks ADD COLUMN pending_guidance TEXT",
+      );
+    }
+    if (
+      taskCols.length > 0 &&
+      !taskCols.some((c) => c.name === "forbidden_import_patterns_json")
+    ) {
+      this.db.exec(
+        "ALTER TABLE aitl_team_tasks ADD COLUMN forbidden_import_patterns_json TEXT",
+      );
+    }
+  }
 
   createRun(params: CreateRunParams): AitlRun {
     const runId = params.runId ?? `aitl_${crypto.randomUUID().slice(0, 12)}`;
     const now = new Date().toISOString();
+    const modelRoutes = normalizeModelRoutes(params.modelRoutes);
+    const concurrency = normalizeConcurrencyConfig(params.concurrency);
     const run: AitlRun = {
       runId,
       projectId: params.projectId,
@@ -161,6 +237,13 @@ export class AitlBlackboardStore {
       poisoningThresholdDStar:
         params.poisoningThresholdDStar ?? AITL_DEFAULTS.poisoningThresholdDStar,
       caseInsensitiveFs: params.caseInsensitiveFs,
+      ...(modelRoutes ? { modelRoutes } : {}),
+      ...(concurrency ? { concurrency } : {}),
+      chiefPeakPromptTokens: 0,
+      totalInputTokens: 0,
+      totalCachedTokens: 0,
+      retryRewindAttempts: 0,
+      retryBifurcationHits: 0,
       createdAt: now,
       updatedAt: now,
     };
@@ -169,8 +252,9 @@ export class AitlBlackboardStore {
         `INSERT INTO aitl_runs (
           run_id, project_id, root_session_id, goal_id, report_id, objective,
           domain, isolation, status, max_retries_n, max_redecompose_d,
-          poisoning_threshold, case_insensitive_fs, hitl_reason, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          poisoning_threshold, case_insensitive_fs, model_routes_json,
+          concurrency_json, hitl_reason, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         run.runId,
@@ -186,6 +270,8 @@ export class AitlBlackboardStore {
         run.maxRedecomposeDepthD,
         run.poisoningThresholdDStar,
         run.caseInsensitiveFs ? 1 : 0,
+        modelRoutes ? JSON.stringify(modelRoutes) : null,
+        concurrency ? JSON.stringify(concurrency) : null,
         null,
         run.createdAt,
         run.updatedAt,
@@ -229,6 +315,71 @@ export class AitlBlackboardStore {
     const updated = this.getRun(runId);
     if (!updated) throw new Error(`AITL run not found: ${runId}`);
     return updated;
+  }
+
+  setRunChiefSession(runId: string, sessionId: string | undefined): void {
+    this.db
+      .prepare(
+        "UPDATE aitl_runs SET chief_session_id = ?, updated_at = ? WHERE run_id = ?",
+      )
+      .run(sessionId ?? null, new Date().toISOString(), runId);
+  }
+
+  /** Record measured API token usage for KV-cache & Chief peak prompt telemetry. */
+  recordRunUsage(
+    runId: string,
+    params: {
+      inputTokens?: number;
+      cachedTokens?: number;
+      isChief?: boolean;
+    },
+  ): void {
+    const inputDelta =
+      typeof params.inputTokens === "number" &&
+      Number.isFinite(params.inputTokens) &&
+      params.inputTokens > 0
+        ? Math.round(params.inputTokens)
+        : 0;
+    const cachedDelta =
+      typeof params.cachedTokens === "number" &&
+      Number.isFinite(params.cachedTokens) &&
+      params.cachedTokens > 0
+        ? Math.min(
+            Math.round(params.cachedTokens),
+            inputDelta || Math.round(params.cachedTokens),
+          )
+        : 0;
+    const chiefPrompt = params.isChief ? inputDelta : 0;
+    if (inputDelta === 0 && cachedDelta === 0) return;
+    this.db
+      .prepare(
+        `UPDATE aitl_runs
+         SET total_input_tokens = COALESCE(total_input_tokens, 0) + ?,
+             total_cached_tokens = COALESCE(total_cached_tokens, 0) + ?,
+             chief_peak_prompt_tokens = MAX(COALESCE(chief_peak_prompt_tokens, 0), ?),
+             updated_at = ?
+         WHERE run_id = ?`,
+      )
+      .run(
+        inputDelta,
+        cachedDelta,
+        chiefPrompt,
+        new Date().toISOString(),
+        runId,
+      );
+  }
+
+  /** Record retry-boundary bifurcation prefix reuse telemetry. */
+  recordRetryRewindMetric(runId: string, usedBifurcation: boolean): void {
+    this.db
+      .prepare(
+        `UPDATE aitl_runs
+         SET retry_rewind_attempts = COALESCE(retry_rewind_attempts, 0) + 1,
+             retry_bifurcation_hits = COALESCE(retry_bifurcation_hits, 0) + ?,
+             updated_at = ?
+         WHERE run_id = ?`,
+      )
+      .run(usedBifurcation ? 1 : 0, new Date().toISOString(), runId);
   }
 
   bindAgentSession(params: {
@@ -486,8 +637,12 @@ export class AitlBlackboardStore {
     artifactDir?: string;
     actorNote?: string;
   }): DecideRfcResult {
-    return this.db
-      .transaction(() => {
+    type TxOutcome =
+      | { kind: "ok"; result: DecideRfcResult }
+      | { kind: "cas_conflict"; message: string };
+
+    const outcome = this.db
+      .transaction((): TxOutcome => {
         const rfc = this.getRfc(params.rfcId);
         if (!rfc) throw new Error(`RFC not found: ${params.rfcId}`);
         if (rfc.state !== "pending") {
@@ -501,11 +656,14 @@ export class AitlBlackboardStore {
             )
             .run(now, rfc.rfcId);
           return {
-            rfc: { ...rfc, state: "rejected" as const, decidedAt: now },
-            isSafeSub: rfc.isSafeSubtyping,
-            breakingFields: rfc.breakingFields,
-            preemptedTaskIds: [],
-            silentlyUpgradedTaskIds: [],
+            kind: "ok",
+            result: {
+              rfc: { ...rfc, state: "rejected" as const, decidedAt: now },
+              isSafeSub: rfc.isSafeSubtyping,
+              breakingFields: rfc.breakingFields,
+              preemptedTaskIds: [],
+              silentlyUpgradedTaskIds: [],
+            },
           };
         }
 
@@ -514,15 +672,18 @@ export class AitlBlackboardStore {
           throw new Error(`Contract not found: ${rfc.contractId}`);
         }
         // Strict Compare-And-Swap version check!
+        // Return sentinel instead of throwing inside transaction so the
+        // `cas_conflict` state transition commits cleanly before we throw.
         if (current.version !== rfc.baseVersion) {
           this.db
             .prepare(
               "UPDATE aitl_contract_rfcs SET state = 'cas_conflict', decided_at = ? WHERE rfc_id = ?",
             )
             .run(now, rfc.rfcId);
-          throw new Error(
-            `CAS_VERSION_CONFLICT: Contract ${rfc.contractId} is at v${current.version}, expected base v${rfc.baseVersion}`,
-          );
+          return {
+            kind: "cas_conflict",
+            message: `CAS_VERSION_CONFLICT: Contract ${rfc.contractId} is at v${current.version}, expected base v${rfc.baseVersion}`,
+          };
         }
 
         const classification = classifyContractSubtyping(
@@ -565,9 +726,15 @@ export class AitlBlackboardStore {
             rfc.baseVersion,
           );
         if (casRes.changes !== 1) {
-          throw new Error(
-            `CAS_VERSION_CONFLICT: concurrent contract update on ${rfc.contractId}`,
-          );
+          this.db
+            .prepare(
+              "UPDATE aitl_contract_rfcs SET state = 'cas_conflict', decided_at = ? WHERE rfc_id = ?",
+            )
+            .run(now, rfc.rfcId);
+          return {
+            kind: "cas_conflict",
+            message: `CAS_VERSION_CONFLICT: concurrent contract update on ${rfc.contractId}`,
+          };
         }
 
         const tasks = this.listTasks(rfc.runId);
@@ -584,7 +751,12 @@ export class AitlBlackboardStore {
             continue;
           }
           const isProducer = task.teamId === current.producerTeam;
-          const uses = task.usesFields[rfc.contractId] ?? [];
+          const rawUses = task.usesFields[rfc.contractId];
+          const uses = Array.isArray(rawUses)
+            ? rawUses.filter((f): f is string => typeof f === "string")
+            : typeof rawUses === "string"
+              ? [rawUses]
+              : [];
           const intersectsBreaking =
             !classification.isSafeSub &&
             (uses.length === 0
@@ -616,6 +788,7 @@ export class AitlBlackboardStore {
             if (
               !isProducer ||
               task.state === "IN_PROGRESS" ||
+              task.state === "L2_VERIFYING" ||
               task.state === "COMPLETED"
             ) {
               preemptedTaskIds.push(task.taskId);
@@ -665,15 +838,23 @@ export class AitlBlackboardStore {
         const updatedContract = this.getContract(rfc.runId, rfc.contractId)!;
         const updatedRfc = this.getRfc(rfc.rfcId)!;
         return {
-          rfc: updatedRfc,
-          contract: updatedContract,
-          isSafeSub: classification.isSafeSub,
-          breakingFields: classification.breakingFields,
-          preemptedTaskIds,
-          silentlyUpgradedTaskIds,
+          kind: "ok",
+          result: {
+            rfc: updatedRfc,
+            contract: updatedContract,
+            isSafeSub: classification.isSafeSub,
+            breakingFields: classification.breakingFields,
+            preemptedTaskIds,
+            silentlyUpgradedTaskIds,
+          },
         };
       })
       .immediate();
+
+    if (outcome.kind === "cas_conflict") {
+      throw new Error(outcome.message);
+    }
+    return outcome.result;
   }
 
   // ── Layer-2: Teams, Tasks, DAG & O(1) Homomorphic Summary ──
@@ -681,21 +862,41 @@ export class AitlBlackboardStore {
   createTeam(params: CreateTeamParams): AitlTeam {
     const run = this.requireRun(params.runId);
     const teamId = params.teamId ?? `team_${crypto.randomUUID().slice(0, 8)}`;
+    const existing = this.getTeam(params.runId, teamId);
     const now = new Date().toISOString();
-    const territoryGlobs = params.territoryGlobs.map(normalizeLeasePath);
-    const sharedManifests = (params.sharedManifests ?? []).map(
-      normalizeLeasePath,
-    );
-    const isolation = params.isolation ?? run.isolation;
-    const domain = params.domain ?? run.domain;
+    const territoryGlobs =
+      params.territoryGlobs.length > 0
+        ? params.territoryGlobs.map(normalizeLeasePath)
+        : (existing?.territoryGlobs ?? []);
+    const sharedManifests =
+      params.sharedManifests !== undefined
+        ? params.sharedManifests.map(normalizeLeasePath)
+        : (existing?.sharedManifests ?? []);
+    const forbiddenImportPatterns =
+      params.forbiddenImportPatterns !== undefined
+        ? normalizeStringList(params.forbiddenImportPatterns)
+        : (existing?.forbiddenImportPatterns ?? []);
+    const isolation = params.isolation ?? existing?.isolation ?? run.isolation;
+    const domain = params.domain ?? existing?.domain ?? run.domain;
 
     this.db
       .prepare(
         `INSERT INTO aitl_teams (
           run_id, team_id, name, domain, isolation, territory_globs_json,
-          shared_manifests_json, worktree_path, worktree_branch, status,
+          shared_manifests_json, forbidden_import_patterns_json, worktree_path, worktree_branch, status,
           lead_session_id, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?)`,
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?)
+        ON CONFLICT(run_id, team_id) DO UPDATE SET
+          name = excluded.name,
+          domain = excluded.domain,
+          isolation = excluded.isolation,
+          territory_globs_json = excluded.territory_globs_json,
+          shared_manifests_json = excluded.shared_manifests_json,
+          forbidden_import_patterns_json = excluded.forbidden_import_patterns_json,
+          worktree_path = COALESCE(excluded.worktree_path, aitl_teams.worktree_path),
+          worktree_branch = COALESCE(excluded.worktree_branch, aitl_teams.worktree_branch),
+          lead_session_id = COALESCE(excluded.lead_session_id, aitl_teams.lead_session_id),
+          updated_at = excluded.updated_at`,
       )
       .run(
         params.runId,
@@ -705,6 +906,7 @@ export class AitlBlackboardStore {
         isolation,
         JSON.stringify(territoryGlobs),
         JSON.stringify(sharedManifests),
+        JSON.stringify(forbiddenImportPatterns),
         params.worktreePath ?? null,
         params.worktreeBranch ?? null,
         params.leadSessionId ?? null,
@@ -835,16 +1037,24 @@ export class AitlBlackboardStore {
           params.taskId ?? `task_${crypto.randomUUID().slice(0, 8)}`;
         const now = new Date().toISOString();
         const dependsOn = [...new Set(params.dependsOn ?? [])];
+        const pinnedContracts = normalizePinnedContracts(
+          params.pinnedContracts,
+        );
+        const usesFields = normalizeUsesFields(params.usesFields);
+        const forbiddenImportPatterns = normalizeStringList(
+          params.forbiddenImportPatterns,
+        );
 
         this.db
           .prepare(
             `INSERT INTO aitl_team_tasks (
               run_id, task_id, team_id, title, prompt, state,
-              allow_paths_json, depends_on_json, pinned_contracts_json, uses_fields_json,
+              allow_paths_json, depends_on_json, forbidden_import_patterns_json,
+              pinned_contracts_json, uses_fields_json,
               verify_cmd, verify_sci_contracts_json, retry_count, max_retries,
               redecompose_gen, parent_task_id, attempt, poisoning_score,
               created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, 'PENDING', ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, 1, 0, ?, ?)`,
+            ) VALUES (?, ?, ?, ?, ?, 'PENDING', ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, 1, 0, ?, ?)`,
           )
           .run(
             params.runId,
@@ -854,8 +1064,9 @@ export class AitlBlackboardStore {
             params.prompt.trim(),
             JSON.stringify(allowPaths),
             JSON.stringify(dependsOn),
-            JSON.stringify(params.pinnedContracts ?? {}),
-            JSON.stringify(params.usesFields ?? {}),
+            JSON.stringify(forbiddenImportPatterns),
+            JSON.stringify(pinnedContracts),
+            JSON.stringify(usesFields),
             params.verifyCmd ?? null,
             JSON.stringify(params.verifySciContracts ?? []),
             params.maxRetries ?? run.maxRetriesN,
@@ -911,6 +1122,7 @@ export class AitlBlackboardStore {
         | "bifurcationTimestamp"
         | "poisoningScore"
         | "lastFailureReason"
+        | "pendingGuidance"
         | "lastVerifiedAt"
       >
     >,
@@ -930,6 +1142,7 @@ export class AitlBlackboardStore {
           bifurcation_timestamp = ?,
           poisoning_score = ?,
           last_failure_reason = ?,
+          pending_guidance = ?,
           last_verified_at = ?,
           updated_at = ?
          WHERE run_id = ? AND task_id = ?`,
@@ -938,24 +1151,27 @@ export class AitlBlackboardStore {
         patch.state ?? existing.state,
         patch.retryCount ?? existing.retryCount,
         patch.attempt ?? existing.attempt,
-        patch.workerSessionId !== undefined
-          ? patch.workerSessionId
+        "workerSessionId" in patch
+          ? (patch.workerSessionId ?? null)
           : (existing.workerSessionId ?? null),
-        patch.workerRunId !== undefined
-          ? patch.workerRunId
+        "workerRunId" in patch
+          ? (patch.workerRunId ?? null)
           : (existing.workerRunId ?? null),
-        patch.bifurcationEntryId !== undefined
-          ? patch.bifurcationEntryId
+        "bifurcationEntryId" in patch
+          ? (patch.bifurcationEntryId ?? null)
           : (existing.bifurcationEntryId ?? null),
-        patch.bifurcationTimestamp !== undefined
-          ? patch.bifurcationTimestamp
+        "bifurcationTimestamp" in patch
+          ? (patch.bifurcationTimestamp ?? null)
           : (existing.bifurcationTimestamp ?? null),
         patch.poisoningScore ?? existing.poisoningScore,
-        patch.lastFailureReason !== undefined
-          ? patch.lastFailureReason
+        "lastFailureReason" in patch
+          ? (patch.lastFailureReason ?? null)
           : (existing.lastFailureReason ?? null),
-        patch.lastVerifiedAt !== undefined
-          ? patch.lastVerifiedAt
+        "pendingGuidance" in patch
+          ? (patch.pendingGuidance ?? null)
+          : (existing.pendingGuidance ?? null),
+        "lastVerifiedAt" in patch
+          ? (patch.lastVerifiedAt ?? null)
           : (existing.lastVerifiedAt ?? null),
         now,
         runId,
@@ -1139,6 +1355,181 @@ export class AitlBlackboardStore {
       .immediate();
   }
 
+  /** Promote all `QUEUED_SLOT` tasks back to `PENDING` once concurrency capacity frees up. */
+  promoteQueuedSlotTasks(runId: string): string[] {
+    return this.db
+      .transaction(() => {
+        const queued = this.db
+          .prepare(
+            "SELECT task_id FROM aitl_team_tasks WHERE run_id = ? AND state = 'QUEUED_SLOT'",
+          )
+          .all(runId) as Array<{ task_id: string }>;
+        const promoted: string[] = [];
+        const now = new Date().toISOString();
+        for (const row of queued) {
+          this.db
+            .prepare(
+              "UPDATE aitl_team_tasks SET state = 'PENDING', updated_at = ? WHERE run_id = ? AND task_id = ?",
+            )
+            .run(now, runId, row.task_id);
+          promoted.push(row.task_id);
+        }
+        return promoted;
+      })
+      .immediate();
+  }
+
+  /**
+   * Check whether a task's pinned contract versions still match the active
+   * Layer-1 Global Contract Blackboard (Algorithm 2 line 30 `cValid` / Theorem 3.3(2)).
+   */
+  checkPinnedContractsCurrent(
+    runId: string,
+    pinnedContracts: Record<string, number>,
+  ): {
+    valid: boolean;
+    drifted: Array<{ contractId: string; pinned: number; current: number }>;
+  } {
+    const drifted: Array<{
+      contractId: string;
+      pinned: number;
+      current: number;
+    }> = [];
+    for (const [contractId, pinned] of Object.entries(pinnedContracts)) {
+      const active = this.getContract(runId, contractId);
+      if (!active) continue;
+      if (active.version !== pinned) {
+        drifted.push({ contractId, pinned, current: active.version });
+      }
+    }
+    return { valid: drifted.length === 0, drifted };
+  }
+
+  /**
+   * Linearizable L2 Commit Barrier (Theorem 3.3(2)):
+   * Atomically re-verifies inside a SQLite IMMEDIATE transaction that:
+   * 1. The task is still in `L2_VERIFYING`.
+   * 2. No pinned contract advanced between verification start (`expectedPinnedContracts`)
+   *    and commit time (neither on `aitl_global_contracts` nor on `task.pinnedContracts`).
+   * If drifted, rolls back the commit attempt and re-queues to `PENDING` with Delta k = 0.
+   * Otherwise commits CRDT manifest intents, marks `COMPLETED`, and releases leases/slots.
+   */
+  finalizeTaskCommitAtomic(params: {
+    runId: string;
+    taskId: string;
+    attempt: number;
+    workspaceRoot: string;
+    expectedPinnedContracts: Record<string, number>;
+    beforeFirstSynthesis?: (manifestPath: string) => void;
+  }):
+    | {
+        committed: true;
+        task: AitlTask;
+        synthesizedManifests: string[];
+      }
+    | {
+        committed: false;
+        reason: string;
+        contractDrifted: boolean;
+        driftedContracts: Array<{
+          contractId: string;
+          pinned: number;
+          current: number;
+        }>;
+      } {
+    return this.db
+      .transaction(() => {
+        const task = this.getTask(params.runId, params.taskId);
+        if (!task) throw new Error(`Task not found: ${params.taskId}`);
+        if (task.state !== "L2_VERIFYING") {
+          return {
+            committed: false as const,
+            reason: `Task ${task.taskId} left L2_VERIFYING (now ${task.state}) before commit barrier`,
+            contractDrifted: false,
+            driftedContracts: [],
+          };
+        }
+
+        // Check both global contract version AND task.pinnedContracts against pre-verification snapshot
+        const checkGlobal = this.checkPinnedContractsCurrent(
+          params.runId,
+          params.expectedPinnedContracts,
+        );
+        const drifted = [...checkGlobal.drifted];
+        for (const [cid, expectedVer] of Object.entries(
+          params.expectedPinnedContracts,
+        )) {
+          const currentPin = task.pinnedContracts[cid];
+          if (
+            currentPin !== undefined &&
+            currentPin !== expectedVer &&
+            !drifted.some((d) => d.contractId === cid)
+          ) {
+            drifted.push({
+              contractId: cid,
+              pinned: expectedVer,
+              current: currentPin,
+            });
+          }
+        }
+
+        if (drifted.length > 0) {
+          const summary = drifted
+            .map((d) => `${d.contractId} v${d.pinned}->v${d.current}`)
+            .join(", ");
+          this.dropAttemptManifestIntents(
+            params.runId,
+            params.taskId,
+            params.attempt,
+          );
+          this.releaseTaskLeasesAtomic(params.runId, params.taskId);
+          this.promoteQueuedSlotTasks(params.runId);
+          this.updateTask(params.runId, params.taskId, {
+            state: "PENDING",
+            attempt: task.attempt + 1,
+            workerSessionId: undefined,
+            workerRunId: undefined,
+            bifurcationEntryId: undefined,
+            bifurcationTimestamp: undefined,
+            poisoningScore: 0,
+            lastFailureReason: `L2 commit barrier rejected due to mid-verification contract drift (${summary})`,
+            pendingGuidance: `Pinned contract(s) drifted during L2 verification (${summary}). Re-read the latest Layer-1 contract version and re-verify (Delta k = 0).`,
+          });
+          return {
+            committed: false as const,
+            reason: `L2 commit barrier rejected: pinned contract drift (${summary})`,
+            contractDrifted: true,
+            driftedContracts: drifted,
+          };
+        }
+
+        const committedManifests = this.commitManifestIntentsAtomic({
+          runId: params.runId,
+          taskId: params.taskId,
+          attempt: params.attempt,
+          workspaceRoot: params.workspaceRoot,
+          beforeFirstSynthesis: params.beforeFirstSynthesis,
+        });
+
+        const now = new Date().toISOString();
+        const doneTask = this.updateTask(params.runId, params.taskId, {
+          state: "COMPLETED",
+          lastVerifiedAt: now,
+          lastFailureReason: undefined,
+          pendingGuidance: undefined,
+        });
+        this.releaseTaskLeasesAtomic(params.runId, params.taskId);
+        this.promoteQueuedSlotTasks(params.runId);
+
+        return {
+          committed: true as const,
+          task: doneTask,
+          synthesizedManifests: committedManifests.synthesizedPaths,
+        };
+      })
+      .immediate();
+  }
+
   listActiveLeases(runId: string, workspaceRoot?: string): AitlPathLease[] {
     const rows = (
       workspaceRoot
@@ -1242,6 +1633,11 @@ export class AitlBlackboardStore {
    * Commit all buffered intents for `(taskId, attempt)` into the CRDT join-semilattice
    * and deterministically synthesize each touched shared manifest sorted lexicographically
    * by `symbolKey` (commutativity, associativity, idempotence guaranteed!).
+   *
+   * Preserves all pre-existing file content outside the managed fence
+   * (`// <AITL_CRDT_BEGIN> ... // <AITL_CRDT_END>` or `# <AITL_CRDT_BEGIN> ... # <AITL_CRDT_END>`
+   * for Python/hash-comment files) and invokes `beforeFirstSynthesis` so callers can
+   * snapshot the original manifest into CoW SnapshotVault before first mutation.
    */
   commitManifestIntentsAtomic(params: {
     runId: string;
@@ -1249,6 +1645,7 @@ export class AitlBlackboardStore {
     attempt: number;
     workspaceRoot: string;
     manifestHeaders?: Record<string, string>;
+    beforeFirstSynthesis?: (manifestPath: string) => void;
   }): { synthesizedPaths: string[]; committedCount: number } {
     return this.db
       .transaction(() => {
@@ -1267,6 +1664,45 @@ export class AitlBlackboardStore {
         const touchedManifests = new Set<string>();
         for (const row of buffered) {
           touchedManifests.add(String(row.manifest_path));
+        }
+
+        // CRDT Invariant 1(3): identical declarations under the same symbol_key
+        // remain idempotent, while conflicting declarations reject cleanly with
+        // AITL_CRDT_SYMBOL_CONFLICT instead of silent last-write-wins.
+        for (const manifestPath of [...touchedManifests].sort()) {
+          const existingCommitted = this.db
+            .prepare(
+              `SELECT symbol_key, declaration, task_id
+               FROM aitl_manifest_intents
+               WHERE run_id = ? AND manifest_path = ? AND status = 'committed'`,
+            )
+            .all(params.runId, manifestPath) as Array<{
+            symbol_key: string;
+            declaration: string;
+            task_id: string;
+          }>;
+          const byKey = new Map<
+            string,
+            { declaration: string; taskId: string }
+          >();
+          for (const row of existingCommitted) {
+            byKey.set(row.symbol_key, {
+              declaration: row.declaration.trim(),
+              taskId: row.task_id,
+            });
+          }
+          for (const row of buffered) {
+            if (String(row.manifest_path) !== manifestPath) continue;
+            const symKey = String(row.symbol_key);
+            const nextDecl = String(row.declaration).trim();
+            const prev = byKey.get(symKey);
+            if (prev && prev.declaration !== nextDecl) {
+              throw new Error(
+                `AITL_CRDT_SYMBOL_CONFLICT: Conflicting declarations for symbol_key '${symKey}' in manifest '${manifestPath}' (existing from ${prev.taskId}: ${JSON.stringify(prev.declaration)} vs ${params.taskId}: ${JSON.stringify(nextDecl)})`,
+              );
+            }
+            byKey.set(symKey, { declaration: nextDecl, taskId: params.taskId });
+          }
         }
 
         this.db
@@ -1301,12 +1737,45 @@ export class AitlBlackboardStore {
           );
           const header = params.manifestHeaders?.[manifestPath] ?? "";
           const body = sortedKeys.map((key) => map.get(key)!).join("\n");
-          const content = `${header ? `${header.trimEnd()}\n` : ""}${body}\n`;
+          const commentPrefix = manifestCommentPrefix(manifestPath);
+          const beginMarker = `${commentPrefix} <AITL_CRDT_BEGIN>`;
+          const endMarker = `${commentPrefix} <AITL_CRDT_END>`;
+          const fencedBlock = [
+            beginMarker,
+            ...(header.trim() ? [header.trimEnd()] : []),
+            ...(body ? [body] : []),
+            endMarker,
+          ].join("\n");
 
           const { canonicalTarget } = canonicalizeWorkspacePath(
             params.workspaceRoot,
             manifestPath,
           );
+          params.beforeFirstSynthesis?.(manifestPath);
+
+          let content: string;
+          if (fs.existsSync(canonicalTarget)) {
+            const existingText = fs.readFileSync(canonicalTarget, "utf8");
+            const beginIdx = existingText.indexOf(beginMarker);
+            const endIdx =
+              beginIdx >= 0
+                ? existingText.indexOf(endMarker, beginIdx + beginMarker.length)
+                : -1;
+            if (beginIdx >= 0 && endIdx > beginIdx) {
+              content =
+                existingText.slice(0, beginIdx) +
+                fencedBlock +
+                existingText.slice(endIdx + endMarker.length);
+            } else if (existingText.length === 0) {
+              content = `${fencedBlock}\n`;
+            } else {
+              const sep = existingText.endsWith("\n") ? "\n" : "\n\n";
+              content = `${existingText}${sep}${fencedBlock}\n`;
+            }
+          } else {
+            content = `${fencedBlock}\n`;
+          }
+
           fs.mkdirSync(path.dirname(canonicalTarget), { recursive: true });
           const tmp = `${canonicalTarget}.aitl-man-${crypto.randomBytes(4).toString("hex")}.tmp`;
           fs.writeFileSync(tmp, content, "utf8");
@@ -1348,6 +1817,68 @@ export class AitlBlackboardStore {
 
   // ── Cross-Task Immunization & Interventions Ledger ──
 
+  findMatchingImmunizationRule(params: {
+    runId: string;
+    scope: AitlImmunizationScope;
+    teamId?: string;
+    taskId?: string;
+    category: string;
+    ruleText: string;
+  }): AitlImmunizationRule | undefined {
+    const normCat = params.category.trim().toLowerCase();
+    const normRule = normalizeRuleKey(params.ruleText);
+    const existing = this.listImmunizationRules(params.runId);
+    return existing.find((rule) => {
+      if (rule.category.trim().toLowerCase() !== normCat) return false;
+      if (normalizeRuleKey(rule.ruleText) !== normRule) return false;
+      if (rule.scope === "REPO_GLOBAL") return true;
+      if (
+        rule.scope === "TEAM_INVARIANT" &&
+        params.scope !== "REPO_GLOBAL" &&
+        rule.teamId === params.teamId
+      ) {
+        return true;
+      }
+      return (
+        rule.scope === params.scope &&
+        (rule.teamId ?? undefined) === (params.teamId ?? undefined) &&
+        (rule.taskId ?? undefined) === (params.taskId ?? undefined)
+      );
+    });
+  }
+
+  /**
+   * Count distinct tasks and teams that have already recorded an immunization rule
+   * matching `(category, ruleText)` so recurring failures (>= 2 tasks or teams)
+   * can be automatically promoted to `REPO_GLOBAL`.
+   */
+  countDistinctRuleOccurrences(
+    runId: string,
+    category: string,
+    ruleText: string,
+    extra?: { teamId?: string; taskId?: string },
+  ): { distinctTasks: number; distinctTeams: number; hasRepoGlobal: boolean } {
+    const normCat = category.trim().toLowerCase();
+    const normRule = normalizeRuleKey(ruleText);
+    const tasks = new Set<string>();
+    const teams = new Set<string>();
+    let hasRepoGlobal = false;
+    for (const rule of this.listImmunizationRules(runId)) {
+      if (rule.category.trim().toLowerCase() !== normCat) continue;
+      if (normalizeRuleKey(rule.ruleText) !== normRule) continue;
+      if (rule.scope === "REPO_GLOBAL") hasRepoGlobal = true;
+      if (rule.taskId) tasks.add(rule.taskId);
+      if (rule.teamId) teams.add(rule.teamId);
+    }
+    if (extra?.taskId) tasks.add(extra.taskId);
+    if (extra?.teamId) teams.add(extra.teamId);
+    return {
+      distinctTasks: tasks.size,
+      distinctTeams: teams.size,
+      hasRepoGlobal,
+    };
+  }
+
   recordImmunizationRule(params: {
     runId: string;
     scope: AitlImmunizationScope;
@@ -1358,6 +1889,10 @@ export class AitlBlackboardStore {
     sourceWitnessType?: AitlWitnessType;
     vaultMemoryId?: string;
   }): AitlImmunizationRule {
+    const existing = this.findMatchingImmunizationRule(params);
+    if (existing) {
+      return existing;
+    }
     const rule: AitlImmunizationRule = {
       ruleId: `imm_${crypto.randomUUID().slice(0, 10)}`,
       runId: params.runId,
@@ -1637,7 +2172,8 @@ export class AitlBlackboardStore {
           created.push(item);
         }
 
-        // Rewire SUSPENDED_UPSTREAM tasks that depended on parent to depend on the new leaf children
+        // Rewire tasks that depended on parent to depend on the new leaf children,
+        // then recompute transitive SUSPENDED_UPSTREAM reachability (recovers A -> B -> C chains!).
         const childIds = created.map((c) => c.taskId);
         const allTasks = this.listTasks(params.runId);
         for (const t of allTasks) {
@@ -1648,21 +2184,14 @@ export class AitlBlackboardStore {
                 ...childIds,
               ]),
             ];
-            const nextState: AitlTaskState =
-              t.state === "SUSPENDED_UPSTREAM" ? "PENDING" : t.state;
             this.db
               .prepare(
-                "UPDATE aitl_team_tasks SET depends_on_json = ?, state = ?, updated_at = ? WHERE run_id = ? AND task_id = ?",
+                "UPDATE aitl_team_tasks SET depends_on_json = ?, updated_at = ? WHERE run_id = ? AND task_id = ?",
               )
-              .run(
-                JSON.stringify(nextDeps),
-                nextState,
-                now,
-                params.runId,
-                t.taskId,
-              );
+              .run(JSON.stringify(nextDeps), now, params.runId, t.taskId);
           }
         }
+        this.recomputeSuspendedUpstream(params.runId);
         this.assertDagAcyclic(params.runId);
 
         this.recordIntervention({
@@ -1680,6 +2209,54 @@ export class AitlBlackboardStore {
         return created;
       })
       .immediate();
+  }
+
+  /**
+   * Recompute transitive reachability from all remaining `CIRCUIT_BROKEN` / `CANCELLED`
+   * upstream tasks and restore any `SUSPENDED_UPSTREAM` task that is no longer blocked
+   * (fixes transitive `A -> B -> C` recovery after redecomposition or breaker reset).
+   */
+  recomputeSuspendedUpstream(runId: string): string[] {
+    const allTasks = this.listTasks(runId).filter(
+      (t) => t.state !== "SUPERSEDED",
+    );
+    const dependents = new Map<string, string[]>();
+    for (const t of allTasks) {
+      for (const dep of t.dependsOn) {
+        const list = dependents.get(dep) ?? [];
+        list.push(t.taskId);
+        dependents.set(dep, list);
+      }
+    }
+    const blocked = new Set<string>();
+    const queue: string[] = [];
+    for (const t of allTasks) {
+      if (t.state === "CIRCUIT_BROKEN" || t.state === "CANCELLED") {
+        blocked.add(t.taskId);
+        queue.push(t.taskId);
+      }
+    }
+    while (queue.length > 0) {
+      const cur = queue.shift()!;
+      for (const nextId of dependents.get(cur) ?? []) {
+        if (blocked.has(nextId)) continue;
+        blocked.add(nextId);
+        queue.push(nextId);
+      }
+    }
+    const now = new Date().toISOString();
+    const unsuspended: string[] = [];
+    for (const t of allTasks) {
+      if (t.state === "SUSPENDED_UPSTREAM" && !blocked.has(t.taskId)) {
+        this.db
+          .prepare(
+            "UPDATE aitl_team_tasks SET state = 'PENDING', updated_at = ? WHERE run_id = ? AND task_id = ?",
+          )
+          .run(now, runId, t.taskId);
+        unsuspended.push(t.taskId);
+      }
+    }
+    return unsuspended.sort();
   }
 
   /** Complete snapshot for UI, diagnostics, and Chief summary generation. */
@@ -1737,6 +2314,32 @@ export class AitlBlackboardStore {
         rfcs.filter((r) => r.state === "pending"),
         immunizationRules.filter((r) => r.scope === "REPO_GLOBAL"),
       ),
+      chiefPeakPromptTokens: run.chiefPeakPromptTokens ?? 0,
+      totalInputTokens: run.totalInputTokens ?? 0,
+      totalCachedTokens: run.totalCachedTokens ?? 0,
+      kvCacheHitRate:
+        (run.totalInputTokens ?? 0) > 0
+          ? Number(
+              Math.min(
+                1,
+                (run.totalCachedTokens ?? 0) / (run.totalInputTokens ?? 1),
+              ).toFixed(4),
+            )
+          : 0,
+      retryPrefixReuseRate:
+        (run.retryRewindAttempts ?? 0) > 0
+          ? Number(
+              Math.min(
+                1,
+                (run.retryBifurcationHits ?? 0) /
+                  (run.retryRewindAttempts ?? 1),
+              ).toFixed(4),
+            )
+          : 0,
+      queuedSlotTasks: activeTasks.filter((t) => t.state === "QUEUED_SLOT")
+        .length,
+      l0Escalations: interventions.filter((i) => i.action === "L0_ESCALATION")
+        .length,
     };
 
     return {
@@ -1832,12 +2435,134 @@ function estimateChiefContextTokens(
   return Math.ceil(compact.length / 4);
 }
 
+function manifestCommentPrefix(manifestPath: string): string {
+  const ext = path.extname(manifestPath).toLowerCase();
+  if (
+    ext === ".py" ||
+    ext === ".sh" ||
+    ext === ".rb" ||
+    ext === ".yaml" ||
+    ext === ".yml" ||
+    ext === ".toml" ||
+    ext === ".r"
+  ) {
+    return "#";
+  }
+  return "//";
+}
+
+function normalizePinnedContracts(raw: unknown): Record<string, number> {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
+  const out: Record<string, number> = {};
+  for (const [key, val] of Object.entries(raw as Record<string, unknown>)) {
+    const cid = key.trim();
+    const num = Number(val);
+    if (cid && Number.isSafeInteger(num) && num >= 1) {
+      out[cid] = num;
+    }
+  }
+  return out;
+}
+
+function normalizeUsesFields(raw: unknown): Record<string, string[]> {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
+  const out: Record<string, string[]> = {};
+  for (const [key, val] of Object.entries(raw as Record<string, unknown>)) {
+    const cid = key.trim();
+    if (!cid) continue;
+    if (Array.isArray(val)) {
+      out[cid] = val
+        .map((item) => (typeof item === "string" ? item.trim() : ""))
+        .filter(Boolean);
+    } else if (typeof val === "string" && val.trim()) {
+      out[cid] = [val.trim()];
+    } else {
+      out[cid] = [];
+    }
+  }
+  return out;
+}
+
+function normalizeRuleKey(text: string): string {
+  return text.trim().replace(/\s+/g, " ").toLowerCase();
+}
+
+function normalizeStringList(raw: unknown): string[] {
+  if (typeof raw === "string" && raw.trim()) return [raw.trim()];
+  if (!Array.isArray(raw)) return [];
+  return [
+    ...new Set(
+      raw
+        .map((v) => (typeof v === "string" ? v.trim() : ""))
+        .filter((v) => v.length > 0),
+    ),
+  ];
+}
+
+function normalizeModelRoutes(raw: unknown): AitlModelRoutes | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const rec = raw as Record<string, unknown>;
+  const chief =
+    typeof rec.chief === "string" && rec.chief.trim()
+      ? rec.chief.trim()
+      : undefined;
+  const teamLead =
+    typeof rec.teamLead === "string" && rec.teamLead.trim()
+      ? rec.teamLead.trim()
+      : undefined;
+  const worker =
+    typeof rec.worker === "string" && rec.worker.trim()
+      ? rec.worker.trim()
+      : undefined;
+  if (!chief && !teamLead && !worker) return undefined;
+  return {
+    ...(chief ? { chief } : {}),
+    ...(teamLead ? { teamLead } : {}),
+    ...(worker ? { worker } : {}),
+  };
+}
+
+function normalizeConcurrencyConfig(
+  raw: unknown,
+): AitlConcurrencyConfig | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const rec = raw as Record<string, unknown>;
+  const posInt = (val: unknown): number | undefined => {
+    const n = Number(val);
+    return Number.isFinite(n) && n >= 1 ? Math.floor(n) : undefined;
+  };
+  const maxConcurrentTeams = posInt(rec.maxConcurrentTeams);
+  const maxWorkersPerTeam = posInt(rec.maxWorkersPerTeam);
+  const maxTotalWorkers = posInt(rec.maxTotalWorkers);
+  if (
+    maxConcurrentTeams === undefined &&
+    maxWorkersPerTeam === undefined &&
+    maxTotalWorkers === undefined
+  ) {
+    return undefined;
+  }
+  return {
+    ...(maxConcurrentTeams !== undefined ? { maxConcurrentTeams } : {}),
+    ...(maxWorkersPerTeam !== undefined ? { maxWorkersPerTeam } : {}),
+    ...(maxTotalWorkers !== undefined ? { maxTotalWorkers } : {}),
+  };
+}
+
 function mapRunRow(row: Record<string, unknown>): AitlRun {
+  const modelRoutes = row.model_routes_json
+    ? normalizeModelRoutes(JSON.parse(String(row.model_routes_json)))
+    : undefined;
+  const concurrency = row.concurrency_json
+    ? normalizeConcurrencyConfig(JSON.parse(String(row.concurrency_json)))
+    : undefined;
   return {
     runId: String(row.run_id),
     projectId: String(row.project_id),
     ...(row.root_session_id
       ? { rootSessionId: String(row.root_session_id) }
+      : {}),
+    ...(row.chief_session_id
+      ? { chiefSessionId: String(row.chief_session_id) }
       : {}),
     ...(row.goal_id ? { goalId: String(row.goal_id) } : {}),
     ...(row.report_id ? { reportId: String(row.report_id) } : {}),
@@ -1849,6 +2574,13 @@ function mapRunRow(row: Record<string, unknown>): AitlRun {
     maxRedecomposeDepthD: Number(row.max_redecompose_d),
     poisoningThresholdDStar: Number(row.poisoning_threshold),
     caseInsensitiveFs: Number(row.case_insensitive_fs) === 1,
+    ...(modelRoutes ? { modelRoutes } : {}),
+    ...(concurrency ? { concurrency } : {}),
+    chiefPeakPromptTokens: Number(row.chief_peak_prompt_tokens ?? 0),
+    totalInputTokens: Number(row.total_input_tokens ?? 0),
+    totalCachedTokens: Number(row.total_cached_tokens ?? 0),
+    retryRewindAttempts: Number(row.retry_rewind_attempts ?? 0),
+    retryBifurcationHits: Number(row.retry_bifurcation_hits ?? 0),
     ...(row.hitl_reason ? { hitlReason: String(row.hitl_reason) } : {}),
     createdAt: String(row.created_at),
     updatedAt: String(row.updated_at),
@@ -1913,6 +2645,9 @@ function mapTeamRow(
   row: Record<string, unknown>,
   summary: AitlTeamProgressSummary,
 ): AitlTeam {
+  const forbiddenImportPatterns = row.forbidden_import_patterns_json
+    ? (JSON.parse(String(row.forbidden_import_patterns_json)) as string[])
+    : [];
   return {
     teamId: String(row.team_id),
     runId: String(row.run_id),
@@ -1921,6 +2656,7 @@ function mapTeamRow(
     isolation: String(row.isolation) as AitlIsolationMode,
     territoryGlobs: JSON.parse(String(row.territory_globs_json)) as string[],
     sharedManifests: JSON.parse(String(row.shared_manifests_json)) as string[],
+    ...(forbiddenImportPatterns.length > 0 ? { forbiddenImportPatterns } : {}),
     ...(row.worktree_path ? { worktreePath: String(row.worktree_path) } : {}),
     ...(row.worktree_branch
       ? { worktreeBranch: String(row.worktree_branch) }
@@ -1936,6 +2672,9 @@ function mapTeamRow(
 }
 
 function mapTaskRow(row: Record<string, unknown>): AitlTask {
+  const forbiddenImportPatterns = row.forbidden_import_patterns_json
+    ? (JSON.parse(String(row.forbidden_import_patterns_json)) as string[])
+    : [];
   return {
     taskId: String(row.task_id),
     runId: String(row.run_id),
@@ -1945,6 +2684,7 @@ function mapTaskRow(row: Record<string, unknown>): AitlTask {
     state: String(row.state) as AitlTaskState,
     allowPaths: JSON.parse(String(row.allow_paths_json)) as string[],
     dependsOn: JSON.parse(String(row.depends_on_json)) as string[],
+    ...(forbiddenImportPatterns.length > 0 ? { forbiddenImportPatterns } : {}),
     pinnedContracts: JSON.parse(String(row.pinned_contracts_json)) as Record<
       string,
       number
@@ -1975,6 +2715,9 @@ function mapTaskRow(row: Record<string, unknown>): AitlTask {
     poisoningScore: Number(row.poisoning_score ?? 0),
     ...(row.last_failure_reason
       ? { lastFailureReason: String(row.last_failure_reason) }
+      : {}),
+    ...(row.pending_guidance
+      ? { pendingGuidance: String(row.pending_guidance) }
       : {}),
     ...(row.last_verified_at
       ? { lastVerifiedAt: String(row.last_verified_at) }

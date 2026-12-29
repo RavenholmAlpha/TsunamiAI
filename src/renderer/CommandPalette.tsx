@@ -1,6 +1,7 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import type { Language } from "../shared/contracts";
 import { AppIcon } from "./AppIcons";
+import { isImeComposingKeyEvent } from "./composition";
 import { filterSlashCommands, type SlashCommand } from "./slashCommands";
 import { useModalDialog } from "./ui/primitives";
 
@@ -14,7 +15,7 @@ export function paletteItems(
   query: string,
   sessions: ReadonlyArray<{ id: string; title: string; projectId: string }>,
   language: Language,
-  limit = 12,
+  limit?: number,
 ): PaletteItem[] {
   const q = query.trim().toLowerCase();
   const items: PaletteItem[] = [];
@@ -29,7 +30,7 @@ export function paletteItems(
       label: session.title,
       projectId: session.projectId,
     }));
-  const commands: PaletteItem[] = filterSlashCommands(q)
+  const commands: PaletteItem[] = filterSlashCommands(q, undefined, language)
     .slice()
     .sort((a, b) => {
       // Promote core TSUNAMI Sci commands (/solve, /literature, /compute, /reviews) when browsing
@@ -52,13 +53,20 @@ export function paletteItems(
       label: `/${command.name} · ${command.label[language]}`,
       command,
     }));
-  // Reserve up to half the list for sessions so the many slash commands can
-  // never push every session out of view.
-  const sessionSlots = Math.min(matchedSessions.length, Math.floor(limit / 2));
-  const commandSlots = Math.max(0, limit - items.length - sessionSlots);
-  items.push(...commands.slice(0, commandSlots));
+  if (typeof limit === "number" && limit > 0) {
+    // Reserve up to half the list for sessions when a caller enforces a cap.
+    const sessionSlots = Math.min(
+      matchedSessions.length,
+      Math.floor(limit / 2),
+    );
+    const commandSlots = Math.max(0, limit - items.length - sessionSlots);
+    items.push(...commands.slice(0, commandSlots));
+    items.push(...matchedSessions);
+    return items.slice(0, limit);
+  }
+  items.push(...commands);
   items.push(...matchedSessions);
-  return items.slice(0, limit);
+  return items;
 }
 
 type CommandPaletteProps = {
@@ -82,12 +90,21 @@ function OpenCommandPalette({
   const [query, setQuery] = useState("");
   const [index, setIndex] = useState(0);
   const dialogRef = useModalDialog<HTMLDivElement>(onClose);
+  const activeOptionRef = useRef<HTMLDivElement | null>(null);
   const items = useMemo(
     () => paletteItems(query, sessions, language),
     [query, sessions, language],
   );
   useEffect(() => setIndex(0), [query]);
-  const active = items[Math.min(index, items.length - 1)];
+  const safeIndex = items.length > 0 ? Math.min(index, items.length - 1) : 0;
+  const active = items[safeIndex];
+  const itemIndexMap = useMemo(
+    () => new Map(items.map((item, idx) => [item.id, idx])),
+    [items],
+  );
+  useEffect(() => {
+    activeOptionRef.current?.scrollIntoView({ block: "nearest" });
+  }, [active?.id]);
   const groups = useMemo(() => {
     const zh = language === "zh-CN";
     const sections = [
@@ -135,7 +152,7 @@ function OpenCommandPalette({
             aria-activedescendant={active ? `palette-${active.id}` : undefined}
             placeholder={
               language === "zh-CN"
-                ? "搜索命令或会话…"
+                ? "搜索命令、中文关键词或会话…"
                 : "Search commands and sessions…"
             }
             onChange={(event) => setQuery(event.target.value)}
@@ -149,7 +166,7 @@ function OpenCommandPalette({
                 );
               } else if (
                 event.key === "Enter" &&
-                !event.nativeEvent.isComposing
+                !isImeComposingKeyEvent(event.nativeEvent)
               ) {
                 event.preventDefault();
                 pick(active);
@@ -162,34 +179,40 @@ function OpenCommandPalette({
           {groups.map((group) => (
             <div className="palette-group" key={group.id}>
               <div className="palette-group-label">{group.label}</div>
-              {group.items.map((item) => (
-                <div
-                  key={item.id}
-                  id={`palette-${item.id}`}
-                  role="option"
-                  tabIndex={-1}
-                  aria-selected={item === active}
-                  className={`palette-item${item === active ? " active" : ""}`}
-                  onMouseDown={(event) => {
-                    event.preventDefault();
-                    pick(item);
-                  }}
-                >
-                  <span className="palette-kind" aria-hidden="true">
-                    <AppIcon
-                      name={
-                        item.kind === "session"
-                          ? "chat"
-                          : item.kind === "new-session"
-                            ? "plus"
-                            : "sparkles"
-                      }
-                      size={13}
-                    />
-                  </span>
-                  <span className="truncate">{item.label}</span>
-                </div>
-              ))}
+              {group.items.map((item) => {
+                const isSelected = item === active;
+                const flatIdx = itemIndexMap.get(item.id) ?? 0;
+                return (
+                  <div
+                    key={item.id}
+                    ref={isSelected ? activeOptionRef : undefined}
+                    id={`palette-${item.id}`}
+                    role="option"
+                    tabIndex={-1}
+                    aria-selected={isSelected}
+                    className={`palette-item${isSelected ? " active" : ""}`}
+                    onMouseEnter={() => setIndex(flatIdx)}
+                    onMouseDown={(event) => {
+                      event.preventDefault();
+                      pick(item);
+                    }}
+                  >
+                    <span className="palette-kind" aria-hidden="true">
+                      <AppIcon
+                        name={
+                          item.kind === "session"
+                            ? "chat"
+                            : item.kind === "new-session"
+                              ? "plus"
+                              : "sparkles"
+                        }
+                        size={13}
+                      />
+                    </span>
+                    <span className="truncate">{item.label}</span>
+                  </div>
+                );
+              })}
             </div>
           ))}
           {items.length === 0 && (

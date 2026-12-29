@@ -3,7 +3,7 @@
   One-command Windows x64 NSIS installer packager for TSUNAMI Sci.
   Automatically stages pinned rg.exe / fd.exe, relocatable python-build-standalone
   with the scientific stack (SymPy/SciPy/Matplotlib/LanceDB/PyArrow/PyPDF),
-  Ed25519 update public key, Electron 38 native addons, and builds the NSIS installer.
+  Ed25519 update public key, Electron native addons, and builds the NSIS installer.
 #>
 param(
   [string]$CacheDir = (Join-Path $env:LOCALAPPDATA "tsunami-sci-packaging-cache"),
@@ -27,8 +27,8 @@ if ($sysProxy -and $sysProxy -notlike "https://github.com*") {
   Write-Host "Using Windows system proxy: $sysProxy"
 }
 
-$stDir = Join-Path $CacheDir "search-tools-win32-x64"
-$pyRoot = Join-Path $CacheDir "python-standalone-win32-x64"
+$stDir = Join-Path $CacheDir "search-tools-$RipgrepVersion-$FdVersion-win32-x64"
+$pyRoot = Join-Path $CacheDir "python-$PbsPy-$PbsTag-win32-x64"
 $keyDir = Join-Path $CacheDir "update-keys"
 New-Item -ItemType Directory -Force -Path $stDir, $pyRoot, $keyDir | Out-Null
 
@@ -63,25 +63,40 @@ if (-not (Test-Path (Join-Path $stDir "manifest.json"))) {
 }
 
 Write-Host "==> [2/6] Preparing relocatable Windows x64 Python $PbsPy scientific kernel"
+$kernelProject = Join-Path $RootDir "python\mathskill\pyproject.toml"
+$cachedProject = Join-Path $pyRoot "pyproject.toml"
 $pyExe = Join-Path $pyRoot "python\python.exe"
-if (-not (Test-Path $pyExe)) {
-  $pyArchive = Join-Path $CacheDir "cpython-$PbsPy-win64.tar.gz"
+$pyUpToDate = $false
+if ((Test-Path $pyExe) -and (Test-Path $cachedProject)) {
+  $srcHash = (Get-FileHash $kernelProject -Algorithm SHA256).Hash
+  $dstHash = (Get-FileHash $cachedProject -Algorithm SHA256).Hash
+  $pyUpToDate = ($srcHash -eq $dstHash)
+}
+if (-not $pyUpToDate) {
+  if (Test-Path $pyRoot) { Remove-Item -Recurse -Force $pyRoot }
+  New-Item -ItemType Directory -Force -Path $pyRoot | Out-Null
+  $pyArchive = Join-Path $CacheDir "cpython-$PbsPy-$PbsTag-win64.tar.gz"
   if (-not (Test-Path $pyArchive)) {
     & curl.exe @proxyArgs -fSL --retry 3 -o $pyArchive "https://github.com/astral-sh/python-build-standalone/releases/download/$PbsTag/cpython-$PbsPy+$PbsTag-x86_64-pc-windows-msvc-install_only_stripped.tar.gz"
     if ($LASTEXITCODE -ne 0) { throw "python-build-standalone download failed" }
   }
   tar.exe -xzf $pyArchive -C $pyRoot
   if ($LASTEXITCODE -ne 0) { throw "tar extract failed" }
-  & $pyExe -m pip install --no-warn-script-location --upgrade pip
-  & $pyExe -m pip install --no-warn-script-location "lancedb>=0.41,<0.42" "sympy>=1.14,<1.15" "scipy>=1.17,<1.19" "matplotlib>=3.9,<4" "pypdf>=6,<7" "filelock>=3,<5" "PyYAML>=6,<7"
+  $reqFile = Join-Path $pyRoot "requirements.txt"
+  & $pyExe -I -c "import pathlib, sys, tomllib; pathlib.Path(sys.argv[2]).write_text('\n'.join(tomllib.load(open(sys.argv[1], 'rb'))['project']['dependencies']) + '\n', encoding='utf-8')" $kernelProject $reqFile
+  if ($LASTEXITCODE -ne 0) { throw "Failed to parse dependencies from python/mathskill/pyproject.toml" }
+  # -I: packages in the user's home folder must not leak into the bundled app.
+  & $pyExe -I -m pip install --no-cache-dir --no-warn-script-location --only-binary=:all: -r $reqFile
   if ($LASTEXITCODE -ne 0) { throw "pip install scientific stack failed" }
-  & $pyExe -m pip cache purge
+  Copy-Item $kernelProject $cachedProject -Force
 }
 
-Write-Host "==> [3/6] Staging Ed25519 update public key & ensuring Engine build"
+Write-Host "==> [3/6] Fetching upstreams, Playwright headless shell, update key & Engine build"
 if (-not $env:TSUNAMI_UPDATE_PUBLIC_KEY_FILE) {
   $env:TSUNAMI_ALLOW_MISSING_UPDATE_KEY = "1"
 }
+node scripts/fetch-upstream.mjs --build; if ($LASTEXITCODE -ne 0) { throw "fetch-upstream failed" }
+npx.cmd playwright install --only-shell chromium; if ($LASTEXITCODE -ne 0) { throw "playwright install failed" }
 if (-not (Test-Path (Join-Path $RootDir "engine\packages\coding-agent\dist\bundle\rpc-entry.js"))) {
   npm.cmd --prefix engine ci --ignore-scripts; if ($LASTEXITCODE -ne 0) { throw "engine npm ci failed" }
   npm.cmd --prefix engine run build:offline; if ($LASTEXITCODE -ne 0) { throw "engine build:offline failed" }
@@ -98,7 +113,7 @@ npm.cmd run build:python; if ($LASTEXITCODE -ne 0) { throw "build:python failed"
 npm.cmd run build:update-key; if ($LASTEXITCODE -ne 0) { throw "build:update-key failed" }
 
 if (-not $SkipRebuildNative) {
-  Write-Host "==> [5/6] Rebuilding Electron 38 native addons & building app"
+  Write-Host "==> [5/6] Rebuilding Electron native addons & building app"
   npm.cmd run rebuild:electron; if ($LASTEXITCODE -ne 0) { throw "rebuild:electron failed" }
 }
 npm.cmd run build; if ($LASTEXITCODE -ne 0) { throw "npm run build failed" }

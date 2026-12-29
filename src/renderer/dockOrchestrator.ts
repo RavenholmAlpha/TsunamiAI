@@ -127,7 +127,9 @@ export function resolveDockReveal(
   ) {
     return null;
   }
+  const isAitlEvent = event.type.startsWith("aitl.");
   if (
+    !isAitlEvent &&
     event.sessionId &&
     context.activeSessionId &&
     event.sessionId !== context.activeSessionId
@@ -562,6 +564,45 @@ export function resolveDockReveal(
   }
 
   return null;
+}
+
+export const DOCK_MANUAL_INTERACTION_COOLDOWN_MS = 30_000;
+
+/**
+ * Decide whether an automated tool event should proactively switch/open the
+ * RightDock panel or stay non-disruptive (rail badge pulse + clickable toast).
+ *
+ * - Always opens when the dock is closed (and `autoFollowTools` is on).
+ * - Always updates focus hints when the matching panel is already open.
+ * - While the user is actively viewing/interacting with another panel (within
+ *   the interaction cooldown), never yanks focus away; the caller pulses the
+ *   rail badge and shows a non-disruptive toast with a View button instead.
+ */
+export function shouldAutoSwitchDockPanel({
+  decision,
+  autoFollowTools,
+  currentPanel,
+  lastManualInteractionAt,
+  now = Date.now(),
+  cooldownMs = DOCK_MANUAL_INTERACTION_COOLDOWN_MS,
+}: {
+  decision: DockRevealDecision;
+  autoFollowTools: boolean;
+  currentPanel: DockPanelId | undefined;
+  lastManualInteractionAt: number;
+  now?: number;
+  cooldownMs?: number;
+}): boolean {
+  if (!decision.autoOpen || !autoFollowTools) return false;
+  if (!currentPanel) return true;
+  if (currentPanel === decision.panel) return true;
+  if (
+    lastManualInteractionAt > 0 &&
+    now - lastManualInteractionAt < cooldownMs
+  ) {
+    return false;
+  }
+  return true;
 }
 
 export function formatRevealReason(

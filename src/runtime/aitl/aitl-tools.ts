@@ -1,12 +1,12 @@
 import type {
-  AitlContractSpec,
   AitlImmunizationScope,
   AitlRoleName,
   AitlTier,
-  AitlWitness,
 } from "../../shared/aitl-contracts.js";
 import type { McpAgentToolProvider } from "../mcp-tool-source.js";
+import { normalizeContractSpec } from "./contracts-compiler.js";
 import type { AitlSupervisorService } from "./supervisor.js";
+import { normalizeWitnessInput } from "./witness-verifier.js";
 
 /**
  * Tier-Restricted AITL Blackboard Tool Provider (Strict Depth 0 / 1 / 2 RBAC).
@@ -61,11 +61,258 @@ function optStr(
 function strArr(value: unknown): string[] {
   if (typeof value === "string" && value.trim()) return [value.trim()];
   return Array.isArray(value)
-    ? value.filter(
-        (v): v is string => typeof v === "string" && v.trim().length > 0,
-      )
+    ? value
+        .map((v) => (typeof v === "string" ? v.trim() : ""))
+        .filter((v) => v.length > 0)
     : [];
 }
+
+function parseJsonIfString(value: unknown): unknown {
+  if (typeof value !== "string") return value;
+  const trimmed = value.trim();
+  if (!trimmed) return value;
+  if (
+    (trimmed.startsWith("{") && trimmed.endsWith("}")) ||
+    (trimmed.startsWith("[") && trimmed.endsWith("]"))
+  ) {
+    try {
+      return JSON.parse(trimmed);
+    } catch {
+      return value;
+    }
+  }
+  return value;
+}
+
+function normalizePinnedContractsArg(
+  raw: unknown,
+  supervisor: AitlSupervisorService,
+  runId: string,
+): Record<string, number> {
+  const parsed = parseJsonIfString(raw);
+  const out: Record<string, number> = {};
+  if (typeof parsed === "string" && parsed.trim()) {
+    const cid = parsed.trim();
+    out[cid] = supervisor.store.getContract(runId, cid)?.version ?? 1;
+    return out;
+  }
+  if (Array.isArray(parsed)) {
+    for (const item of parsed) {
+      if (typeof item === "string" && item.trim()) {
+        const cid = item.trim();
+        out[cid] = supervisor.store.getContract(runId, cid)?.version ?? 1;
+      } else if (item && typeof item === "object" && !Array.isArray(item)) {
+        const rec = item as Record<string, unknown>;
+        const cid = String(
+          rec.contractId ?? rec.contract_id ?? rec.id ?? "",
+        ).trim();
+        if (!cid) continue;
+        const ver = Number(rec.version);
+        out[cid] =
+          Number.isSafeInteger(ver) && ver >= 1
+            ? ver
+            : (supervisor.store.getContract(runId, cid)?.version ?? 1);
+      }
+    }
+    return out;
+  }
+  if (parsed && typeof parsed === "object") {
+    for (const [key, val] of Object.entries(
+      parsed as Record<string, unknown>,
+    )) {
+      const cid = key.trim();
+      if (!cid) continue;
+      const ver = Number(val);
+      out[cid] =
+        Number.isSafeInteger(ver) && ver >= 1
+          ? ver
+          : (supervisor.store.getContract(runId, cid)?.version ?? 1);
+    }
+  }
+  return out;
+}
+
+function normalizeUsesFieldsArg(raw: unknown): Record<string, string[]> {
+  const parsed = parseJsonIfString(raw);
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    return {};
+  }
+  const out: Record<string, string[]> = {};
+  for (const [key, val] of Object.entries(parsed as Record<string, unknown>)) {
+    const cid = key.trim();
+    if (!cid) continue;
+    out[cid] = strArr(parseJsonIfString(val));
+  }
+  return out;
+}
+
+const VALID_IMMUNIZATION_SCOPES = new Set<AitlImmunizationScope>([
+  "TASK_LOCAL",
+  "TEAM_INVARIANT",
+  "REPO_GLOBAL",
+]);
+
+const CONTRACT_SPEC_JSON_SCHEMA = {
+  type: "object",
+  description:
+    "Contract spec. Include domain ('code' | 'sci'), schemaText (human-readable summary), plus code fields (requiredFields, optionalFields, fieldTypes, exports, endpoints) or sciSpec ({ metricSignature, fourierConvention, variableDomains, symbols: { sym: { dimension, unit, domain } }, dimensionalEquations: [{ name, expression, expectedDimension }], asymptoticLimits: [{ expression, variable, point, expected, tolerance }], identities: [{ lhs, rhs, domain }], surrogateExpression, referenceAnchors }).",
+  properties: {
+    domain: { type: "string", enum: ["code", "sci"] },
+    schemaText: { type: "string" },
+    requiredFields: { type: "array", items: { type: "string" } },
+    optionalFields: { type: "array", items: { type: "string" } },
+    fieldTypes: {
+      type: "object",
+      additionalProperties: { type: "string" },
+    },
+    exports: { type: "array", items: { type: "string" } },
+    endpoints: {
+      type: "array",
+      items: {
+        type: "object",
+        properties: {
+          method: { type: "string" },
+          path: { type: "string" },
+          requestFields: { type: "array", items: { type: "string" } },
+          responseFields: { type: "array", items: { type: "string" } },
+        },
+        required: ["method", "path"],
+      },
+    },
+    sciSpec: {
+      type: "object",
+      properties: {
+        metricSignature: { type: "string" },
+        fourierConvention: { type: "string" },
+        variableDomains: {
+          type: "object",
+          additionalProperties: { type: "string" },
+        },
+        symbols: {
+          type: "object",
+          additionalProperties: {
+            type: "object",
+            properties: {
+              dimension: { type: "string" },
+              unit: { type: "string" },
+              domain: { type: "string" },
+              description: { type: "string" },
+            },
+          },
+        },
+        dimensionalEquations: {
+          type: "array",
+          items: {
+            type: "object",
+            properties: {
+              name: { type: "string" },
+              expression: { type: "string" },
+              expectedDimension: { type: "string" },
+            },
+            required: ["name", "expression", "expectedDimension"],
+          },
+        },
+        asymptoticLimits: {
+          type: "array",
+          items: {
+            type: "object",
+            properties: {
+              expression: { type: "string" },
+              variable: { type: "string" },
+              point: { type: "string" },
+              expected: { type: "string" },
+              tolerance: { type: "number" },
+            },
+            required: ["expression", "variable", "point", "expected"],
+          },
+        },
+        identities: {
+          type: "array",
+          items: {
+            type: "object",
+            properties: {
+              lhs: { type: "string" },
+              rhs: { type: "string" },
+              domain: { type: "string" },
+            },
+            required: ["lhs", "rhs"],
+          },
+        },
+        surrogateExpression: { type: "string" },
+        referenceAnchors: { type: "array", items: { type: "string" } },
+      },
+    },
+  },
+};
+
+const PINNED_CONTRACTS_JSON_SCHEMA = {
+  type: "object",
+  description:
+    'Map of contractId -> pinned positive integer version, e.g. { "AuthDTO": 1 }.',
+  additionalProperties: { type: "integer" },
+};
+
+const USES_FIELDS_JSON_SCHEMA = {
+  type: "object",
+  description:
+    'Map of contractId -> array of field/symbol names consumed by this task, e.g. { "AuthDTO": ["token", "userId"] }.',
+  additionalProperties: {
+    type: "array",
+    items: { type: "string" },
+  },
+};
+
+const WITNESS_JSON_SCHEMA = {
+  type: "object",
+  description:
+    "Structured L1 counterexample witness verified deterministically by Host (FPR_L1 = 0).",
+  properties: {
+    type: {
+      type: "string",
+      enum: [
+        "CONTRACT_AST_CLASH",
+        "LAYER_IMPORT_VIOLATION",
+        "ACTION_ERROR_CYCLE",
+      ],
+    },
+    targetPath: {
+      type: "string",
+      description:
+        "Workspace-relative path to the file exhibiting the violation (required for CONTRACT_AST_CLASH and LAYER_IMPORT_VIOLATION).",
+    },
+    contractId: { type: "string" },
+    symbolOrField: { type: "string" },
+    expected: { type: "string" },
+    observed: { type: "string" },
+    forbiddenImport: { type: "string" },
+    unverifiedCitationId: { type: "string" },
+    errorFingerprints: { type: "array", items: { type: "string" } },
+    summary: { type: "string" },
+  },
+  required: ["type", "summary"],
+};
+
+const REDECOMPOSE_CHILDREN_JSON_SCHEMA = {
+  type: "array",
+  description:
+    "Replacement child subtasks replacing the circuit-broken parent task.",
+  items: {
+    type: "object",
+    properties: {
+      task_id: { type: "string" },
+      title: { type: "string" },
+      prompt: { type: "string" },
+      allow_paths: { type: "array", items: { type: "string" } },
+      depends_on: { type: "array", items: { type: "string" } },
+      forbidden_import_patterns: { type: "array", items: { type: "string" } },
+      pinned_contracts: PINNED_CONTRACTS_JSON_SCHEMA,
+      uses_fields: USES_FIELDS_JSON_SCHEMA,
+      verify_cmd: { type: "string" },
+      verify_sci_contracts: { type: "array", items: { type: "string" } },
+    },
+    required: ["title", "prompt", "allow_paths"],
+  },
+};
 
 function reply(payload: unknown) {
   return {
@@ -109,67 +356,7 @@ export function createAitlToolProvider(
                 contract_id: { type: "string" },
                 producer_team: { type: "string" },
                 consumer_teams: { type: "array", items: { type: "string" } },
-                spec: {
-                  type: "object",
-                  description:
-                    "Contract spec. Include domain ('code' | 'sci'), schemaText (human-readable summary), plus code fields (requiredFields, optionalFields, fieldTypes, exports) or sciSpec ({ metricSignature, fourierConvention, symbols: { sym: { dimension, unit, domain } }, dimensionalEquations: [{ name, expression, expectedDimension }], asymptoticLimits: [{ expression, variable, point, expected }], identities: [{ lhs, rhs }], surrogateExpression }).",
-                  properties: {
-                    domain: { type: "string", enum: ["code", "sci"] },
-                    schemaText: { type: "string" },
-                    requiredFields: {
-                      type: "array",
-                      items: { type: "string" },
-                    },
-                    optionalFields: {
-                      type: "array",
-                      items: { type: "string" },
-                    },
-                    fieldTypes: { type: "object" },
-                    exports: { type: "array", items: { type: "string" } },
-                    sciSpec: {
-                      type: "object",
-                      properties: {
-                        metricSignature: { type: "string" },
-                        fourierConvention: { type: "string" },
-                        symbols: { type: "object" },
-                        dimensionalEquations: {
-                          type: "array",
-                          items: {
-                            type: "object",
-                            properties: {
-                              name: { type: "string" },
-                              expression: { type: "string" },
-                              expectedDimension: { type: "string" },
-                            },
-                          },
-                        },
-                        asymptoticLimits: {
-                          type: "array",
-                          items: {
-                            type: "object",
-                            properties: {
-                              expression: { type: "string" },
-                              variable: { type: "string" },
-                              point: { type: "string" },
-                              expected: { type: "string" },
-                            },
-                          },
-                        },
-                        identities: {
-                          type: "array",
-                          items: {
-                            type: "object",
-                            properties: {
-                              lhs: { type: "string" },
-                              rhs: { type: "string" },
-                            },
-                          },
-                        },
-                        surrogateExpression: { type: "string" },
-                      },
-                    },
-                  },
-                },
+                spec: CONTRACT_SPEC_JSON_SCHEMA,
                 rfc_id: { type: "string" },
               },
               required: ["action"],
@@ -198,6 +385,12 @@ export function createAitlToolProvider(
                 instructions: { type: "string" },
                 territory_globs: { type: "array", items: { type: "string" } },
                 shared_manifests: { type: "array", items: { type: "string" } },
+                forbidden_import_patterns: {
+                  type: "array",
+                  items: { type: "string" },
+                  description:
+                    "Cross-layer import prefixes forbidden in this team's files (enforced by L1 LAYER_IMPORT_VIOLATION verifier).",
+                },
                 isolation: {
                   type: "string",
                   enum: ["leased", "team-worktree"],
@@ -218,7 +411,7 @@ export function createAitlToolProvider(
                   enum: ["list", "redecompose", "request_hitl"],
                 },
                 task_id: { type: "string" },
-                children: { type: "array", items: { type: "object" } },
+                children: REDECOMPOSE_CHILDREN_JSON_SCHEMA,
                 reason: { type: "string" },
               },
               required: ["action"],
@@ -250,8 +443,12 @@ export function createAitlToolProvider(
                 prompt: { type: "string" },
                 allow_paths: { type: "array", items: { type: "string" } },
                 depends_on: { type: "array", items: { type: "string" } },
-                pinned_contracts: { type: "object" },
-                uses_fields: { type: "object" },
+                forbidden_import_patterns: {
+                  type: "array",
+                  items: { type: "string" },
+                },
+                pinned_contracts: PINNED_CONTRACTS_JSON_SCHEMA,
+                uses_fields: USES_FIELDS_JSON_SCHEMA,
                 verify_cmd: { type: "string" },
                 verify_sci_contracts: {
                   type: "array",
@@ -279,7 +476,7 @@ export function createAitlToolProvider(
                   enum: ["dispatch", "get_diff", "preempt", "verify_submit"],
                 },
                 task_id: { type: "string" },
-                witness: { type: "object" },
+                witness: WITNESS_JSON_SCHEMA,
                 fix_guidance: { type: "string" },
                 summary: { type: "string" },
               },
@@ -297,7 +494,7 @@ export function createAitlToolProvider(
                 contract_id: { type: "string" },
                 base_version: { type: "number" },
                 reason: { type: "string" },
-                proposed_spec: { type: "object" },
+                proposed_spec: CONTRACT_SPEC_JSON_SCHEMA,
                 rfc_id: { type: "string" },
               },
               required: ["action"],
@@ -365,10 +562,15 @@ export function createAitlToolProvider(
           return reply(c);
         }
         if (action === "publish") {
-          const spec = args.spec as AitlContractSpec | undefined;
-          if (!spec || typeof spec !== "object") {
+          const parsedSpec = parseJsonIfString(args.spec);
+          if (
+            !parsedSpec ||
+            (typeof parsedSpec !== "object" && typeof parsedSpec !== "string")
+          ) {
             throw new Error("spec object is required");
           }
+          const run = supervisor.store.getRun(binding.runId);
+          const spec = normalizeContractSpec(parsedSpec, run?.domain ?? "code");
           const published = supervisor.publishContract({
             runId: binding.runId,
             contractId: reqStr(args, "contract_id"),
@@ -379,9 +581,16 @@ export function createAitlToolProvider(
           return reply(published);
         }
         if (action === "approve_rfc" || action === "reject_rfc") {
+          const rfcId = reqStr(args, "rfc_id");
+          const rfc = supervisor.store.getRfc(rfcId);
+          if (!rfc || rfc.runId !== binding.runId) {
+            throw new Error(
+              `RFC '${rfcId}' does not belong to run ${binding.runId}`,
+            );
+          }
           return reply(
             await supervisor.decideRfc({
-              rfcId: reqStr(args, "rfc_id"),
+              rfcId,
               approve: action === "approve_rfc",
             }),
           );
@@ -395,12 +604,17 @@ export function createAitlToolProvider(
           return reply(supervisor.store.buildChiefDigest(binding.runId));
         }
         if (action === "create") {
+          const forbiddenRaw =
+            args.forbidden_import_patterns ?? args.forbiddenImportPatterns;
           const team = await supervisor.createTeam({
             runId: binding.runId,
             teamId: optStr(args, "team_id"),
             name: reqStr(args, "name"),
             territoryGlobs: strArr(args.territory_globs),
             sharedManifests: strArr(args.shared_manifests),
+            ...(forbiddenRaw !== undefined
+              ? { forbiddenImportPatterns: strArr(forbiddenRaw) }
+              : {}),
             isolation:
               args.isolation === "team-worktree" ? "team-worktree" : "leased",
           });
@@ -417,7 +631,7 @@ export function createAitlToolProvider(
         }
         if (action === "pause" || action === "resume") {
           return reply(
-            supervisor.store.updateTeamStatus(
+            supervisor.setTeamStatus(
               binding.runId,
               reqStr(args, "team_id"),
               action === "pause" ? "paused" : "active",
@@ -433,17 +647,57 @@ export function createAitlToolProvider(
           return reply(supervisor.store.buildChiefDigest(binding.runId));
         }
         if (action === "redecompose") {
-          const rawChildren = Array.isArray(args.children)
-            ? (args.children as Array<Record<string, unknown>>)
-            : [];
-          const children = rawChildren.map((c) => ({
-            taskId: optStr(c, "task_id"),
-            title: reqStr(c, "title"),
-            prompt: reqStr(c, "prompt"),
-            allowPaths: strArr(c.allow_paths),
-            dependsOn: strArr(c.depends_on),
-            verifyCmd: optStr(c, "verify_cmd"),
-          }));
+          const parsedChildren = parseJsonIfString(args.children);
+          if (!Array.isArray(parsedChildren) || parsedChildren.length === 0) {
+            throw new Error(
+              "children must be a non-empty array of subtask objects",
+            );
+          }
+          const children = parsedChildren.map((rawChild, idx) => {
+            if (
+              !rawChild ||
+              typeof rawChild !== "object" ||
+              Array.isArray(rawChild)
+            ) {
+              throw new Error(
+                `children[${idx}] must be an object with title, prompt, and allow_paths`,
+              );
+            }
+            const c = rawChild as Record<string, unknown>;
+            const pinnedRaw = c.pinned_contracts ?? c.pinnedContracts;
+            const usesRaw = c.uses_fields ?? c.usesFields;
+            return {
+              taskId: optStr(c, "task_id") ?? optStr(c, "taskId"),
+              title: reqStr(c, "title"),
+              prompt: reqStr(c, "prompt"),
+              allowPaths: strArr(c.allow_paths ?? c.allowPaths),
+              dependsOn: strArr(c.depends_on ?? c.dependsOn),
+              ...(c.forbidden_import_patterns !== undefined ||
+              c.forbiddenImportPatterns !== undefined
+                ? {
+                    forbiddenImportPatterns: strArr(
+                      c.forbidden_import_patterns ?? c.forbiddenImportPatterns,
+                    ),
+                  }
+                : {}),
+              ...(pinnedRaw !== undefined
+                ? {
+                    pinnedContracts: normalizePinnedContractsArg(
+                      pinnedRaw,
+                      supervisor,
+                      binding.runId,
+                    ),
+                  }
+                : {}),
+              ...(usesRaw !== undefined
+                ? { usesFields: normalizeUsesFieldsArg(usesRaw) }
+                : {}),
+              verifyCmd: optStr(c, "verify_cmd") ?? optStr(c, "verifyCmd"),
+              verifySciContracts: strArr(
+                c.verify_sci_contracts ?? c.verifySciContracts,
+              ),
+            };
+          });
           return reply(
             supervisor.redecomposeTask({
               runId: binding.runId,
@@ -484,30 +738,40 @@ export function createAitlToolProvider(
           });
         }
         if (action === "create_task") {
-          const task = supervisor.store.createTask({
+          const task = supervisor.createTask({
             runId: binding.runId,
             teamId,
-            taskId: optStr(args, "task_id"),
+            taskId: optStr(args, "task_id") ?? optStr(args, "taskId"),
             title: reqStr(args, "title"),
             prompt: reqStr(args, "prompt"),
-            allowPaths: strArr(args.allow_paths),
-            dependsOn: strArr(args.depends_on),
-            pinnedContracts:
-              args.pinned_contracts && typeof args.pinned_contracts === "object"
-                ? (args.pinned_contracts as Record<string, number>)
-                : {},
-            usesFields:
-              args.uses_fields && typeof args.uses_fields === "object"
-                ? (args.uses_fields as Record<string, string[]>)
-                : {},
-            verifyCmd: optStr(args, "verify_cmd"),
-            verifySciContracts: strArr(args.verify_sci_contracts),
+            allowPaths: strArr(args.allow_paths ?? args.allowPaths),
+            dependsOn: strArr(args.depends_on ?? args.dependsOn),
+            forbiddenImportPatterns: strArr(
+              args.forbidden_import_patterns ?? args.forbiddenImportPatterns,
+            ),
+            pinnedContracts: normalizePinnedContractsArg(
+              args.pinned_contracts ?? args.pinnedContracts,
+              supervisor,
+              binding.runId,
+            ),
+            usesFields: normalizeUsesFieldsArg(
+              args.uses_fields ?? args.usesFields,
+            ),
+            verifyCmd: optStr(args, "verify_cmd") ?? optStr(args, "verifyCmd"),
+            verifySciContracts: strArr(
+              args.verify_sci_contracts ?? args.verifySciContracts,
+            ),
           });
           return reply(task);
         }
         if (action === "add_immunization") {
-          const scope = (optStr(args, "scope") ??
-            "TEAM_INVARIANT") as AitlImmunizationScope;
+          const rawScope = optStr(args, "scope") as
+            | AitlImmunizationScope
+            | undefined;
+          const scope: AitlImmunizationScope =
+            rawScope && VALID_IMMUNIZATION_SCOPES.has(rawScope)
+              ? rawScope
+              : "TEAM_INVARIANT";
           return reply(
             supervisor.addImmunizationRule({
               runId: binding.runId,
@@ -540,12 +804,9 @@ export function createAitlToolProvider(
           );
         }
         if (action === "preempt") {
-          const witness = args.witness as AitlWitness | undefined;
-          if (!witness || typeof witness !== "object") {
-            throw new Error(
-              "AITL_L1_WITNESS_REQUIRED: L1 preemption requires a typed witness object",
-            );
-          }
+          const witness = normalizeWitnessInput(
+            parseJsonIfString(args.witness),
+          );
           return reply(
             await supervisor.submitL1Preemption({
               runId: binding.runId,
@@ -573,27 +834,46 @@ export function createAitlToolProvider(
         const action = reqStr(args, "action");
         if (action === "status") {
           const rfcId = optStr(args, "rfc_id");
-          return reply(
-            rfcId
-              ? supervisor.store.getRfc(rfcId)
-              : supervisor.store.listRfcs(binding.runId),
-          );
+          if (rfcId) {
+            const rfc = supervisor.store.getRfc(rfcId);
+            if (!rfc || rfc.runId !== binding.runId) {
+              throw new Error(
+                `RFC '${rfcId}' does not belong to run ${binding.runId}`,
+              );
+            }
+            return reply(rfc);
+          }
+          return reply(supervisor.store.listRfcs(binding.runId));
         }
         if (action === "propose") {
-          const proposedSpec = args.proposed_spec as
-            | AitlContractSpec
-            | undefined;
-          if (!proposedSpec || typeof proposedSpec !== "object") {
+          const contractId = reqStr(args, "contract_id");
+          const parsedProposed = parseJsonIfString(
+            args.proposed_spec ?? args.proposedSpec,
+          );
+          if (
+            !parsedProposed ||
+            (typeof parsedProposed !== "object" &&
+              typeof parsedProposed !== "string")
+          ) {
             throw new Error("proposed_spec object is required");
           }
-          const baseVersion = Number(args.base_version);
+          const current = supervisor.store.getContract(
+            binding.runId,
+            contractId,
+          );
+          const run = supervisor.store.getRun(binding.runId);
+          const proposedSpec = normalizeContractSpec(
+            parsedProposed,
+            current?.domain ?? run?.domain ?? "code",
+          );
+          const baseVersion = Number(args.base_version ?? args.baseVersion);
           if (!Number.isSafeInteger(baseVersion) || baseVersion < 1) {
             throw new Error("base_version must be a positive integer");
           }
           return reply(
             supervisor.proposeContractRfc({
               runId: binding.runId,
-              contractId: reqStr(args, "contract_id"),
+              contractId,
               proposerTeam: teamId,
               baseVersion,
               reason: reqStr(args, "reason"),
@@ -668,7 +948,7 @@ export function createAitlToolProvider(
           const task = supervisor.store.getTask(binding.runId, taskId);
           const attempt = task?.attempt ?? binding.attempt ?? 1;
           return reply(
-            supervisor.store.bufferManifestIntent({
+            supervisor.registerManifestIntent({
               runId: binding.runId,
               teamId,
               taskId,

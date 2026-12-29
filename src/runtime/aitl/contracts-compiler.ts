@@ -614,6 +614,183 @@ export interface CompiledDualTwins {
   auditArtifactPath?: string;
 }
 
+const MATHSKILL_RESERVED_NAMES = new Set([
+  "pi",
+  "E",
+  "EulerGamma",
+  "I",
+  "oo",
+  "zoo",
+  "nan",
+  "True",
+  "False",
+  "None",
+  // Elementary & special functions in mathskill expressions.py
+  "sin",
+  "cos",
+  "tan",
+  "cot",
+  "sec",
+  "csc",
+  "asin",
+  "acos",
+  "atan",
+  "atan2",
+  "sinh",
+  "cosh",
+  "tanh",
+  "asinh",
+  "acosh",
+  "atanh",
+  "exp",
+  "log",
+  "ln",
+  "sqrt",
+  "Abs",
+  "abs",
+  "sign",
+  "re",
+  "im",
+  "conjugate",
+  "conj",
+  "arg",
+  "besselj",
+  "bessely",
+  "besseli",
+  "besselk",
+  "hankel1",
+  "hankel2",
+  "jn",
+  "yn",
+  "airyai",
+  "airybi",
+  "airyaiprime",
+  "airybiprime",
+  "laguerre",
+  "assoc_laguerre",
+  "hermite",
+  "legendre",
+  "assoc_legendre",
+  "chebyshevt",
+  "chebyshevu",
+  "gegenbauer",
+  "jacobi",
+  "sph_harm",
+  "lg_mode_radial",
+  "gamma",
+  "loggamma",
+  "digamma",
+  "polygamma",
+  "beta",
+  "erf",
+  "erfc",
+  "erfi",
+  "fresnels",
+  "fresnelc",
+  "Si",
+  "Ci",
+  "Ei",
+  "li",
+  "hyper1f1",
+  "hyper2f1",
+  "Heaviside",
+  "DiracDelta",
+  "KroneckerDelta",
+  "factorial",
+  "binomial",
+  "zeta",
+  "polylog",
+]);
+
+const SI_BASE_OR_ALIAS_RE =
+  /\b(?:M|L|T|I|Theta|N|J|velocity|acceleration|force|power|pressure|frequency|charge|voltage|electric_field|magnetic_field|kg|m|s|A|K|mol)\b/;
+const NATURAL_DIM_RE = /\b(?:E|GeV|MeV|eV|cross_section)\b/;
+
+function inferSymbolAssumptions(
+  spec?: AitlSciSymbolSpec,
+  extraDomain?: string,
+): Record<string, boolean> {
+  const combined = `${spec?.domain ?? ""} ${extraDomain ?? ""}`
+    .trim()
+    .toLowerCase();
+  if (!combined) return { real: true };
+  if (combined.includes("complex")) return { complex: true };
+  const out: Record<string, boolean> = { real: true };
+  if (
+    combined.includes("positive") ||
+    /(?:^|[\s,(])>\s*0\b/.test(combined) ||
+    combined.includes("(0,")
+  ) {
+    out.positive = true;
+  } else if (
+    combined.includes("nonnegative") ||
+    combined.includes(">= 0") ||
+    combined.includes("[0,")
+  ) {
+    out.nonnegative = true;
+  } else if (
+    combined.includes("negative") ||
+    /(?:^|[\s,(])<\s*0\b/.test(combined) ||
+    combined.includes(", 0)")
+  ) {
+    out.negative = true;
+  }
+  if (combined.includes("nonzero") || combined.includes("!= 0")) {
+    out.nonzero = true;
+  }
+  if (/\b(?:integer|int)\b/.test(combined)) {
+    out.integer = true;
+  } else if (combined.includes("rational")) {
+    out.rational = true;
+  }
+  return out;
+}
+
+function buildMathskillSymbols(
+  declaredSymbols: Record<string, AitlSciSymbolSpec> | undefined,
+  variableDomains: Record<string, string> | undefined,
+  expressions: readonly string[],
+  fallbackDomain?: string,
+): Record<string, Record<string, boolean>> {
+  const out: Record<string, Record<string, boolean>> = {};
+  for (const [name, spec] of Object.entries(declaredSymbols ?? {})) {
+    if (!/^[A-Za-z][A-Za-z0-9_]{0,63}$/.test(name)) continue;
+    if (MATHSKILL_RESERVED_NAMES.has(name)) continue;
+    out[name] = inferSymbolAssumptions(
+      spec,
+      variableDomains?.[name] ?? fallbackDomain,
+    );
+  }
+  // Auto-declare any free identifier symbols referenced in expressions so
+  // SymPy equivalence / limit never crashes on undeclared dummy variables (e.g. `x`).
+  const identRe = /\b([A-Za-z][A-Za-z0-9_]{0,63})\b/g;
+  for (const expr of expressions) {
+    if (!expr) continue;
+    for (const match of expr.matchAll(identRe)) {
+      const name = match[1]!;
+      const endIdx = (match.index ?? 0) + name.length;
+      const nextChar = expr.slice(endIdx).trimStart()[0];
+      if (nextChar === "(") continue; // function call, not scalar symbol
+      if (MATHSKILL_RESERVED_NAMES.has(name) || name in out) continue;
+      out[name] = inferSymbolAssumptions(
+        undefined,
+        variableDomains?.[name] ?? fallbackDomain,
+      );
+    }
+  }
+  return out;
+}
+
+function detectDimensionalUnitSystem(
+  symbolDims: Record<string, string>,
+  expectedDim: string,
+): "si" | "natural" | "auto" {
+  const allVals = [...Object.values(symbolDims), expectedDim];
+  if (allVals.some((val) => SI_BASE_OR_ALIAS_RE.test(val))) return "si";
+  if (allVals.some((val) => NATURAL_DIM_RE.test(val))) return "natural";
+  return "auto";
+}
+
 function safeFileSegment(value: unknown, fallback = "item"): string {
   const cleaned = String(value ?? "")
     .trim()
@@ -679,6 +856,9 @@ export function compileDualTwins(
     mockCode = [
       `# Auto-compiled AITL Sci Dual Twin (Mock_c) for ${contract.contractId}@v${contract.version}`,
       `# Metric: ${sci.metricSignature ?? "unspecified"} | Fourier: ${sci.fourierConvention ?? "unspecified"}`,
+      `import ast`,
+      `import math`,
+      ``,
       `CONTRACT_ID = ${JSON.stringify(contract.contractId)}`,
       `CONTRACT_VERSION = ${contract.version}`,
       `METRIC_SIGNATURE = ${JSON.stringify(sci.metricSignature ?? null)}`,
@@ -687,16 +867,84 @@ export function compileDualTwins(
       `VARIABLE_DOMAINS = ${JSON.stringify(sci.variableDomains ?? {}, null, 2)}`,
       `SURROGATE_EXPR = ${JSON.stringify(surrogateExpr)}`,
       ``,
+      `_SAFE_FUNCS = {`,
+      `    "sin": math.sin, "cos": math.cos, "tan": math.tan,`,
+      `    "asin": math.asin, "acos": math.acos, "atan": math.atan,`,
+      `    "sinh": math.sinh, "cosh": math.cosh, "tanh": math.tanh,`,
+      `    "exp": math.exp, "log": math.log, "sqrt": math.sqrt,`,
+      `    "abs": abs, "Abs": abs,`,
+      `}`,
+      `_SAFE_CONSTS = {"pi": math.pi, "e": math.e, "E": math.e}`,
+      ``,
+      `def _eval_ast_node(node, env):`,
+      `    if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)):`,
+      `        return float(node.value)`,
+      `    if isinstance(node, ast.Name):`,
+      `        if node.id in env:`,
+      `            return float(env[node.id])`,
+      `        if node.id in _SAFE_CONSTS:`,
+      `            return float(_SAFE_CONSTS[node.id])`,
+      `        raise KeyError(f"unbound symbol: {node.id}")`,
+      `    if isinstance(node, ast.UnaryOp):`,
+      `        val = _eval_ast_node(node.operand, env)`,
+      `        if isinstance(node.op, ast.UAdd):`,
+      `            return +val`,
+      `        if isinstance(node.op, ast.USub):`,
+      `            return -val`,
+      `        raise ValueError("unsupported unary op")`,
+      `    if isinstance(node, ast.BinOp):`,
+      `        l = _eval_ast_node(node.left, env)`,
+      `        r = _eval_ast_node(node.right, env)`,
+      `        if isinstance(node.op, ast.Add):`,
+      `            return l + r`,
+      `        if isinstance(node.op, ast.Sub):`,
+      `            return l - r`,
+      `        if isinstance(node.op, ast.Mult):`,
+      `            return l * r`,
+      `        if isinstance(node.op, ast.Div):`,
+      `            return l / r`,
+      `        if isinstance(node.op, ast.Pow):`,
+      `            return l ** r`,
+      `        raise ValueError("unsupported binary op")`,
+      `    if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and not node.keywords:`,
+      `        fn = _SAFE_FUNCS.get(node.func.id)`,
+      `        if fn is None:`,
+      `            raise ValueError(f"unsupported function: {node.func.id}")`,
+      `        return float(fn(*(_eval_ast_node(a, env) for a in node.args)))`,
+      `    raise ValueError("unsupported expression construct")`,
+      ``,
+      `def _evaluate_surrogate(expr, inputs):`,
+      `    normalized = str(expr).replace("^", "**")`,
+      `    try:`,
+      `        tree = ast.parse(normalized, mode="eval")`,
+      `        return _eval_ast_node(tree.body, inputs), None`,
+      `    except Exception as ast_err:`,
+      `        try:`,
+      `            import sympy as sp`,
+      `            sym_map = {k: sp.Symbol(k) for k in set(list(SYMBOLS.keys()) + list(inputs.keys()))}`,
+      `            parsed = sp.sympify(normalized, locals=sym_map)`,
+      `            subbed = parsed.subs({sym_map[k]: v for k, v in inputs.items() if k in sym_map})`,
+      `            if getattr(subbed, "free_symbols", set()):`,
+      `                return str(subbed), None`,
+      `            return float(subbed.evalf()), None`,
+      `        except Exception:`,
+      `            return None, str(ast_err)`,
+      ``,
       `def mock_evaluate(**kwargs):`,
       `    """Dimensionally and asymptotically valid surrogate stub for downstream plotting/report teams."""`,
-      `    return {`,
+      `    value, eval_error = _evaluate_surrogate(SURROGATE_EXPR, kwargs)`,
+      `    out = {`,
       `        "contract_id": CONTRACT_ID,`,
       `        "version": CONTRACT_VERSION,`,
       `        "metric_signature": METRIC_SIGNATURE,`,
       `        "fourier_convention": FOURIER_CONVENTION,`,
       `        "surrogate_expression": SURROGATE_EXPR,`,
       `        "inputs": kwargs,`,
+      `        "value": value,`,
       `    }`,
+      `    if eval_error is not None:`,
+      `        out["eval_error"] = eval_error`,
+      `    return out`,
       ``,
     ].join("\n");
 
@@ -716,6 +964,7 @@ export function compileDualTwins(
       const eqExpr = String(eq?.expression ?? "").trim();
       const eqDim = String(eq?.expectedDimension ?? "1").trim();
       if (!eqExpr) continue;
+      const unitSystem = detectDimensionalUnitSystem(symbolDims, eqDim);
       auditSciPayloads.push({
         id: `dim_${idx + 1}_${safeFileSegment(eqName, `eq_${idx + 1}`)}`,
         kind: "dimensional_check",
@@ -723,7 +972,8 @@ export function compileDualTwins(
         computeTask: {
           operation: "dimensional_check",
           expression: eqExpr,
-          dimensions: symbolDims,
+          symbol_dimensions: symbolDims,
+          unit_system: unitSystem,
           expected_dimension: eqDim,
         },
         expected: eqDim,
@@ -739,15 +989,23 @@ export function compileDualTwins(
       const limPoint = String(lim?.point ?? "oo").trim();
       const limExpected = String(lim?.expected ?? "0").trim();
       if (!limExpr) continue;
+      const limitSymbols = buildMathskillSymbols(
+        sci.symbols,
+        sci.variableDomains,
+        [limExpr, limExpected, limVar],
+      );
       auditSciPayloads.push({
         id: `limit_${idx + 1}_${safeFileSegment(limVar, `var_${idx + 1}`)}`,
         kind: "limit_check",
         description: `Asymptotic limit ${limExpr} as ${limVar} -> ${limPoint} == ${limExpected}`,
         computeTask: {
           operation: "limit",
+          symbols: limitSymbols,
           expression: limExpr,
           variable: limVar,
           point: limPoint,
+          expected: limExpected,
+          ...(lim?.tolerance !== undefined ? { tolerance: lim.tolerance } : {}),
         },
         expected: limExpected,
         ...(lim?.tolerance !== undefined ? { tolerance: lim.tolerance } : {}),
@@ -759,15 +1017,28 @@ export function compileDualTwins(
       const lhs = String(ident?.lhs ?? "").trim();
       const rhs = String(ident?.rhs ?? "0").trim();
       if (!lhs) continue;
+      const identSymbols = buildMathskillSymbols(
+        sci.symbols,
+        sci.variableDomains,
+        [lhs, rhs],
+        ident?.domain,
+      );
+      const isComplex = Boolean(
+        ident?.domain?.toLowerCase().includes("complex") ||
+          Object.values(identSymbols).some((s) => s.complex),
+      );
       auditSciPayloads.push({
         id: `identity_${idx + 1}`,
         kind: "identity_check",
-        description: `Identity check: (${lhs}) - (${rhs}) == 0`,
+        description: `Identity check: (${lhs}) == (${rhs})`,
         computeTask: {
-          operation: "simplify",
-          expression: `(${lhs}) - (${rhs})`,
+          operation: "equivalence",
+          symbols: identSymbols,
+          left: lhs,
+          right: rhs,
+          ...(isComplex ? { domain: "complex" } : {}),
         },
-        expected: "0",
+        expected: "proven_equal",
       });
     }
 
@@ -840,6 +1111,32 @@ export function compileDualTwins(
       `  const errors = [];`,
       `  for (const sym of CONTRACT_SPEC.exports) {`,
       `    if (!(sym in mod)) errors.push("Missing required export: " + sym);`,
+      `  }`,
+      `  return { ok: errors.length === 0, errors };`,
+      `}`,
+      `export function auditSourceText(sourceText) {`,
+      `  const text = String(sourceText ?? "");`,
+      `  const errors = [];`,
+      `  const esc = (s) => String(s).replace(/[.*+?^\${}()|[\\]\\\\]/g, "\\\\$&");`,
+      `  for (const sym of CONTRACT_SPEC.exports) {`,
+      `    const safe = esc(sym);`,
+      `    const hasExport =`,
+      `      new RegExp("\\\\bexport\\\\s+(?:declare\\\\s+)?(?:async\\\\s+)?(?:function|const|let|var|class|interface|type|enum)\\\\s+" + safe + "\\\\b").test(text) ||`,
+      `      new RegExp("\\\\bexport\\\\s*\\\\{[^}]*\\\\b" + safe + "\\\\b").test(text) ||`,
+      `      new RegExp("\\\\bmodule\\\\.exports\\\\." + safe + "\\\\b").test(text) ||`,
+      `      new RegExp("\\\\bdef\\\\s+" + safe + "\\\\s*\\\\(").test(text) ||`,
+      `      new RegExp("\\\\bclass\\\\s+" + safe + "\\\\b").test(text);`,
+      `    if (!hasExport) errors.push("Missing required export in source: " + sym);`,
+      `  }`,
+      `  for (const field of CONTRACT_SPEC.requiredFields) {`,
+      `    const safe = esc(field);`,
+      `    const hasField = new RegExp("(?:[\\\"']" + safe + "[\\\"']|\\\\b" + safe + "\\\\b)").test(text);`,
+      `    if (!hasField) errors.push("Missing required field in source: " + field);`,
+      `  }`,
+      `  for (const ep of CONTRACT_SPEC.endpoints ?? []) {`,
+      `    if (ep?.path && !text.includes(ep.path)) {`,
+      `      errors.push("Missing required endpoint path in source: " + ep.method + " " + ep.path);`,
+      `    }`,
       `  }`,
       `  return { ok: errors.length === 0, errors };`,
       `}`,

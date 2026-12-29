@@ -92,6 +92,78 @@ export function macMenuTemplate(
   ];
 }
 
+/**
+ * Application menu for Windows and Linux. Frameless windows hide the menu bar
+ * while still honoring accelerators such as Ctrl+, for Settings.
+ */
+export function desktopMenuTemplate(
+  language: Language,
+  actions: { openSettings: () => void; quitAndStopWork: () => void },
+): Item[] {
+  const text = (zh: string, en: string) => (language === "zh-CN" ? zh : en);
+  const { name } = PRODUCT;
+  return [
+    {
+      label: text("文件", "File"),
+      submenu: [
+        {
+          label: text("设置…", "Settings…"),
+          accelerator: "CommandOrControl+,",
+          click: actions.openSettings,
+        },
+        separator,
+        { role: "close", label: text("关闭窗口", "Close Window") },
+        separator,
+        { role: "quit", label: text(`退出 ${name}`, `Quit ${name}`) },
+        {
+          label: text("退出并停止后台任务", "Quit and Stop Background Work"),
+          click: actions.quitAndStopWork,
+        },
+      ],
+    },
+    {
+      label: text("编辑", "Edit"),
+      submenu: [
+        { role: "undo", label: text("撤销", "Undo") },
+        { role: "redo", label: text("重做", "Redo") },
+        separator,
+        { role: "cut", label: text("剪切", "Cut") },
+        { role: "copy", label: text("复制", "Copy") },
+        { role: "paste", label: text("粘贴", "Paste") },
+        { role: "selectAll", label: text("全选", "Select All") },
+      ],
+    },
+    {
+      label: text("显示", "View"),
+      submenu: [
+        { role: "reload", label: text("重新载入", "Reload") },
+        {
+          role: "toggleDevTools",
+          label: text("开发者工具", "Developer Tools"),
+        },
+        separator,
+        { role: "resetZoom", label: text("实际大小", "Actual Size") },
+        { role: "zoomIn", label: text("放大", "Zoom In") },
+        {
+          role: "zoomIn",
+          accelerator: "CommandOrControl+=",
+          visible: false,
+        },
+        { role: "zoomOut", label: text("缩小", "Zoom Out") },
+        separator,
+        {
+          role: "togglefullscreen",
+          label: text("切换全屏幕", "Toggle Full Screen"),
+        },
+      ],
+    },
+    {
+      label: text("窗口", "Window"),
+      submenu: [{ role: "minimize", label: text("最小化", "Minimize") }],
+    },
+  ];
+}
+
 /** Menu of the icon in the menu bar or notification area. */
 export function trayMenuTemplate(
   language: Language,

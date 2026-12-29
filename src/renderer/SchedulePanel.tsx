@@ -1,5 +1,9 @@
 import { useState } from "react";
-import type { ProviderConfig, ScheduleSummary } from "../shared/contracts.js";
+import type {
+  PermissionMode,
+  ProviderConfig,
+  ScheduleSummary,
+} from "../shared/contracts.js";
 import { formatClock, formatDateTime, formatDuration } from "./format.js";
 import { GoalScheduleFormDialog } from "./GoalScheduleFormDialog.js";
 import { Button, EmptyState, StatusBadge, useConfirm } from "./ui/index.js";
@@ -12,10 +16,10 @@ export function getDisabledScheduleActions(): readonly string[] {
 /** Permission modes are enums; the UI never prints the raw value. */
 function permissionModeLabel(mode: string | undefined, zh: boolean): string {
   const labels: Record<string, [string, string]> = {
-    ask: ["每次询问", "Ask every time"],
-    auto: ["自动放行", "Auto allow"],
-    full: ["完全访问", "Full access"],
-    yolo: ["免确认", "Unrestricted"],
+    ask: ["人工审批", "Ask approval"],
+    auto: ["自动审批", "Auto approval"],
+    full: ["完全权限", "Full access"],
+    yolo: ["YOLO（免确认）", "YOLO (auto-approve)"],
   };
   if (!mode) return zh ? "权限未知" : "Unknown permission";
   return labels[mode]?.[zh ? 0 : 1] ?? (zh ? "权限未知" : "Unknown permission");
@@ -166,6 +170,7 @@ function describeScheduleFailure(error: unknown, zh: boolean): string {
 export interface SchedulePanelProps {
   schedules: ScheduleSummary[];
   providers?: ProviderConfig[];
+  defaultPermissionMode?: PermissionMode;
   onRun: (scheduleId: string) => Promise<void>;
   onRequest?: (
     method: "updateSchedule" | "toggleSchedule" | "deleteSchedule",
@@ -222,6 +227,7 @@ export const defaultSchedulePanelCopy = {
 export function SchedulePanel({
   schedules,
   providers = [],
+  defaultPermissionMode,
   onRun,
   onRequest,
   onChanged,
@@ -299,7 +305,10 @@ export function SchedulePanel({
               label: zh
                 ? "权限（受项目上限约束）"
                 : "Permission (bounded by project)",
-              value: editing.executionConfig?.permissionMode ?? "ask",
+              value:
+                editing.executionConfig?.permissionMode ??
+                defaultPermissionMode ??
+                "ask",
               options: ["ask", "auto", "full", "yolo"].map((value) => ({
                 value,
                 label: permissionModeLabel(value, zh),
@@ -336,7 +345,7 @@ export function SchedulePanel({
                   editing.executionConfig?.limits[name] ??
                     {
                       steps: 20,
-                      tokens: 100000,
+                      tokens: 500000,
                       timeMs: 900000,
                       concurrency: 2,
                     }[name],

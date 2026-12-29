@@ -22,4 +22,20 @@ describe("command palette", () => {
     const plan = paletteItems("plan", sessions, "en-US");
     expect(plan.some((item) => item.id === "command:plan")).toBe(true);
   });
+
+  it("matches Chinese command queries and returns all commands without a 12-item cap", () => {
+    const all = paletteItems("", sessions, "zh-CN");
+    expect(
+      all.filter((item) => item.kind === "command").length,
+    ).toBeGreaterThan(12);
+    const zhLit = paletteItems("文献", sessions, "zh-CN");
+    expect(
+      zhLit.some(
+        (item) =>
+          item.id === "command:literature" || item.id === "command:ingest",
+      ),
+    ).toBe(true);
+    const zhSolve = paletteItems("解题", sessions, "zh-CN");
+    expect(zhSolve.some((item) => item.id === "command:solve")).toBe(true);
+  });
 });

@@ -1,6 +1,7 @@
+import { execFile } from "node:child_process";
 import crypto from "node:crypto";
 import { setTimeout as sleep } from "node:timers/promises";
-import { isDeepStrictEqual } from "node:util";
+import { isDeepStrictEqual, promisify } from "node:util";
 import { HOST_ALREADY_RUNNING } from "../runtime/host-start-lock.js";
 import type {
   HostConnectionState,
@@ -176,7 +177,9 @@ export class HostConnection {
             asked = true;
             void this.client
               .request("shutdownHost", {}, { timeoutMs: 2_000 })
-              .catch(() => undefined);
+              .catch(() => {
+                if (this.launched?.pid === pid) this.launched.requestStop?.();
+              });
           } else if (this.launched?.pid === pid && this.launched.requestStop) {
             asked = true;
             this.launched.requestStop();
@@ -426,6 +429,21 @@ async function endProcess(
   pid: number,
   signal: NodeJS.Signals,
 ): Promise<boolean> {
+  if (process.platform === "win32" && signal === "SIGKILL") {
+    try {
+      await promisify(execFile)("taskkill", ["/pid", String(pid), "/t", "/f"], {
+        windowsHide: true,
+        timeout: 10_000,
+      });
+    } catch {
+      try {
+        process.kill(pid, "SIGKILL");
+      } catch {
+        return true;
+      }
+    }
+    return await waitForExit(pid, STOP_TIMEOUT_MS);
+  }
   try {
     process.kill(pid, signal);
     return await waitForExit(pid, STOP_TIMEOUT_MS);

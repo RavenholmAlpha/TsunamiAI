@@ -1,10 +1,11 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import type {
-  AitlContract,
-  AitlWitness,
-  AitlWitnessType,
+import {
+  AITL_DEFAULTS,
+  type AitlContract,
+  type AitlWitness,
+  type AitlWitnessType,
 } from "../../shared/aitl-contracts.js";
 import { canonicalPath } from "../paths.js";
 import { canonicalizeWorkspacePath, normalizeLeasePath } from "./path-lease.js";
@@ -39,8 +40,8 @@ export interface WitnessVerificationResult {
 }
 
 /** Normalize a raw tool stderr/error string into a stable fingerprint. */
-export function normalizeErrorFingerprint(raw: string): string {
-  return raw
+export function normalizeErrorFingerprint(raw: unknown): string {
+  return String(raw ?? "")
     .trim()
     .replace(/\b\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z?\b/g, "<TS>")
     .replace(/\b0x[0-9a-f]+\b/gi, "<HEX>")
@@ -50,6 +51,78 @@ export function normalizeErrorFingerprint(raw: string): string {
     .replace(/\s+/g, " ")
     .slice(0, 220)
     .toLowerCase();
+}
+
+const VALID_WITNESS_TYPES = new Set<AitlWitnessType>([
+  "CONTRACT_AST_CLASH",
+  "LAYER_IMPORT_VIOLATION",
+  "ACTION_ERROR_CYCLE",
+]);
+
+function optTrimmedString(value: unknown): string | undefined {
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    return trimmed ? trimmed : undefined;
+  }
+  if (typeof value === "number" || typeof value === "boolean") {
+    return String(value);
+  }
+  return undefined;
+}
+
+/**
+ * Normalize loosely-shaped LLM witness payloads (supporting snake_case keys and
+ * coercing primitive fields) into a validated `AitlWitness`.
+ */
+export function normalizeWitnessInput(raw: unknown): AitlWitness {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    throw new Error(
+      "AITL_L1_WITNESS_REQUIRED: L1 preemption requires a typed witness object",
+    );
+  }
+  const rec = raw as Record<string, unknown>;
+  const rawType = String(rec.type ?? "").trim() as AitlWitnessType;
+  if (!VALID_WITNESS_TYPES.has(rawType)) {
+    throw new Error(
+      `AITL_L1_WITNESS_INVALID: witness.type must be one of CONTRACT_AST_CLASH, LAYER_IMPORT_VIOLATION, ACTION_ERROR_CYCLE (got '${rawType || "missing"}')`,
+    );
+  }
+  const targetPath = optTrimmedString(rec.targetPath ?? rec.target_path);
+  const contractId = optTrimmedString(rec.contractId ?? rec.contract_id);
+  const symbolOrField = optTrimmedString(
+    rec.symbolOrField ?? rec.symbol_or_field ?? rec.symbol ?? rec.field,
+  );
+  const expected = optTrimmedString(rec.expected);
+  const observed = optTrimmedString(rec.observed);
+  const forbiddenImport = optTrimmedString(
+    rec.forbiddenImport ?? rec.forbidden_import,
+  );
+  const unverifiedCitationId = optTrimmedString(
+    rec.unverifiedCitationId ?? rec.unverified_citation_id,
+  );
+  const rawFps = rec.errorFingerprints ?? rec.error_fingerprints;
+  const errorFingerprints = Array.isArray(rawFps)
+    ? rawFps.map((fp) => String(fp ?? "").trim()).filter(Boolean)
+    : typeof rawFps === "string" && rawFps.trim()
+      ? [rawFps.trim()]
+      : undefined;
+  const summary =
+    optTrimmedString(rec.summary ?? rec.reason ?? rec.description) ?? rawType;
+
+  return {
+    type: rawType,
+    ...(targetPath ? { targetPath } : {}),
+    ...(contractId ? { contractId } : {}),
+    ...(symbolOrField ? { symbolOrField } : {}),
+    ...(expected ? { expected } : {}),
+    ...(observed ? { observed } : {}),
+    ...(forbiddenImport ? { forbiddenImport } : {}),
+    ...(unverifiedCitationId ? { unverifiedCitationId } : {}),
+    ...(errorFingerprints && errorFingerprints.length > 0
+      ? { errorFingerprints }
+      : {}),
+    summary,
+  };
 }
 
 function hashEvidence(payload: unknown): string {
@@ -112,41 +185,50 @@ export function extractImportedModules(source: string): string[] {
  * `sci_show` logs, or recorded consecutive error fingerprints.
  */
 export function verifyWitness(
-  witness: AitlWitness,
+  rawWitness: AitlWitness,
   context: WitnessVerificationContext,
 ): WitnessVerificationResult {
+  let witness: AitlWitness;
+  try {
+    witness = normalizeWitnessInput(rawWitness);
+  } catch (error) {
+    return {
+      verified: false,
+      reason: error instanceof Error ? error.message : String(error),
+      severity: 0,
+      evidenceHash: hashEvidence({ witness: rawWitness }),
+    };
+  }
+
   if (witness.type === "ACTION_ERROR_CYCLE") {
-    const history = (
-      context.recentErrorFingerprints?.length
-        ? context.recentErrorFingerprints
-        : (witness.errorFingerprints ?? [])
-    ).map(normalizeErrorFingerprint);
-    if (history.length < 3) {
+    // FPR_L1 = 0: strictly verify against host-recorded tool error fingerprints,
+    // never trusting caller-fabricated witness.errorFingerprints.
+    const requiredStreak = AITL_DEFAULTS.l1TriggerConsecutiveErrors;
+    const history = (context.recentErrorFingerprints ?? []).map(
+      normalizeErrorFingerprint,
+    );
+    if (history.length < requiredStreak) {
       return {
         verified: false,
-        reason:
-          "Suppressed L1 false alarm: fewer than 3 error events recorded for ACTION_ERROR_CYCLE.",
+        reason: `Suppressed L1 false alarm: fewer than ${requiredStreak} host-recorded error events for ACTION_ERROR_CYCLE.`,
         severity: 0,
         evidenceHash: hashEvidence({ witness, count: history.length }),
       };
     }
-    const tail = history.slice(-3);
-    const identical = Boolean(
-      tail[0] && tail[0] === tail[1] && tail[1] === tail[2],
-    );
+    const tail = history.slice(-requiredStreak);
+    const identical = Boolean(tail[0] && tail.every((fp) => fp === tail[0]));
     if (!identical) {
       return {
         verified: false,
-        reason:
-          "Suppressed L1 false alarm: last 3 tool error fingerprints are not identical.",
+        reason: `Suppressed L1 false alarm: last ${requiredStreak} host-recorded tool error fingerprints are not identical.`,
         severity: 0,
         evidenceHash: hashEvidence({ tail }),
       };
     }
     return {
       verified: true,
-      reason: `Verified ACTION_ERROR_CYCLE: 3 consecutive identical errors (${tail[0]}).`,
-      severity: 0.7,
+      reason: `Verified ACTION_ERROR_CYCLE: ${requiredStreak} consecutive identical errors (${tail[0]}).`,
+      severity: 0.45,
       evidenceHash: hashEvidence({ cycle: tail[0] }),
     };
   }
@@ -322,7 +404,18 @@ export function verifyWitness(
       const citationId = witness.unverifiedCitationId.trim();
       const verifiedSet = context.verifiedSciShowBlockIds ?? new Set<string>();
       const text = readTargetText(witness, context);
-      const actuallyCited = text === undefined || text.includes(citationId);
+      if (text === undefined) {
+        return {
+          verified: false,
+          reason: `Suppressed L1 false alarm: target file not found or omitted for unverifiedCitationId '${citationId}'.`,
+          severity: 0,
+          evidenceHash: hashEvidence({
+            citationId,
+            targetPath: witness.targetPath,
+          }),
+        };
+      }
+      const actuallyCited = text.includes(citationId);
       if (actuallyCited && !verifiedSet.has(citationId)) {
         return {
           verified: true,
@@ -351,19 +444,29 @@ export function verifyWitness(
       };
     }
     const imports = extractImportedModules(text);
-    const forbidden = context.forbiddenImportPatterns ?? [];
+    const forbidden = (context.forbiddenImportPatterns ?? [])
+      .map((pat) => pat.trim())
+      .filter(Boolean);
+    if (forbidden.length === 0) {
+      return {
+        verified: false,
+        reason:
+          "Suppressed L1 false alarm: no forbiddenImportPatterns configured for this team/task (FPR_L1 = 0).",
+        severity: 0,
+        evidenceHash: hashEvidence({
+          imports,
+          claimed: witness.forbiddenImport,
+        }),
+      };
+    }
     const claimed = witness.forbiddenImport?.trim();
     const matched = imports.find((mod) => {
       const normMod = mod.replaceAll("\\", "/");
-      if (claimed && normMod.includes(claimed)) {
-        return (
-          forbidden.length === 0 ||
-          forbidden.some((pat) => normMod.includes(normalizeLoosePattern(pat)))
-        );
-      }
-      return forbidden.some((pat) =>
+      const violatesRule = forbidden.some((pat) =>
         normMod.includes(normalizeLoosePattern(pat)),
       );
+      if (!violatesRule) return false;
+      return !claimed || normMod.includes(claimed);
     });
     if (matched) {
       return {
@@ -414,16 +517,19 @@ export interface PoisoningScoreInput {
 }
 
 const WITNESS_SEVERITY: Record<AitlWitnessType | "L2_FAIL", number> = {
-  CONTRACT_AST_CLASH: 0.9,
-  L2_FAIL: 0.85,
+  CONTRACT_AST_CLASH: 0.8,
   LAYER_IMPORT_VIOLATION: 0.8,
-  ACTION_ERROR_CYCLE: 0.7,
+  ACTION_ERROR_CYCLE: 0.45,
+  L2_FAIL: 0.45,
 };
 
 /**
- * Compute continuous Poisoning Divergence Score D in [0, 1].
+ * Compute continuous Poisoning Divergence Score D in [0, 1] (Paper Eq. 7).
  *
- *   D = min(1, 0.45 * rho_dirty + 0.35 * sim_err + 0.20 * sev(omega) + retryBoost)
+ *   D = min(1, 0.45 * rho_dirty + 0.35 * min(1, consecutiveErrors / 2) + 0.20 * sev(omega) + retryBoost)
+ *
+ * where sev(omega) = 0.8 for structural/contract/layer witnesses and 0.45 for error-cycle/L2 failures,
+ * and retryBoost = 0.25 when retryK >= 2.
  *
  * When D < D* (0.42) and contract state is valid -> Tier-1 in-place steer.
  * When D >= D* or contract state invalidated -> Tier-2 SnapshotVault rollback +
@@ -433,11 +539,11 @@ export function computePoisoningScore(input: PoisoningScoreInput): number {
   const read = Math.max(0, input.readTokens);
   const mut = Math.max(0, input.mutTokens);
   const rhoDirty = mut / Math.max(1, read + mut);
-  const simErr = Math.min(1, Math.max(0, input.consecutiveErrors) / 3);
+  const simErr = Math.min(1, Math.max(0, input.consecutiveErrors) / 2);
   const sev = input.witnessType
-    ? (WITNESS_SEVERITY[input.witnessType] ?? 0.65)
-    : 0.5;
-  const retryBoost = input.retryK >= 2 ? 0.15 : 0;
+    ? (WITNESS_SEVERITY[input.witnessType] ?? 0.45)
+    : 0.45;
+  const retryBoost = input.retryK >= 2 ? 0.25 : 0;
   const raw = 0.45 * rhoDirty + 0.35 * simErr + 0.2 * sev + retryBoost;
   return Number(Math.min(1, Math.max(0, raw)).toFixed(4));
 }

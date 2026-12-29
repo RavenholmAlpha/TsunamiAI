@@ -1,6 +1,7 @@
 import type { MenuItemConstructorOptions } from "electron";
 import { describe, expect, it, vi } from "vitest";
 import {
+  desktopMenuTemplate,
   macMenuTemplate,
   textMenuTemplate,
   trayMenuTemplate,
@@ -69,6 +70,55 @@ describe("macOS menu bar", () => {
       [],
     );
     expect(english).toHaveLength(chinese.length + 1);
+  });
+});
+
+describe("Windows and Linux application menu", () => {
+  const actions = {
+    openSettings: () => undefined,
+    quitAndStopWork: () => undefined,
+  };
+
+  it("opens settings with CommandOrControl+comma and includes quitAndStopWork", () => {
+    const openSettings = vi.fn();
+    const quitAndStopWork = vi.fn();
+    const items = all(
+      desktopMenuTemplate("en-US", { openSettings, quitAndStopWork }),
+    );
+    const settings = items.find(
+      ({ accelerator }) => accelerator === "CommandOrControl+,",
+    )!;
+    expect(settings.label).toBe("Settings…");
+    (settings.click as () => void)();
+    expect(openSettings).toHaveBeenCalledOnce();
+
+    const stopIdx = items.findIndex(
+      (item) => item.label === "Quit and Stop Background Work",
+    );
+    expect(stopIdx).toBeGreaterThan(0);
+    expect(items[stopIdx - 1]?.role).toBe("quit");
+    (items[stopIdx]!.click as () => void)();
+    expect(quitAndStopWork).toHaveBeenCalledOnce();
+
+    expect(
+      items
+        .filter((item) => item.role === "zoomIn")
+        .map((item) => item.accelerator),
+    ).toEqual([undefined, "CommandOrControl+="]);
+  });
+
+  it("localizes every visible item in zh-CN and en-US", () => {
+    const visible = (language: "zh-CN" | "en-US") =>
+      all(desktopMenuTemplate(language, actions))
+        .filter((item) => item.type !== "separator" && item.visible !== false)
+        .map((item) => item.label ?? `${item.role} has no label`);
+    const chinese = visible("zh-CN");
+    expect(chinese.filter((label) => !/[一-鿿]/.test(label))).toEqual([]);
+    const english = visible("en-US");
+    expect(english.filter((label) => !/^[\x20-\x7e…]+$/.test(label))).toEqual(
+      [],
+    );
+    expect(english).toHaveLength(chinese.length);
   });
 });
 

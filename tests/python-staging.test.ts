@@ -50,6 +50,16 @@ describe("Python kernel staging", () => {
       await write(
         path.join(runtime, sitePackages, "scipy", "tests", "test_a.py"),
       );
+      if (isWin) {
+        await fs.writeFile(
+          path.join(runtime, "Scripts", "pip.exe"),
+          "fake-launcher",
+        );
+        await fs.writeFile(
+          path.join(runtime, "Scripts", "f2py.exe"),
+          "fake-launcher",
+        );
+      }
       const kernel = path.join(workspace, "python", "mathskill", "src");
       for (const name of ["__init__.py", "sidecar.py"])
         await write(path.join(kernel, "mathskill", name));
@@ -78,9 +88,29 @@ describe("Python kernel staging", () => {
         expect(header.includes(workspace)).toBe(false);
       }
       // Launchers contain the absolute path of the folder they were made in.
-      if (!isWin)
+      if (!isWin) {
         for (const name of await fs.readdir(path.join(destination, "bin")))
           expect(name).toMatch(/^python/);
+      } else {
+        for (const name of await fs.readdir(path.join(destination, "Scripts")))
+          expect(name.toLowerCase()).toMatch(/^(python|.*\.dll$)/);
+      }
+      // Packaged mathskill-src includes dist-info metadata so importlib.metadata.version("mathskill") resolves.
+      const metadata = await fs.readFile(
+        path.join(
+          destination,
+          "mathskill-src",
+          "mathskill-0.1.0.dist-info",
+          "METADATA",
+        ),
+        "utf8",
+      );
+      expect(metadata).toContain("Name: mathskill");
+      expect(metadata).toContain("Version: 0.1.0");
+      const manifest = JSON.parse(
+        await fs.readFile(path.join(destination, "manifest.json"), "utf8"),
+      ) as { versions: { mathskill?: string } };
+      expect(manifest.versions.mathskill).toBe("0.1.0");
       const scipy = path.join(destination, sitePackages, "scipy");
       expect((await fs.readdir(scipy)).sort()).toEqual([
         "__init__.py",

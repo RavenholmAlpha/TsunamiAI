@@ -77,6 +77,7 @@ import {
   pushHistory,
   stepHistory,
 } from "./composerInput";
+import { isImeComposingKeyEvent } from "./composition";
 import { groupTranscript } from "./conversation";
 import { GoalDialog, McpAddDialog, SkillInstallDialog } from "./dialogs";
 import {
@@ -85,6 +86,7 @@ import {
   type PanelActivityState,
   readAutoFollowPreference,
   resolveDockReveal,
+  shouldAutoSwitchDockPanel,
   writeAutoFollowPreference,
 } from "./dockOrchestrator";
 import { ExecutionPolicyBar } from "./ExecutionPolicyBar";
@@ -241,7 +243,7 @@ const copy = {
     ask: "人工审批",
     auto: "自动审批",
     full: "完全权限",
-    yolo: "YOLO",
+    yolo: "YOLO（免确认）",
     changes: "变更",
     files: "文件",
     runDetails: "运行详情",
@@ -487,7 +489,7 @@ const copy = {
     ask: "Ask approval",
     auto: "Auto approval",
     full: "Full access",
-    yolo: "YOLO",
+    yolo: "YOLO (auto-approve)",
     changes: "Changes",
     files: "Files",
     runDetails: "Run details",
@@ -1291,35 +1293,49 @@ export default function App() {
     return 300;
   });
   const [isResizingSidebar, setIsResizingSidebar] = useState(false);
+  const sidebarResizeCleanupRef = useRef<(() => void) | null>(null);
+  useEffect(
+    () => () => {
+      sidebarResizeCleanupRef.current?.();
+      sidebarResizeCleanupRef.current = null;
+    },
+    [],
+  );
 
   const handleSidebarResizeStart = useCallback(
     (e: React.MouseEvent) => {
       e.preventDefault();
       e.stopPropagation();
+      sidebarResizeCleanupRef.current?.();
       setIsResizingSidebar(true);
       const startX = e.clientX;
       const startW = sidebarWidth;
+      let latestWidth = startW;
 
       const onMouseMove = (moveEvent: MouseEvent) => {
         const delta = moveEvent.clientX - startX;
-        const newWidth = Math.max(180, Math.min(700, startW + delta));
-        setSidebarWidth(newWidth);
+        latestWidth = Math.max(180, Math.min(700, startW + delta));
+        setSidebarWidth(latestWidth);
       };
 
-      const onMouseUp = (upEvent: MouseEvent) => {
+      const onEnd = () => {
         setIsResizingSidebar(false);
-        const delta = upEvent.clientX - startX;
-        const finalWidth = Math.max(180, Math.min(700, startW + delta));
-        setSidebarWidth(finalWidth);
+        setSidebarWidth(latestWidth);
         try {
-          localStorage.setItem("tsunami_sidebar_width", String(finalWidth));
+          localStorage.setItem("tsunami_sidebar_width", String(latestWidth));
         } catch {}
         window.removeEventListener("mousemove", onMouseMove);
-        window.removeEventListener("mouseup", onMouseUp);
+        window.removeEventListener("mouseup", onEnd);
+        window.removeEventListener("pointercancel", onEnd);
+        window.removeEventListener("blur", onEnd);
+        sidebarResizeCleanupRef.current = null;
       };
 
+      sidebarResizeCleanupRef.current = onEnd;
       window.addEventListener("mousemove", onMouseMove);
-      window.addEventListener("mouseup", onMouseUp);
+      window.addEventListener("mouseup", onEnd);
+      window.addEventListener("pointercancel", onEnd);
+      window.addEventListener("blur", onEnd);
     },
     [sidebarWidth],
   );
@@ -1339,6 +1355,10 @@ export default function App() {
   const [newSessionContextMode, setNewSessionContextMode] =
     useState<ContextMode>("native");
   const [permission, setPermission] = useState<PermissionMode>("auto");
+  const permissionRef = useRef<PermissionMode>(permission);
+  permissionRef.current = permission;
+  /** Pending project/global permission sync so immediate Enter never races ahead of setProjectPermission. */
+  const pendingPermissionSyncRef = useRef<Promise<void>>(Promise.resolve());
   const [rightPanel, setRightPanel] = useState<DockPanelId | undefined>(() => {
     try {
       const saved = localStorage.getItem("tsunami_right_dock_panel");
@@ -1347,6 +1367,43 @@ export default function App() {
       return undefined;
     }
   });
+  const rightPanelRef = useRef<DockPanelId | undefined>(rightPanel);
+  rightPanelRef.current = rightPanel;
+  const [dockBackPanel, setDockBackPanel] = useState<DockPanelId | undefined>();
+  const [userWindowGrowSeq, setUserWindowGrowSeq] = useState(0);
+  const lastManualDockInteractionAtRef = useRef(0);
+  const markDockUserInteract = useCallback(() => {
+    lastManualDockInteractionAtRef.current = Date.now();
+  }, []);
+  const [activeToolBySession, setActiveToolBySession] = useState<
+    Record<string, string>
+  >({});
+  const [contextMeterOpenSeq, setContextMeterOpenSeq] = useState(0);
+  const [inlineExportState, setInlineExportState] = useState<
+    "html" | "pdf" | null
+  >(null);
+  const [inlineExportNotice, setInlineExportNotice] = useState<
+    { ok: boolean; text: string } | undefined
+  >();
+  const inlineExportNoticeTimerRef = useRef<number | undefined>(undefined);
+  const showInlineExportNotice = useCallback((ok: boolean, text: string) => {
+    setInlineExportNotice({ ok, text });
+    if (inlineExportNoticeTimerRef.current !== undefined) {
+      window.clearTimeout(inlineExportNoticeTimerRef.current);
+    }
+    inlineExportNoticeTimerRef.current = window.setTimeout(() => {
+      setInlineExportNotice(undefined);
+      inlineExportNoticeTimerRef.current = undefined;
+    }, 3500);
+  }, []);
+  useEffect(
+    () => () => {
+      if (inlineExportNoticeTimerRef.current !== undefined) {
+        window.clearTimeout(inlineExportNoticeTimerRef.current);
+      }
+    },
+    [],
+  );
   const [rightDockWidth, setRightDockWidth] = useState<number>(() => {
     try {
       const saved = Number.parseInt(
@@ -1431,7 +1488,7 @@ export default function App() {
     [sessionReport?.reportId],
   );
   const [dockRevealToast, setDockRevealToast] = useState<
-    { panel: DockPanelId; text: string } | undefined
+    { panel: DockPanelId; text: string; offerSwitch?: boolean } | undefined
   >();
   const revealToastTimerRef = useRef<number | undefined>(undefined);
 
@@ -1440,15 +1497,28 @@ export default function App() {
     writeAutoFollowPreference(enabled);
   }, []);
 
-  const showRevealToast = useCallback((panel: DockPanelId, text: string) => {
-    setDockRevealToast({ panel, text });
-    if (revealToastTimerRef.current !== undefined) {
-      window.clearTimeout(revealToastTimerRef.current);
+  const showRevealToast = useCallback(
+    (panel: DockPanelId, text: string, offerSwitch = false) => {
+      setDockRevealToast({ panel, text, offerSwitch });
+      if (revealToastTimerRef.current !== undefined) {
+        window.clearTimeout(revealToastTimerRef.current);
+      }
+      revealToastTimerRef.current = window.setTimeout(() => {
+        setDockRevealToast(undefined);
+        revealToastTimerRef.current = undefined;
+      }, 4500);
+    },
+    [],
+  );
+
+  const autoCollapseSidebarForDock = useCallback(() => {
+    if (
+      typeof window !== "undefined" &&
+      !isNarrowRef.current &&
+      window.innerWidth < 1360
+    ) {
+      setSidebarOpen(false);
     }
-    revealToastTimerRef.current = window.setTimeout(() => {
-      setDockRevealToast(undefined);
-      revealToastTimerRef.current = undefined;
-    }, 4500);
   }, []);
 
   const openDockTarget = useCallback(
@@ -1460,8 +1530,15 @@ export default function App() {
         browserUrl?: string;
         preferredWidth?: number;
       },
+      options?: { userInitiated?: boolean },
     ) => {
+      const wasClosed = !rightPanelRef.current;
+      if (options?.userInitiated) {
+        lastManualDockInteractionAtRef.current = Date.now();
+        setUserWindowGrowSeq((seq) => seq + 1);
+      }
       setRightPanel(panel);
+      if (wasClosed) autoCollapseSidebarForDock();
       setPanelActivities((prev) => {
         if (!prev[panel] || prev[panel]?.kind === "running") return prev;
         const next = { ...prev };
@@ -1496,14 +1573,18 @@ export default function App() {
         );
       }
     },
-    [],
+    [autoCollapseSidebarForDock],
   );
 
   const handleModeChange = useCallback(
     (nextMode: AgentMode) => {
       setMode(nextMode);
       if (nextMode === "solve") {
-        openDockTarget("report", { preferredWidth: 580 });
+        openDockTarget(
+          "report",
+          { preferredWidth: 580 },
+          { userInitiated: true },
+        );
       } else {
         setReportExpanded(false);
       }
@@ -1516,7 +1597,11 @@ export default function App() {
       setMode("solve");
       setView("workspace");
       chooseReport(reportId);
-      openDockTarget("report", { preferredWidth: 580 });
+      openDockTarget(
+        "report",
+        { preferredWidth: 580 },
+        { userInitiated: true },
+      );
       if (expand) setReportExpanded(true);
     },
     [chooseReport, openDockTarget],
@@ -1524,6 +1609,10 @@ export default function App() {
 
   const handleManualPanelChange = useCallback(
     (panel: DockPanelId | undefined) => {
+      lastManualDockInteractionAtRef.current = Date.now();
+      setDockBackPanel(undefined);
+      setUserWindowGrowSeq((seq) => seq + 1);
+      if (panel && !rightPanelRef.current) autoCollapseSidebarForDock();
       setRightPanel(panel);
       if (panel) {
         setPanelActivities((prev) => {
@@ -1534,7 +1623,7 @@ export default function App() {
         });
       }
     },
-    [],
+    [autoCollapseSidebarForDock],
   );
 
   useEffect(() => {
@@ -1594,6 +1683,7 @@ export default function App() {
   const [swarmDraft, setSwarmDraft] = useState<{
     objective?: string;
     domain?: "code" | "sci";
+    launchSeq?: number;
   }>();
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [windowSize, setWindowSize] = useState(INITIAL_WINDOW);
@@ -1726,6 +1816,7 @@ export default function App() {
           const accepted = await window.tsunami.request("getQueuedMessage", {
             id: submission.id,
           });
+          if (version !== refreshVersion.current) return;
           if (accepted) {
             if ((accepted as { status: string }).status !== "cancelled")
               acceptSubmission(submission);
@@ -1735,6 +1826,7 @@ export default function App() {
           // An unavailable Host leaves the request ID intact for explicit retry.
         }
       }
+      if (version !== refreshVersion.current) return;
       setUnconfirmedSubmissions(readMessageSubmissions(window.localStorage));
       // Each ChatGPT account owns its own credentialRef, so status is polled
       // per ref instead of once for a single implicit account.
@@ -1756,6 +1848,7 @@ export default function App() {
           }
         }),
       );
+      if (version !== refreshVersion.current) return;
       setOauthStatuses(
         Object.fromEntries(statuses.filter((entry) => entry !== undefined)),
       );
@@ -1770,6 +1863,7 @@ export default function App() {
       setLanguage(value.settings.language);
       setTheme(value.settings.theme);
       setPermission(value.settings.permissionMode);
+      permissionRef.current = value.settings.permissionMode;
       const selection = resolveWorkspaceSelection(value, selectionRef.current);
       setSelectedProject(selection.projectId);
       setSelectedSession(selection.sessionId);
@@ -1789,12 +1883,15 @@ export default function App() {
         const syncKey = `${currentProject.id}:${storedMode}`;
         if (permissionSyncRef.current !== syncKey) {
           permissionSyncRef.current = syncKey;
-          void window.tsunami
+          const syncPromise = window.tsunami
             .request("setProjectPermission", {
               projectId: currentProject.id,
               permissionMode: storedMode,
             })
-            .catch(() => {});
+            .then(() => undefined)
+            .catch(() => undefined);
+          pendingPermissionSyncRef.current =
+            pendingPermissionSyncRef.current.then(() => syncPromise);
         }
       }
       setActiveProviderId((current) => {
@@ -1851,20 +1948,39 @@ export default function App() {
     return () => media.removeEventListener("change", update);
   }, []);
 
+  const newSessionRef = useRef<() => Promise<void>>(async () => {});
+
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "b") {
+      if (!(e.ctrlKey || e.metaKey) || e.altKey) return;
+      const key = e.key.toLowerCase();
+      if (key === "b" && !e.shiftKey) {
         e.preventDefault();
         setSidebarOpen((open) => !open);
-      }
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
+      } else if (key === "k" && !e.shiftKey) {
         e.preventDefault();
         setPaletteOpen((open) => !open);
+      } else if (key === "," && !e.shiftKey) {
+        e.preventDefault();
+        setView("settings");
+      } else if (key === "j" && !e.shiftKey) {
+        e.preventDefault();
+        setView("workspace");
+        handleManualPanelChange(
+          rightPanelRef.current === "terminal" ? undefined : "terminal",
+        );
+      } else if (
+        key === "n" &&
+        !e.shiftKey &&
+        !document.querySelector('[role="dialog"]')
+      ) {
+        e.preventDefault();
+        void newSessionRef.current();
       }
     };
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, []);
+  }, [handleManualPanelChange]);
 
   useEffect(
     () => window.tsunami.onOpenSettings?.(() => setView("settings")),
@@ -1882,15 +1998,17 @@ export default function App() {
     return () => window.removeEventListener("keydown", closeOnEscape);
   }, [isNarrow, sidebarOpen]);
 
+  // Only narrow overlay sheets close on bare Escape; desktop docked panels stay
+  // open so Escape exits modals, Wide Reading Mode, or slash/mention menus first.
   useEffect(() => {
-    if (!rightPanel) return;
+    if (!rightPanel || !isNarrow || reportExpanded) return;
     const closeDock = (event: KeyboardEvent) => {
       if (event.key === "Escape" && !event.defaultPrevented)
         setRightPanel(undefined);
     };
     window.addEventListener("keydown", closeDock);
     return () => window.removeEventListener("keydown", closeDock);
-  }, [rightPanel]);
+  }, [rightPanel, isNarrow, reportExpanded]);
 
   useEffect(() => {
     const unsubscribe = window.tsunami.onEvent((event) => {
@@ -1965,14 +2083,46 @@ export default function App() {
           setPendingReviewCount((count) => Math.max(0, count - 1));
         }
         if (dockDecision.autoOpen && autoFollowRef.current) {
-          openDockTarget(dockDecision.panel, {
-            runId: dockDecision.focusRunId,
-            blockId: dockDecision.focusBlockId,
-            browserUrl: dockDecision.browserUrl,
-            preferredWidth: dockDecision.preferredWidth,
+          const shouldSwitch = shouldAutoSwitchDockPanel({
+            decision: dockDecision,
+            autoFollowTools: autoFollowRef.current,
+            currentPanel: rightPanelRef.current,
+            lastManualInteractionAt: lastManualDockInteractionAtRef.current,
           });
-          showRevealToast(dockDecision.panel, reason);
+          if (shouldSwitch) {
+            openDockTarget(dockDecision.panel, {
+              runId: dockDecision.focusRunId,
+              blockId: dockDecision.focusBlockId,
+              browserUrl: dockDecision.browserUrl,
+              preferredWidth: dockDecision.preferredWidth,
+            });
+            showRevealToast(dockDecision.panel, reason, false);
+          } else {
+            showRevealToast(dockDecision.panel, reason, true);
+          }
         }
+      }
+      if (
+        (event.type === "tool.prepared" || event.type === "tool.running") &&
+        event.sessionId &&
+        typeof event.payload?.tool === "string"
+      ) {
+        const toolName = event.payload.tool;
+        const sid = event.sessionId;
+        setActiveToolBySession((prev) =>
+          prev[sid] === toolName ? prev : { ...prev, [sid]: toolName },
+        );
+      } else if (
+        (event.type === "tool.succeeded" || event.type === "tool.failed") &&
+        event.sessionId
+      ) {
+        const sid = event.sessionId;
+        setActiveToolBySession((prev) => {
+          if (!(sid in prev)) return prev;
+          const next = { ...prev };
+          delete next[sid];
+          return next;
+        });
       }
       if (
         [
@@ -1983,6 +2133,15 @@ export default function App() {
           "run.unknown",
         ].includes(event.type)
       ) {
+        if (event.sessionId) {
+          const sid = event.sessionId;
+          setActiveToolBySession((prev) => {
+            if (!(sid in prev)) return prev;
+            const next = { ...prev };
+            delete next[sid];
+            return next;
+          });
+        }
         setPanelActivities((prev) => {
           let changed = false;
           const next: Partial<Record<DockPanelId, PanelActivityState>> = {};
@@ -2000,7 +2159,8 @@ export default function App() {
         event.type === "host.ready" ||
         event.type === "host.reconnected" ||
         event.type === "replay.gap" ||
-        event.type === "approval.created"
+        event.type === "approval.created" ||
+        event.type === "interaction.answered"
       )
         void refreshInBackground();
       // One window speaks for the app; session windows get the same events.
@@ -2158,50 +2318,68 @@ export default function App() {
   useEffect(() => {
     document.documentElement.lang = language;
   }, [language]);
-  useEffect(() => {
-    if (!snapshot) return;
-    void Promise.all([
-      window.tsunami.request("setSetting", {
-        key: "language",
-        value: language,
-      }),
-      window.tsunami.request("setSetting", { key: "theme", value: theme }),
-      window.tsunami.request("setSetting", {
-        key: "permissionMode",
-        value: permission,
-      }),
-    ]).catch(() => {});
-  }, [language, permission, theme]);
+
+  const applyLanguage = useCallback((next: Language) => {
+    refreshVersion.current += 1;
+    setLanguage(next);
+    void window.tsunami
+      .request("setSetting", { key: "language", value: next })
+      .catch(() => {});
+  }, []);
+
+  const applyTheme = useCallback((next: ThemeMode) => {
+    refreshVersion.current += 1;
+    setTheme(next);
+    void window.tsunami
+      .request("setSetting", { key: "theme", value: next })
+      .catch(() => {});
+  }, []);
 
   const project = snapshot?.projects.find(
     (item) => item.id === workspaceSelection.projectId,
   );
 
   /**
-   * Permission controls are owner actions. Execution config never lets a run
-   * request exceed the project's stored ceiling, so picking a looser mode (e.g.
-   * YOLO on a project created as "auto") must raise the project policy first —
-   * otherwise the run is silently capped and approvals keep appearing.
+   * Permission controls are owner actions. Persist BOTH global `permissionMode`
+   * and the active project's policy ceiling (both raising and lowering!) and
+   * track the pending promise so pressing Enter right after picking YOLO never
+   * races ahead of `setProjectPermission`.
    */
   const applyPermission = useCallback(
     async (mode: PermissionMode) => {
+      const previousMode = permissionRef.current;
+      refreshVersion.current += 1;
       setPermission(mode);
-      if (!project) return;
-      if (PERMISSION_RANK[mode] <= PERMISSION_RANK[project.permissionMode])
-        return;
-      try {
-        await window.tsunami.request("setProjectPermission", {
-          projectId: project.id,
-          permissionMode: mode,
+      permissionRef.current = mode;
+      const targetProject = project;
+      const syncWork = (async () => {
+        await window.tsunami.request("setSetting", {
+          key: "permissionMode",
+          value: mode,
         });
+        if (targetProject && targetProject.permissionMode !== mode) {
+          permissionSyncRef.current = `${targetProject.id}:${mode}`;
+          await window.tsunami.request("setProjectPermission", {
+            projectId: targetProject.id,
+            permissionMode: mode,
+          });
+        }
+      })();
+      pendingPermissionSyncRef.current = pendingPermissionSyncRef.current
+        .catch(() => undefined)
+        .then(() => syncWork)
+        .catch(() => undefined);
+      try {
+        await syncWork;
         await refresh();
       } catch (reason) {
-        // Keep the UI honest: the run would still be capped by the old policy.
-        setPermission(project.permissionMode);
+        // Keep the UI honest: revert to previous mode if Host rejected it.
+        setPermission(targetProject?.permissionMode ?? previousMode);
+        permissionRef.current = targetProject?.permissionMode ?? previousMode;
         setError(reason instanceof Error ? reason.message : String(reason));
       }
     },
-    [project, refresh],
+    [project, refresh, setError],
   );
 
   const refreshGitStatus = useCallback(async () => {
@@ -2280,6 +2458,67 @@ export default function App() {
   const session = sessions.find(
     (item) => item.id === workspaceSelection.sessionId,
   );
+  /** Active (non-terminal) Goal of the current project, forwarded to AITL Swarm launcher. */
+  const activeGoalId = useMemo(() => {
+    if (!project?.id || !snapshot?.goals?.length) return undefined;
+    const projectGoals = snapshot.goals.filter(
+      (g) =>
+        g.projectId === project.id &&
+        g.status !== "completed" &&
+        g.status !== "cancelled" &&
+        g.status !== "failed",
+    );
+    if (!projectGoals.length) return undefined;
+    const priority: Record<string, number> = {
+      active: 0,
+      blocked: 1,
+      awaiting_approval: 2,
+      paused: 3,
+      draft: 4,
+      budget_exceeded: 5,
+    };
+    return [...projectGoals].sort((a, b) => {
+      const pa = priority[a.status] ?? 9;
+      const pb = priority[b.status] ?? 9;
+      if (pa !== pb) return pa - pb;
+      return (b.updatedAt ?? "").localeCompare(a.updatedAt ?? "");
+    })[0]?.id;
+  }, [project?.id, snapshot?.goals]);
+
+  const [swarmRefreshSeq, setSwarmRefreshSeq] = useState(0);
+  const collaborationRefreshTimerRef = useRef<number | undefined>(undefined);
+  useEffect(
+    () => () => {
+      if (collaborationRefreshTimerRef.current !== undefined) {
+        window.clearTimeout(collaborationRefreshTimerRef.current);
+      }
+    },
+    [],
+  );
+  const requestCollaborationHost = useCallback(
+    async (
+      method: string,
+      params?: Record<string, unknown>,
+      options?: import("../shared/request-policy.js").HostRequestOptions,
+    ) => {
+      const result = await requestDockHost(method, params, options);
+      if (method === "answerInteraction") {
+        setSwarmRefreshSeq((seq) => seq + 1);
+        void refreshInBackground();
+        if (collaborationRefreshTimerRef.current !== undefined) {
+          window.clearTimeout(collaborationRefreshTimerRef.current);
+        }
+        collaborationRefreshTimerRef.current = window.setTimeout(() => {
+          collaborationRefreshTimerRef.current = undefined;
+          setSwarmRefreshSeq((seq) => seq + 1);
+          void refreshInBackground();
+        }, 300);
+      }
+      return result;
+    },
+    [refreshInBackground],
+  );
+
   const sessionTitle =
     session &&
     getSessionDisplayTitle(
@@ -2897,6 +3136,7 @@ export default function App() {
       setError(reason instanceof Error ? reason.message : String(reason));
     }
   }
+  newSessionRef.current = () => newSession();
   async function selectContextMode(targetMode: ContextMode): Promise<void> {
     setNewSessionContextMode(targetMode);
     if (session && messages.length === 0) {
@@ -2935,13 +3175,14 @@ export default function App() {
     if ((!input.trim() && attachedFiles.length === 0) || !session) return;
     const swarmCmd = parseSwarmPrompt(input);
     if (swarmCmd) {
-      setSwarmDraft({
+      setSwarmDraft((prev) => ({
         objective: swarmCmd.objective || undefined,
         domain: swarmCmd.domain ?? (mode === "solve" ? "sci" : "code"),
-      });
+        launchSeq: (prev?.launchSeq ?? 0) + 1,
+      }));
       setInput("");
       setView("workspace");
-      setRightPanel("swarm");
+      openDockTarget("swarm", { preferredWidth: 520 }, { userInitiated: true });
       return;
     }
     const command = parseModePrompt(input);
@@ -3039,6 +3280,9 @@ export default function App() {
     const saved = readMessageSubmissions(window.localStorage);
     let submission = original;
     try {
+      // Wait for any in-flight permission change (e.g. selecting YOLO and
+      // pressing Enter immediately) so Host sees the updated project policy.
+      await pendingPermissionSyncRef.current;
       const provider = snapshot?.providers.find(
         (item) => item.id === activeProviderId,
       );
@@ -3047,7 +3291,7 @@ export default function App() {
         projectId: target.projectId,
         prompt,
         mode: promptMode,
-        permissionMode: permission,
+        permissionMode: permissionRef.current,
         executionMode,
         providerId: activeProviderId,
         providerVersion: provider ? providerRevision(provider) : undefined,
@@ -3095,6 +3339,24 @@ export default function App() {
     if (!session) return false;
     return dispatchPrompt(session.id, prompt, { clearInput: false });
   }
+  const insertIntoComposer = useCallback(
+    (snippet: string) => {
+      const trimmed = snippet.trim();
+      if (!trimmed) return;
+      setView("workspace");
+      setActiveDiffFile(null);
+      setInput(input.trim() ? `${input.trimEnd()}\n\n${trimmed}` : trimmed);
+      requestAnimationFrame(() => {
+        const el =
+          document.querySelector<HTMLTextAreaElement>(".composer textarea");
+        if (el) {
+          el.focus();
+          el.setSelectionRange(el.value.length, el.value.length);
+        }
+      });
+    },
+    [input, setInput],
+  );
   async function saveProvider(data: Record<string, unknown>): Promise<void> {
     try {
       const modelIds = Array.isArray(data.modelIds)
@@ -3146,6 +3408,7 @@ export default function App() {
   }
   function selectThinkingLevel(level: ThinkingLevel): void {
     const previous = thinkingLevel;
+    refreshVersion.current += 1;
     setThinkingLevel(level);
     void window.tsunami
       .request("setSetting", { key: "thinkingLevel", value: level })
@@ -3659,11 +3922,31 @@ export default function App() {
     setSelectedProject(id);
     setView("workspace");
     const projectSessions =
-      snapshot?.sessions.filter((s) => s.projectId === id) ?? [];
+      snapshot?.sessions.filter(
+        (s) => s.projectId === id && !s.archived && !s.parentSessionId,
+      ) ?? [];
     if (projectSessions.length > 0 && projectSessions[0]) {
       setSelectedSession(projectSessions[0].id);
     } else {
       setSelectedSession(undefined);
+    }
+    const targetProject = snapshot?.projects.find((p) => p.id === id);
+    if (
+      targetProject &&
+      permissionRef.current === "yolo" &&
+      targetProject.permissionMode !== "yolo"
+    ) {
+      permissionSyncRef.current = `${id}:yolo`;
+      const syncPromise = window.tsunami
+        .request("setProjectPermission", {
+          projectId: id,
+          permissionMode: "yolo",
+        })
+        .then(() => refreshInBackground())
+        .catch(() => undefined);
+      pendingPermissionSyncRef.current = pendingPermissionSyncRef.current
+        .catch(() => undefined)
+        .then(() => syncPromise);
     }
     void window.tsunami
       .request("setSetting", { key: "lastProjectId", value: id })
@@ -3686,6 +3969,34 @@ export default function App() {
     );
   // The last snapshot says "ready" also while the Host no longer answers.
   const hostAnswers = snapshot?.host.status === "ready" && !hostInterruption;
+  const isMacPlatform =
+    typeof window !== "undefined" && window.tsunami?.platform === "darwin";
+  const modKeyLabel = isMacPlatform ? "⌘" : "Ctrl+";
+  const effectiveDark =
+    theme === "dark" ||
+    (theme === "system" &&
+      typeof window !== "undefined" &&
+      typeof window.matchMedia === "function" &&
+      window.matchMedia("(prefers-color-scheme: dark)").matches);
+  const abortCurrentRun = currentRun
+    ? () => {
+        void window.tsunami
+          .request("abortRun", { runId: currentRun.id })
+          .then(() => refresh())
+          .catch((reason) =>
+            setError(
+              (language === "zh-CN"
+                ? "停止结果未知，请查询运行状态："
+                : "Stop outcome unknown. Query run status: ") + String(reason),
+            ),
+          );
+      }
+    : undefined;
+  const activeToolName = session ? activeToolBySession[session.id] : undefined;
+  const showFloatingApprovals =
+    approvalQueue.length > 0 &&
+    (view !== "workspace" || Boolean(activeDiffFile) || reportExpanded);
+
   const workflowNav = (
     <TaskWorkflowNav
       language={language}
@@ -3706,6 +4017,8 @@ export default function App() {
         }
         setView("workspace");
         if (id === "pending") {
+          setActiveDiffFile(null);
+          setReportExpanded(false);
           requestAnimationFrame(() => {
             const banner =
               document.querySelector<HTMLElement>(".approval-banner");
@@ -3717,8 +4030,8 @@ export default function App() {
         } else if (id === "changes") {
           setSidebarTab("changes");
           setSidebarOpen(true);
-        } else if (id === "delivery") setRightPanel("artifacts");
-        else setRightPanel(undefined);
+        } else if (id === "delivery") handleManualPanelChange("artifacts");
+        else handleManualPanelChange(undefined);
       }}
     />
   );
@@ -3733,11 +4046,11 @@ export default function App() {
             title={
               sidebarOpen
                 ? language === "zh-CN"
-                  ? "隐藏侧边栏 (Ctrl+B)"
-                  : "Hide sidebar (Ctrl+B)"
+                  ? `隐藏侧边栏 (${modKeyLabel}B)`
+                  : `Hide sidebar (${modKeyLabel}B)`
                 : language === "zh-CN"
-                  ? "显示侧边栏 (Ctrl+B)"
-                  : "Show sidebar (Ctrl+B)"
+                  ? `显示侧边栏 (${modKeyLabel}B)`
+                  : `Show sidebar (${modKeyLabel}B)`
             }
             aria-label={language === "zh-CN" ? "切换侧边栏" : "Toggle sidebar"}
           >
@@ -3771,8 +4084,8 @@ export default function App() {
             onClick={() => setPaletteOpen(true)}
             title={
               language === "zh-CN"
-                ? "打开命令面板 (Ctrl+K)"
-                : "Open command palette (Ctrl+K)"
+                ? `打开命令面板 (${modKeyLabel}K)`
+                : `Open command palette (${modKeyLabel}K)`
             }
           >
             <AppIcon name="search" size={12} />
@@ -3965,10 +4278,10 @@ export default function App() {
                 <button
                   type="button"
                   className="activity-bar-btn"
-                  onClick={() => setTheme(theme === "dark" ? "light" : "dark")}
+                  onClick={() => applyTheme(effectiveDark ? "light" : "dark")}
                   title={t.theme}
                 >
-                  <AppIcon name={theme === "dark" ? "sun" : "moon"} />
+                  <AppIcon name={effectiveDark ? "sun" : "moon"} />
                 </button>
               </div>
             </div>
@@ -4380,7 +4693,7 @@ export default function App() {
                       onRevealFile={(relPath) => {
                         if (!project) return;
                         void window.tsunami.revealProjectFile(
-                          project.rootPath,
+                          project.id,
                           relPath,
                         );
                       }}
@@ -4631,29 +4944,14 @@ export default function App() {
                   item.sessionId === session?.id &&
                   item.runId === currentRun.id,
               )}
+              activeTool={activeToolName}
+              language={language}
               t={t}
               onOpenRuns={() => {
                 if (view !== "workspace") setView("workspace");
-                setRightPanel("runs");
+                handleManualPanelChange("runs");
               }}
-              onAbort={
-                currentRun
-                  ? () =>
-                      void window.tsunami
-                        .request("abortRun", {
-                          runId: currentRun.id,
-                        })
-                        .then(() => refresh())
-                        .catch((reason) =>
-                          setError(
-                            (language === "zh-CN"
-                              ? "停止结果未知，请查询运行状态："
-                              : "Stop outcome unknown. Query run status: ") +
-                              String(reason),
-                          ),
-                        )
-                  : undefined
-              }
+              onAbort={abortCurrentRun}
             />
           )}
           {hostInterruption && (
@@ -4718,58 +5016,19 @@ export default function App() {
               ) : null;
             })()}
           {groupPrompt && (
-            <div
-              className="modal-backdrop"
-              role="presentation"
-              onClick={() => setGroupPrompt(undefined)}
-            >
-              <form
-                className="modal group-prompt"
-                role="dialog"
-                aria-modal="true"
-                aria-label={language === "zh-CN" ? "新建分组" : "New group"}
-                onClick={(event) => event.stopPropagation()}
-                onSubmit={(event) => {
-                  event.preventDefault();
-                  const name = groupPrompt.value.trim();
-                  if (name)
-                    void updateSessionMeta(groupPrompt.sessionId, {
-                      group: name,
-                    });
-                  setGroupPrompt(undefined);
-                }}
-              >
-                <h3>{language === "zh-CN" ? "新建分组" : "New group"}</h3>
-                <input
-                  ref={(el) => el?.focus()}
-                  maxLength={80}
-                  value={groupPrompt.value}
-                  placeholder={language === "zh-CN" ? "分组名称" : "Group name"}
-                  aria-label={language === "zh-CN" ? "分组名称" : "Group name"}
-                  onChange={(event) =>
-                    setGroupPrompt({
-                      ...groupPrompt,
-                      value: event.target.value,
-                    })
-                  }
-                  onKeyDown={(event) => {
-                    if (event.key === "Escape") setGroupPrompt(undefined);
-                  }}
-                />
-                <div className="group-prompt-actions">
-                  <button
-                    type="button"
-                    className="secondary-btn"
-                    onClick={() => setGroupPrompt(undefined)}
-                  >
-                    {language === "zh-CN" ? "取消" : "Cancel"}
-                  </button>
-                  <button type="submit" className="primary-btn">
-                    {language === "zh-CN" ? "创建" : "Create"}
-                  </button>
-                </div>
-              </form>
-            </div>
+            <GroupPromptDialog
+              value={groupPrompt.value}
+              language={language}
+              onChange={(value) => setGroupPrompt({ ...groupPrompt, value })}
+              onClose={() => setGroupPrompt(undefined)}
+              onSubmit={(name) => {
+                if (name)
+                  void updateSessionMeta(groupPrompt.sessionId, {
+                    group: name,
+                  });
+                setGroupPrompt(undefined);
+              }}
+            />
           )}
           <CommandPalette
             open={paletteOpen}
@@ -4797,7 +5056,16 @@ export default function App() {
                 else if (id === "goal") setShowGoal(true);
                 else if (id === "swarm") {
                   setView("workspace");
-                  setRightPanel("swarm");
+                  setSwarmDraft((prev) => ({
+                    objective: prev?.objective,
+                    domain: mode === "solve" ? "sci" : "code",
+                    launchSeq: (prev?.launchSeq ?? 0) + 1,
+                  }));
+                  openDockTarget(
+                    "swarm",
+                    { preferredWidth: 520 },
+                    { userInitiated: true },
+                  );
                 } else if (id === "attach") void attachFile();
                 else if (id === "reset-context") void resetSmoothContext();
                 else if (
@@ -4807,14 +5075,24 @@ export default function App() {
                   id === "yolo"
                 )
                   void applyPermission(id);
-                else if (id === "context") setView("workspace");
-                else if (
+                else if (id === "context") {
+                  setView("workspace");
+                  setActiveDiffFile(null);
+                  setContextMeterOpenSeq((seq) => seq + 1);
+                } else if (
                   id === "literature" ||
-                  id === "compute" ||
-                  id === "reviews"
+                  id === "ingest" ||
+                  id === "radar"
                 ) {
                   setView("workspace");
-                  setRightPanel(id);
+                  openDockTarget(
+                    "literature",
+                    { preferredWidth: 520 },
+                    { userInitiated: true },
+                  );
+                } else if (id === "compute" || id === "reviews") {
+                  setView("workspace");
+                  openDockTarget(id, undefined, { userInitiated: true });
                 } else setView(id as View);
               }
             }}
@@ -4843,9 +5121,9 @@ export default function App() {
               snapshot={snapshot}
               t={t}
               language={language}
-              setLanguage={setLanguage}
+              setLanguage={applyLanguage}
               theme={theme}
-              setTheme={setTheme}
+              setTheme={applyTheme}
               appearanceConfig={appearanceConfig}
               setAppearanceConfig={setAppearanceConfig}
               permission={permission}
@@ -4962,6 +5240,8 @@ export default function App() {
                       language={language}
                       cwd={project.rootPath}
                       permission={permission}
+                      projectPermission={project.permissionMode}
+                      onPermission={(next) => void applyPermission(next)}
                       provider={snapshot?.providers.find(
                         (item) => item.id === activeProviderId,
                       )}
@@ -5070,7 +5350,7 @@ export default function App() {
                                   projectId={project.id}
                                   sessionId={session.id}
                                   language={language}
-                                  request={requestDockHost}
+                                  request={requestCollaborationHost}
                                   subscribe={subscribeHostEvents}
                                   onExecute={async (plan, operationId) => {
                                     await window.tsunami.request(
@@ -5377,7 +5657,17 @@ export default function App() {
                                 <div className="working-row">
                                   <span className="spinner" />
                                   {streamingText?.retrying === undefined ? (
-                                    <span>{t.running}</span>
+                                    <span className="working-row-status">
+                                      {activeToolName
+                                        ? `${activeToolName}`
+                                        : t.running}
+                                      <span className="working-row-elapsed">
+                                        {" · "}
+                                        <ElapsedTimer
+                                          startedAt={currentRun.startedAt}
+                                        />
+                                      </span>
+                                    </span>
                                   ) : (
                                     <span title={streamingText.retrying}>
                                       {
@@ -5393,21 +5683,7 @@ export default function App() {
                                   )}
                                   <button
                                     type="button"
-                                    onClick={() =>
-                                      void window.tsunami
-                                        .request("abortRun", {
-                                          runId: currentRun.id,
-                                        })
-                                        .then(() => refresh())
-                                        .catch((reason) =>
-                                          setError(
-                                            (language === "zh-CN"
-                                              ? "停止结果未知，请查询运行状态："
-                                              : "Stop outcome unknown. Query run status: ") +
-                                              String(reason),
-                                          ),
-                                        )
-                                    }
+                                    onClick={abortCurrentRun}
                                   >
                                     {t.stopTask}
                                   </button>
@@ -5474,64 +5750,171 @@ export default function App() {
                                         <button
                                           type="button"
                                           className="sci-rep-btn compact"
-                                          onClick={() => {
-                                            if (!project?.id) return;
+                                          disabled={inlineExportState !== null}
+                                          onClick={async () => {
                                             if (
-                                              window.tsunami
-                                                ?.exportReportHtmlDialog
-                                            ) {
-                                              void window.tsunami
-                                                .exportReportHtmlDialog(
-                                                  project.id,
-                                                  sessionReport.reportId,
-                                                )
-                                                .catch((reason) =>
-                                                  setError(String(reason)),
-                                                );
-                                            } else {
-                                              void window.tsunami
-                                                .request(
+                                              !project?.id ||
+                                              inlineExportState !== null
+                                            )
+                                              return;
+                                            const resolvedTheme =
+                                              document.documentElement.dataset
+                                                .theme === "dark"
+                                                ? "dark"
+                                                : "light";
+                                            setInlineExportState("html");
+                                            try {
+                                              if (
+                                                window.tsunami
+                                                  ?.exportReportHtmlDialog
+                                              ) {
+                                                const res =
+                                                  await window.tsunami.exportReportHtmlDialog(
+                                                    project.id,
+                                                    sessionReport.reportId,
+                                                    resolvedTheme,
+                                                    language,
+                                                  );
+                                                if (res?.ok && !res?.canceled) {
+                                                  showInlineExportNotice(
+                                                    true,
+                                                    language === "zh-CN"
+                                                      ? "HTML 报告已导出"
+                                                      : "HTML report exported",
+                                                  );
+                                                } else if (!res?.canceled) {
+                                                  showInlineExportNotice(
+                                                    false,
+                                                    language === "zh-CN"
+                                                      ? "HTML 报告导出失败"
+                                                      : "HTML report export failed",
+                                                  );
+                                                }
+                                              } else {
+                                                await window.tsunami.request(
                                                   "sciReportExportHtml",
                                                   {
                                                     projectId: project.id,
                                                     reportId:
                                                       sessionReport.reportId,
+                                                    defaultTheme: resolvedTheme,
+                                                    language,
                                                   },
-                                                )
-                                                .catch((reason) =>
-                                                  setError(String(reason)),
                                                 );
+                                                showInlineExportNotice(
+                                                  true,
+                                                  language === "zh-CN"
+                                                    ? "HTML 报告已导出"
+                                                    : "HTML report exported",
+                                                );
+                                              }
+                                            } catch (reason) {
+                                              const msg =
+                                                reason instanceof Error
+                                                  ? reason.message
+                                                  : String(reason);
+                                              setError(msg);
+                                              showInlineExportNotice(
+                                                false,
+                                                msg,
+                                              );
+                                            } finally {
+                                              setInlineExportState(null);
                                             }
                                           }}
                                         >
-                                          <AppIcon name="download" size={11} />
+                                          {inlineExportState === "html" ? (
+                                            <span
+                                              className="button-spinner"
+                                              aria-hidden="true"
+                                            />
+                                          ) : (
+                                            <AppIcon
+                                              name="download"
+                                              size={11}
+                                            />
+                                          )}
                                           {language === "zh-CN"
-                                            ? "导出 HTML"
-                                            : "HTML"}
+                                            ? inlineExportState === "html"
+                                              ? "导出中…"
+                                              : "导出 HTML"
+                                            : inlineExportState === "html"
+                                              ? "Exporting…"
+                                              : "HTML"}
                                         </button>
                                         <button
                                           type="button"
                                           className="sci-rep-btn compact"
-                                          onClick={() => {
+                                          disabled={inlineExportState !== null}
+                                          onClick={async () => {
                                             if (
-                                              project?.id &&
-                                              window.tsunami?.exportReportPdf
-                                            ) {
-                                              void window.tsunami
-                                                .exportReportPdf(
+                                              !project?.id ||
+                                              !window.tsunami
+                                                ?.exportReportPdf ||
+                                              inlineExportState !== null
+                                            )
+                                              return;
+                                            setInlineExportState("pdf");
+                                            try {
+                                              const res =
+                                                await window.tsunami.exportReportPdf(
                                                   project.id,
                                                   sessionReport.reportId,
-                                                )
-                                                .catch((reason) =>
-                                                  setError(String(reason)),
+                                                  language,
                                                 );
+                                              if (res?.ok && !res?.canceled) {
+                                                showInlineExportNotice(
+                                                  true,
+                                                  language === "zh-CN"
+                                                    ? "PDF 报告已导出"
+                                                    : "PDF report exported",
+                                                );
+                                              } else if (!res?.canceled) {
+                                                showInlineExportNotice(
+                                                  false,
+                                                  language === "zh-CN"
+                                                    ? "PDF 报告导出失败"
+                                                    : "PDF report export failed",
+                                                );
+                                              }
+                                            } catch (reason) {
+                                              const msg =
+                                                reason instanceof Error
+                                                  ? reason.message
+                                                  : String(reason);
+                                              setError(msg);
+                                              showInlineExportNotice(
+                                                false,
+                                                msg,
+                                              );
+                                            } finally {
+                                              setInlineExportState(null);
                                             }
                                           }}
                                         >
-                                          <AppIcon name="printer" size={11} />
-                                          PDF
+                                          {inlineExportState === "pdf" ? (
+                                            <span
+                                              className="button-spinner"
+                                              aria-hidden="true"
+                                            />
+                                          ) : (
+                                            <AppIcon name="printer" size={11} />
+                                          )}
+                                          {inlineExportState === "pdf"
+                                            ? language === "zh-CN"
+                                              ? "导出中…"
+                                              : "Exporting…"
+                                            : "PDF"}
                                         </button>
                                       </div>
+                                      {inlineExportNotice && (
+                                        <div
+                                          className={`sci-inline-export-notice${inlineExportNotice.ok ? " ok" : " error"}`}
+                                          role="status"
+                                        >
+                                          {inlineExportNotice.text}
+                                        </div>
+                                      )}
                                     </div>
                                   );
                                 })()}
@@ -5550,77 +5933,18 @@ export default function App() {
                                 (s) => s.id === splitSessionId,
                               );
                               if (!other) return null;
-                              const otherMessages = (snapshot?.messages ?? [])
-                                .filter(
-                                  (m) =>
-                                    m.sessionId === other.id &&
-                                    (m.role === "user" ||
-                                      m.role === "assistant"),
-                                )
-                                .sort((a, b) =>
-                                  a.createdAt.localeCompare(b.createdAt),
-                                );
                               return (
-                                <aside
-                                  className="split-pane"
-                                  aria-label={
-                                    language === "zh-CN"
-                                      ? "分屏会话"
-                                      : "Split session"
-                                  }
-                                >
-                                  <header className="split-pane-header">
-                                    <span className="truncate">
-                                      {getSessionDisplayTitle(
-                                        other,
-                                        snapshot?.messages,
-                                        "",
-                                      )}
-                                    </span>
-                                    <button
-                                      type="button"
-                                      title={
-                                        language === "zh-CN"
-                                          ? "切换到此会话"
-                                          : "Switch to this session"
-                                      }
-                                      onClick={() => {
-                                        setSplitSessionId(session?.id);
-                                        setSelectedSession(other.id);
-                                      }}
-                                    >
-                                      ⇄
-                                    </button>
-                                    <button
-                                      type="button"
-                                      aria-label={
-                                        language === "zh-CN"
-                                          ? "关闭分屏"
-                                          : "Close split"
-                                      }
-                                      onClick={() =>
-                                        setSplitSessionId(undefined)
-                                      }
-                                    >
-                                      ×
-                                    </button>
-                                  </header>
-                                  <div className="split-pane-body">
-                                    {otherMessages.map((m) => (
-                                      <div
-                                        key={m.id}
-                                        className={`message-row ${m.role}`}
-                                      >
-                                        <div className="message-body">
-                                          <MarkdownMessage
-                                            content={m.text}
-                                            language={language}
-                                          />
-                                        </div>
-                                      </div>
-                                    ))}
-                                  </div>
-                                </aside>
+                                <SplitSessionPane
+                                  other={other}
+                                  snapshotMessages={snapshot?.messages}
+                                  language={language}
+                                  request={requestDockHost}
+                                  onSwap={() => {
+                                    setSplitSessionId(session?.id);
+                                    setSelectedSession(other.id);
+                                  }}
+                                  onClose={() => setSplitSessionId(undefined)}
+                                />
                               );
                             })()}
                         </div>
@@ -5633,18 +5957,35 @@ export default function App() {
                             <span className="dock-reveal-toast-text">
                               {dockRevealToast.text}
                             </span>
-                            <button
-                              type="button"
-                              className="dock-reveal-toast-btn"
-                              onClick={() => {
-                                toggleAutoFollow(false);
-                                setDockRevealToast(undefined);
-                              }}
-                            >
-                              {language === "zh-CN"
-                                ? "暂停自动展开"
-                                : "Pause auto-open"}
-                            </button>
+                            {dockRevealToast.offerSwitch ? (
+                              <button
+                                type="button"
+                                className="dock-reveal-toast-btn"
+                                onClick={() => {
+                                  openDockTarget(
+                                    dockRevealToast.panel,
+                                    undefined,
+                                    { userInitiated: true },
+                                  );
+                                  setDockRevealToast(undefined);
+                                }}
+                              >
+                                {language === "zh-CN" ? "查看" : "View"}
+                              </button>
+                            ) : (
+                              <button
+                                type="button"
+                                className="dock-reveal-toast-btn"
+                                onClick={() => {
+                                  toggleAutoFollow(false);
+                                  setDockRevealToast(undefined);
+                                }}
+                              >
+                                {language === "zh-CN"
+                                  ? "暂停自动展开"
+                                  : "Pause auto-open"}
+                              </button>
+                            )}
                             <button
                               type="button"
                               className="dock-reveal-toast-close"
@@ -5657,7 +5998,7 @@ export default function App() {
                             </button>
                           </div>
                         )}
-                        {approvalQueue.length > 0 && (
+                        {approvalQueue.length > 0 && !showFloatingApprovals && (
                           <div className="approval-dock">
                             <ApprovalCenter
                               items={approvalQueue}
@@ -5788,12 +6129,14 @@ export default function App() {
                           mode={mode}
                           setMode={handleModeChange}
                           permission={permission}
+                          projectPermission={project?.permissionMode}
                           setPermission={applyPermission}
                           t={t}
                           language={language}
                           contextReport={contextReport}
                           contextState={contextState}
                           contextMode={currentContextMode}
+                          contextMeterOpenSeq={contextMeterOpenSeq}
                           onContextModeChange={(next) =>
                             void selectContextMode(next)
                           }
@@ -5804,6 +6147,7 @@ export default function App() {
                           }
                           disabled={!session || !snapshot?.providers.length}
                           isAgentRunning={isAgentRunning}
+                          onAbort={abortCurrentRun}
                           onGoal={() => setShowGoal(true)}
                           onAttach={attachFile}
                           attachedFiles={attachedFiles}
@@ -5818,7 +6162,11 @@ export default function App() {
                             setView("settings");
                           }}
                           onNavigate={(nextView) => setView(nextView)}
-                          onOpenDockPanel={(panel) => setRightPanel(panel)}
+                          onOpenDockPanel={(panel) =>
+                            openDockTarget(panel, undefined, {
+                              userInitiated: true,
+                            })
+                          }
                           history={promptHistory}
                           projectId={project?.id}
                           onImages={(files) => void attachImages(files)}
@@ -5839,7 +6187,7 @@ export default function App() {
                 <RightDock
                   activePanel={rightPanel}
                   onPanelChange={handleManualPanelChange}
-                  onClose={() => setRightPanel(undefined)}
+                  onClose={() => handleManualPanelChange(undefined)}
                   width={rightDockWidth}
                   onWidthChange={setRightDockWidth}
                   isNarrow={isNarrow}
@@ -5851,6 +6199,7 @@ export default function App() {
                   request={requestDockHost}
                   subscribe={subscribeHostEvents}
                   onChatSend={sendDockPrompt}
+                  onInsertPrompt={insertIntoComposer}
                   chatDisabled={!session || !snapshot?.providers.length}
                   onOpenSession={(childId) => setSelectedSession(childId)}
                   autoFollowTools={autoFollowTools}
@@ -5865,19 +6214,70 @@ export default function App() {
                   onPendingReviewsChange={setPendingReviewCount}
                   reports={projectReports}
                   reportId={openReportId}
+                  goalId={activeGoalId}
+                  providers={snapshot?.providers}
+                  swarmRefreshSeq={swarmRefreshSeq}
                   onReportChange={chooseReport}
                   reportExpanded={reportExpanded}
                   onReportExpandedChange={setReportExpanded}
                   swarmDraft={swarmDraft}
+                  swarmDefaultDomain={mode === "solve" ? "sci" : "code"}
+                  previousPanel={dockBackPanel}
+                  onBackPanel={() => {
+                    if (!dockBackPanel) return;
+                    const target = dockBackPanel;
+                    setDockBackPanel(undefined);
+                    openDockTarget(target, undefined, { userInitiated: true });
+                  }}
+                  userWindowGrowSeq={userWindowGrowSeq}
+                  onUserInteract={markDockUserInteract}
                   onOpenSourceBlock={(blockId) => {
                     setReportExpanded(false);
-                    openDockTarget("literature", {
-                      blockId,
-                      preferredWidth: 560,
-                    });
+                    setDockBackPanel("report");
+                    openDockTarget(
+                      "literature",
+                      {
+                        blockId,
+                        preferredWidth: 560,
+                      },
+                      { userInitiated: true },
+                    );
+                  }}
+                  onOpenRun={(runId) => {
+                    setReportExpanded(false);
+                    setDockBackPanel("report");
+                    openDockTarget(
+                      "compute",
+                      {
+                        runId,
+                        preferredWidth: 560,
+                      },
+                      { userInitiated: true },
+                    );
                   }}
                 />
               )}
+            </div>
+          )}
+          {showFloatingApprovals && (
+            <div className="approval-dock approval-dock-floating">
+              <ApprovalCenter
+                items={approvalQueue}
+                projects={snapshot?.projects ?? []}
+                activeSessionId={session?.id}
+                language={language}
+                request={requestDockHost}
+                onResolved={(id) =>
+                  setApprovalQueue((queue) => removeApproval(queue, id))
+                }
+                onSource={(projectId, sessionId) => {
+                  setSelectedProject(projectId);
+                  setSelectedSession(sessionId);
+                  setActiveDiffFile(null);
+                  setReportExpanded(false);
+                  setView("workspace");
+                }}
+              />
             </div>
           )}
         </main>
@@ -6037,9 +6437,6 @@ function MessageRowImpl({
   const [fullText, setFullText] = useState<string>();
   const displayText = fullText ?? message.text;
   const partial = message.content?.state === "partial";
-  const largeVerifiedText =
-    fullText !== undefined &&
-    new TextEncoder().encode(fullText).byteLength > 64 * 1024;
   const copyMessage = () => {
     if (partial && fullText === undefined) return;
     void navigator.clipboard
@@ -6143,7 +6540,7 @@ function MessageRowImpl({
           </>
         ) : toolCall ? (
           <ToolCallCard call={toolCall} />
-        ) : largeVerifiedText ? null : (
+        ) : (
           <MarkdownMessage
             content={displayText}
             language={zh ? "zh-CN" : "en-US"}
@@ -6156,6 +6553,7 @@ function MessageRowImpl({
           request={request}
           onContent={setFullText}
           onRefresh={onRefresh}
+          renderedByParent
         />
         {isUser && message.attachments && message.attachments.length > 0 && (
           <div className="message-attachments">
@@ -6626,16 +7024,179 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
 }
 
+function formatElapsedClock(ms: number): string {
+  const totalSeconds = Math.max(0, Math.floor(ms / 1000));
+  const hours = Math.floor(totalSeconds / 3600);
+  const minutes = Math.floor((totalSeconds % 3600) / 60);
+  const seconds = totalSeconds % 60;
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return hours > 0
+    ? `${hours}:${pad(minutes)}:${pad(seconds)}`
+    : `${pad(minutes)}:${pad(seconds)}`;
+}
+
+function ElapsedTimer({ startedAt }: { startedAt?: string }) {
+  const startMs = startedAt ? Date.parse(startedAt) : Number.NaN;
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    if (!Number.isFinite(startMs)) return;
+    const timer = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [startMs]);
+  if (!Number.isFinite(startMs)) return null;
+  return (
+    <span className="elapsed-clock">{formatElapsedClock(now - startMs)}</span>
+  );
+}
+
+function GroupPromptDialog({
+  value,
+  language,
+  onChange,
+  onClose,
+  onSubmit,
+}: {
+  value: string;
+  language: Language;
+  onChange: (next: string) => void;
+  onClose: () => void;
+  onSubmit: (trimmedName: string) => void;
+}) {
+  const dialogRef = useModalDialog<HTMLFormElement>(onClose);
+  const inputRef = useRef<HTMLInputElement>(null);
+  useEffect(() => {
+    inputRef.current?.focus();
+  }, []);
+  return (
+    <div className="modal-backdrop" role="presentation" onClick={onClose}>
+      <form
+        ref={dialogRef}
+        className="modal group-prompt"
+        role="dialog"
+        aria-modal="true"
+        tabIndex={-1}
+        aria-label={language === "zh-CN" ? "新建分组" : "New group"}
+        onClick={(event) => event.stopPropagation()}
+        onSubmit={(event) => {
+          event.preventDefault();
+          onSubmit(value.trim());
+        }}
+      >
+        <h3>{language === "zh-CN" ? "新建分组" : "New group"}</h3>
+        <input
+          ref={inputRef}
+          maxLength={80}
+          value={value}
+          placeholder={language === "zh-CN" ? "分组名称" : "Group name"}
+          aria-label={language === "zh-CN" ? "分组名称" : "Group name"}
+          onChange={(event) => onChange(event.target.value)}
+        />
+        <div className="group-prompt-actions">
+          <button type="button" className="secondary-btn" onClick={onClose}>
+            {language === "zh-CN" ? "取消" : "Cancel"}
+          </button>
+          <button type="submit" className="primary-btn">
+            {language === "zh-CN" ? "创建" : "Create"}
+          </button>
+        </div>
+      </form>
+    </div>
+  );
+}
+
+function SplitSessionPane({
+  other,
+  snapshotMessages,
+  language,
+  request,
+  onSwap,
+  onClose,
+}: {
+  other: Session;
+  snapshotMessages?: Message[];
+  language: Language;
+  request: HistoryRequest;
+  onSwap: () => void;
+  onClose: () => void;
+}) {
+  const zh = language === "zh-CN";
+  const history = useSessionHistory(
+    request,
+    other.projectId,
+    other.id,
+    snapshotMessages,
+  );
+  const otherMessages = history.items.filter(
+    (m) =>
+      m.sessionId === other.id &&
+      (m.role === "user" || (m.role === "assistant" && !m.toolState)),
+  );
+  return (
+    <aside
+      className="split-pane"
+      aria-label={zh ? "分屏会话" : "Split session"}
+    >
+      <header className="split-pane-header">
+        <span className="truncate">
+          {getSessionDisplayTitle(other, snapshotMessages, "")}
+        </span>
+        <button
+          type="button"
+          title={zh ? "切换到此会话" : "Switch to this session"}
+          onClick={onSwap}
+        >
+          ⇄
+        </button>
+        <button
+          type="button"
+          aria-label={zh ? "关闭分屏" : "Close split"}
+          onClick={onClose}
+        >
+          ×
+        </button>
+      </header>
+      <div className="split-pane-body">
+        {history.hasMore && (
+          <button
+            type="button"
+            className="load-older"
+            disabled={history.phase === "loading"}
+            onClick={() => void history.loadMore()}
+          >
+            {zh ? "加载更早记录" : "Load earlier"}
+          </button>
+        )}
+        {otherMessages.map((m) => (
+          <div key={m.id} className={`message-row ${m.role}`}>
+            <div className="message-body">
+              <MarkdownMessage content={m.text} language={language} />
+            </div>
+          </div>
+        ))}
+        {otherMessages.length === 0 && history.phase === "ready" && (
+          <div className="split-pane-empty">
+            {zh ? "暂无消息" : "No messages yet"}
+          </div>
+        )}
+      </div>
+    </aside>
+  );
+}
+
 /* ─── EventRow ─── */
 function RunStatusBar({
   run,
   approval,
+  activeTool,
+  language,
   t,
   onOpenRuns,
   onAbort,
 }: {
   run?: RunSummary;
   approval?: RunEvent;
+  activeTool?: string;
+  language: Language;
   t: Copy;
   onOpenRuns: () => void;
   onAbort?: () => void;
@@ -6655,6 +7216,23 @@ function RunStatusBar({
     >
       <span className="run-status-indicator" aria-hidden="true" />
       <strong>{status}</strong>
+      {run?.startedAt && (
+        <span className="run-status-meta run-status-elapsed">
+          <ElapsedTimer startedAt={run.startedAt} />
+        </span>
+      )}
+      {activeTool && !waiting && (
+        <span
+          className="run-status-detail run-status-tool"
+          title={
+            language === "zh-CN"
+              ? `当前工具：${activeTool}`
+              : `Active tool: ${activeTool}`
+          }
+        >
+          {activeTool}
+        </span>
+      )}
       {run?.model && <span className="run-status-meta">{run.model}</span>}
       {run?.tokens !== undefined && (
         <span className="run-status-meta">
@@ -6966,16 +7544,19 @@ function Composer({
   mode,
   setMode,
   permission,
+  projectPermission,
   setPermission,
   t,
   language,
   contextReport,
   contextState,
   contextMode,
+  contextMeterOpenSeq = 0,
   onContextModeChange,
   onResetSmooth,
   disabled,
   isAgentRunning,
+  onAbort,
   onGoal,
   onAttach,
   attachedFiles,
@@ -6999,16 +7580,19 @@ function Composer({
   mode: AgentMode;
   setMode: (mode: AgentMode) => void;
   permission: PermissionMode;
+  projectPermission?: PermissionMode;
   setPermission: (mode: PermissionMode) => void;
   t: Copy;
   language: Language;
   contextReport?: SessionContextReport;
   contextState: "loading" | "ready" | "empty";
   contextMode?: ContextMode;
+  contextMeterOpenSeq?: number;
   onContextModeChange?: (mode: ContextMode) => void;
   onResetSmooth?: () => Promise<void>;
   disabled: boolean;
   isAgentRunning?: boolean;
+  onAbort?: () => void;
   onGoal: () => void;
   onAttach: () => Promise<void>;
   attachedFiles: ComposerAttachment[];
@@ -7053,24 +7637,62 @@ function Composer({
   const [historyIndex, setHistoryIndex] = useState<number>();
   const draftRef = useRef("");
   const [showContextExpanded, setShowContextExpanded] = useState(false);
+  const lastContextSeqRef = useRef(contextMeterOpenSeq);
+  useEffect(() => {
+    if (contextMeterOpenSeq !== lastContextSeqRef.current) {
+      lastContextSeqRef.current = contextMeterOpenSeq;
+      setShowContextExpanded(true);
+    }
+  }, [contextMeterOpenSeq]);
   /** Highlighted entry in the slash menu; reset whenever the query changes. */
   const [slashIndex, setSlashIndex] = useState(0);
   /** Set when a command is picked, so the menu does not immediately reopen. */
   const [slashDismissed, setSlashDismissed] = useState(false);
-  const [showAdvanced, setShowAdvanced] = useState(false);
+  /** Opened via the `/` toolbar button without wiping an existing draft. */
+  const [slashMenuForced, setSlashMenuForced] = useState(false);
+  const [showAdvanced, setShowAdvanced] = useState(() => {
+    try {
+      return localStorage.getItem("tsunami.composerAdvanced.v1") === "true";
+    } catch {
+      return false;
+    }
+  });
+  const toggleAdvanced = () => {
+    setShowAdvanced((current) => {
+      const next = !current;
+      try {
+        localStorage.setItem("tsunami.composerAdvanced.v1", String(next));
+      } catch {}
+      return next;
+    });
+  };
   const controlGroups = getComposerControlGroups(showAdvanced);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
 
   const slashQuery = parseSlashQuery(input);
-  const slashMatches = useMemo(
-    () => (slashQuery === undefined ? [] : filterSlashCommands(slashQuery)),
-    [slashQuery],
-  );
+  const effectiveSlashQuery =
+    slashQuery !== undefined ? slashQuery : slashMenuForced ? "" : undefined;
+  const slashMatches = useMemo(() => {
+    if (effectiveSlashQuery === undefined) return [];
+    const all = filterSlashCommands(effectiveSlashQuery, undefined, language);
+    if (!isAgentRunning) return all;
+    return all.filter(
+      (cmd) =>
+        cmd.group === "navigate" ||
+        cmd.group === "permission" ||
+        cmd.id === "context" ||
+        cmd.id === "literature" ||
+        cmd.id === "compute" ||
+        cmd.id === "reviews" ||
+        cmd.id === "ingest" ||
+        cmd.id === "radar" ||
+        cmd.id === "swarm",
+    );
+  }, [effectiveSlashQuery, language, isAgentRunning]);
   const slashOpen =
     !slashDismissed &&
     !disabled &&
-    !isAgentRunning &&
-    slashQuery !== undefined &&
+    effectiveSlashQuery !== undefined &&
     slashMatches.length > 0;
   const activeSlash = slashOpen
     ? (slashMatches[Math.min(slashIndex, slashMatches.length - 1)] ?? undefined)
@@ -7079,12 +7701,13 @@ function Composer({
   /** Keep the highlight in range as the query narrows the list. */
   useEffect(() => {
     setSlashIndex(0);
-  }, [slashQuery]);
+  }, [effectiveSlashQuery]);
 
   const runSlashCommand = (command: SlashCommand): void => {
-    // The command itself is the whole instruction, so the composer is cleared
-    // rather than left holding a token the agent would receive as a prompt.
-    setInput("");
+    // Only clear the input when the user typed a leading `/command` token;
+    // preserve their draft if they opened the menu from the `/` toolbar button.
+    if (slashQuery !== undefined) setInput("");
+    setSlashMenuForced(false);
     setSlashDismissed(true);
     setSlashIndex(0);
     switch (command.id) {
@@ -7134,6 +7757,14 @@ function Composer({
     }
     textareaRef.current?.focus();
   };
+
+  const isPermissionCapped =
+    Boolean(projectPermission) &&
+    PERMISSION_RANK[permission] > PERMISSION_RANK[projectPermission!];
+  const hasDraftOrFiles = Boolean(input.trim()) || attachedFiles.length > 0;
+  const showStopPrimary = Boolean(
+    isAgentRunning && !hasDraftOrFiles && onAbort,
+  );
 
   return (
     <div className="composer-wrap">
@@ -7297,6 +7928,7 @@ function Composer({
             onChange={(event) => {
               // Typing again re-opens the menu that a previous pick closed.
               setSlashDismissed(false);
+              setSlashMenuForced(false);
               setMentionDismissed(false);
               setHistoryIndex(undefined);
               setInput(event.target.value);
@@ -7321,7 +7953,7 @@ function Composer({
                 }
                 if (
                   (event.key === "Enter" || event.key === "Tab") &&
-                  !event.nativeEvent.isComposing
+                  !isImeComposingKeyEvent(event.nativeEvent)
                 ) {
                   event.preventDefault();
                   pickMention(activeMention);
@@ -7352,18 +7984,20 @@ function Composer({
                   // Tab completes the token without running it, so "/go" can
                   // become "/goal" and stay editable.
                   event.preventDefault();
+                  setSlashMenuForced(false);
                   setInput(completeSlashInput(activeSlash));
                   return;
                 }
                 if (event.key === "Escape") {
                   event.preventDefault();
                   setSlashDismissed(true);
+                  setSlashMenuForced(false);
                   return;
                 }
                 if (
                   event.key === "Enter" &&
                   !event.shiftKey &&
-                  !event.nativeEvent.isComposing &&
+                  !isImeComposingKeyEvent(event.nativeEvent) &&
                   activeSlash
                 ) {
                   event.preventDefault();
@@ -7376,7 +8010,7 @@ function Composer({
               if (
                 (event.key === "ArrowUp" || event.key === "ArrowDown") &&
                 !event.shiftKey &&
-                !event.nativeEvent.isComposing &&
+                !isImeComposingKeyEvent(event.nativeEvent) &&
                 (event.key === "ArrowUp"
                   ? !el.value.slice(0, el.selectionStart).includes("\n")
                   : !el.value.slice(el.selectionEnd).includes("\n"))
@@ -7398,7 +8032,7 @@ function Composer({
               if (
                 event.key === "Enter" &&
                 !event.shiftKey &&
-                !event.nativeEvent.isComposing
+                !isImeComposingKeyEvent(event.nativeEvent)
               ) {
                 event.preventDefault();
                 if (
@@ -7480,16 +8114,21 @@ function Composer({
               <button
                 className="tool-button composer-slash-trigger"
                 type="button"
-                disabled={disabled || isAgentRunning}
+                disabled={disabled}
                 onClick={() => {
                   setSlashDismissed(false);
-                  setInput("/");
+                  if (!input.trim()) {
+                    setSlashMenuForced(false);
+                    setInput("/");
+                  } else {
+                    setSlashMenuForced((open) => !open);
+                  }
                   requestAnimationFrame(() => textareaRef.current?.focus());
                 }}
                 title={
                   language === "zh-CN"
-                    ? "快捷命令（输入 / 触发）"
-                    : "Slash commands (type /)"
+                    ? "快捷命令（不清空草稿）"
+                    : "Slash commands (keeps draft)"
                 }
                 aria-label={language === "zh-CN" ? "快捷命令" : "Commands"}
               >
@@ -7498,6 +8137,35 @@ function Composer({
                   {language === "zh-CN" ? "命令" : "Cmd"}
                 </span>
               </button>
+              <div
+                className={`composer-permission-control${permission === "yolo" || permission === "full" || isPermissionCapped ? " is-elevated" : ""}`}
+                data-mode={permission}
+                title={
+                  permission === "yolo"
+                    ? language === "zh-CN"
+                      ? "YOLO：免确认自动执行工具，但保留审计日志、预算上限、AITL 路径锁与人工科研签核。"
+                      : "YOLO: skips tool confirmations while keeping audit logs, budget caps, AITL path leases, and human research sign-off."
+                    : t.permission
+                }
+              >
+                <AppIcon
+                  name={permission === "yolo" ? "alert" : "shieldCheck"}
+                  size={13}
+                  className="composer-permission-icon"
+                />
+                <Select
+                  size="sm"
+                  className="composer-permission-select"
+                  value={permission}
+                  onChange={(next) => setPermission(next as PermissionMode)}
+                  aria-label={t.permission}
+                >
+                  <option value="ask">{t.ask}</option>
+                  <option value="auto">{t.auto}</option>
+                  <option value="full">{t.full}</option>
+                  <option value="yolo">{t.yolo}</option>
+                </Select>
+              </div>
               <div
                 className="composer-thinking-control"
                 data-active={
@@ -7554,7 +8222,7 @@ function Composer({
                 type="button"
                 aria-expanded={showAdvanced}
                 aria-controls="composer-advanced-controls"
-                onClick={() => setShowAdvanced((current) => !current)}
+                onClick={toggleAdvanced}
               >
                 {t.composerAdvanced}
                 <AppIcon
@@ -7572,38 +8240,52 @@ function Composer({
                 t={t}
                 language={language}
               />
-              <button
-                className={`send-button ${isAgentRunning ? "running-lock" : ""}`}
-                onClick={() => void send()}
-                disabled={
-                  isComposerSendDisabled(
-                    input,
-                    disabled,
-                    false,
-                    attachedFiles.length,
-                  ) ||
-                  attachedFiles.some((file) => file.id.startsWith("pending_"))
-                }
-                title={
-                  isAgentRunning
-                    ? language === "zh-CN"
-                      ? "运行中：输入内容后发送会进入排队"
-                      : "Running: sending while busy queues the message"
-                    : undefined
-                }
-              >
-                {isAgentRunning && input.trim() ? (
-                  <>
-                    {language === "zh-CN" ? "排队发送" : "Queue"}
-                    <AppIcon name="arrowUp" size={14} />
-                  </>
-                ) : (
-                  <>
-                    {t.send}
-                    <AppIcon name="arrowUp" size={14} />
-                  </>
-                )}
-              </button>
+              {showStopPrimary ? (
+                <button
+                  type="button"
+                  className="send-button stop-button"
+                  onClick={onAbort}
+                  title={t.stopTask}
+                  aria-label={t.stopTask}
+                >
+                  <AppIcon name="stop" size={13} />
+                  {language === "zh-CN" ? "停止" : "Stop"}
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  className={`send-button${isAgentRunning && hasDraftOrFiles ? " queue-ready" : isAgentRunning ? " running-lock" : ""}`}
+                  onClick={() => void send()}
+                  disabled={
+                    isComposerSendDisabled(
+                      input,
+                      disabled,
+                      false,
+                      attachedFiles.length,
+                    ) ||
+                    attachedFiles.some((file) => file.id.startsWith("pending_"))
+                  }
+                  title={
+                    isAgentRunning
+                      ? language === "zh-CN"
+                        ? "运行中：发送会将此消息加入排队"
+                        : "Running: sending queues this message"
+                      : undefined
+                  }
+                >
+                  {isAgentRunning && hasDraftOrFiles ? (
+                    <>
+                      {language === "zh-CN" ? "排队发送" : "Queue"}
+                      <AppIcon name="arrowUp" size={14} />
+                    </>
+                  ) : (
+                    <>
+                      {t.send}
+                      <AppIcon name="arrowUp" size={14} />
+                    </>
+                  )}
+                </button>
+              )}
             </div>
           </div>
           {controlGroups.advanced.length > 0 && (
@@ -8271,7 +8953,7 @@ function AuxiliaryView({
 }) {
   const [scheduleInput, setScheduleInput] = useState("");
   const [scheduleBusy, setScheduleBusy] = useState(false);
-  const [scheduleTokens, setScheduleTokens] = useState(100000);
+  const [scheduleTokens, setScheduleTokens] = useState(500000);
   const [scheduleError, setScheduleError] = useState<string>();
   const [stats, setStats] = useState<RuntimeStats>();
   const [statsError, setStatsError] = useState<string>();
@@ -8558,8 +9240,8 @@ function AuxiliaryView({
               <h3>{t.permission}</h3>
               <p className="settings-card-hint">
                 {language === "zh-CN"
-                  ? "应用内审批规则，不是操作系统沙箱。修改后会同时更新当前项目的权限上限，否则运行请求会被项目策略拦回。"
-                  : "An in-app approval policy, not an OS sandbox. Changing it also raises the current project's ceiling; otherwise run requests are capped by the stored project policy."}
+                  ? "应用内审批规则（非 OS 沙箱）。修改后会同步更新当前项目策略（支持调高或降级）。YOLO 自动跳过工具确认，但仍保留审计日志、预算上限、AITL 并发路径锁与人工科研签核。"
+                  : "In-app approval policy (not an OS sandbox). Changes sync to the active project policy (raising or lowering). YOLO skips tool confirmations while keeping audit logs, budget caps, AITL path leases, and human research sign-off."}
               </p>
               <div className="choice-row permission-choice-row">
                 <button
@@ -8594,7 +9276,7 @@ function AuxiliaryView({
             </section>
             <SciKernelSettings
               language={language}
-              projectId={snapshot?.projects[0]?.id}
+              projectId={projectId ?? snapshot?.projects[0]?.id}
               initialPythonPath={snapshot?.settings.sciPythonPath}
               initialEmbeddingProfile={snapshot?.settings.sciEmbeddingProfile}
               initialGlobalKbPath={snapshot?.settings.sciGlobalKbPath}
@@ -8966,16 +9648,18 @@ function AuxiliaryView({
           copy={localizedPanelCopy[language].goals}
           goals={snapshot?.goals ?? []}
           projectId={projectId}
+          defaultPermissionMode={permission}
           onRequest={onGoalRequest}
           onMultiAgent={async (
             targetProjectId,
             tasks,
-            _permissionMode,
+            requestedPermissionMode,
             options,
           ) =>
             window.tsunami.request("runMultiAgent", {
               projectId: targetProjectId,
               tasks: tasks.map((prompt) => ({ prompt })),
+              permissionMode: requestedPermissionMode,
               providerId: activeProviderId,
               ...(options ?? {}),
               ...(session ? { parentSessionId: session.id } : {}),
@@ -9021,6 +9705,9 @@ function AuxiliaryView({
         </div>
         <BrowserPanel
           copy={localizedPanelCopy[language].browser}
+          projectId={projectId}
+          language={language}
+          subscribe={subscribeHostEvents}
           onRequest={requestDockHost}
         />
       </div>
@@ -9043,6 +9730,7 @@ function AuxiliaryView({
         name: scheduleInput.trim().slice(0, 60),
         template: scheduleInput.trim(),
         intervalMs: 60 * 60 * 1000,
+        permissionMode: permission,
         providerId: activeProviderId,
         enabled: false,
         limits: { tokens: scheduleTokens },
@@ -9151,6 +9839,7 @@ function AuxiliaryView({
           copy={localizedPanelCopy[language].schedule}
           schedules={snapshot?.schedules ?? []}
           providers={snapshot?.providers ?? []}
+          defaultPermissionMode={permission}
           onRun={onRunSchedule}
           onRequest={requestDockHost}
           onChanged={onRefresh}
@@ -9214,8 +9903,8 @@ function AuxiliaryView({
           title={language === "zh-CN" ? "还没有插件" : "No plugins yet"}
           description={
             language === "zh-CN"
-              ? "插件以当前 Windows 用户权限运行，安装前请确认来源与清单声明的能力。"
-              : "Plugins run with your Windows account. Review the source and declared capabilities before installing."
+              ? `插件以当前${window.tsunami?.platform === "darwin" ? " macOS " : window.tsunami?.platform === "linux" ? " Linux " : "系统"}用户权限运行，安装前请确认来源与清单声明的能力。`
+              : `Plugins run with your ${window.tsunami?.platform === "darwin" ? "macOS" : window.tsunami?.platform === "linux" ? "Linux" : "OS"} user account. Review the source and declared capabilities before installing.`
           }
           action={
             <button

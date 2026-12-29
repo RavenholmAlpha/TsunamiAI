@@ -62,21 +62,22 @@ export function ReviewSignoffPanel({
 
   const signoffs = useLoaded(
     useCallback(async () => {
-      const {
-        reviews,
-        proposals,
-        unreadable = [],
-      } = (await request("sciReviewList", {
+      const res = (await request("sciReviewList", {
         projectId,
-      })) as {
-        reviews: SciReviewEvent[];
-        proposals: SciReviewProposal[];
-        unreadable?: SciLibraryFault[];
-      };
+      })) as
+        | {
+            reviews?: SciReviewEvent[];
+            proposals?: SciReviewProposal[];
+            unreadable?: SciLibraryFault[];
+          }
+        | undefined;
+      const reviews = Array.isArray(res?.reviews) ? res.reviews : [];
+      const proposals = Array.isArray(res?.proposals) ? res.proposals : [];
+      const unreadable = Array.isArray(res?.unreadable) ? res.unreadable : [];
       return {
         reviews,
         unreadable,
-        pending: proposals.filter((item) => item.status === "pending"),
+        pending: proposals.filter((item) => item?.status === "pending"),
       };
     }, [projectId, request]),
     Boolean(projectId),
@@ -149,11 +150,12 @@ export function ReviewSignoffPanel({
         assumptions: proposal.assumptions,
         limitations: proposal.limitations,
       });
+      const shortBlockId = String(proposal.blockId ?? "").slice(0, 10);
       setNotice(
         decision === "approve"
           ? zh
-            ? `已人工签核并写入不可变核查记录 (${proposal.blockId.slice(0, 10)})`
-            : `Signed off and recorded immutable review for ${proposal.blockId.slice(0, 10)}`
+            ? `已人工签核并写入不可变核查记录 (${shortBlockId})`
+            : `Signed off and recorded immutable review for ${shortBlockId}`
           : zh
             ? "已驳回该 AI 核查建议"
             : "Rejected AI review proposal",
@@ -297,71 +299,87 @@ export function ReviewSignoffPanel({
             : "No pending proposals. AI agents cannot self-promote verification states; proposals appear here for human sign-off."}
         </p>
       ) : (
-        data.pending.map((p) => (
-          <div key={p.id} className="sci-card">
-            <div className="sci-card-head">
-              <strong>
-                {p.kind} →{" "}
-                <span className="sci-pill warn" title={p.proposedStatus}>
-                  {formatReviewStatus(p.proposedStatus, zh)}
-                </span>
-              </strong>
-              <code className="sci-badge-mono">{p.blockId.slice(0, 12)}</code>
-            </div>
-            <div style={{ fontSize: 11.5 }}>
-              <strong>{zh ? "范围：" : "Scope: "}</strong>
-              {p.scope}
-            </div>
-            <div style={{ fontSize: 11.5 }}>
-              <strong>{zh ? "依据：" : "Evidence: "}</strong>
-              {p.evidence}
-            </div>
-            {p.assumptions && p.assumptions.length > 0 && (
-              <div style={{ fontSize: 11.5 }}>
-                <strong>{zh ? "假设：" : "Assumptions: "}</strong>
-                {p.assumptions.join("; ")}
+        data.pending.map((p) => {
+          const proposalBlockId = String(p.blockId ?? "");
+          const proposalAssumptions = Array.isArray(p.assumptions)
+            ? p.assumptions
+            : [];
+          return (
+            <div key={p.id} className="sci-card">
+              <div className="sci-card-head">
+                <strong>
+                  {p.kind} →{" "}
+                  <span className="sci-pill warn" title={p.proposedStatus}>
+                    {formatReviewStatus(p.proposedStatus ?? "", zh)}
+                  </span>
+                </strong>
+                <code className="sci-badge-mono">
+                  {proposalBlockId.slice(0, 12)}
+                </code>
               </div>
-            )}
-            {p.limitations && (
               <div style={{ fontSize: 11.5 }}>
-                <strong>{zh ? "局限：" : "Limitations: "}</strong>
-                {p.limitations}
+                <strong>{zh ? "范围：" : "Scope: "}</strong>
+                {p.scope}
               </div>
-            )}
-            <div className="sci-row">
-              <button
-                type="button"
-                className="sci-mini-btn"
-                onClick={() => void inspectBlock(p.blockId)}
-              >
-                {zh ? "对照原文" : "Inspect source"}
-              </button>
-              <button
-                type="button"
-                className="sci-mini-btn primary"
-                disabled={busy}
-                onClick={() => void decideProposal(p, "approve")}
-              >
-                {zh ? "人工签核通过" : "Approve & Sign"}
-              </button>
-              <button
-                type="button"
-                className="sci-mini-btn danger"
-                disabled={busy}
-                onClick={() => void decideProposal(p, "reject")}
-              >
-                {zh ? "驳回" : "Reject"}
-              </button>
+              <div style={{ fontSize: 11.5 }}>
+                <strong>{zh ? "依据：" : "Evidence: "}</strong>
+                {p.evidence}
+              </div>
+              {proposalAssumptions.length > 0 && (
+                <div style={{ fontSize: 11.5 }}>
+                  <strong>{zh ? "假设：" : "Assumptions: "}</strong>
+                  {proposalAssumptions.join("; ")}
+                </div>
+              )}
+              {p.limitations && (
+                <div style={{ fontSize: 11.5 }}>
+                  <strong>{zh ? "局限：" : "Limitations: "}</strong>
+                  {p.limitations}
+                </div>
+              )}
+              <div className="sci-row">
+                <button
+                  type="button"
+                  className="sci-mini-btn"
+                  disabled={!proposalBlockId}
+                  onClick={() => void inspectBlock(proposalBlockId)}
+                >
+                  {zh ? "对照原文" : "Inspect source"}
+                </button>
+                <button
+                  type="button"
+                  className="sci-mini-btn primary"
+                  disabled={busy}
+                  onClick={() => void decideProposal(p, "approve")}
+                >
+                  {zh ? "人工签核通过" : "Approve & Sign"}
+                </button>
+                <button
+                  type="button"
+                  className="sci-mini-btn danger"
+                  disabled={busy}
+                  onClick={() => void decideProposal(p, "reject")}
+                >
+                  {zh ? "驳回" : "Reject"}
+                </button>
+              </div>
             </div>
-          </div>
-        ))
+          );
+        })
       )}
 
       <details className="sci-card">
         <summary style={{ cursor: "pointer", fontWeight: 600 }}>
           {zh ? "手动追加人工核查事件" : "Record Manual Human Review"}
         </summary>
-        <div className="sci-form-stack" style={{ marginTop: 8 }}>
+        <form
+          className="sci-form-stack"
+          style={{ marginTop: 8 }}
+          onSubmit={(e) => {
+            e.preventDefault();
+            void submitManualReview();
+          }}
+        >
           <input
             className="sci-input"
             value={manualBlockId}
@@ -447,14 +465,13 @@ export function ReviewSignoffPanel({
             }
           />
           <button
-            type="button"
+            type="submit"
             className="sci-mini-btn primary"
             disabled={busy}
-            onClick={() => void submitManualReview()}
           >
             {zh ? "提交不可变人工核查记录" : "Commit Human Review"}
           </button>
-        </div>
+        </form>
       </details>
 
       <div className="sci-channel-title">
@@ -476,13 +493,15 @@ export function ReviewSignoffPanel({
           />
         </div>
       )}
-      {data?.reviews.slice(0, 20).map((ev) => (
+      {(data?.reviews ?? []).slice(0, 20).map((ev) => (
         <div key={ev.review_id} className="sci-card">
           <div className="sci-card-head">
             <strong>
               {ev.kind}: <span className="sci-pill ok">{ev.status}</span>
             </strong>
-            <code className="sci-badge-mono">{ev.block_id.slice(0, 12)}</code>
+            <code className="sci-badge-mono">
+              {String(ev.block_id ?? "").slice(0, 12)}
+            </code>
           </div>
           <div className="sci-card-meta">
             <span>

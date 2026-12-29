@@ -38,6 +38,185 @@ function entryCallsMutatingTool(entry: Record<string, unknown>): boolean {
   });
 }
 
+function isAssistantMessage(entry: Record<string, unknown>): boolean {
+  if (entry.type !== "message") return false;
+  const msg = entry.message;
+  if (!msg || typeof msg !== "object") return false;
+  return (msg as Record<string, unknown>).role === "assistant";
+}
+
+function isToolResultEntry(entry: Record<string, unknown>): boolean {
+  if (entry.type !== "message") return false;
+  const msg = entry.message;
+  if (!msg || typeof msg !== "object") return false;
+  const record = msg as Record<string, unknown>;
+  if (record.role === "toolResult" || record.role === "tool") return true;
+  if (record.role === "user" && Array.isArray(record.content)) {
+    return record.content.some((block) => {
+      if (!block || typeof block !== "object") return false;
+      const t = (block as Record<string, unknown>).type;
+      return t === "tool_result" || t === "toolResult";
+    });
+  }
+  return false;
+}
+
+function extractAssistantToolCalls(entry: Record<string, unknown>): {
+  count: number;
+  ids: string[];
+} {
+  if (!isAssistantMessage(entry)) return { count: 0, ids: [] };
+  const record = entry.message as Record<string, unknown>;
+  if (!Array.isArray(record.content)) return { count: 0, ids: [] };
+  let count = 0;
+  const ids: string[] = [];
+  for (const block of record.content) {
+    if (!block || typeof block !== "object") continue;
+    const item = block as Record<string, unknown>;
+    const type = item.type;
+    if (type === "toolCall" || type === "tool_use" || type === "tool-call") {
+      count += 1;
+      const id =
+        typeof item.id === "string" && item.id.trim()
+          ? item.id.trim()
+          : typeof item.toolCallId === "string" && item.toolCallId.trim()
+            ? item.toolCallId.trim()
+            : undefined;
+      if (id) ids.push(id);
+    }
+  }
+  return { count, ids };
+}
+
+function extractToolResultInfo(entry: Record<string, unknown>): {
+  count: number;
+  ids: string[];
+} {
+  if (!isToolResultEntry(entry)) return { count: 0, ids: [] };
+  const record = entry.message as Record<string, unknown>;
+  const ids: string[] = [];
+  const directId =
+    typeof record.toolCallId === "string" && record.toolCallId.trim()
+      ? record.toolCallId.trim()
+      : typeof record.tool_call_id === "string" && record.tool_call_id.trim()
+        ? record.tool_call_id.trim()
+        : typeof record.tool_use_id === "string" && record.tool_use_id.trim()
+          ? record.tool_use_id.trim()
+          : undefined;
+  if (directId) ids.push(directId);
+
+  let blockResultCount = 0;
+  if (Array.isArray(record.content)) {
+    for (const block of record.content) {
+      if (!block || typeof block !== "object") continue;
+      const item = block as Record<string, unknown>;
+      if (item.type === "tool_result" || item.type === "toolResult") {
+        blockResultCount += 1;
+        const bid =
+          typeof item.tool_use_id === "string" && item.tool_use_id.trim()
+            ? item.tool_use_id.trim()
+            : typeof item.toolCallId === "string" && item.toolCallId.trim()
+              ? item.toolCallId.trim()
+              : typeof item.id === "string" && item.id.trim()
+                ? item.id.trim()
+                : undefined;
+        if (bid) ids.push(bid);
+      }
+    }
+  }
+  return { count: Math.max(1, blockResultCount), ids };
+}
+
+interface ParsedTranscriptLine {
+  line: string;
+  entry: Record<string, unknown>;
+}
+
+/**
+ * Trim any trailing dangling `assistant(tool_use)` or incomplete/orphaned
+ * `toolResult` run so the rewound transcript never triggers HTTP 400
+ * tool_use/tool_result pairing errors on resume.
+ */
+function trimIncompleteToolPairs(
+  kept: ParsedTranscriptLine[],
+  dropped: ParsedTranscriptLine[],
+): boolean {
+  let trimmed = false;
+  while (kept.length > 0) {
+    const tail = kept[kept.length - 1]!;
+    if (tail.entry.type === "session") break;
+
+    if (isToolResultEntry(tail.entry)) {
+      let runStart = kept.length - 1;
+      while (runStart > 0 && isToolResultEntry(kept[runStart - 1]!.entry)) {
+        runStart -= 1;
+      }
+      const prev = runStart > 0 ? kept[runStart - 1] : undefined;
+      const calls = prev
+        ? extractAssistantToolCalls(prev.entry)
+        : { count: 0, ids: [] };
+      if (!prev || prev.entry.type === "session" || calls.count === 0) {
+        kept.length = runStart;
+        trimmed = true;
+        continue;
+      }
+      const resultIds = new Set<string>();
+      let resultCount = 0;
+      for (let i = runStart; i < kept.length; i += 1) {
+        const info = extractToolResultInfo(kept[i]!.entry);
+        resultCount += info.count;
+        for (const id of info.ids) resultIds.add(id);
+      }
+      const missingId =
+        calls.ids.length > 0 && calls.ids.some((id) => !resultIds.has(id));
+      const insufficientCount =
+        calls.ids.length === 0 && resultCount < calls.count;
+      if (missingId || insufficientCount) {
+        kept.length = runStart - 1;
+        trimmed = true;
+        continue;
+      }
+      break;
+    }
+
+    const calls = extractAssistantToolCalls(tail.entry);
+    if (calls.count > 0) {
+      const nextDroppedIsToolResult =
+        dropped.length > 0 && isToolResultEntry(dropped[0]!.entry);
+      if (calls.ids.length > 0 || nextDroppedIsToolResult) {
+        kept.pop();
+        trimmed = true;
+        continue;
+      }
+    }
+    break;
+  }
+  return trimmed;
+}
+
+/**
+ * Select the assistant message entry ID that initiates the current mutating turn
+ * (skipping intermediate `toolResult` entries so a mixed `[read, write]` turn
+ * cuts cleanly before the whole assistant message).
+ */
+export function selectBifurcationAssistantEntryId(
+  entries: readonly Record<string, unknown>[],
+): string | undefined {
+  for (let i = entries.length - 1; i >= 0; i -= 1) {
+    const entry = entries[i]!;
+    if (entryCallsMutatingTool(entry) && typeof entry.id === "string") {
+      return entry.id;
+    }
+  }
+  for (let i = entries.length - 1; i >= 0; i -= 1) {
+    const entry = entries[i]!;
+    if (isAssistantMessage(entry) && typeof entry.id === "string") {
+      return entry.id;
+    }
+  }
+  return undefined;
+}
+
 /**
  * Copy a Engine session file into a new session, keeping only the history before
  * the first user message that the new session leaves out, or before an explicit
@@ -69,31 +248,46 @@ export async function forkEngineSessionFile(options: {
     .split("\n")
     .filter((line) => line.trim());
   const { before, beforeEntryId, beforeFirstWriteTool } = options;
-  const kept: string[] = [];
+  const parsed: ParsedTranscriptLine[] = [];
   for (const line of lines) {
-    let entry: Record<string, unknown>;
     try {
-      entry = JSON.parse(line) as Record<string, unknown>;
+      parsed.push({ line, entry: JSON.parse(line) as Record<string, unknown> });
     } catch {
-      continue;
+      // skip malformed line
     }
+  }
+  const kept: ParsedTranscriptLine[] = [];
+  let cutIndex = parsed.length;
+  for (let i = 0; i < parsed.length; i += 1) {
+    const item = parsed[i]!;
+    const { entry } = item;
     if (entry.type === "session") {
       const timestamp = new Date().toISOString();
-      kept.push(
-        JSON.stringify({
-          ...entry,
-          id: options.targetSessionId,
-          timestamp,
-          parentSession: source,
-        }),
-      );
+      const rewritten = {
+        ...entry,
+        id: options.targetSessionId,
+        timestamp,
+        parentSession: source,
+      };
+      kept.push({ line: JSON.stringify(rewritten), entry: rewritten });
       continue;
     }
-    if (beforeEntryId && String(entry.id ?? "") === beforeEntryId) break;
-    if (beforeFirstWriteTool && entryCallsMutatingTool(entry)) break;
-    if (before && isUserMessage(entry) && String(entry.timestamp) >= before)
+    if (beforeEntryId && String(entry.id ?? "") === beforeEntryId) {
+      cutIndex = i;
       break;
-    kept.push(line);
+    }
+    if (beforeFirstWriteTool && entryCallsMutatingTool(entry)) {
+      cutIndex = i;
+      break;
+    }
+    if (before && isUserMessage(entry) && String(entry.timestamp) >= before) {
+      cutIndex = i;
+      break;
+    }
+    kept.push(item);
+  }
+  if (cutIndex < parsed.length) {
+    trimIncompleteToolPairs(kept, parsed.slice(cutIndex));
   }
   if (kept.length === 0) return undefined;
   await fs.mkdir(options.targetDir, { recursive: true });
@@ -102,7 +296,11 @@ export async function forkEngineSessionFile(options: {
     options.targetDir,
     `${stamp}_${options.targetSessionId}.jsonl`,
   );
-  await fs.writeFile(target, `${kept.join("\n")}\n`, "utf8");
+  await fs.writeFile(
+    target,
+    `${kept.map((item) => item.line).join("\n")}\n`,
+    "utf8",
+  );
   return target;
 }
 
@@ -148,32 +346,35 @@ export async function truncateSessionBeforeBifurcation(options: {
   const lines = (await fs.readFile(source, "utf8"))
     .split("\n")
     .filter((line) => line.trim());
-  const kept: string[] = [];
-  let cutFound = false;
-  let readPrefixMessages = 0;
-
+  const parsed: ParsedTranscriptLine[] = [];
   for (const line of lines) {
-    let entry: Record<string, unknown>;
     try {
-      entry = JSON.parse(line) as Record<string, unknown>;
+      parsed.push({ line, entry: JSON.parse(line) as Record<string, unknown> });
     } catch {
-      continue;
+      // skip malformed line
     }
+  }
+  const kept: ParsedTranscriptLine[] = [];
+  let cutFound = false;
+  let cutIndex = parsed.length;
+
+  for (let i = 0; i < parsed.length; i += 1) {
+    const item = parsed[i]!;
+    const { entry } = item;
     if (entry.type === "session") {
       if (
         options.targetSessionId &&
         options.targetSessionId !== options.sourceSessionId
       ) {
-        kept.push(
-          JSON.stringify({
-            ...entry,
-            id: options.targetSessionId,
-            timestamp: new Date().toISOString(),
-            parentSession: source,
-          }),
-        );
+        const rewritten = {
+          ...entry,
+          id: options.targetSessionId,
+          timestamp: new Date().toISOString(),
+          parentSession: source,
+        };
+        kept.push({ line: JSON.stringify(rewritten), entry: rewritten });
       } else {
-        kept.push(line);
+        kept.push(item);
       }
       continue;
     }
@@ -182,6 +383,15 @@ export async function truncateSessionBeforeBifurcation(options: {
       String(entry.id ?? "") === options.beforeEntryId
     ) {
       cutFound = true;
+      cutIndex = i;
+      break;
+    }
+    // Always cut before the first assistant message invoking a mutating tool,
+    // even when beforeTimestamp is also provided (timestamps captured inside
+    // tool hooks are often strictly later than the assistant entry's timestamp).
+    if (entryCallsMutatingTool(entry)) {
+      cutFound = true;
+      cutIndex = i;
       break;
     }
     if (
@@ -190,20 +400,19 @@ export async function truncateSessionBeforeBifurcation(options: {
       entry.timestamp >= options.beforeTimestamp
     ) {
       cutFound = true;
+      cutIndex = i;
       break;
     }
-    if (
-      !options.beforeEntryId &&
-      !options.beforeTimestamp &&
-      entryCallsMutatingTool(entry)
-    ) {
-      cutFound = true;
-      break;
-    }
-    if (entry.type === "message") readPrefixMessages += 1;
-    kept.push(line);
+    kept.push(item);
   }
 
+  if (trimIncompleteToolPairs(kept, parsed.slice(cutIndex))) {
+    cutFound = true;
+  }
+
+  const readPrefixMessages = kept.filter(
+    (item) => item.entry.type === "message",
+  ).length;
   const droppedEntries = Math.max(0, lines.length - kept.length);
   if (kept.length === 0) {
     return {
@@ -227,7 +436,11 @@ export async function truncateSessionBeforeBifurcation(options: {
         );
 
   const tmpFile = `${targetFile}.rewind.tmp`;
-  await fs.writeFile(tmpFile, `${kept.join("\n")}\n`, "utf8");
+  await fs.writeFile(
+    tmpFile,
+    `${kept.map((item) => item.line).join("\n")}\n`,
+    "utf8",
+  );
   await fs.rename(tmpFile, targetFile);
   return {
     rewound: cutFound || droppedEntries > 0,

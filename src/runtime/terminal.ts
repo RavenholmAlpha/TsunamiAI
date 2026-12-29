@@ -155,8 +155,23 @@ export class TerminalService {
     const session = this.running.get(terminalId);
     if (!session) return false;
     if (process.platform === "win32" && session.pty.pid) {
-      spawnProcess("taskkill", ["/pid", String(session.pty.pid), "/t", "/f"], {
-        windowsHide: true,
+      const fallbackKill = () => {
+        if (this.running.get(terminalId) === session) {
+          try {
+            session.pty.kill();
+          } catch {
+            /* already exited */
+          }
+        }
+      };
+      const killer = spawnProcess(
+        "taskkill",
+        ["/pid", String(session.pty.pid), "/t", "/f"],
+        { windowsHide: true, stdio: "ignore" },
+      );
+      killer.on("error", fallbackKill);
+      killer.on("exit", (code) => {
+        if (code !== 0) fallbackKill();
       });
     } else {
       session.pty.kill();

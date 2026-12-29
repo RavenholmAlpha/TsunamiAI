@@ -22,6 +22,7 @@ import shutil
 import struct
 import sys
 import tempfile
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -457,13 +458,76 @@ def _create_fts_index(tbl, column: str = "search_tokens") -> None:
     )
 
 
+class _BlockOwnerView:
+    """Lightweight mapping view exposing block_id -> {'document_id': doc_id} without parsing block JSONL files."""
+
+    def __init__(self, block_to_doc: dict[str, str]):
+        self._block_to_doc = block_to_doc
+
+    def __contains__(self, block_id: object) -> bool:
+        return isinstance(block_id, str) and block_id in self._block_to_doc
+
+    def __getitem__(self, block_id: str) -> dict[str, str]:
+        return {"document_id": self._block_to_doc[block_id]}
+
+
+class _LazyBlocks:
+    """On-demand per-document block loader backed by a cached block_id -> document_id index."""
+
+    def __init__(self, kb: KnowledgeBase, doc_map: dict[str, dict], block_to_doc: dict[str, str]):
+        self._kb = kb
+        self._doc_map = doc_map
+        self._block_to_doc = block_to_doc
+        self._loaded_docs: dict[str, list[dict]] = {}
+        self._loaded_blocks: dict[str, tuple[dict, dict]] = {}
+
+    def __contains__(self, block_id: object) -> bool:
+        return isinstance(block_id, str) and block_id in self._block_to_doc
+
+    def doc_blocks(self, document_id: str) -> list[dict]:
+        if document_id not in self._loaded_docs:
+            doc = self._doc_map[document_id]
+            blocks = self._kb._read_blocks(document_id)
+            self._loaded_docs[document_id] = blocks
+            for block in blocks:
+                self._loaded_blocks[block["block_id"]] = (doc, block)
+        return self._loaded_docs[document_id]
+
+    def get(self, block_id: str) -> tuple[dict, dict] | None:
+        doc_id = self._block_to_doc.get(block_id)
+        if doc_id is None or doc_id not in self._doc_map:
+            return None
+        if block_id not in self._loaded_blocks:
+            self.doc_blocks(doc_id)
+        return self._loaded_blocks.get(block_id)
+
+    def __getitem__(self, block_id: str) -> tuple[dict, dict]:
+        item = self.get(block_id)
+        if item is None:
+            raise KeyError(block_id)
+        return item
+
+    def first_block(self, document_id: str) -> dict:
+        return self.doc_blocks(document_id)[0]
+
+    def values(self, document_id: str | None = None) -> Iterator[tuple[dict, dict]]:
+        doc_ids = [document_id] if document_id is not None else list(self._doc_map)
+        for did in doc_ids:
+            if did in self._doc_map:
+                doc = self._doc_map[did]
+                for block in self.doc_blocks(did):
+                    yield (doc, block)
+
+
 class KnowledgeBase:
     def __init__(self, project):
         self.project = project
         self.root = project.root
+        self._state_lock = threading.RLock()
         self._damage: Damage | None = None
         self._examined: tuple[tuple[int, int] | None, Faults] | None = None
         self._in_doubt = False  # a file cannot be read any more, though nothing says that it changed
+        self._block_doc_index: tuple[tuple[tuple[int, int] | None, frozenset[str]], dict[str, str]] | None = None
 
     def _documents(self):
         return self.project.path("catalog/documents")
@@ -521,8 +585,69 @@ class KnowledgeBase:
         try:
             return read()
         except MathSkillError:
-            self._in_doubt = True
+            with self._state_lock:
+                self._in_doubt = True
             raise
+
+    def _invalidate_block_index(self) -> None:
+        with self._state_lock:
+            self._block_doc_index = None
+
+    def _block_doc_map(self, doc_map: dict[str, dict]) -> dict[str, str]:
+        """Return cached block_id -> document_id mapping for active documents without full JSONL re-parsing."""
+        version = (self._saved_state_version(), frozenset(doc_map))
+        with self._state_lock:
+            cached = self._block_doc_index
+            if cached is not None and cached[0] == version:
+                return cached[1]
+        mapping: dict[str, str] | None = None
+        if not doc_map:
+            mapping = {}
+        elif self._is_current():
+            try:
+                db = self._db()
+                if "blocks" in _table_names(db):
+                    rows = self._table_rows(db, "blocks", ["block_id", "document_id"])
+                    candidate = {
+                        row["block_id"]: row["document_id"]
+                        for row in rows
+                        if row["document_id"] in doc_map
+                    }
+                    expected_count = sum(int(d.get("block_count", 0)) for d in doc_map.values())
+                    if len(candidate) == expected_count:
+                        mapping = candidate
+            except Exception:
+                mapping = None
+        if mapping is None:
+            mapping = {
+                b["block_id"]: did
+                for did in doc_map
+                for b in self._read_blocks(did)
+            }
+        with self._state_lock:
+            self._block_doc_index = (version, mapping)
+        return mapping
+
+    def _lazy_blocks(
+        self, documents: list[dict] | None = None, *, document_id: str | None = None
+    ) -> _LazyBlocks:
+        docs = self.list_documents() if documents is None else documents
+        doc_map = {d["document_id"]: d for d in docs}
+        if document_id is not None:
+            if document_id not in doc_map:
+                return _LazyBlocks(self, {}, {})
+            single_doc = doc_map[document_id]
+            single_blocks = self._read_blocks(document_id)
+            lazy = _LazyBlocks(
+                self,
+                {document_id: single_doc},
+                {b["block_id"]: document_id for b in single_blocks},
+            )
+            lazy._loaded_docs[document_id] = single_blocks
+            for b in single_blocks:
+                lazy._loaded_blocks[b["block_id"]] = (single_doc, b)
+            return lazy
+        return _LazyBlocks(self, doc_map, self._block_doc_map(doc_map))
 
     @staticmethod
     def _write_jsonl_atomic(path: Path, rows: list[dict]) -> None:
@@ -591,23 +716,31 @@ class KnowledgeBase:
     def _faults(self) -> Faults:
         """Return the single files that the last examination of the library found unusable."""
         saved_state = self._saved_state_version()
-        if self._examined is None or self._examined[0] != saved_state:
-            saved = self._saved_library_state() or {}
-            self._examined = (saved_state, Faults(saved.get("set_aside", []), saved.get("problems", [])))
-        return self._examined[1]
+        with self._state_lock:
+            if self._examined is None or self._examined[0] != saved_state:
+                saved = self._saved_library_state() or {}
+                self._examined = (saved_state, Faults(saved.get("set_aside", []), saved.get("problems", [])))
+            return self._examined[1]
 
     def _leave_out(self, faults: list[dict]) -> None:
         """Have the library examined before its next use if no examination has named what a read leaves out."""
-        if faults and not Faults([], faults).names() <= self._faults().names():
-            self._in_doubt = True
+        if not faults:
+            return
+        known = self._faults().names()
+        if not Faults([], faults).names() <= known:
+            with self._state_lock:
+                self._in_doubt = True
 
     def _note_faults(self, faults: Faults) -> None:
         """Keep what an examination found until the saved state changes: it cannot always be saved."""
-        self._examined = (self._saved_state_version(), faults)
+        version = self._saved_state_version()
+        with self._state_lock:
+            self._examined = (version, faults)
 
     def _note_whole(self, *files: Path) -> None:
         """Note that files were written again as a whole, which ends what was wrong with them."""
-        self._note_faults(self._faults().without({self._relative(file) for file in files}))
+        with self._state_lock:
+            self._note_faults(self._faults().without({self._relative(file) for file in files}))
 
     def _saved_state_version(self) -> tuple[int, int] | None:
         try:
@@ -662,18 +795,40 @@ class KnowledgeBase:
         if document_id is not None:
             validate_id(document_id)
         self._assert_ready(needs_index=False)
+        if document_id is not None:
+            docs = {d["document_id"]: d for d in self.list_documents()}
+            if document_id not in docs:
+                return []
+            doc = docs[document_id]
+            return [self._hit(doc, b, "catalog") for b in self._read_blocks(document_id)]
         return [
             self._hit(d, b, "catalog")
             for d, b in self._all()
-            if document_id is None or d["document_id"] == document_id
         ]
 
-    def _input_files(self, source, *, allow_external_source: bool = False):
+    def _input_files(
+        self,
+        source,
+        *,
+        allow_external_source: bool = False,
+        allowed_external_roots: Collection[str | Path] | None = None,
+    ):
         raw = Path(source).expanduser()
         if allow_external_source:
             if not raw.exists() or raw.is_symlink():
                 raise MathSkillError("source does not exist or is a symbolic link")
             path = raw.resolve(strict=True)
+            if allowed_external_roots is not None and not path.is_relative_to(self.root):
+                authorized: list[Path] = []
+                for root in allowed_external_roots:
+                    if isinstance(root, (str, Path)) and str(root).strip():
+                        with suppress(OSError):
+                            authorized.append(Path(root).expanduser().resolve())
+                if not any(path == root or root in path.parents for root in authorized):
+                    raise MathSkillError(
+                        "source path is outside project and not under any allowed_external_roots; "
+                        "authorize the folder first"
+                    )
         else:
             if raw.is_absolute():
                 # self.root is resolved, but the caller may name the project through a link
@@ -724,20 +879,40 @@ class KnowledgeBase:
                 raise MathSkillError(f"cannot read {file}: {exc}") from exc
         return path, sorted(files)
 
-    def content_of(self, source, *, allow_external_source: bool = False) -> tuple[str, ...]:
+    def content_of(
+        self,
+        source,
+        *,
+        allow_external_source: bool = False,
+        allowed_external_roots: Collection[str | Path] | None = None,
+    ) -> tuple[str, ...]:
         """Return what tells a paper from others; a file that has to be downloaded first takes long."""
-        files = self._input_files(source, allow_external_source=allow_external_source)[1]
+        files = self._input_files(
+            source,
+            allow_external_source=allow_external_source,
+            allowed_external_roots=allowed_external_roots,
+        )[1]
         return tuple(sorted(sha256_file(file) for file in files))
 
     def place_for(
-        self, source, content: tuple[str, ...], document_id: str | None = None, *, allow_external_source: bool = False
+        self,
+        source,
+        content: tuple[str, ...],
+        document_id: str | None = None,
+        *,
+        allow_external_source: bool = False,
+        allowed_external_roots: Collection[str | Path] | None = None,
     ) -> tuple[str, dict | None]:
         """Return the ID for a paper that is to be imported.
 
         This is the ID of the paper in use that has exactly this content, with its record, so that
         nothing is stored twice; otherwise the ID asked for, or one that nothing in the library has.
         """
-        path, _ = self._input_files(source, allow_external_source=allow_external_source)
+        path, _ = self._input_files(
+            source,
+            allow_external_source=allow_external_source,
+            allowed_external_roots=allowed_external_roots,
+        )
         for document in self.list_documents():
             if _content(document) == content:
                 return document["document_id"], document
@@ -756,6 +931,7 @@ class KnowledgeBase:
         doc_role=None,
         rebuild_index=True,
         allow_external_source: bool = False,
+        allowed_external_roots: Collection[str | Path] | None = None,
         auto_extract_cards: bool = False,
         control: TaskControl = TaskControl(),
     ):
@@ -780,7 +956,11 @@ class KnowledgeBase:
                 validate_id(item["target_document_id"])
         if origin_kind not in {"literature", "user_derivation", "ai_draft"}:
             raise MathSkillError("invalid origin_kind")
-        source_path, files = self._input_files(source, allow_external_source=allow_external_source)
+        source_path, files = self._input_files(
+            source,
+            allow_external_source=allow_external_source,
+            allowed_external_roots=allowed_external_roots,
+        )
         if source_path.is_file():
             relpaths = [portable_relpath(Path(source_path.name))]
         else:
@@ -938,6 +1118,7 @@ class KnowledgeBase:
         """Change catalog files, and the index to match, as one step of an index that was up to date."""
         self._mark_unfinished_write()
         yield
+        self._invalidate_block_index()
         self._write_manifest_state()
         self._clear_unfinished_write()
 
@@ -980,6 +1161,7 @@ class KnowledgeBase:
                     self._remove_document_files(item["document"]["document_id"])
                 raise
             self._write_manifest_state()
+        self._invalidate_block_index()
         self._clear_unfinished_write()
         return failures
 
@@ -1175,6 +1357,75 @@ class KnowledgeBase:
         if folder.exists():
             shutil.rmtree(folder)
 
+    def _delete_from_projection(self, table_name: str, where_expr: str) -> None:
+        """Delete matching rows from a rebuildable LanceDB table, removing the table if empty."""
+        db = self._db()
+        if table_name not in _table_names(db):
+            return
+        with self._replacing_index(table_name):
+            table = db.open_table(table_name)
+            table.delete(where_expr)
+            if table.count_rows() == 0:
+                self._delete_table(table_name)
+            else:
+                self._optimize(table)
+
+    def delete_document(self, document_id: str) -> dict:
+        """Delete a document, its blocks, sections, conventions, method cards, snapshot, vectors, and index rows."""
+        validate_id(document_id)
+        with self._writing():
+            self._bring_index_up_to_date()
+            doc_path = self._doc(document_id)
+            faults = self._faults()
+            exists_in_faults = document_id in faults.paper_ids
+            if not doc_path.exists() and not exists_in_faults:
+                raise MathSkillError(f"Unknown document_id: {document_id}")
+
+            block_ids: set[str] = set()
+            if self._block_file(document_id).is_file():
+                with suppress(MathSkillError):
+                    block_ids = {
+                        b["block_id"]
+                        for b in read_jsonl(self._block_file(document_id))
+                        if isinstance(b, dict) and isinstance(b.get("block_id"), str)
+                    }
+            card_ids: set[str] = set()
+            if self._card_file(document_id).is_file():
+                with suppress(MathSkillError):
+                    raw_cards, _ = read_jsonl_lines(self._card_file(document_id))
+                    card_ids = {
+                        c["card_id"]
+                        for c in raw_cards
+                        if isinstance(c, dict) and isinstance(c.get("card_id"), str)
+                    }
+
+            for kind, id_set in (("blocks", block_ids), ("cards", card_ids)):
+                for item_id, owner in self._vector_owners(kind).items():
+                    if owner == document_id:
+                        id_set.add(item_id)
+
+            remaining_faults = Faults(
+                [p for p in faults.set_aside if p.get("document_id") != document_id],
+                [p for p in faults.problems if p.get("document_id") != document_id],
+            )
+
+            self._mark_unfinished_write()
+            self._drop_vectors("blocks", block_ids)
+            self._drop_vectors("cards", card_ids)
+            self._remove_document_files(document_id)
+            self._delete_from_projection("blocks", f"document_id = '{document_id}'")
+            self._delete_from_projection("method_cards", f"document_id = '{document_id}'")
+            self._invalidate_block_index()
+            self._write_manifest_state(remaining_faults)
+            self._clear_unfinished_write()
+            return {
+                "ok": True,
+                "deleted": True,
+                "document_id": document_id,
+                "removed_blocks": len(block_ids),
+                "removed_cards": len(card_ids),
+            }
+
     def refresh_search_index(self, should_stop: Callable[[], bool] = lambda: False) -> None:
         """Merge the papers added since the last time into the full-text index.
 
@@ -1213,6 +1464,7 @@ class KnowledgeBase:
         doc_role: str = "auto",
         origin_kind: str = "literature",
         allow_external_source: bool = True,
+        allowed_external_roots: Collection[str | Path] | None = None,
         auto_extract_cards: bool = True,
         control: TaskControl = TaskControl(),
     ) -> dict:
@@ -1227,6 +1479,24 @@ class KnowledgeBase:
             raise MathSkillError("invalid origin_kind")
         if doc_role not in DOC_ROLES:
             raise MathSkillError(f"doc_role must be one of {sorted(DOC_ROLES)}")
+
+        if allowed_external_roots is not None:
+            authorized: list[Path] = []
+            for root in allowed_external_roots:
+                if isinstance(root, (str, Path)) and str(root).strip():
+                    with suppress(OSError):
+                        authorized.append(Path(root).expanduser().resolve())
+            for raw_src in sources:
+                p = Path(str(raw_src)).expanduser()
+                if p.exists() and not p.is_symlink():
+                    resolved_src = p.resolve(strict=True)
+                    if not resolved_src.is_relative_to(self.root) and not any(
+                        resolved_src == root or root in resolved_src.parents for root in authorized
+                    ):
+                        raise MathSkillError(
+                            "source path is outside project and not under any allowed_external_roots; "
+                            "authorize the folder first"
+                        )
 
         discovered, failed, left_out = self._discover_sources(sources)
         ingested: list[dict] = []
@@ -1258,7 +1528,11 @@ class KnowledgeBase:
                 try:
                     if isinstance(digest, Exception):
                         raise digest
-                    self._input_files(path, allow_external_source=allow_external_source)
+                    self._input_files(
+                        path,
+                        allow_external_source=allow_external_source,
+                        allowed_external_roots=allowed_external_roots,
+                    )
                     if digest in broken and self.bring_back([digest], control):
                         broken = set()
                         id_by_digest = ids_by_digest() | id_by_digest
@@ -1536,7 +1810,8 @@ class KnowledgeBase:
 
     def _load_catalog(self) -> Catalog:
         """Read everything of the library that can be used, and note what cannot."""
-        self._in_doubt = False
+        with self._state_lock:
+            self._in_doubt = False
         sound, set_aside, problems = self._examine_papers()
         sections: dict[str, list[dict]] = {}
         for document_id, (document, document_blocks) in sound.items():
@@ -1740,9 +2015,14 @@ class KnowledgeBase:
         if document_id is not None:
             validate_id(document_id)
         self._assert_ready(needs_index=False)
-        cards = self._read_all_cards_raw(*self._catalog())
+        docs = self.list_documents()
+        doc_map = {d["document_id"]: d for d in docs}
         if document_id is not None:
-            cards = [c for c in cards if c["document_id"] == document_id]
+            if document_id not in doc_map:
+                return []
+            single_blocks = {b["block_id"]: b for b in self._read_blocks(document_id)}
+            return self._read_all_cards_raw({document_id: doc_map[document_id]}, single_blocks)
+        cards = self._read_all_cards_raw(doc_map, _BlockOwnerView(self._block_doc_map(doc_map)))
         return cards
 
     def extract_method_cards(
@@ -1841,6 +2121,57 @@ class KnowledgeBase:
         with self._writing():
             self._bring_index_up_to_date()
             return self._save_card_locked(payload, *self._catalog())
+
+    def delete_method_card(self, card_id: str, document_id: str | None = None) -> dict:
+        """Delete a single MethodCard from its document's card catalog, vectors, and search index."""
+        validate_id(card_id)
+        if document_id is not None:
+            validate_id(document_id)
+        with self._writing():
+            self._bring_index_up_to_date()
+            target_doc_id: str | None = None
+            target_cards: list[dict] = []
+
+            candidate_paths = (
+                [self._card_file(document_id)]
+                if document_id is not None
+                else (sorted(self._cards_dir().glob("*.jsonl")) if self._cards_dir().exists() else [])
+            )
+            for path in candidate_paths:
+                if not path.is_file():
+                    continue
+                if path.is_symlink():
+                    raise MathSkillError("Invalid method-card catalog path")
+                raw_cards, unreadable = read_jsonl_lines(path)
+                if any(isinstance(c, dict) and c.get("card_id") == card_id for c in raw_cards):
+                    if unreadable:
+                        self._keep_copy(path)
+                    target_doc_id = path.stem
+                    target_cards = [
+                        c for c in raw_cards if not (isinstance(c, dict) and c.get("card_id") == card_id)
+                    ]
+                    break
+
+            if target_doc_id is None:
+                raise MathSkillError(f"Unknown method card: {card_id}")
+
+            card_path = self._card_file(target_doc_id)
+            with self._changing_catalog():
+                self._drop_vectors("cards", {card_id})
+                if target_cards:
+                    self._write_jsonl_atomic(card_path, sorted(target_cards, key=lambda c: str(c.get("card_id", ""))))
+                else:
+                    card_path.unlink(missing_ok=True)
+                self._note_whole(card_path)
+                self._delete_from_projection("method_cards", f"card_id = '{card_id}'")
+            return {
+                "ok": True,
+                "deleted": True,
+                "card_id": card_id,
+                "document_id": target_doc_id,
+            }
+
+    delete_card = delete_method_card
 
     def _save_card_locked(self, payload: dict, docs: dict[str, dict], blocks: dict[str, dict]) -> dict:
         validated = validate_method_card(payload, docs, blocks)
@@ -1994,12 +2325,15 @@ class KnowledgeBase:
         try:
             self._assert_ready()
         except DamagedLibrary:
-            if self._damage is None or not self._damage.index_only:
+            with self._state_lock:
+                damage = self._damage
+            if damage is None or not damage.index_only:
                 raise  # the catalog itself cannot be read, so there is nothing to count
-            index_damage = self._damage.reason
+            index_damage = damage.reason
         docs = self.list_documents()
         blocks_count = sum(int(d.get("block_count", 0)) for d in docs)
-        cards = self._read_all_cards_raw(*self._catalog()) if docs else []
+        doc_map = {d["document_id"]: d for d in docs}
+        cards = self._read_all_cards_raw(doc_map, _BlockOwnerView(self._block_doc_map(doc_map))) if docs else []
         radar = self._read_radar_raw()
         faults = self._with_others(self._faults())
         profiles = [profile["profile_id"] for profile in self.list_profiles()]
@@ -2432,6 +2766,8 @@ class KnowledgeBase:
         except Exception:
             pass
         self._note_faults(faults)
+        with self._state_lock:
+            self._damage = None
 
     def _library_state(self) -> dict | None:
         """Return the fingerprint of all tracked files and tables, or None if they are unreadable."""
@@ -2450,7 +2786,9 @@ class KnowledgeBase:
 
     def _fast_manifest_matches(self) -> bool:
         saved = self._saved_library_state()
-        if saved is None or self._in_doubt:
+        with self._state_lock:
+            in_doubt = self._in_doubt
+        if saved is None or in_doubt:
             return False
         faults = [*saved.pop("set_aside", []), *saved.pop("problems", [])]
         if saved != self._library_state():
@@ -2520,6 +2858,7 @@ class KnowledgeBase:
         for table_name in set(_table_names(self._db())) - wanted:
             self._delete_table(table_name)
 
+        self._invalidate_block_index()
         self._write_manifest_state()
         self._clear_unfinished_write()
         faults = self._with_others(self._faults())
@@ -2850,11 +3189,15 @@ class KnowledgeBase:
         """
         if self._is_current():
             return
-        if self._damage is None or not self._damage_persists(self._damage):
+        with self._state_lock:
+            damage = self._damage
+        if damage is None or not self._damage_persists(damage):
             with self.project.lock():  # another kernel may have been writing until now
-                self._damage = self._find_damage()
-        if self._damage is not None and (needs_index or not self._damage.index_only):
-            raise DamagedLibrary(f"catalog/index integrity failed; run verify/rebuild ({self._damage.reason})")
+                damage = self._find_damage()
+                with self._state_lock:
+                    self._damage = damage
+        if damage is not None and (needs_index or not damage.index_only):
+            raise DamagedLibrary(f"catalog/index integrity failed; run verify/rebuild ({damage.reason})")
 
     def _is_current(self) -> bool:
         return not self._unfinished_write_file().exists() and self._fast_manifest_matches()
@@ -2905,7 +3248,7 @@ class KnowledgeBase:
         if not isinstance(query, str) or not query.strip() or limit < 1:
             raise MathSkillError("nonempty query and positive limit required")
         self._assert_ready()
-        return self._literal_hits(self._blocks_by_id(self.list_documents()), query, limit, document_id)
+        return self._literal_hits(self._lazy_blocks(document_id=document_id), query, limit, document_id)
 
     def _literal_hits(self, blocks, query, limit, document_id=None) -> list[dict]:
         """Return the blocks with the words of the query, and then those with its English translation as a phrase."""
@@ -2913,24 +3256,51 @@ class KnowledgeBase:
         needles = [query.casefold().strip()]
         if translated_terms(query):
             needles.append(in_english(query).casefold())
-        ranked = []
+        needle_terms = [(translated, needle, needle.split()) for translated, needle in enumerate(needles)]
 
         def contains_term(text, term):
             if term in text and re.fullmatch(r"[a-z0-9_]+", term):
                 return re.search(r"(?<![a-z0-9_])" + re.escape(term) + r"(?![a-z0-9_])", text) is not None
             return term in text
 
-        for d, b in blocks.values():
-            if document_id is not None and d["document_id"] != document_id:
-                continue
-            text = b["text"].casefold()
-            for translated, needle in enumerate(needles):
-                terms = needle.split()
+        def match_rank(raw_text: str):
+            text = raw_text.casefold()
+            for translated, needle, terms in needle_terms:
                 if needle in text or (
                     len(terms) > 1 and not translated and all(contains_term(text, term) for term in terms)
                 ):
-                    ranked.append(((translated, needle not in text, -sum(text.count(term) for term in terms)), d, b))
-                    break
+                    return (translated, needle not in text, -sum(text.count(term) for term in terms))
+            return None
+
+        if isinstance(blocks, _LazyBlocks) and document_id is None and self._is_current():
+            try:
+                db = self._db()
+                if "blocks" in _table_names(db):
+                    tbl = db.open_table("blocks")
+                    cols = tbl.search().select(["block_id", "document_id", "text"]).limit(tbl.count_rows())
+                    ranked_ids: list[tuple[tuple, int, str]] = []
+                    row_idx = 0
+                    for batch in cols.to_batches():
+                        for bid, raw_text in zip(batch["block_id"].to_pylist(), batch["text"].to_pylist()):
+                            row_idx += 1
+                            if bid not in blocks:
+                                continue
+                            score = match_rank(raw_text)
+                            if score is not None:
+                                ranked_ids.append((score, row_idx, bid))
+                    ranked_ids.sort(key=lambda item: (item[0], item[1]))
+                    return [self._hit(*blocks[bid], "lexical") for _, _, bid in ranked_ids[:limit]]
+            except Exception:
+                pass
+
+        ranked = []
+        iterable = blocks.values(document_id) if isinstance(blocks, _LazyBlocks) else blocks.values()
+        for d, b in iterable:
+            if document_id is not None and d["document_id"] != document_id:
+                continue
+            score = match_rank(b["text"])
+            if score is not None:
+                ranked.append((score, d, b))
         ranked.sort(key=lambda item: item[0])
         return [self._hit(d, b, "lexical") for _, d, b in ranked[:limit]]
 
@@ -2942,7 +3312,7 @@ class KnowledgeBase:
         if not isinstance(query, str) or not query.strip() or limit < 1:
             raise MathSkillError("nonempty query and positive limit required")
         self._assert_ready()
-        return self._fts_hits(self._blocks_by_id(self.list_documents()), query, limit, document_id)
+        return self._fts_hits(self._lazy_blocks(document_id=document_id), query, limit, document_id)
 
     def _fts_hits(self, blocks, query: str, limit: int, document_id: str | None = None) -> list[dict]:
         """Return the best blocks for a query: those that print its formulas, and those that have its words."""
@@ -2967,9 +3337,33 @@ class KnowledgeBase:
             times = [len(formula.findall(text)) for formula in formulas]
             return sum(times) if all(times) else 0
 
+        if isinstance(blocks, _LazyBlocks) and document_id is None and self._is_current():
+            try:
+                db = self._db()
+                if "blocks" in _table_names(db):
+                    tbl = db.open_table("blocks")
+                    cols = tbl.search().select(["block_id", "text"]).limit(tbl.count_rows())
+                    matched_ids: list[tuple[int, str]] = []
+                    for batch in cols.to_batches():
+                        for bid, text in zip(batch["block_id"].to_pylist(), batch["text"].to_pylist()):
+                            if bid in blocks and (times := count(text)):
+                                matched_ids.append((times, bid))
+                    matched_ids.sort(key=lambda item: -item[0])
+                    results: list[dict] = []
+                    for _, bid in matched_ids:
+                        d, b = blocks[bid]
+                        if count(main_text(b)) and (not asked.has_subject or asked.is_about(b)):
+                            results.append(self._hit(d, b, "lexical"))
+                            if len(results) >= limit:
+                                break
+                    return results
+            except Exception:
+                pass
+
+        iterable = blocks.values(document_id) if isinstance(blocks, _LazyBlocks) else blocks.values()
         found = [
             (times, d, b)
-            for d, b in blocks.values()
+            for d, b in iterable
             if document_id in (None, d["document_id"]) and (times := count(b["text"]))
         ]
         found.sort(key=lambda item: -item[0])
@@ -3002,7 +3396,12 @@ class KnowledgeBase:
             if document_id is None and not question.is_about(hit):
                 # What a paper cites tells its subject, but the paper must have something to say about it.
                 document = blocks[block_id][0]
-                page = question.own_page([b for d, b in blocks.values() if d is document])
+                doc_blocks = (
+                    blocks.doc_blocks(document["document_id"])
+                    if isinstance(blocks, _LazyBlocks)
+                    else [b for d, b in blocks.values() if d is document]
+                )
+                page = question.own_page(doc_blocks)
                 if page is not None:
                     hit = self._hit(document, page, "fts_bm25", bm25_score=hit["bm25_score"])
                 elif not question.is_name_of(document):
@@ -3036,8 +3435,15 @@ class KnowledgeBase:
         def with_named() -> list[dict]:
             shown = {hit["document_id"] for hit in out}
             more = [found for paper, found in named.items() if found and paper not in shown][: limit - len(out)]
+            if not more:
+                return out
+            if isinstance(blocks, _LazyBlocks):
+                return out + [
+                    self._hit(d, blocks.first_block(d["document_id"]), "fts_bm25", bm25_score=score)
+                    for d, score in more
+                ]
             first_pages: dict[str, dict] = {}
-            for d, b in blocks.values() if more else ():
+            for d, b in blocks.values():
                 first_pages.setdefault(d["document_id"], b)
             return out + [self._hit(d, first_pages[d["document_id"]], "fts_bm25", bm25_score=score) for d, score in more]
 
@@ -3055,12 +3461,16 @@ class KnowledgeBase:
                     continue
                 checked.add(bid)
                 if bid in blocks and (document_id is None or row["document_id"] == document_id):
-                    d, b = blocks[bid]
                     # The words of the index tell it without reading the page when not even they answer.
-                    if document_id is None and not (
-                        question.is_matched_by(row["search_tokens"].split())
-                        and question.is_about(b, with_references=with_references)
-                    ):
+                    if document_id is None and not question.is_matched_by(row["search_tokens"].split()):
+                        row_doc_id = row["document_id"]
+                        if row_doc_id not in named:
+                            d = blocks._doc_map[row_doc_id] if isinstance(blocks, _LazyBlocks) else blocks[bid][0]
+                            score = float(row.get("_score", 0.0))
+                            named[row_doc_id] = (d, score) if question.is_name_of(d) else None
+                        continue
+                    d, b = blocks[bid]
+                    if document_id is None and not question.is_about(b, with_references=with_references):
                         if d["document_id"] not in named:
                             score = float(row.get("_score", 0.0))
                             named[d["document_id"]] = (d, score) if question.is_name_of(d) else None
@@ -3079,8 +3489,8 @@ class KnowledgeBase:
         for block_id in block_ids:
             validate_id(block_id)
         self._assert_ready(needs_index=False)
-        blocks = self._blocks_by_id(self.list_documents())
-        found = [blocks[block_id] for block_id in block_ids if block_id in blocks]
+        lazy = self._lazy_blocks()
+        found = [item for block_id in block_ids if (item := lazy.get(block_id)) is not None]
         cited = {d["document_id"]: d for d, _ in found}
         changed = [document_id for document_id, d in cited.items() if not self._document_integrity(d)]
         if changed:
@@ -3091,8 +3501,9 @@ class KnowledgeBase:
     def has_blocks(self, block_ids: list) -> bool:
         """Tell whether one of these is a block of this library."""
         self._assert_ready(needs_index=False)
-        blocks = self._blocks_by_id(self.list_documents())
-        return any(isinstance(block_id, str) and block_id in blocks for block_id in block_ids)
+        doc_map = {d["document_id"]: d for d in self.list_documents()}
+        block_to_doc = self._block_doc_map(doc_map)
+        return any(isinstance(block_id, str) and block_id in block_to_doc for block_id in block_ids)
 
     def get_block(self, block_id):
         found = self.find_blocks([block_id])
@@ -3303,7 +3714,7 @@ class KnowledgeBase:
         if limit < 1:
             raise MathSkillError("positive limit required")
         self._assert_ready()
-        return self._vector_hits(self._blocks_by_id(self.list_documents()), vector, profile_id, limit, document_id)
+        return self._vector_hits(self._lazy_blocks(document_id=document_id), vector, profile_id, limit, document_id)
 
     def _vector_hits(self, blocks, vector, profile_id, limit, document_id=None):
         profile_path = self._profile_path(profile_id)
@@ -3342,7 +3753,9 @@ class KnowledgeBase:
         if not isinstance(query, str) or not query.strip() or limit < 1:
             raise MathSkillError("nonempty query and positive limit required")
         self._assert_ready()
-        return self._hybrid_hits(self._blocks_by_id(self.list_documents()), query, vector, profile_id, limit, document_id, lex_weight)
+        return self._hybrid_hits(
+            self._lazy_blocks(document_id=document_id), query, vector, profile_id, limit, document_id, lex_weight
+        )
 
     def _hybrid_hits(self, blocks, query, vector, profile_id, limit, document_id=None, lex_weight=0.5) -> list[dict]:
         lw = max(0.0, min(1.0, float(lex_weight)))
@@ -3412,7 +3825,8 @@ class KnowledgeBase:
 
         documents = self.list_documents()
         doc_map = {d["document_id"]: d for d in documents}
-        blocks = self._blocks_by_id(documents)
+        block_to_doc = self._block_doc_map(doc_map)
+        blocks = _LazyBlocks(self, doc_map, block_to_doc)
 
         @functools.cache
         def outline(document_id: str) -> tuple[dict[str, dict], dict]:
@@ -3468,11 +3882,11 @@ class KnowledgeBase:
             )
 
         # Gather Method Cards (auto-synthesizing in-memory fallback if card-extract wasn't run yet)
-        cards = self._read_all_cards_raw(doc_map, {bid: b for bid, (_, b) in blocks.items()})
+        cards = self._read_all_cards_raw(doc_map, _BlockOwnerView(block_to_doc))
         covered_docs = {c["document_id"] for c in cards}
         for did, d in doc_map.items():
             if did not in covered_docs:
-                d_blocks = self._read_blocks(did)
+                d_blocks = blocks.doc_blocks(did)
                 secs, _ = self._ensure_sections_and_conventions(d, d_blocks)
                 cards.extend(
                     extract_section_cards(

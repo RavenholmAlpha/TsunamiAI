@@ -262,12 +262,12 @@ def _execute_param_sweep_2d(task: dict, names: dict[str, sp.Expr], allow_complex
                 raw = fn(float(xv), float(yv))
                 zv = float(abs(raw)) if allow_complex else float(np.asarray(raw).item())
                 if math.isfinite(zv):
-                    points.append([round(float(xv), 6), round(float(yv), 6), zv])
+                    points.append([float(xv), float(yv), zv])
                     valid_z.append(zv)
                 else:
-                    points.append([round(float(xv), 6), round(float(yv), 6), None])
+                    points.append([float(xv), float(yv), None])
             except Exception:
-                points.append([round(float(xv), 6), round(float(yv), 6), None])
+                points.append([float(xv), float(yv), None])
     if not valid_z:
         raise ValueError("2D param_sweep produced no finite values")
     plot_spec: dict[str, Any] = {
@@ -316,75 +316,77 @@ def _render_figure(
     import matplotlib.pyplot as plt
 
     fig, ax = plt.subplots(figsize=(7.2, 4.6), dpi=dpi)
-    chart_type = plot_spec.get("chartType", "line")
+    try:
+        chart_type = plot_spec.get("chartType", "line")
 
-    if chart_type == "heatmap" and plot_spec.get("series"):
-        raw = plot_spec["series"][0].get("data", [])
-        xs = sorted({p[0] for p in raw if p[0] is not None})
-        ys = sorted({p[1] for p in raw if p[1] is not None})
-        xi = {v: i for i, v in enumerate(xs)}
-        yi = {v: i for i, v in enumerate(ys)}
-        grid = np.full((len(ys), len(xs)), np.nan, dtype=float)
-        for p in raw:
-            if p[0] in xi and p[1] in yi and p[2] is not None:
-                grid[yi[p[1]], xi[p[0]]] = float(p[2])
-        im = ax.imshow(
-            grid,
-            origin="lower",
-            aspect="auto",
-            extent=[min(xs), max(xs), min(ys), max(ys)] if xs and ys else None,
-            cmap="viridis",
-        )
-        fig.colorbar(im, ax=ax, shrink=0.88)
-    else:
-        for s in plot_spec.get("series", []):
-            pts = [(p[0], p[1]) for p in s.get("data", []) if len(p) >= 2 and p[0] is not None and p[1] is not None]
-            if not pts:
-                continue
-            px, py = zip(*pts)
-            stype = s.get("type", chart_type)
-            style_map = {"solid": "-", "dashed": "--", "dotted": ":"}
-            ls = style_map.get(s.get("lineStyle", "solid"), "-")
-            kwargs: dict[str, Any] = {"label": s.get("name", "series")}
-            if s.get("color"):
-                kwargs["color"] = s["color"]
-            if stype == "scatter":
-                ax.scatter(px, py, s=16, **kwargs)
-            elif stype == "bar":
-                ax.bar(px, py, **kwargs)
-            else:
-                ax.plot(px, py, linestyle=ls, linewidth=1.8, **kwargs)
-        if len(plot_spec.get("series", [])) > 1:
-            ax.legend(frameon=True, fontsize=9)
-        ax.grid(True, linestyle="--", alpha=0.35)
+        if chart_type == "heatmap" and plot_spec.get("series"):
+            raw = plot_spec["series"][0].get("data", [])
+            xs = sorted({p[0] for p in raw if p[0] is not None})
+            ys = sorted({p[1] for p in raw if p[1] is not None})
+            xi = {v: i for i, v in enumerate(xs)}
+            yi = {v: i for i, v in enumerate(ys)}
+            grid = np.full((len(ys), len(xs)), np.nan, dtype=float)
+            for p in raw:
+                if p[0] in xi and p[1] in yi and p[2] is not None:
+                    grid[yi[p[1]], xi[p[0]]] = float(p[2])
+            im = ax.imshow(
+                grid,
+                origin="lower",
+                aspect="auto",
+                extent=[min(xs), max(xs), min(ys), max(ys)] if xs and ys else None,
+                cmap="viridis",
+            )
+            fig.colorbar(im, ax=ax, shrink=0.88)
+        else:
+            for s in plot_spec.get("series", []):
+                pts = [(p[0], p[1]) for p in s.get("data", []) if len(p) >= 2 and p[0] is not None and p[1] is not None]
+                if not pts:
+                    continue
+                px, py = zip(*pts)
+                stype = s.get("type", chart_type)
+                style_map = {"solid": "-", "dashed": "--", "dotted": ":"}
+                ls = style_map.get(s.get("lineStyle", "solid"), "-")
+                kwargs: dict[str, Any] = {"label": s.get("name", "series")}
+                if s.get("color"):
+                    kwargs["color"] = s["color"]
+                if stype == "scatter":
+                    ax.scatter(px, py, s=16, **kwargs)
+                elif stype == "bar":
+                    ax.bar(px, py, **kwargs)
+                else:
+                    ax.plot(px, py, linestyle=ls, linewidth=1.8, **kwargs)
+            if len(plot_spec.get("series", [])) > 1:
+                ax.legend(frameon=True, fontsize=9)
+            ax.grid(True, linestyle="--", alpha=0.35)
 
-    x_axis = plot_spec.get("xAxis") or {}
-    y_axis = plot_spec.get("yAxis") or {}
-    if x_axis.get("scale") == "log":
-        ax.set_xscale("log")
-    if y_axis.get("scale") == "log":
-        ax.set_yscale("log")
-    x_lbl = x_axis.get("label", "")
-    if x_axis.get("unit"):
-        x_lbl = f"{x_lbl} [{x_axis['unit']}]"
-    y_lbl = y_axis.get("label", "")
-    if y_axis.get("unit"):
-        y_lbl = f"{y_lbl} [{y_axis['unit']}]"
-    ax.set_xlabel(x_lbl, fontsize=10)
-    ax.set_ylabel(y_lbl, fontsize=10)
-    title = plot_spec.get("title", "")
-    if plot_spec.get("subtitle"):
-        title = f"{title}\n{plot_spec['subtitle']}"
-    ax.set_title(title, fontsize=11, pad=10)
-    fig.tight_layout()
+        x_axis = plot_spec.get("xAxis") or {}
+        y_axis = plot_spec.get("yAxis") or {}
+        if x_axis.get("scale") == "log":
+            ax.set_xscale("log")
+        if y_axis.get("scale") == "log":
+            ax.set_yscale("log")
+        x_lbl = x_axis.get("label", "")
+        if x_axis.get("unit"):
+            x_lbl = f"{x_lbl} [{x_axis['unit']}]"
+        y_lbl = y_axis.get("label", "")
+        if y_axis.get("unit"):
+            y_lbl = f"{y_lbl} [{y_axis['unit']}]"
+        ax.set_xlabel(x_lbl, fontsize=10)
+        ax.set_ylabel(y_lbl, fontsize=10)
+        title = plot_spec.get("title", "")
+        if plot_spec.get("subtitle"):
+            title = f"{title}\n{plot_spec['subtitle']}"
+        ax.set_title(title, fontsize=11, pad=10)
+        fig.tight_layout()
 
-    png_buf = io.BytesIO()
-    fig.savefig(png_buf, format="png", dpi=dpi)
-    png_bytes = png_buf.getvalue()
-    svg_buf = io.StringIO()
-    fig.savefig(svg_buf, format="svg")
-    svg_text = svg_buf.getvalue()
-    plt.close(fig)
+        png_buf = io.BytesIO()
+        fig.savefig(png_buf, format="png", dpi=dpi)
+        png_bytes = png_buf.getvalue()
+        svg_buf = io.StringIO()
+        fig.savefig(svg_buf, format="svg")
+        svg_text = svg_buf.getvalue()
+    finally:
+        plt.close(fig)
 
     if png_path is not None:
         png_path.parent.mkdir(parents=True, exist_ok=True)

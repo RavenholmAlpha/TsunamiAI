@@ -241,31 +241,40 @@ it.each([
       await row.waitFor();
       if (large) {
         const reader = row.locator(".message-content-reader");
-        for (let chunk = 0; chunk < 10; chunk++) {
-          await reader
-            .getByRole("button", { name: /读取完整消息|继续读取下一段/ })
-            .click();
+        const complete = reader.locator("pre.message-content-reader-text");
+        for (let chunk = 0; chunk < 10 && !(await complete.count()); chunk++) {
+          const next = reader.getByRole("button", {
+            name: /读取完整消息|继续读取下一段/,
+          });
           await expect
-            .poll(async () => {
-              if (
-                await reader.locator("pre.message-content-reader-text").count()
-              )
-                return 595018;
-              const progress = await reader
-                .locator('[role="status"]')
-                .first()
-                .textContent();
-              return Number(
-                progress
-                  ?.match(/已读取\s+([\d,]+)/)?.[1]
-                  ?.replaceAll(",", "") ?? 0,
-              );
+            .poll(async () => (await complete.count()) + (await next.count()), {
+              timeout: 10_000,
             })
+            .toBeGreaterThan(0);
+          if (await complete.count()) break;
+          await next.click();
+          await expect
+            .poll(
+              async () => {
+                if (await complete.count()) return 595018;
+                const progress = await reader
+                  .locator('[role="status"]')
+                  .first()
+                  .textContent();
+                return Number(
+                  progress
+                    ?.match(/已读取\s+([\d,]+)/)?.[1]
+                    ?.replaceAll(",", "") ?? 0,
+                );
+              },
+              { timeout: 15_000 },
+            )
             .toBeGreaterThan(chunk * 65530);
         }
-        expect(
-          await reader.locator("pre.message-content-reader-text").textContent(),
-        ).toBe(text);
+        await expect
+          .poll(async () => complete.count(), { timeout: 15_000 })
+          .toBe(1);
+        expect(await complete.textContent()).toBe(text);
       }
       record("read-complete", {
         bytes: Buffer.byteLength(text),

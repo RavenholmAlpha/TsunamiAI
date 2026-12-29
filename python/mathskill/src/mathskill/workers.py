@@ -9,6 +9,7 @@ from __future__ import annotations
 from collections.abc import Callable, Iterator
 from concurrent.futures import Future, ThreadPoolExecutor
 import contextlib
+import ctypes
 from dataclasses import dataclass
 import json
 import os
@@ -23,6 +24,144 @@ import time
 from typing import Any, BinaryIO, Literal
 
 from .core import MathSkillError
+
+if os.name == "nt":
+    from ctypes import wintypes as _wintypes
+
+    _JOB_OBJECT_BASIC_ACCOUNTING_INFORMATION_CLASS = 1
+    _JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS = 9
+    _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000
+
+    class _IO_COUNTERS(ctypes.Structure):
+        _fields_ = [
+            ("ReadOperationCount", ctypes.c_uint64),
+            ("WriteOperationCount", ctypes.c_uint64),
+            ("OtherOperationCount", ctypes.c_uint64),
+            ("ReadTransferCount", ctypes.c_uint64),
+            ("WriteTransferCount", ctypes.c_uint64),
+            ("OtherTransferCount", ctypes.c_uint64),
+        ]
+
+    class _JOBOBJECT_BASIC_LIMIT_INFORMATION(ctypes.Structure):
+        _fields_ = [
+            ("PerProcessUserTimeLimit", ctypes.c_int64),
+            ("PerJobUserTimeLimit", ctypes.c_int64),
+            ("LimitFlags", _wintypes.DWORD),
+            ("MinimumWorkingSetSize", ctypes.c_size_t),
+            ("MaximumWorkingSetSize", ctypes.c_size_t),
+            ("ActiveProcessLimit", _wintypes.DWORD),
+            ("Affinity", ctypes.c_size_t),
+            ("PriorityClass", _wintypes.DWORD),
+            ("SchedulingClass", _wintypes.DWORD),
+        ]
+
+    class _JOBOBJECT_EXTENDED_LIMIT_INFORMATION(ctypes.Structure):
+        _fields_ = [
+            ("BasicLimitInformation", _JOBOBJECT_BASIC_LIMIT_INFORMATION),
+            ("IoInfo", _IO_COUNTERS),
+            ("ProcessMemoryLimit", ctypes.c_size_t),
+            ("JobMemoryLimit", ctypes.c_size_t),
+            ("PeakProcessMemoryUsed", ctypes.c_size_t),
+            ("PeakJobMemoryUsed", ctypes.c_size_t),
+        ]
+
+    class _JOBOBJECT_BASIC_ACCOUNTING_INFORMATION(ctypes.Structure):
+        _fields_ = [
+            ("TotalUserTime", ctypes.c_int64),
+            ("TotalKernelTime", ctypes.c_int64),
+            ("ThisPeriodTotalUserTime", ctypes.c_int64),
+            ("ThisPeriodTotalKernelTime", ctypes.c_int64),
+            ("TotalPageFaultCount", _wintypes.DWORD),
+            ("TotalProcesses", _wintypes.DWORD),
+            ("ActiveProcesses", _wintypes.DWORD),
+            ("TotalTerminatedProcesses", _wintypes.DWORD),
+        ]
+
+    _kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    _kernel32.CreateJobObjectW.argtypes = [_wintypes.LPVOID, _wintypes.LPCWSTR]
+    _kernel32.CreateJobObjectW.restype = _wintypes.HANDLE
+    _kernel32.SetInformationJobObject.argtypes = [_wintypes.HANDLE, ctypes.c_int, _wintypes.LPVOID, _wintypes.DWORD]
+    _kernel32.SetInformationJobObject.restype = _wintypes.BOOL
+    _kernel32.AssignProcessToJobObject.argtypes = [_wintypes.HANDLE, _wintypes.HANDLE]
+    _kernel32.AssignProcessToJobObject.restype = _wintypes.BOOL
+    _kernel32.QueryInformationJobObject.argtypes = [
+        _wintypes.HANDLE,
+        ctypes.c_int,
+        _wintypes.LPVOID,
+        _wintypes.DWORD,
+        ctypes.POINTER(_wintypes.DWORD),
+    ]
+    _kernel32.QueryInformationJobObject.restype = _wintypes.BOOL
+    _kernel32.TerminateJobObject.argtypes = [_wintypes.HANDLE, _wintypes.UINT]
+    _kernel32.TerminateJobObject.restype = _wintypes.BOOL
+    _kernel32.CloseHandle.argtypes = [_wintypes.HANDLE]
+    _kernel32.CloseHandle.restype = _wintypes.BOOL
+
+    _WINDOWS_JOBS: dict[int, int] = {}
+    _WINDOWS_JOBS_LOCK = threading.Lock()
+
+
+def _create_windows_job(process: subprocess.Popen[bytes]) -> int | None:
+    """Attach a newly spawned Windows child to a kill-on-close Job Object for reliable grandchild cleanup."""
+    if os.name != "nt":
+        return None
+    proc_handle = getattr(process, "_handle", None)
+    if not proc_handle:
+        return None
+    job = _kernel32.CreateJobObjectW(None, None)
+    if not job:
+        return None
+    info = _JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
+    info.BasicLimitInformation.LimitFlags = _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+    if not _kernel32.SetInformationJobObject(
+        job, _JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS, ctypes.byref(info), ctypes.sizeof(info)
+    ):
+        _kernel32.CloseHandle(job)
+        return None
+    if not _kernel32.AssignProcessToJobObject(job, int(proc_handle)):
+        _kernel32.CloseHandle(job)
+        return None
+    with _WINDOWS_JOBS_LOCK:
+        _WINDOWS_JOBS[process.pid] = int(job)
+    return int(job)
+
+
+def _query_windows_job(pid: int) -> tuple[int, float] | None:
+    """Return (active_processes, cpu_seconds) for a tracked Windows Job Object, or None."""
+    if os.name != "nt":
+        return None
+    with _WINDOWS_JOBS_LOCK:
+        job = _WINDOWS_JOBS.get(pid)
+    if not job:
+        return None
+    acct = _JOBOBJECT_BASIC_ACCOUNTING_INFORMATION()
+    if not _kernel32.QueryInformationJobObject(
+        job, _JOB_OBJECT_BASIC_ACCOUNTING_INFORMATION_CLASS, ctypes.byref(acct), ctypes.sizeof(acct), None
+    ):
+        return None
+    cpu_seconds = (acct.TotalUserTime + acct.TotalKernelTime) / 1e7
+    return int(acct.ActiveProcesses), cpu_seconds
+
+
+def _terminate_windows_job(pid: int) -> bool:
+    """Terminate all processes (including detached grandchildren) in a tracked Windows Job Object."""
+    if os.name != "nt":
+        return False
+    with _WINDOWS_JOBS_LOCK:
+        job = _WINDOWS_JOBS.get(pid)
+    if not job:
+        return False
+    return bool(_kernel32.TerminateJobObject(job, 1))
+
+
+def _close_windows_job(pid: int) -> None:
+    """Release the Windows Job Object handle for pid (KILL_ON_JOB_CLOSE ensures no stray descendants remain)."""
+    if os.name != "nt":
+        return
+    with _WINDOWS_JOBS_LOCK:
+        job = _WINDOWS_JOBS.pop(pid, None)
+    if job:
+        _kernel32.CloseHandle(job)
 
 
 # What a worker runs first. Its group is ended with it, and with it what it started and detached: a
@@ -160,10 +299,12 @@ def run_process(
         stdin.write(input)
         stdin.seek(0)
         process = _start(command, stdin=stdin, **options)
+    _create_windows_job(process)
     report_worker(process.pid, True)
     try:
         return _wait_for(process, timeout, should_stop, max_output)
     finally:
+        _close_windows_job(process.pid)
         report_worker(process.pid, False)
 
 
@@ -295,31 +436,38 @@ def _start(command: list[str], **options: Any) -> subprocess.Popen[bytes]:
 def _kill_tree(process: subprocess.Popen[bytes]) -> None:
     """Kill a process and all it has started: its descendants, also in a session of their own, and its group."""
     if os.name == "nt":
-        _start(["taskkill", "/pid", str(process.pid), "/t", "/f"]).communicate()
-        process.kill()
+        if not _terminate_windows_job(process.pid):
+            with contextlib.suppress(OSError):
+                _start(["taskkill", "/pid", str(process.pid), "/t", "/f"]).communicate()
+        with contextlib.suppress(OSError):
+            process.kill()
         return
-    process.send_signal(signal.SIGSTOP)  # so that it starts nothing more
+    with contextlib.suppress(OSError):
+        process.send_signal(signal.SIGSTOP)  # so that it starts nothing more
     started = _descendants(process.pid)
-    process.kill()
+    with contextlib.suppress(OSError):
+        process.kill()
     for pid in started:
-        try:
+        with contextlib.suppress(OSError):
             os.kill(pid, signal.SIGKILL)
-        except OSError:
-            pass  # it has just ended
     _kill_group(process.pid)
 
 
 def _kill_group(pid: int) -> None:
     """Kill what is left of the process group that a worker made for itself."""
     if os.name == "nt":
-        with contextlib.suppress(OSError):
-            _start(["taskkill", "/pid", str(pid), "/t", "/f"]).communicate()
+        if not _terminate_windows_job(pid):
+            with contextlib.suppress(OSError):
+                _start(["taskkill", "/pid", str(pid), "/t", "/f"]).communicate()
         return
     with contextlib.suppress(AttributeError, OSError):
         os.killpg(pid, signal.SIGKILL)
 
 
 def _group_is_running(pid: int) -> bool:
+    if os.name == "nt":
+        stats = _query_windows_job(pid)
+        return bool(stats and stats[0] > 0)
     try:
         os.killpg(pid, 0)
     except (AttributeError, OSError):
@@ -329,6 +477,9 @@ def _group_is_running(pid: int) -> bool:
 
 def _processor_seconds(group: int) -> dict[int, float]:
     """Return by its ID how long each process of a group has computed so far."""
+    if os.name == "nt":
+        stats = _query_windows_job(group)
+        return {group: stats[1]} if stats and stats[0] > 0 else {}
     seconds = {}
     for pid, pgid, used in _list_processes("pid=,pgid=,time="):
         if int(pgid) == group:

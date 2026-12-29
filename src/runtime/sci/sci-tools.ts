@@ -73,6 +73,7 @@ export interface SciToolContext {
   onContinued?: (continued: ContinuedSolveReport | undefined) => void;
   externalLiteratureRoots?: string[];
   defaultEmbeddingProfile?: string;
+  resolveEmbeddingApiKey?: (profileId?: string) => Promise<string | undefined>;
   store?: RuntimeStore;
   onEvent?: (type: string, payload: Record<string, unknown>) => void;
 }
@@ -342,7 +343,7 @@ const ALL_SCI_TOOL_SPECS: readonly SciToolSpec[] = [
   {
     name: "sci_compute",
     description:
-      "Execute a validated, AST-safe scientific computation in an isolated worker and save full provenance to runs/. Supports operations: simplify, differentiate, integrate (1..4D, infinite bounds, Jacobi-Anger), numeric_integral (1..3D, complex, Bessel-zero subdivision), qmc_integrate (1..16D Sobol/Halton quasi-Monte Carlo with seed & error bars), integral_transform, series_sum, matrix_algebra (Pauli/Dirac), dirac_trace (4D covariant + matrix cross-checked), two_body_cross_section, solve_equation (symbolic/numeric), series_expand, ode_solve (symbolic/numeric IVP with convergence check & plot_spec), dimensional_check (SI/natural), param_sweep, equivalence. Always pass verified source_blocks within the task when deriving from literature.",
+      "Execute a validated, AST-safe scientific computation in an isolated worker and save full provenance to runs/. Supports operations: simplify, differentiate, integrate (1..4D, infinite bounds, Jacobi-Anger), numeric_integral (1..3D, complex, Bessel-zero subdivision), qmc_integrate (1..16D Sobol/Halton quasi-Monte Carlo with seed & error bars), integral_transform, series_sum, matrix_algebra (Pauli/Dirac), dirac_trace (4D covariant + matrix cross-checked), two_body_cross_section, solve_equation (symbolic/numeric), series_expand, limit, ode_solve (symbolic/numeric IVP with convergence check & plot_spec), dimensional_check (SI/natural), param_sweep, equivalence. Always pass verified source_blocks within the task when deriving from literature.",
     parameters: {
       type: "object",
       properties: {
@@ -1282,12 +1283,17 @@ export function createSciToolProvider(
       }
 
       if (name === "sci_route") {
+        const profileId =
+          (typeof args.profile_id === "string" && args.profile_id) ||
+          ctx.defaultEmbeddingProfile;
+        const apiKey = await ctx.resolveEmbeddingApiKey?.(profileId);
         const res = await sciRuntime.call(
           "route",
           {
             ...args,
             ...kbParams,
-            profile_id: args.profile_id ?? ctx.defaultEmbeddingProfile,
+            profile_id: profileId,
+            ...(apiKey ? { api_key: apiKey } : {}),
           },
           { signal },
         );
@@ -1295,13 +1301,18 @@ export function createSciToolProvider(
       }
 
       if (name === "sci_search") {
+        const profileId =
+          (typeof args.profile_id === "string" && args.profile_id) ||
+          ctx.defaultEmbeddingProfile;
+        const apiKey = await ctx.resolveEmbeddingApiKey?.(profileId);
         const res = await sciRuntime.call(
           "search",
           {
             ...args,
             ...kbParams,
             limit: listPage(args, 8, 20).limit,
-            profile_id: args.profile_id ?? ctx.defaultEmbeddingProfile,
+            profile_id: profileId,
+            ...(apiKey ? { api_key: apiKey } : {}),
           },
           { signal },
         );
@@ -1598,6 +1609,10 @@ export function createSciToolProvider(
             : ctx.globalKbRoot
               ? "global"
               : "project";
+        const profileId =
+          (typeof args.profile_id === "string" && args.profile_id) ||
+          ctx.defaultEmbeddingProfile;
+        const apiKey = await ctx.resolveEmbeddingApiKey?.(profileId);
         const res = await sciRuntime.call<Record<string, unknown>>(
           "ingest",
           {
@@ -1606,7 +1621,10 @@ export function createSciToolProvider(
             source: sourcePath(args.source),
             scope: targetScope,
             allow_external_source: targetScope === "global",
+            allowed_external_roots: radarRoots(ctx),
             auto_extract_cards: true,
+            ...(profileId ? { profile_id: profileId } : {}),
+            ...(apiKey ? { api_key: apiKey } : {}),
           },
           { timeoutMs: TOOL_CALL_LIMIT_MS, signal },
         );

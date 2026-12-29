@@ -17,6 +17,7 @@ import type {
 } from "../../shared/sci-contracts.js";
 import { emptyRouteText } from "../../shared/sci-report-labels.js";
 import type { DockRequest } from "../RightDock";
+import { useConfirm } from "../ui/index.js";
 import { describeFailure } from "../ui/TechnicalErrorDetails";
 import { LibraryFaults } from "./LibraryFaults";
 import { LibraryList } from "./LibraryList";
@@ -57,6 +58,7 @@ export function LiteraturePanel({
   onInsertPrompt,
 }: LiteraturePanelProps) {
   const zh = language === "zh-CN";
+  const { confirm, dialog: confirmDialog } = useConfirm();
   const [tab, setTab] = useState<SubTab>("route");
   const [queryScope, setQueryScope] = useState<SciKbQueryScope>("federated");
   const [ingestTargetScope, setIngestTargetScope] =
@@ -125,8 +127,11 @@ export function LiteraturePanel({
         const found = (await request("sciDocuments", {
           ...scopeBaseParams(),
           ...page,
-        })) as SciDocumentPage;
-        return { items: found.documents, total: found.total };
+        })) as Partial<SciDocumentPage> | undefined;
+        const items = Array.isArray(found?.documents) ? found.documents : [];
+        const total =
+          typeof found?.total === "number" ? found.total : items.length;
+        return { items, total };
       },
       [request, scopeBaseParams],
     ),
@@ -139,8 +144,11 @@ export function LiteraturePanel({
         const found = (await request("sciRadarList", {
           ...scopeBaseParams(),
           ...page,
-        })) as SciRadarPage;
-        return { items: found.entries, total: found.total };
+        })) as Partial<SciRadarPage> | undefined;
+        const items = Array.isArray(found?.entries) ? found.entries : [];
+        const total =
+          typeof found?.total === "number" ? found.total : items.length;
+        return { items, total };
       },
       [request, scopeBaseParams],
     ),
@@ -153,8 +161,11 @@ export function LiteraturePanel({
         const found = (await request("sciCards", {
           ...scopeBaseParams(),
           ...page,
-        })) as SciCardPage;
-        return { items: found.cards, total: found.total };
+        })) as Partial<SciCardPage> | undefined;
+        const items = Array.isArray(found?.cards) ? found.cards : [];
+        const total =
+          typeof found?.total === "number" ? found.total : items.length;
+        return { items, total };
       },
       [request, scopeBaseParams],
     ),
@@ -162,28 +173,22 @@ export function LiteraturePanel({
     tab === "cards",
   );
   const externalRoots = useLoaded(
-    useCallback(
-      async () =>
-        (
-          (await request(
-            "sciExternalRoots",
-            projectId ? { projectId } : {},
-          )) as { roots: string[] }
-        ).roots,
-      [projectId, request],
-    ),
+    useCallback(async () => {
+      const res = (await request(
+        "sciExternalRoots",
+        projectId ? { projectId } : {},
+      )) as { roots?: string[] } | undefined;
+      return Array.isArray(res?.roots) ? res.roots : [];
+    }, [projectId, request]),
     tab === "radar",
   );
   const profiles = useLoaded(
-    useCallback(
-      async () =>
-        (
-          (await request("sciProfiles", scopeBaseParams())) as {
-            profiles: SciEmbeddingProfile[];
-          }
-        ).profiles,
-      [request, scopeBaseParams],
-    ),
+    useCallback(async () => {
+      const res = (await request("sciProfiles", scopeBaseParams())) as
+        | { profiles?: SciEmbeddingProfile[] }
+        | undefined;
+      return Array.isArray(res?.profiles) ? res.profiles : [];
+    }, [request, scopeBaseParams]),
     tab === "vector",
   );
   const doctor = useLoaded(
@@ -277,7 +282,9 @@ export function LiteraturePanel({
       if (
         event.type === "sci.task.finished" ||
         event.type === "sci.ingest.completed" ||
-        event.type === "sci.radar.completed"
+        event.type === "sci.radar.completed" ||
+        event.type === "sci.document.deleted" ||
+        event.type === "sci.card.deleted"
       )
         onLibraryChange();
     });
@@ -299,13 +306,118 @@ export function LiteraturePanel({
         base64: file.base64,
         title: block.relative_path,
         page: block.page_index_1based ?? 1,
-        snippet: block.text.replace(/\s+/g, " ").slice(0, 140),
+        snippet: String(block.text ?? "")
+          .replace(/\s+/g, " ")
+          .slice(0, 140),
       });
     } catch (err) {
       showFailure(err);
     } finally {
       setBusy(false);
     }
+  };
+
+  const handleDeleteDocument = async (doc: SciDocumentSummary) => {
+    const scopeLabel =
+      doc.kb_scope === "project"
+        ? zh
+          ? "当前项目知识库"
+          : "the project library"
+        : zh
+          ? "全局知识库"
+          : "the global library";
+    const ok = await confirm({
+      title: zh ? "删除文献快照？" : "Delete paper from library?",
+      description: zh
+        ? `将从${scopeLabel}永久删除「${doc.title || doc.document_id}」及其文本块和关联方法卡。此操作不可撤销。`
+        : `Permanently delete "${doc.title || doc.document_id}" along with its text blocks and extracted MethodCards from ${scopeLabel}. This cannot be undone.`,
+      confirmLabel: zh ? "删除文献" : "Delete",
+      cancelLabel: zh ? "取消" : "Cancel",
+      danger: true,
+    });
+    if (!ok) return;
+    setStoring(true);
+    setError(undefined);
+    setStatusNotice(undefined);
+    try {
+      await request("sciDeleteDocument", {
+        ...(projectId ? { projectId } : {}),
+        documentId: doc.document_id,
+        ...(doc.kb_scope ? { scope: doc.kb_scope } : {}),
+      });
+      if (inspectedBlock?.document_id === doc.document_id) {
+        setInspectedBlock(undefined);
+        setPdfPreview(undefined);
+      }
+      setStatusNotice(
+        zh
+          ? `已从${scopeLabel}删除文献「${doc.title || doc.document_id}」`
+          : `Deleted "${doc.title || doc.document_id}" from ${scopeLabel}`,
+      );
+      onLibraryChange();
+    } catch (err) {
+      showFailure(err);
+    } finally {
+      setStoring(false);
+    }
+  };
+
+  const handleDeleteMethodCard = async (card: SciMethodCard) => {
+    const scopeLabel =
+      card.kb_scope === "project"
+        ? zh
+          ? "当前项目知识库"
+          : "the project library"
+        : zh
+          ? "全局知识库"
+          : "the global library";
+    const label = card.section_title ?? card.card_id;
+    const ok = await confirm({
+      title: zh ? "删除四元方法卡？" : "Delete MethodCard?",
+      description: zh
+        ? `确定从${scopeLabel}永久删除方法卡「${label}」？`
+        : `Permanently delete MethodCard "${label}" from ${scopeLabel}?`,
+      confirmLabel: zh ? "删除" : "Delete",
+      cancelLabel: zh ? "取消" : "Cancel",
+      danger: true,
+    });
+    if (!ok) return;
+    setStoring(true);
+    setError(undefined);
+    setStatusNotice(undefined);
+    try {
+      await request("sciDeleteMethodCard", {
+        ...(projectId ? { projectId } : {}),
+        cardId: card.card_id,
+        ...(card.document_id ? { documentId: card.document_id } : {}),
+        ...(card.kb_scope ? { scope: card.kb_scope } : {}),
+      });
+      setStatusNotice(
+        zh ? `已删除方法卡「${label}」` : `Deleted MethodCard "${label}"`,
+      );
+      onLibraryChange();
+    } catch (err) {
+      showFailure(err);
+    } finally {
+      setStoring(false);
+    }
+  };
+
+  const handleRemoveExternalRoot = async (
+    rootPath: string,
+    roots: string[],
+  ) => {
+    const ok = await confirm({
+      title: zh ? "取消授权外部文献目录？" : "Remove authorized folder?",
+      description: zh
+        ? `确定取消授权目录「${rootPath}」？本机文件不会被删除，但之后无法再对该目录执行 L0 雷达扫描或批量导入。`
+        : `Remove authorization for "${rootPath}"? Local files will not be deleted, but L0 radar scans and imports from this folder will be disabled.`,
+      confirmLabel: zh ? "移除授权" : "Remove",
+      cancelLabel: zh ? "取消" : "Cancel",
+      danger: true,
+    });
+    if (!ok) return;
+    await saveExternalRoots(roots.filter((root) => root !== rootPath));
   };
 
   const startImport = (
@@ -511,11 +623,28 @@ export function LiteraturePanel({
         ? projectStats
         : combined;
   const counted = (label: string, count: number | undefined) =>
-    count === undefined
+    typeof count !== "number" || !Number.isFinite(count)
       ? label
       : `${label} (${count.toLocaleString(language)})`;
 
-  const routeHits = Object.values(routeResult?.channels ?? {}).flat().length;
+  const routeChannels = routeResult?.channels;
+  const routeChannelA = Array.isArray(routeChannels?.channel_a_relevance)
+    ? routeChannels.channel_a_relevance
+    : [];
+  const routeChannelM = Array.isArray(routeChannels?.channel_m_framework)
+    ? routeChannels.channel_m_framework
+    : [];
+  const routeChannelB = Array.isArray(routeChannels?.channel_b_inspiration)
+    ? routeChannels.channel_b_inspiration
+    : [];
+  const routeHits =
+    routeChannelA.length + routeChannelM.length + routeChannelB.length;
+  const activeIngestTarget: SciKbScope = projectId
+    ? ingestTargetScope
+    : "global";
+  const activeDomainsCount = Array.isArray(activeStats?.domains)
+    ? activeStats.domains.length
+    : undefined;
 
   const renderScopePill = (scope?: SciKbScope) => {
     if (!scope) return null;
@@ -549,8 +678,23 @@ export function LiteraturePanel({
             type="button"
             className="sci-mini-btn primary"
             onClick={() => void handlePickFilesFeed()}
+            title={
+              activeIngestTarget === "global"
+                ? zh
+                  ? "选择文献导入全局科研知识库"
+                  : "Pick papers to ingest into the Global Library"
+                : zh
+                  ? "选择文献导入当前项目知识库"
+                  : "Pick papers to ingest into the Current Project Library"
+            }
           >
-            {zh ? "+ 喂入文献" : "+ Feed Papers"}
+            {activeIngestTarget === "global"
+              ? zh
+                ? "+ 喂入全局库"
+                : "+ Feed → Global"
+              : zh
+                ? "+ 喂入项目库"
+                : "+ Feed → Project"}
           </button>
         </div>
 
@@ -560,12 +704,14 @@ export function LiteraturePanel({
               [zh ? "文献快照" : "Papers", activeStats?.documents],
               [zh ? "语义块" : "Blocks", activeStats?.blocks],
               [zh ? "四元方法卡" : "MethodCards", activeStats?.method_cards],
-              [zh ? "覆盖领域" : "Domains", activeStats?.domains.length],
+              [zh ? "覆盖领域" : "Domains", activeDomainsCount],
             ] as const
           ).map(([label, value]) => (
             <div key={label} className="sci-kb-kpi-cell">
               <span className="sci-kb-kpi-value">
-                {value?.toLocaleString(language) ?? "—"}
+                {typeof value === "number" && Number.isFinite(value)
+                  ? value.toLocaleString(language)
+                  : "—"}
               </span>
               <span className="sci-kb-kpi-label">{label}</span>
             </div>
@@ -621,19 +767,27 @@ export function LiteraturePanel({
                   key={sc}
                   type="button"
                   className={`sci-scope-pill${queryScope === sc ? " active" : ""}`}
-                  onClick={() => setQueryScope(sc)}
+                  onClick={() => {
+                    setQueryScope(sc);
+                    if (sc === "project") setIngestTargetScope("project");
+                    else if (sc === "global") setIngestTargetScope("global");
+                  }}
                 >
                   {label}
                 </button>
               ))}
             </div>
-            {globalStats && projectStats && projectStats.documents > 0 && (
-              <span className="sci-kb-kpi-label">
-                {zh
-                  ? `全局 ${globalStats.documents.toLocaleString(language)} · 项目 ${projectStats.documents.toLocaleString(language)}`
-                  : `Global ${globalStats.documents.toLocaleString(language)} · Project ${projectStats.documents.toLocaleString(language)}`}
-              </span>
-            )}
+            {globalStats &&
+              projectStats &&
+              typeof globalStats.documents === "number" &&
+              typeof projectStats.documents === "number" &&
+              projectStats.documents > 0 && (
+                <span className="sci-kb-kpi-label">
+                  {zh
+                    ? `全局 ${globalStats.documents.toLocaleString(language)} · 项目 ${projectStats.documents.toLocaleString(language)}`
+                    : `Global ${globalStats.documents.toLocaleString(language)} · Project ${projectStats.documents.toLocaleString(language)}`}
+                </span>
+              )}
           </div>
         )}
       </div>
@@ -707,7 +861,9 @@ export function LiteraturePanel({
             </strong>
             <div className="sci-row">
               {renderScopePill(inspectedBlock.kb_scope)}
-              {inspectedBlock.relative_path.toLowerCase().endsWith(".pdf") && (
+              {String(inspectedBlock.relative_path ?? "")
+                .toLowerCase()
+                .endsWith(".pdf") && (
                 <button
                   type="button"
                   className="sci-mini-btn"
@@ -723,11 +879,19 @@ export function LiteraturePanel({
                 <button
                   type="button"
                   className="sci-mini-btn primary"
-                  onClick={() =>
+                  onClick={() => {
+                    const loc = inspectedBlock.page_index_1based
+                      ? ` p.${inspectedBlock.page_index_1based}`
+                      : inspectedBlock.line_start
+                        ? ` L${inspectedBlock.line_start}-${inspectedBlock.line_end}`
+                        : "";
+                    const ref = `${inspectedBlock.relative_path ?? ""}${loc}`;
                     onInsertPrompt(
-                      `请基于已核查来源锚点 block_id="${inspectedBlock.block_id}" (${inspectedBlock.relative_path}${inspectedBlock.page_index_1based ? ` p.${inspectedBlock.page_index_1based}` : inspectedBlock.line_start ? ` L${inspectedBlock.line_start}-${inspectedBlock.line_end}` : ""}) 展开分析与计算。`,
-                    )
-                  }
+                      zh
+                        ? `请基于已核查来源锚点 block_id="${inspectedBlock.block_id}" (${ref}) 展开分析与计算。`
+                        : `Please analyze and derive based on verified source anchor block_id="${inspectedBlock.block_id}" (${ref}).`,
+                    );
+                  }}
                 >
                   {zh ? "带入对话" : "Cite in chat"}
                 </button>
@@ -758,14 +922,15 @@ export function LiteraturePanel({
             <span className="sci-pill warn">
               D: {inspectedBlock.derivation_status}
             </span>
-            {inspectedBlock.unreadable_reviews && (
-              <span
-                className="sci-pill err"
-                title={inspectedBlock.unreadable_reviews.join("\n")}
-              >
-                {zh ? "有核查记录无法读取" : "A review cannot be read"}
-              </span>
-            )}
+            {Array.isArray(inspectedBlock.unreadable_reviews) &&
+              inspectedBlock.unreadable_reviews.length > 0 && (
+                <span
+                  className="sci-pill err"
+                  title={inspectedBlock.unreadable_reviews.join("\n")}
+                >
+                  {zh ? "有核查记录无法读取" : "A review cannot be read"}
+                </span>
+              )}
           </div>
           <pre className="sci-verbatim-pre">{inspectedBlock.text}</pre>
           {pdfPreview && (
@@ -783,7 +948,13 @@ export function LiteraturePanel({
 
       {tab === "route" && (
         <>
-          <div className="sci-form-stack">
+          <form
+            className="sci-form-stack"
+            onSubmit={(e) => {
+              e.preventDefault();
+              void runRoute();
+            }}
+          >
             <input
               className="sci-input"
               value={rawQuery}
@@ -793,58 +964,61 @@ export function LiteraturePanel({
                   ? "具体问题查询 (Channel A/M)：如 vortex Bessel nonlinear Compton"
                   : "Concrete query (Channel A & M)…"
               }
-              onKeyDown={(e) => e.key === "Enter" && void runRoute()}
             />
-            <input
-              className="sci-input"
-              value={abstractQuery}
-              onChange={(e) => setAbstractQuery(e.target.value)}
-              placeholder={
-                zh
-                  ? "去行话结构查询 (Channel B 可选)：如 off-axis Bessel product angular integral"
-                  : "De-jargonized mathematical structure query (Channel B, optional)…"
-              }
-            />
-            <input
-              className="sci-input"
-              value={contextDomain}
-              onChange={(e) => setContextDomain(e.target.value)}
-              placeholder={
-                zh
-                  ? "当前物理域过滤（可选，如 QED / 流体力学）"
-                  : "Context domain filter (optional, e.g. QED)"
-              }
-            />
-            <details className="sci-route-weights">
+            <details className="sci-route-refine">
               <summary>
                 <span>
-                  {zh ? "高级检索权重" : "Retrieval weights"} · λ=
+                  {zh ? "精细筛选与权重" : "Refine & weights"} · λ=
                   {lambdaInspire.toFixed(2)} · MMR={mmrDiversity.toFixed(2)}
+                  {(abstractQuery.trim() || contextDomain.trim()) &&
+                    (zh ? " · 已筛选" : " · Filtered")}
                 </span>
               </summary>
-              <div className="sci-route-weights-grid">
-                <label className="sci-weight-slider">
-                  <span>λ ({lambdaInspire.toFixed(2)})</span>
-                  <input
-                    type="range"
-                    min={0}
-                    max={1.5}
-                    step={0.05}
-                    value={lambdaInspire}
-                    onChange={(e) => setLambdaInspire(Number(e.target.value))}
-                  />
-                </label>
-                <label className="sci-weight-slider">
-                  <span>MMR ({mmrDiversity.toFixed(2)})</span>
-                  <input
-                    type="range"
-                    min={0}
-                    max={1}
-                    step={0.05}
-                    value={mmrDiversity}
-                    onChange={(e) => setMmrDiversity(Number(e.target.value))}
-                  />
-                </label>
+              <div className="sci-route-refine-body">
+                <input
+                  className="sci-input"
+                  value={abstractQuery}
+                  onChange={(e) => setAbstractQuery(e.target.value)}
+                  placeholder={
+                    zh
+                      ? "去行话结构查询 (Channel B 可选)：如 off-axis Bessel product angular integral"
+                      : "De-jargonized mathematical structure query (Channel B, optional)…"
+                  }
+                />
+                <input
+                  className="sci-input"
+                  value={contextDomain}
+                  onChange={(e) => setContextDomain(e.target.value)}
+                  placeholder={
+                    zh
+                      ? "当前物理域过滤（可选，如 QED / 流体力学）"
+                      : "Context domain filter (optional, e.g. QED)"
+                  }
+                />
+                <div className="sci-route-weights-grid">
+                  <label className="sci-weight-slider">
+                    <span>λ ({lambdaInspire.toFixed(2)})</span>
+                    <input
+                      type="range"
+                      min={0}
+                      max={1.5}
+                      step={0.05}
+                      value={lambdaInspire}
+                      onChange={(e) => setLambdaInspire(Number(e.target.value))}
+                    />
+                  </label>
+                  <label className="sci-weight-slider">
+                    <span>MMR ({mmrDiversity.toFixed(2)})</span>
+                    <input
+                      type="range"
+                      min={0}
+                      max={1}
+                      step={0.05}
+                      value={mmrDiversity}
+                      onChange={(e) => setMmrDiversity(Number(e.target.value))}
+                    />
+                  </label>
+                </div>
               </div>
             </details>
             <div className="sci-row sci-row-between">
@@ -865,10 +1039,9 @@ export function LiteraturePanel({
                 {zh ? "包含 L0 发现雷达" : "Include L0 radar"}
               </label>
               <button
-                type="button"
+                type="submit"
                 className="sci-mini-btn primary"
                 disabled={busy || !rawQuery.trim()}
-                onClick={() => void runRoute()}
               >
                 {busy
                   ? zh
@@ -879,14 +1052,14 @@ export function LiteraturePanel({
                     : "Run 3-Channel Route"}
               </button>
             </div>
-          </div>
+          </form>
 
           {routeResult && !routeHits && (
             <p className="dock-artifact-hint" role="status">
               {emptyRouteText(
                 {
                   status: "empty",
-                  translatedTerms: routeResult.query_plan.translated_terms,
+                  translatedTerms: routeResult.query_plan?.translated_terms,
                 },
                 zh,
               )}
@@ -901,14 +1074,16 @@ export function LiteraturePanel({
                 <div className="sci-channel-title">
                   <span>
                     {zh
-                      ? `通道 A · 精确出处 (${(routeResult.channels?.channel_a_relevance ?? []).length})`
-                      : `Channel A · Direct Sources (${(routeResult.channels?.channel_a_relevance ?? []).length})`}
+                      ? `通道 A · 精确出处 (${routeChannelA.length})`
+                      : `Channel A · Direct Sources (${routeChannelA.length})`}
                   </span>
                 </div>
-                {(routeResult.channels?.channel_a_relevance ?? []).map(
-                  (hit) => (
+                {routeChannelA.map((hit, idx) => {
+                  const hitBlockId = String(hit.block_id ?? "");
+                  const hitText = String(hit.text ?? "");
+                  return (
                     <div
-                      key={`${hit.kb_scope ?? "kb"}-${hit.block_id}`}
+                      key={`${hit.kb_scope ?? "kb"}-${hitBlockId || idx}`}
                       className="sci-card"
                     >
                       <div className="sci-card-head">
@@ -918,8 +1093,9 @@ export function LiteraturePanel({
                           <button
                             type="button"
                             className="sci-mini-btn"
+                            disabled={!hitBlockId}
                             onClick={() =>
-                              void inspectBlock(hit.block_id, hit.kb_scope)
+                              void inspectBlock(hitBlockId, hit.kb_scope)
                             }
                           >
                             {zh ? "回查原文" : "Inspect"}
@@ -928,61 +1104,61 @@ export function LiteraturePanel({
                       </div>
                       <div className="sci-card-meta">
                         <code className="sci-badge-mono">
-                          {hit.block_id.slice(0, 12)}
+                          {hitBlockId.slice(0, 12)}
                         </code>
                         {hit.page_index_1based && (
                           <span>p.{hit.page_index_1based}</span>
                         )}
                         {hit.line_start && <span>L{hit.line_start}</span>}
-                        {hit.rrf_score !== undefined && (
+                        {typeof hit.rrf_score === "number" && (
                           <span>RRF {hit.rrf_score.toFixed(4)}</span>
                         )}
                       </div>
                       <p style={{ margin: 0, fontSize: 11.5 }}>
-                        {hit.text.slice(0, 220)}
-                        {hit.text.length > 220 ? "…" : ""}
+                        {hitText.slice(0, 220)}
+                        {hitText.length > 220 ? "…" : ""}
                       </p>
                     </div>
-                  ),
-                )}
+                  );
+                })}
               </div>
 
               <div className="sci-channel-group">
                 <div className="sci-channel-title">
                   <span>
                     {zh
-                      ? `通道 M · 综述判据与度规约定 (${(routeResult.channels?.channel_m_framework ?? []).length})`
-                      : `Channel M · Framework & Conventions (${(routeResult.channels?.channel_m_framework ?? []).length})`}
+                      ? `通道 M · 综述判据与度规约定 (${routeChannelM.length})`
+                      : `Channel M · Framework & Conventions (${routeChannelM.length})`}
                   </span>
                 </div>
-                {(routeResult.channels?.channel_m_framework ?? []).map(
-                  (card) => (
-                    <div
-                      key={`${card.kb_scope ?? "kb"}-${card.card_id}`}
-                      className="sci-card"
-                    >
-                      <div className="sci-card-head">
-                        <strong>
-                          {card.section_title ?? card.title ?? card.card_id}
-                        </strong>
-                        <div className="sci-row">
-                          {renderScopePill(card.kb_scope)}
-                          <span className="sci-pill">
-                            {card.doc_role ?? "review"}
-                          </span>
-                        </div>
+                {routeChannelM.map((card, idx) => (
+                  <div
+                    key={`${card.kb_scope ?? "kb"}-${card.card_id || idx}`}
+                    className="sci-card"
+                  >
+                    <div className="sci-card-head">
+                      <strong>
+                        {card.section_title ?? card.title ?? card.card_id}
+                      </strong>
+                      <div className="sci-row">
+                        {renderScopePill(card.kb_scope)}
+                        <span className="sci-pill">
+                          {card.doc_role ?? "review"}
+                        </span>
                       </div>
-                      {card.validity_regime && (
-                        <div style={{ fontSize: 11.5 }}>
-                          {card.validity_regime}
-                        </div>
-                      )}
-                      {card.conventions && (
-                        <code className="sci-badge-mono">
-                          {JSON.stringify(card.conventions).slice(0, 140)}
-                        </code>
-                      )}
-                      {card.anchor_block_ids?.[0] && (
+                    </div>
+                    {card.validity_regime && (
+                      <div style={{ fontSize: 11.5 }}>
+                        {card.validity_regime}
+                      </div>
+                    )}
+                    {card.conventions && (
+                      <code className="sci-badge-mono">
+                        {(JSON.stringify(card.conventions) ?? "").slice(0, 140)}
+                      </code>
+                    )}
+                    {Array.isArray(card.anchor_block_ids) &&
+                      card.anchor_block_ids[0] && (
                         <button
                           type="button"
                           className="sci-mini-btn"
@@ -996,90 +1172,93 @@ export function LiteraturePanel({
                           {zh ? "回查原文锚点" : "Inspect anchor"}
                         </button>
                       )}
-                    </div>
-                  ),
-                )}
+                  </div>
+                ))}
               </div>
 
               <div className="sci-channel-group">
                 <div className="sci-channel-title">
                   <span>
                     {zh
-                      ? `通道 B · 跨界方法启发 (${(routeResult.channels?.channel_b_inspiration ?? []).length})`
-                      : `Channel B · Cross-Domain Inspiration (${(routeResult.channels?.channel_b_inspiration ?? []).length})`}
+                      ? `通道 B · 跨界方法启发 (${routeChannelB.length})`
+                      : `Channel B · Cross-Domain Inspiration (${routeChannelB.length})`}
                   </span>
                 </div>
-                {(routeResult.channels?.channel_b_inspiration ?? []).map(
-                  (card) => (
-                    <div
-                      key={`${card.kb_scope ?? "kb"}-${card.card_id}`}
-                      className="sci-card"
-                    >
-                      <div className="sci-card-head">
-                        <strong>
-                          {card.section_title ?? card.title ?? card.card_id}
-                        </strong>
-                        <div className="sci-row">
-                          {renderScopePill(card.kb_scope)}
-                          {card.contrastive_score !== undefined && (
-                            <span className="sci-pill ok">
-                              Δ={card.contrastive_score.toFixed(3)}
-                            </span>
-                          )}
-                        </div>
-                      </div>
-                      <div className="sci-card-meta">
-                        {(card.techniques ?? []).map((t) => (
-                          <span key={t} className="sci-pill">
-                            {t}
-                          </span>
-                        ))}
-                        {card._source_tier === "radar_l0" && (
-                          <span className="sci-pill warn">
-                            L0 radar (不可直接引用)
+                {routeChannelB.map((card, idx) => (
+                  <div
+                    key={`${card.kb_scope ?? "kb"}-${card.card_id || idx}`}
+                    className="sci-card"
+                  >
+                    <div className="sci-card-head">
+                      <strong>
+                        {card.section_title ?? card.title ?? card.card_id}
+                      </strong>
+                      <div className="sci-row">
+                        {renderScopePill(card.kb_scope)}
+                        {typeof card.contrastive_score === "number" && (
+                          <span className="sci-pill ok">
+                            Δ={card.contrastive_score.toFixed(3)}
                           </span>
                         )}
                       </div>
-                      <div style={{ fontSize: 11.5 }}>
-                        <strong>{zh ? "卡点：" : "Obstacle: "}</strong>
-                        {card.core_obstacle}
-                      </div>
-                      <div style={{ fontSize: 11.5 }}>
-                        <strong>{zh ? "化简效果：" : "Effect: "}</strong>
-                        {card.transformation_effect}
-                      </div>
-                      {card.anchor_block_ids?.[0] ? (
-                        <button
-                          type="button"
-                          className="sci-mini-btn"
-                          onClick={() =>
-                            void inspectBlock(
-                              card.anchor_block_ids![0]!,
-                              card.kb_scope,
-                            )
-                          }
-                        >
-                          {zh ? "回查原文锚点" : "Inspect source block"}
-                        </button>
-                      ) : card.relative_source_path &&
-                        !card.relative_source_path.startsWith("ext:") ? (
-                        <button
-                          type="button"
-                          className="sci-mini-btn primary"
-                          onClick={() =>
-                            void handleIngest(
-                              card.relative_source_path,
-                              undefined,
-                              "global",
-                            )
-                          }
-                        >
-                          {zh ? "晋升入全局库" : "Promote to Global KB"}
-                        </button>
-                      ) : null}
                     </div>
-                  ),
-                )}
+                    <div className="sci-card-meta">
+                      {(Array.isArray(card.techniques)
+                        ? card.techniques
+                        : []
+                      ).map((t) => (
+                        <span key={t} className="sci-pill">
+                          {t}
+                        </span>
+                      ))}
+                      {card._source_tier === "radar_l0" && (
+                        <span className="sci-pill warn">
+                          {zh
+                            ? "L0 雷达（不可直接引用）"
+                            : "L0 radar (uncitable until promoted)"}
+                        </span>
+                      )}
+                    </div>
+                    <div style={{ fontSize: 11.5 }}>
+                      <strong>{zh ? "卡点：" : "Obstacle: "}</strong>
+                      {card.core_obstacle}
+                    </div>
+                    <div style={{ fontSize: 11.5 }}>
+                      <strong>{zh ? "化简效果：" : "Effect: "}</strong>
+                      {card.transformation_effect}
+                    </div>
+                    {Array.isArray(card.anchor_block_ids) &&
+                    card.anchor_block_ids[0] ? (
+                      <button
+                        type="button"
+                        className="sci-mini-btn"
+                        onClick={() =>
+                          void inspectBlock(
+                            card.anchor_block_ids![0]!,
+                            card.kb_scope,
+                          )
+                        }
+                      >
+                        {zh ? "回查原文锚点" : "Inspect source block"}
+                      </button>
+                    ) : card.relative_source_path &&
+                      !String(card.relative_source_path).startsWith("ext:") ? (
+                      <button
+                        type="button"
+                        className="sci-mini-btn primary"
+                        onClick={() =>
+                          void handleIngest(
+                            card.relative_source_path,
+                            undefined,
+                            "global",
+                          )
+                        }
+                      >
+                        {zh ? "晋升入全局库" : "Promote to Global KB"}
+                      </button>
+                    ) : null}
+                  </div>
+                ))}
               </div>
             </>
           )}
@@ -1167,7 +1346,13 @@ export function LiteraturePanel({
                 ? "手动指定路径或自定义 document_id（高级）"
                 : "Manual path or custom document_id (Advanced)"}
             </summary>
-            <div className="sci-form-stack">
+            <form
+              className="sci-form-stack"
+              onSubmit={(e) => {
+                e.preventDefault();
+                void handleIngest();
+              }}
+            >
               <input
                 className="sci-input"
                 value={ingestSource}
@@ -1203,10 +1388,9 @@ export function LiteraturePanel({
                   <option value="derivation_note">derivation_note</option>
                 </select>
                 <button
-                  type="button"
+                  type="submit"
                   className="sci-mini-btn primary"
                   disabled={storing || !ingestSource.trim()}
-                  onClick={() => void handleIngest()}
                 >
                   {storing
                     ? zh
@@ -1222,7 +1406,7 @@ export function LiteraturePanel({
                   ? "这里给出的文件夹会作为一篇文献入库（如 TeX 工程）。要导入许多论文，请用上面的「批量导入文件夹」。"
                   : "A folder given here becomes one document, such as a TeX project. Use Import Folder above for many papers."}
               </p>
-            </div>
+            </form>
           </details>
 
           <LibraryList
@@ -1260,12 +1444,25 @@ export function LiteraturePanel({
                         {zh ? "升至全局" : "Promote Global"}
                       </button>
                     )}
+                    <button
+                      type="button"
+                      className="sci-mini-btn danger"
+                      disabled={storing}
+                      aria-label={
+                        zh
+                          ? `删除文献 ${doc.title || doc.document_id}`
+                          : `Delete paper ${doc.title || doc.document_id}`
+                      }
+                      onClick={() => void handleDeleteDocument(doc)}
+                    >
+                      {zh ? "删除" : "Delete"}
+                    </button>
                   </div>
                 </div>
                 <div className="sci-card-meta">
                   <code className="sci-badge-mono">{doc.document_id}</code>
                   <span>
-                    {doc.block_count} {zh ? "片段" : "blocks"}
+                    {doc.block_count ?? 0} {zh ? "片段" : "blocks"}
                   </span>
                   {doc.version_label && <span>{doc.version_label}</span>}
                 </div>
@@ -1336,18 +1533,20 @@ export function LiteraturePanel({
                       ? `取消授权 ${rootPath}`
                       : `Remove the authorization of ${rootPath}`
                   }
-                  onClick={() =>
-                    void saveExternalRoots(
-                      roots.filter((root) => root !== rootPath),
-                    )
-                  }
+                  onClick={() => void handleRemoveExternalRoot(rootPath, roots)}
                 >
                   ×
                 </button>
               </div>
             ))}
           </div>
-          <div className="sci-row">
+          <form
+            className="sci-row"
+            onSubmit={(e) => {
+              e.preventDefault();
+              if (radarSource.trim()) startRadarScan(radarSource.trim());
+            }}
+          >
             <input
               className="sci-input"
               style={{ flex: 1 }}
@@ -1360,14 +1559,13 @@ export function LiteraturePanel({
               }
             />
             <button
-              type="button"
+              type="submit"
               className="sci-mini-btn primary"
               disabled={!radarSource.trim()}
-              onClick={() => startRadarScan(radarSource.trim())}
             >
               {zh ? "L0 扫描" : "Scan L0"}
             </button>
-          </div>
+          </form>
           <LibraryList
             list={radarEntries}
             language={language}
@@ -1396,7 +1594,9 @@ export function LiteraturePanel({
                   <span>{entry.doc_role}</span>
                   {entry.page_count ? <span>{entry.page_count} pp</span> : null}
                 </div>
-                {!entry.relative_source_path.startsWith("ext:") && (
+                {!String(entry.relative_source_path ?? "").startsWith(
+                  "ext:",
+                ) && (
                   <button
                     type="button"
                     className="sci-mini-btn"
@@ -1462,28 +1662,47 @@ export function LiteraturePanel({
                   </div>
                 </div>
                 <div style={{ fontSize: 11.5 }}>
-                  <strong>Form:</strong> {card.mathematical_form}
+                  <strong>{zh ? "数学形式：" : "Form: "}</strong>
+                  {card.mathematical_form}
                 </div>
                 <div style={{ fontSize: 11.5 }}>
-                  <strong>Obstacle:</strong> {card.core_obstacle}
+                  <strong>{zh ? "核心卡点：" : "Obstacle: "}</strong>
+                  {card.core_obstacle}
                 </div>
                 <div style={{ fontSize: 11.5 }}>
-                  <strong>Effect:</strong> {card.transformation_effect}
+                  <strong>{zh ? "化简效果：" : "Effect: "}</strong>
+                  {card.transformation_effect}
                 </div>
-                {card.anchor_block_ids?.[0] && (
+                <div className="sci-row">
+                  {Array.isArray(card.anchor_block_ids) &&
+                    card.anchor_block_ids[0] && (
+                      <button
+                        type="button"
+                        className="sci-mini-btn"
+                        onClick={() =>
+                          void inspectBlock(
+                            card.anchor_block_ids![0]!,
+                            card.kb_scope,
+                          )
+                        }
+                      >
+                        {zh ? "查看锚点原文" : "Inspect Anchor"}
+                      </button>
+                    )}
                   <button
                     type="button"
-                    className="sci-mini-btn"
-                    onClick={() =>
-                      void inspectBlock(
-                        card.anchor_block_ids![0]!,
-                        card.kb_scope,
-                      )
+                    className="sci-mini-btn danger"
+                    disabled={storing}
+                    aria-label={
+                      zh
+                        ? `删除方法卡 ${card.section_title ?? card.card_id}`
+                        : `Delete MethodCard ${card.section_title ?? card.card_id}`
                     }
+                    onClick={() => void handleDeleteMethodCard(card)}
                   >
-                    {zh ? "查看锚点原文" : "Inspect Anchor"}
+                    {zh ? "删除" : "Delete"}
                   </button>
-                )}
+                </div>
               </div>
             )}
           </LibraryList>
@@ -1503,7 +1722,13 @@ export function LiteraturePanel({
                 <span
                   className={`sci-pill ${doctor.data.sidecarReady ? "ok" : "err"}`}
                 >
-                  {doctor.data.sidecarReady ? "Sidecar Ready" : "Offline"}
+                  {doctor.data.sidecarReady
+                    ? zh
+                      ? "内核就绪"
+                      : "Sidecar Ready"
+                    : zh
+                      ? "离线"
+                      : "Offline"}
                 </span>
               )}
             </div>
@@ -1618,6 +1843,7 @@ export function LiteraturePanel({
           ))}
         </>
       )}
+      {confirmDialog}
     </div>
   );
 }

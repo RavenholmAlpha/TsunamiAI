@@ -1,7 +1,9 @@
 import { describe, expect, it } from "vitest";
 import {
+  DOCK_MANUAL_INTERACTION_COOLDOWN_MS,
   formatRevealReason,
   resolveDockReveal,
+  shouldAutoSwitchDockPanel,
 } from "../src/renderer/dockOrchestrator.js";
 import { parseInlineSciResult } from "../src/renderer/sci/InlineSciToolResult.js";
 import type { RunEvent } from "../src/shared/contracts.js";
@@ -253,6 +255,76 @@ describe("dockOrchestrator.resolveDockReveal", () => {
         ctx,
       ),
     ).toBeNull();
+  });
+
+  it("exempts aitl.* events from activeSessionId filter while keeping activeProjectId check", () => {
+    expect(
+      resolveDockReveal(
+        makeEvent(
+          "aitl.circuit_breaker.tripped",
+          { taskId: "t1" },
+          { sessionId: "worker-sess-99" },
+        ),
+        ctx,
+      ),
+    ).toMatchObject({
+      panel: "swarm",
+      autoOpen: true,
+      activityKind: "attention",
+    });
+    expect(
+      resolveDockReveal(
+        makeEvent(
+          "aitl.circuit_breaker.tripped",
+          { taskId: "t1" },
+          { projectId: "proj-other", sessionId: "worker-sess-99" },
+        ),
+        ctx,
+      ),
+    ).toBeNull();
+  });
+
+  it("respects manual dock interaction cooldown in shouldAutoSwitchDockPanel", () => {
+    const decision = resolveDockReveal(
+      makeEvent("sci.plot.completed", { runId: "run_1" }),
+      ctx,
+    )!;
+    expect(
+      shouldAutoSwitchDockPanel({
+        decision,
+        autoFollowTools: true,
+        currentPanel: undefined,
+        lastManualInteractionAt: 1000,
+        now: 1500,
+      }),
+    ).toBe(true);
+    expect(
+      shouldAutoSwitchDockPanel({
+        decision,
+        autoFollowTools: true,
+        currentPanel: "literature",
+        lastManualInteractionAt: 1000,
+        now: 1500,
+      }),
+    ).toBe(false);
+    expect(
+      shouldAutoSwitchDockPanel({
+        decision,
+        autoFollowTools: true,
+        currentPanel: "literature",
+        lastManualInteractionAt: 1000,
+        now: 1000 + DOCK_MANUAL_INTERACTION_COOLDOWN_MS + 1,
+      }),
+    ).toBe(true);
+    expect(
+      shouldAutoSwitchDockPanel({
+        decision,
+        autoFollowTools: true,
+        currentPanel: "literature",
+        lastManualInteractionAt: 0,
+        now: 1500,
+      }),
+    ).toBe(true);
   });
 });
 

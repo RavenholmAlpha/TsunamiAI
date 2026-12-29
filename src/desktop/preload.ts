@@ -6,6 +6,7 @@ import type {
   HostConnectionState,
   HostMethod,
   IpcApi,
+  Language,
   RunEvent,
 } from "../shared/contracts.js";
 
@@ -154,18 +155,21 @@ const api: IpcApi = {
     projectId: string,
     reportId: string,
     theme?: "light" | "dark",
+    language?: Language,
   ) =>
     ipcRenderer.invoke(
       "tsunami:export-report-html",
       projectId,
       reportId,
       theme,
+      language,
     ) as Promise<{ ok: boolean; path?: string; canceled?: boolean }>,
-  exportReportPdf: (projectId: string, reportId: string) =>
+  exportReportPdf: (projectId: string, reportId: string, language?: Language) =>
     ipcRenderer.invoke(
       "tsunami:export-report-pdf",
       projectId,
       reportId,
+      language,
     ) as Promise<{
       ok: boolean;
       path?: string;

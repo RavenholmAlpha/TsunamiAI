@@ -298,13 +298,80 @@ function staticPrefix(pattern: string): {
   return { prefix: pattern.slice(0, idx), hasWildcard: true };
 }
 
+// Extract the guaranteed literal suffix after the last wildcard.
+// Accounts for recursive double-star slashes where the trailing slash is optional.
+function staticSuffix(pattern: string): string {
+  let lastWild = -1;
+  for (let i = pattern.length - 1; i >= 0; i -= 1) {
+    if (pattern[i] === "*" || pattern[i] === "?") {
+      lastWild = i;
+      break;
+    }
+  }
+  if (lastWild < 0) return pattern;
+  let start = lastWild + 1;
+  if (
+    lastWild >= 1 &&
+    pattern[lastWild] === "*" &&
+    pattern[lastWild - 1] === "*" &&
+    pattern[start] === "/"
+  ) {
+    start += 1;
+  }
+  return pattern.slice(start);
+}
+
+function segmentHasWildcard(seg: string): boolean {
+  return seg.includes("*") || seg.includes("?");
+}
+
+// Sound subset check for a single path segment (or inline double-star tail under
+// a recursive double-star parent) against a parent segment glob.
+function isSegmentPatternSubset(
+  childSeg: string,
+  parentSeg: string,
+  caseInsensitive: boolean,
+  allowChildDoubleStar = false,
+): boolean {
+  if (parentSeg === "*" || parentSeg === "**") {
+    return allowChildDoubleStar || !childSeg.includes("**");
+  }
+  if (!allowChildDoubleStar && childSeg.includes("**")) return false;
+  const fChild = foldPathCase(childSeg, caseInsensitive);
+  const fParent = foldPathCase(parentSeg, caseInsensitive);
+  if (fChild === fParent) return true;
+  if (!segmentHasWildcard(childSeg)) {
+    return globToRegExp(parentSeg, caseInsensitive).test(childSeg);
+  }
+  // Support any parent segment containing a single `*` (e.g. `*.ts`, `test_*`, `test_*.ts`)
+  const firstStar = fParent.indexOf("*");
+  const lastStar = fParent.lastIndexOf("*");
+  if (
+    firstStar >= 0 &&
+    firstStar === lastStar &&
+    !fParent.includes("?") &&
+    !fParent.includes("**")
+  ) {
+    const pPre = fParent.slice(0, firstStar);
+    const pSuf = fParent.slice(firstStar + 1);
+    const cPre = foldPathCase(staticPrefix(childSeg).prefix, caseInsensitive);
+    const cSuf = foldPathCase(staticSuffix(childSeg), caseInsensitive);
+    return (
+      cPre.startsWith(pPre) &&
+      cSuf.endsWith(pSuf) &&
+      fChild.length >= pPre.length + pSuf.length
+    );
+  }
+  return false;
+}
+
 /**
  * Sound conservative check for whether two lease patterns could match a common
  * file (Lambda(tau_i) intersect Lambda(tau_j) != empty).
  *
  * Guarantees zero false negatives: if two patterns could possibly name the
  * same file on the active filesystem (including case-insensitive collisions on
- * NTFS / APFS), returns `true`.
+ * NTFS / APFS and inline `**` patterns such as `src/**.ts`), returns `true`.
  */
 export function patternsOverlap(
   leftRaw: string,
@@ -330,16 +397,32 @@ export function patternsOverlap(
     return matchPathPattern(right, left, caseInsensitive);
   }
 
-  // Both have wildcards: compare literal prefixes segment-by-segment.
+  // Necessary condition 1: guaranteed static prefixes must be prefix-compatible.
+  const lp = foldPathCase(a.prefix, caseInsensitive);
+  const rp = foldPathCase(b.prefix, caseInsensitive);
+  if (!lp.startsWith(rp) && !rp.startsWith(lp)) {
+    return false;
+  }
+
+  // Necessary condition 2: guaranteed static suffixes must be suffix-compatible.
+  const lsuf = foldPathCase(staticSuffix(left), caseInsensitive);
+  const rsuf = foldPathCase(staticSuffix(right), caseInsensitive);
+  if (!lsuf.endsWith(rsuf) && !rsuf.endsWith(lsuf)) {
+    return false;
+  }
+
+  // Both have wildcards: compare segment-by-segment until a recursive `**` (exact OR inline) is reached.
   const leftSegs = left.split("/");
   const rightSegs = right.split("/");
+  const leftHasDoubleStar = left.includes("**");
+  const rightHasDoubleStar = right.includes("**");
   const minLen = Math.min(leftSegs.length, rightSegs.length);
   for (let i = 0; i < minLen; i += 1) {
     const ls = leftSegs[i]!;
     const rs = rightSegs[i]!;
-    if (ls === "**" || rs === "**") return true;
-    const lHasWild = ls.includes("*") || ls.includes("?");
-    const rHasWild = rs.includes("*") || rs.includes("?");
+    if (ls.includes("**") || rs.includes("**")) return true;
+    const lHasWild = segmentHasWildcard(ls);
+    const rHasWild = segmentHasWildcard(rs);
     if (!lHasWild && !rHasWild) {
       if (
         foldPathCase(ls, caseInsensitive) !== foldPathCase(rs, caseInsensitive)
@@ -356,21 +439,21 @@ export function patternsOverlap(
       if (!globToRegExp(ls, caseInsensitive).test(rs)) return false;
       continue;
     }
-    // Both segments contain wildcards: conservative overlap unless extensions clearly differ.
-    const lExt = /\.[a-zA-Z0-9]+$/.exec(ls)?.[0];
-    const rExt = /\.[a-zA-Z0-9]+$/.exec(rs)?.[0];
-    if (
-      lExt &&
-      rExt &&
-      foldPathCase(lExt, caseInsensitive) !==
-        foldPathCase(rExt, caseInsensitive)
-    ) {
+    // Both segments contain single-segment wildcards: verify segment prefix/suffix compatibility.
+    const lSegPre = foldPathCase(staticPrefix(ls).prefix, caseInsensitive);
+    const rSegPre = foldPathCase(staticPrefix(rs).prefix, caseInsensitive);
+    if (!lSegPre.startsWith(rSegPre) && !rSegPre.startsWith(lSegPre)) {
+      return false;
+    }
+    const lSegSuf = foldPathCase(staticSuffix(ls), caseInsensitive);
+    const rSegSuf = foldPathCase(staticSuffix(rs), caseInsensitive);
+    if (!lSegSuf.endsWith(rSegSuf) && !rSegSuf.endsWith(lSegSuf)) {
       return false;
     }
   }
-  // If lengths differ and neither ended with `**`, they cannot match the same depth.
+  // If lengths differ and neither contains `**`, they cannot match the same depth.
   if (leftSegs.length !== rightSegs.length) {
-    return leftSegs.includes("**") || rightSegs.includes("**");
+    return leftHasDoubleStar || rightHasDoubleStar;
   }
   return true;
 }
@@ -383,6 +466,8 @@ export function isPatternContainedInTerritory(
 ): boolean {
   const leasePattern = normalizeLeasePath(leasePatternRaw);
   const { hasWildcard } = staticPrefix(leasePattern);
+  const leaseSegs = leasePattern.split("/");
+
   for (const rawTerr of territoryGlobs) {
     const terr = normalizeLeasePath(rawTerr);
     if (terr === "*" || terr === "**") return true;
@@ -390,19 +475,21 @@ export function isPatternContainedInTerritory(
       if (matchPathPattern(leasePattern, terr, caseInsensitive)) return true;
       continue;
     }
-    // Wildcard lease pattern: exact match or recursive directory prefix containment.
+    // Wildcard lease pattern: exact match
     if (
       foldPathCase(leasePattern, caseInsensitive) ===
       foldPathCase(terr, caseInsensitive)
     ) {
       return true;
     }
+    // Recursive directory prefix containment (e.g. `src/**`)
     if (terr.endsWith("/**")) {
       const dirPrefix = foldPathCase(terr.slice(0, -2), caseInsensitive); // includes '/'
       if (foldPathCase(leasePattern, caseInsensitive).startsWith(dirPrefix)) {
         return true;
       }
     }
+    // Single-level directory wildcard containment (e.g. `src/*`)
     if (terr.endsWith("/*")) {
       const dirPrefix = foldPathCase(terr.slice(0, -1), caseInsensitive);
       const foldedLease = foldPathCase(leasePattern, caseInsensitive);
@@ -410,6 +497,92 @@ export function isPatternContainedInTerritory(
         foldedLease.startsWith(dirPrefix) &&
         !foldedLease.slice(dirPrefix.length).includes("/") &&
         !foldedLease.includes("**")
+      ) {
+        return true;
+      }
+    }
+
+    const terrSegs = terr.split("/");
+    // General recursive territory with a single `**` segment (e.g. `src/**/*.ts`, `**/*.py`, `src/**/tests/*.ts`)
+    const doubleStarIdx = terrSegs.indexOf("**");
+    if (
+      doubleStarIdx >= 0 &&
+      terrSegs.lastIndexOf("**") === doubleStarIdx &&
+      !terrSegs.some((s, idx) => idx !== doubleStarIdx && s.includes("**"))
+    ) {
+      const preSegs = terrSegs.slice(0, doubleStarIdx);
+      const sufSegs = terrSegs.slice(doubleStarIdx + 1);
+      if (leaseSegs.length >= preSegs.length + sufSegs.length) {
+        let prefixOk = true;
+        for (let i = 0; i < preSegs.length; i += 1) {
+          if (
+            !isSegmentPatternSubset(leaseSegs[i]!, preSegs[i]!, caseInsensitive)
+          ) {
+            prefixOk = false;
+            break;
+          }
+        }
+        if (prefixOk) {
+          let suffixOk = true;
+          const tailOffset = leaseSegs.length - sufSegs.length;
+          for (let j = 0; j < sufSegs.length; j += 1) {
+            const allowInlineDoubleStar = sufSegs.length === 1 && j === 0;
+            if (
+              !isSegmentPatternSubset(
+                leaseSegs[tailOffset + j]!,
+                sufSegs[j]!,
+                caseInsensitive,
+                allowInlineDoubleStar,
+              )
+            ) {
+              suffixOk = false;
+              break;
+            }
+          }
+          if (suffixOk) return true;
+        }
+      }
+      continue;
+    }
+
+    // Inline `**` territory (e.g. `src/**.ts`): check guaranteed static prefix & suffix
+    if (terr.includes("**")) {
+      const firstDs = terr.indexOf("**");
+      if (terr.lastIndexOf("**") === firstDs) {
+        const tPre = foldPathCase(terr.slice(0, firstDs), caseInsensitive);
+        const tSuf = foldPathCase(terr.slice(firstDs + 2), caseInsensitive);
+        if (
+          !tPre.includes("*") &&
+          !tPre.includes("?") &&
+          !tSuf.includes("*") &&
+          !tSuf.includes("?")
+        ) {
+          const lPre = foldPathCase(
+            staticPrefix(leasePattern).prefix,
+            caseInsensitive,
+          );
+          const lSuf = foldPathCase(
+            staticSuffix(leasePattern),
+            caseInsensitive,
+          );
+          if (
+            lPre.startsWith(tPre) &&
+            lSuf.endsWith(tSuf) &&
+            leasePattern.length >= tPre.length + tSuf.length
+          ) {
+            return true;
+          }
+        }
+      }
+      continue;
+    }
+
+    // Same-depth segment-wise containment without `**` (e.g. `src/core/auth_*.ts` in `src/core/*.ts`)
+    if (!leasePattern.includes("**") && leaseSegs.length === terrSegs.length) {
+      if (
+        terrSegs.every((tSeg, idx) =>
+          isSegmentPatternSubset(leaseSegs[idx]!, tSeg, caseInsensitive),
+        )
       ) {
         return true;
       }

@@ -19,17 +19,21 @@ const COPY = {
   "zh-CN": {
     copy: "复制",
     label: "复制代码",
+    mathLabel: "复制 LaTeX",
     copying: "复制中…",
     copied: "已复制",
     copiedLabel: "已复制代码",
+    mathCopiedLabel: "已复制 LaTeX",
     failed: "复制失败，重试",
   },
   "en-US": {
     copy: "Copy",
     label: "Copy code",
+    mathLabel: "Copy LaTeX",
     copying: "Copying…",
     copied: "Copied",
     copiedLabel: "Code copied",
+    mathCopiedLabel: "LaTeX copied",
     failed: "Copy failed, retry",
   },
 };
@@ -121,10 +125,11 @@ export function renderMarkdown(
   content: string,
   language: Language = "zh-CN",
 ): string {
+  const safeContent = typeof content === "string" ? content : "";
   try {
     const copyTexLabel = language === "zh-CN" ? "复制 LaTeX" : "Copy LaTeX";
     const { markdown, placeholders } = protectMathInMarkdown(
-      content,
+      safeContent,
       copyTexLabel,
     );
     const localized = new marked.Renderer();
@@ -136,7 +141,7 @@ export function renderMarkdown(
     const html = marked.parse(markdown, { renderer: localized }) as string;
     return restoreMathPlaceholders(html, placeholders);
   } catch {
-    return escapeHtml(content);
+    return escapeHtml(safeContent);
   }
 }
 
@@ -146,15 +151,59 @@ type MarkdownSegment =
 
 const SCI_PLOT_FENCE = /```sci-plot[ \t]*\r?\n([\s\S]*?)```/g;
 
+function splitLargeMarkdownText(text: string, maxCodeUnits = 4096): string[] {
+  if (text.length <= 32768) return [text];
+  const chunks: string[] = [];
+  let cursor = 0;
+  let inFence = false;
+  while (cursor < text.length) {
+    let end = Math.min(text.length, cursor + maxCodeUnits);
+    if (end < text.length) {
+      // Track fence parity inside the window if we look for a blank-line split.
+      const windowSlice = text.slice(cursor, end);
+      const fenceMatches = windowSlice.match(/^[ \t]*(?:```|~~~)/gm);
+      const togglesFence = (fenceMatches?.length ?? 0) % 2 === 1;
+      const blankIdx =
+        !inFence && !togglesFence ? windowSlice.lastIndexOf("\n\n") : -1;
+      if (blankIdx >= Math.floor(maxCodeUnits * 0.4)) {
+        end = cursor + blankIdx + 2;
+      } else {
+        const nlIdx = windowSlice.lastIndexOf("\n");
+        if (nlIdx >= Math.floor(maxCodeUnits * 0.4)) {
+          end = cursor + nlIdx + 1;
+        } else {
+          // Never split a UTF-16 surrogate pair across chunks.
+          const last = text.charCodeAt(end - 1);
+          if (last >= 0xd800 && last <= 0xdbff) end--;
+        }
+      }
+      const chosen = text.slice(cursor, end);
+      const chosenFences = chosen.match(/^[ \t]*(?:```|~~~)/gm);
+      if ((chosenFences?.length ?? 0) % 2 === 1) inFence = !inFence;
+    }
+    chunks.push(text.slice(cursor, end));
+    cursor = end;
+  }
+  return chunks;
+}
+
 function splitSciPlotSegments(content: string): MarkdownSegment[] {
-  if (!content.includes("```sci-plot")) {
-    return [{ kind: "markdown", text: content }];
+  const safeContent = typeof content === "string" ? content : "";
+  const pushMarkdown = (segments: MarkdownSegment[], text: string) => {
+    for (const part of splitLargeMarkdownText(text)) {
+      segments.push({ kind: "markdown", text: part });
+    }
+  };
+  if (!safeContent.includes("```sci-plot")) {
+    const out: MarkdownSegment[] = [];
+    pushMarkdown(out, safeContent);
+    return out;
   }
   const segments: MarkdownSegment[] = [];
   let cursor = 0;
   SCI_PLOT_FENCE.lastIndex = 0;
   let match: RegExpExecArray | null;
-  while ((match = SCI_PLOT_FENCE.exec(content)) !== null) {
+  while ((match = SCI_PLOT_FENCE.exec(safeContent)) !== null) {
     const rawJson = (match[1] ?? "").trim();
     let parsed: SciPlotSpec | undefined;
     try {
@@ -164,18 +213,15 @@ function splitSciPlotSegments(content: string): MarkdownSegment[] {
     }
     if (!parsed) continue;
     if (match.index > cursor) {
-      segments.push({
-        kind: "markdown",
-        text: content.slice(cursor, match.index),
-      });
+      pushMarkdown(segments, safeContent.slice(cursor, match.index));
     }
     segments.push({ kind: "sci-plot", spec: parsed });
     cursor = match.index + match[0].length;
   }
-  if (cursor < content.length) {
-    segments.push({ kind: "markdown", text: content.slice(cursor) });
+  if (cursor < safeContent.length) {
+    pushMarkdown(segments, safeContent.slice(cursor));
   }
-  return segments.length ? segments : [{ kind: "markdown", text: content }];
+  return segments.length ? segments : [{ kind: "markdown", text: safeContent }];
 }
 
 function MarkdownMessageImpl({
@@ -239,7 +285,10 @@ function MarkdownMessageImpl({
         if (!containerRef.current?.contains(btn)) return;
         if (span) span.textContent = labels.copied;
         else if (isMathBtn) btn.textContent = "✓";
-        btn.setAttribute("aria-label", labels.copiedLabel);
+        btn.setAttribute(
+          "aria-label",
+          isMathBtn ? labels.mathCopiedLabel : labels.copiedLabel,
+        );
         btn.classList.add("copied");
       } catch {
         if (!containerRef.current?.contains(btn)) return;
@@ -253,7 +302,10 @@ function MarkdownMessageImpl({
       const timer = setTimeout(() => {
         if (span) span.textContent = labels.copy;
         else if (isMathBtn) btn.textContent = "TeX";
-        btn.setAttribute("aria-label", labels.label);
+        btn.setAttribute(
+          "aria-label",
+          isMathBtn ? labels.mathLabel : labels.label,
+        );
         btn.classList.remove("copied");
         resetTimers.current.delete(btn);
       }, 2000);
@@ -285,6 +337,7 @@ function MarkdownMessageImpl({
         ) : (
           <div
             key={idx}
+            className="markdown-chunk"
             dangerouslySetInnerHTML={{ __html: htmlParts[idx] ?? "" }}
           />
         ),

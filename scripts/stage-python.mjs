@@ -95,13 +95,18 @@ function validateExecutableHeader(bytes, platform, label) {
       throw new Error(`Not a Windows PE executable: ${label}`);
     }
     const pe = bytes.readUInt32LE(0x3c);
-    if (pe < 64 || pe > bytes.length - 26 || bytes.readUInt32LE(pe) !== 0x00004550) {
+    if (
+      pe < 64 ||
+      pe > bytes.length - 26 ||
+      bytes.readUInt32LE(pe) !== 0x00004550
+    ) {
       throw new Error(`Invalid PE header: ${label}`);
     }
     return;
   }
   if (platform === "darwin") {
-    if (bytes.length < 4) throw new Error(`Truncated Mach-O executable: ${label}`);
+    if (bytes.length < 4)
+      throw new Error(`Truncated Mach-O executable: ${label}`);
     const magic = bytes.readUInt32BE(0);
     const validMachO = new Set([
       0xfeedfacf, // MH_MAGIC_64
@@ -133,10 +138,7 @@ let sourceManifest = null;
 const manifestPath = path.join(runtimeSource, "manifest.json");
 try {
   sourceManifest = JSON.parse(await fs.readFile(manifestPath, "utf8"));
-  if (
-    sourceManifest.platform &&
-    sourceManifest.platform !== targetPlatform
-  ) {
+  if (sourceManifest.platform && sourceManifest.platform !== targetPlatform) {
     throw new Error(
       `Python bundle manifest platform ${sourceManifest.platform} != ${targetPlatform}`,
     );
@@ -183,15 +185,34 @@ await fs.mkdir(destination, { recursive: true });
 
 const copyFilter = (src) => {
   const base = path.basename(src);
-  if (base === "__pycache__" || base === ".pytest_cache" || base.endsWith(".pyc")) {
+  if (
+    base === "__pycache__" ||
+    base === ".pytest_cache" ||
+    base.endsWith(".pyc")
+  ) {
     return false;
   }
-  // The launchers of pip, f2py and others only work in the folder pip made them for.
-  if (path.dirname(src) === path.join(runtimeSource, "bin")) {
+  // The launchers of pip, f2py and others embed build-machine paths and only work
+  // in the folder pip made them for (bin/ on POSIX, Scripts/ on Windows).
+  const parentDir = path.dirname(src);
+  if (
+    parentDir === path.join(runtimeSource, "bin") ||
+    parentDir === path.join(runtimeSource, "python", "bin")
+  ) {
     return base.startsWith("python");
   }
+  if (
+    targetPlatform === "win32" &&
+    (parentDir === path.join(runtimeSource, "Scripts") ||
+      parentDir === path.join(runtimeSource, "python", "Scripts"))
+  ) {
+    const lower = base.toLowerCase();
+    return lower.startsWith("python") || lower.endsWith(".dll");
+  }
   // The test suites of the scientific packages; nothing imports them at run time.
-  return base !== "tests" || !src.includes(`${path.sep}site-packages${path.sep}`);
+  return (
+    base !== "tests" || !src.includes(`${path.sep}site-packages${path.sep}`)
+  );
 };
 
 await fs.cp(runtimeSource, destination, {
@@ -205,6 +226,56 @@ await fs.cp(mathskillSrc, destMathskillSrc, {
   recursive: true,
   filter: copyFilter,
 });
+
+// Stage dist-info metadata alongside mathskill-src so importlib.metadata.version("mathskill")
+// resolves in packaged builds (instead of falling back to "unavailable").
+async function readMathskillMetadata() {
+  const defaults = {
+    name: "mathskill",
+    version: "0.1.0",
+    description: "Local evidence-backed mathematical research framework",
+  };
+  const pyprojectPath = path.resolve(
+    workspace,
+    "python",
+    "mathskill",
+    "pyproject.toml",
+  );
+  try {
+    const raw = await fs.readFile(pyprojectPath, "utf8");
+    const projectSection =
+      raw.match(/\[project\][\s\S]*?(?=\n\[|$)/)?.[0] ?? raw;
+    const field = (key) =>
+      projectSection.match(
+        new RegExp(`^\\s*${key}\\s*=\\s*"([^"]+)"`, "m"),
+      )?.[1];
+    return {
+      name: field("name") ?? defaults.name,
+      version: field("version") ?? defaults.version,
+      description: field("description") ?? defaults.description,
+    };
+  } catch {
+    return defaults;
+  }
+}
+
+const mathskillMeta = await readMathskillMetadata();
+const distInfoDir = path.join(
+  destMathskillSrc,
+  `${mathskillMeta.name}-${mathskillMeta.version}.dist-info`,
+);
+await fs.mkdir(distInfoDir, { recursive: true });
+await fs.writeFile(
+  path.join(distInfoDir, "METADATA"),
+  [
+    "Metadata-Version: 2.1",
+    `Name: ${mathskillMeta.name}`,
+    `Version: ${mathskillMeta.version}`,
+    `Summary: ${mathskillMeta.description}`,
+    "",
+  ].join("\n"),
+  "utf8",
+);
 
 const relativePython = path
   .relative(runtimeSource, sourcePython)
@@ -234,9 +305,10 @@ if (targetPlatform === process.platform && targetArch === process.arch) {
     [
       "-c",
       [
-        "import json, sys, sympy, scipy, matplotlib, lancedb, pyarrow, pypdf, yaml, filelock, mathskill",
+        "import importlib.metadata, json, sys, sympy, scipy, matplotlib, lancedb, pyarrow, pypdf, yaml, filelock, mathskill",
         "print(json.dumps({",
         "  'python': sys.version.split()[0],",
+        "  'mathskill': importlib.metadata.version('mathskill'),",
         "  'sympy': getattr(sympy, '__version__', 'unknown'),",
         "  'scipy': getattr(scipy, '__version__', 'unknown'),",
         "  'matplotlib': getattr(matplotlib, '__version__', 'unknown'),",

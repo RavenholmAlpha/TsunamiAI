@@ -8,11 +8,13 @@ import {
   useRef,
   useState,
 } from "react";
+import { createPortal } from "react-dom";
 import type { AitlDomain } from "../shared/aitl-contracts.js";
 import type {
   AppSnapshot,
   Language,
   Project,
+  ProviderConfig,
   RunEvent,
   RunSummary,
 } from "../shared/contracts.js";
@@ -21,6 +23,7 @@ import { AppIcon, type AppIconName } from "./AppIcons";
 import { ArtifactPanel } from "./ArtifactPanel";
 import { AitlSwarmPanel } from "./aitl/AitlSwarmPanel";
 import { BrowserPanel } from "./BrowserPanel";
+import { isImeComposingKeyEvent } from "./composition";
 import type { DockFocusHint, PanelActivityState } from "./dockOrchestrator";
 import { FileExplorer } from "./FileExplorer";
 import {
@@ -46,7 +49,7 @@ import type { Loaded } from "./sci/libraryData";
 import { ReportPanel } from "./sci/ReportPanel";
 import { ReviewSignoffPanel } from "./sci/ReviewSignoffPanel";
 import { TerminalPanel } from "./TerminalPanel";
-import { Button, EmptyState } from "./ui/primitives";
+import { Button, EmptyState, useConfirm } from "./ui/index";
 import { describeFailure } from "./ui/TechnicalErrorDetails";
 import { useSessionHistory } from "./useSessionHistory";
 
@@ -81,6 +84,8 @@ export interface RightDockProps {
   request: DockRequest;
   subscribe: (listener: (event: RunEvent) => void) => () => void;
   onChatSend?: (prompt: string) => Promise<boolean>;
+  /** Insert text into the main Composer draft & focus textarea (instead of immediate send). */
+  onInsertPrompt?: (text: string) => void;
   chatDisabled?: boolean;
   /** Open a sub-agent's child session in the main view. */
   onOpenSession?: (sessionId: string) => void;
@@ -97,11 +102,26 @@ export interface RightDockProps {
   /** The solve reports of the project, and which of them the report panel shows. */
   reports?: Loaded<SciSolveReportListItem[]>;
   reportId?: string;
+  /** Active non-terminal Goal ID of the project, linked when launching an AITL Swarm. */
+  goalId?: string;
+  /** Configured providers for AITL layered model routing (defaults to `snapshot?.providers`). */
+  providers?: ProviderConfig[];
+  /** Monotonic sequence incremented after HITL interaction replies to refresh Swarm state. */
+  swarmRefreshSeq?: number;
   onReportChange?: (reportId: string) => void;
   reportExpanded?: boolean;
   onReportExpandedChange?: (expanded: boolean) => void;
   onOpenSourceBlock?: (blockId: string) => void;
-  swarmDraft?: { objective?: string; domain?: AitlDomain };
+  onOpenRun?: (runId: string) => void;
+  /** Previous panel to offer a quick Back button after deep-linking. */
+  previousPanel?: DockPanelId;
+  onBackPanel?: () => void;
+  /** Monotonic sequence incremented on explicit user-initiated dock open/resize. */
+  userWindowGrowSeq?: number;
+  /** Notify parent that the user interacted inside the dock (starts auto-switch cooldown). */
+  onUserInteract?: () => void;
+  swarmDraft?: { objective?: string; domain?: AitlDomain; launchSeq?: number };
+  swarmDefaultDomain?: AitlDomain;
 }
 
 const ICONS: Record<DockPanelId, AppIconName> = {
@@ -424,7 +444,7 @@ function DefaultChat({
               if (
                 event.key === "Enter" &&
                 !event.shiftKey &&
-                !event.nativeEvent.isComposing
+                !isImeComposingKeyEvent(event.nativeEvent)
               ) {
                 event.preventDefault();
                 void send();
@@ -882,6 +902,7 @@ export function AgentsPanel({
   const zh = language === "zh-CN";
   const [busy, setBusy] = useState<string>();
   const [error, setError] = useState<string>();
+  const { confirm, dialog: confirmDialog } = useConfirm();
   const children = (snapshot?.sessions ?? []).filter(
     (item) => sessionId && item.parentSessionId === sessionId,
   );
@@ -892,8 +913,23 @@ export function AgentsPanel({
   const act = async (
     method: "mergeAgent" | "discardAgent",
     childId: string,
+    childTitle?: string,
   ) => {
     if (!sessionId) return;
+    if (method === "discardAgent") {
+      const ok = await confirm({
+        title: zh
+          ? `丢弃子代理「${childTitle || childId}」的改动？`
+          : `Discard changes from "${childTitle || childId}"?`,
+        description: zh
+          ? "子代理工作树中的未合并修改将被永久删除，无法恢复。"
+          : "Unmerged edits in the sub-agent worktree will be permanently deleted and cannot be recovered.",
+        danger: true,
+        confirmLabel: zh ? "丢弃" : "Discard",
+        cancelLabel: zh ? "取消" : "Cancel",
+      });
+      if (!ok) return;
+    }
     // Host addresses sub-agents by agentId; the child session maps to it there.
     setBusy(childId);
     setError(undefined);
@@ -925,6 +961,7 @@ export function AgentsPanel({
   };
   return (
     <div className="dock-panel-body dock-scroll">
+      {confirmDialog}
       {error && (
         <p className="multi-agent-error" role="alert">
           {error}
@@ -1024,7 +1061,9 @@ export function AgentsPanel({
                       variant="ghost"
                       className="dock-danger-action"
                       disabled={busy === child.id}
-                      onClick={() => void act("discardAgent", child.id)}
+                      onClick={() =>
+                        void act("discardAgent", child.id, child.title)
+                      }
                     >
                       {zh ? "丢弃" : "Discard"}
                     </Button>
@@ -1054,6 +1093,7 @@ export function RightDock({
   request,
   subscribe,
   onChatSend,
+  onInsertPrompt,
   chatDisabled,
   onOpenSession,
   autoFollowTools = true,
@@ -1064,25 +1104,136 @@ export function RightDock({
   onPendingReviewsChange,
   reports,
   reportId,
+  goalId,
+  providers,
+  swarmRefreshSeq = 0,
   onReportChange,
   reportExpanded,
   onReportExpandedChange,
   onOpenSourceBlock,
+  onOpenRun,
+  previousPanel,
+  onBackPanel,
+  userWindowGrowSeq = 0,
+  onUserInteract,
   swarmDraft,
+  swarmDefaultDomain,
 }: RightDockProps) {
   const docked = Boolean(activePanel) && !isNarrow;
   const [dragEndToken, setDragEndToken] = useState(0);
+  // Keep visited panels mounted (hidden via CSS) so switching panels never
+  // discards open PDF pages, search results, XTerm buffers, or drafts.
+  const [visitedPanels, setVisitedPanels] = useState<DockPanelId[]>(() =>
+    activePanel ? [activePanel] : [],
+  );
+  useEffect(() => {
+    if (!activePanel) return;
+    setVisitedPanels((current) =>
+      current.includes(activePanel) ? current : [...current, activePanel],
+    );
+  }, [activePanel]);
+
   // Dock width the window size currently accounts for, and how many pixels
   // the window was actually widened for the dock (persisted so a restart
   // with the dock open doesn't widen the window a second time).
   const accountedRef = useRef(docked ? width : 0);
   const grownRef = useRef(docked ? readGrown() : 0);
   const draggingRef = useRef(false);
+  const resizeCleanupRef = useRef<(() => void) | null>(null);
+  const swarmListenersRef = useRef(new Set<(event: RunEvent) => void>());
+  const subscribeSwarm = useCallback(
+    (listener: (event: RunEvent) => void) => {
+      swarmListenersRef.current.add(listener);
+      const unsub = subscribe((event) => {
+        if (event.type === "interaction.answered") {
+          listener({ ...event, type: "aitl.interaction.answered" });
+          return;
+        }
+        listener(event);
+      });
+      return () => {
+        swarmListenersRef.current.delete(listener);
+        unsub();
+      };
+    },
+    [subscribe],
+  );
+  useEffect(() => {
+    if (swarmRefreshSeq <= 0) return;
+    const synthetic: RunEvent = {
+      eventId: `aitl-hitl-refresh-${swarmRefreshSeq}`,
+      sequence: swarmRefreshSeq,
+      timestamp: new Date().toISOString(),
+      schemaVersion: 1,
+      projectId,
+      sessionId,
+      type: "aitl.interaction.answered",
+      payload: {},
+    };
+    for (const listener of swarmListenersRef.current) listener(synthetic);
+  }, [swarmRefreshSeq, projectId, sessionId]);
+  const userGrowIntentRef = useRef(false);
+  const lastUserGrowSeqRef = useRef(userWindowGrowSeq);
   const [isResizing, setIsResizing] = useState(false);
   const narrowRef = useRef(isNarrow);
   const windowQueue = useRef<Promise<unknown>>(Promise.resolve());
 
+  // Rail scroll fade indicators & portal tooltip (avoids `.right-dock { overflow: hidden }` clipping)
+  const railRef = useRef<HTMLElement | null>(null);
+  const [railScrollState, setRailScrollState] = useState({
+    top: false,
+    bottom: false,
+  });
+  const [portalTooltip, setPortalTooltip] = useState<{
+    text: string;
+    top: number;
+    left: number;
+  } | null>(null);
+
+  const updateRailScrollState = useCallback(() => {
+    const el = railRef.current;
+    if (!el) return;
+    const top = el.scrollTop > 4;
+    const bottom = el.scrollTop + el.clientHeight < el.scrollHeight - 4;
+    setRailScrollState((prev) =>
+      prev.top === top && prev.bottom === bottom ? prev : { top, bottom },
+    );
+  }, []);
+
   useEffect(() => {
+    const el = railRef.current;
+    if (!el) return;
+    updateRailScrollState();
+    const onScroll = () => {
+      updateRailScrollState();
+      setPortalTooltip(null);
+    };
+    el.addEventListener("scroll", onScroll, { passive: true });
+    const ro =
+      typeof ResizeObserver !== "undefined"
+        ? new ResizeObserver(updateRailScrollState)
+        : undefined;
+    ro?.observe(el);
+    window.addEventListener("resize", updateRailScrollState);
+    return () => {
+      el.removeEventListener("scroll", onScroll);
+      ro?.disconnect();
+      window.removeEventListener("resize", updateRailScrollState);
+    };
+  }, [updateRailScrollState]);
+
+  useEffect(() => {
+    return () => {
+      resizeCleanupRef.current?.();
+      resizeCleanupRef.current = null;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (userWindowGrowSeq !== lastUserGrowSeqRef.current) {
+      lastUserGrowSeqRef.current = userWindowGrowSeq;
+      userGrowIntentRef.current = true;
+    }
     const next = docked ? width : 0;
     if (draggingRef.current) return;
     if (narrowRef.current !== isNarrow) {
@@ -1091,11 +1242,19 @@ export function RightDock({
       narrowRef.current = isNarrow;
       accountedRef.current = next;
       if (!docked) grownRef.current = 0;
+      userGrowIntentRef.current = false;
       return;
     }
     const accounted = accountedRef.current;
-    if (next === accounted) return;
+    if (next === accounted) {
+      userGrowIntentRef.current = false;
+      return;
+    }
+    const shouldResizeWindow = userGrowIntentRef.current;
+    userGrowIntentRef.current = false;
     accountedRef.current = next;
+    // Never grow/stretch the OS window on automated tool reveals.
+    if (!shouldResizeWindow) return;
     const grow = window.tsunami?.growWindowRight;
     if (!grow) return;
     windowQueue.current = windowQueue.current.then(async () => {
@@ -1108,11 +1267,13 @@ export function RightDock({
       } catch {}
     });
     // dragEndToken re-runs this once a drag is released.
-  }, [docked, isNarrow, width, dragEndToken]);
+  }, [docked, isNarrow, width, dragEndToken, userWindowGrowSeq]);
 
   const handleResizeStart = useCallback(
     (event: ReactPointerEvent<HTMLButtonElement>) => {
       event.preventDefault();
+      resizeCleanupRef.current?.();
+      onUserInteract?.();
       const startX = event.clientX;
       const startWidth = width;
       const max = dockMaxWidth(activePanel);
@@ -1129,16 +1290,24 @@ export function RightDock({
       const onEnd = () => {
         window.removeEventListener("pointermove", onMove);
         window.removeEventListener("pointerup", onEnd);
+        window.removeEventListener("pointercancel", onEnd);
+        window.removeEventListener("blur", onEnd);
+        resizeCleanupRef.current = null;
+        if (!draggingRef.current) return;
         draggingRef.current = false;
         setIsResizing(false);
+        userGrowIntentRef.current = true;
         // The handle follows the pointer while dragging; on release the
         // window grows outward by the change so the main area keeps its size.
         setDragEndToken((token) => token + 1);
       };
+      resizeCleanupRef.current = onEnd;
       window.addEventListener("pointermove", onMove);
-      window.addEventListener("pointerup", onEnd, { once: true });
+      window.addEventListener("pointerup", onEnd);
+      window.addEventListener("pointercancel", onEnd);
+      window.addEventListener("blur", onEnd);
     },
-    [activePanel, onWidthChange, width],
+    [activePanel, onWidthChange, width, onUserInteract],
   );
 
   // Leaving the files panel: fall back within the smaller cap of other panels.
@@ -1147,10 +1316,27 @@ export function RightDock({
     if (activePanel && width > max) onWidthChange(max);
   }, [activePanel, width, onWidthChange]);
 
+  const insertOrSendForCompute = useCallback(
+    async (text: string): Promise<boolean> => {
+      if (onInsertPrompt) {
+        onInsertPrompt(text);
+        return true;
+      }
+      if (onChatSend) return onChatSend(text);
+      return false;
+    },
+    [onInsertPrompt, onChatSend],
+  );
+
   const title = activePanel ? dockPanelLabel(activePanel, language) : "";
-  const renderPanel = () => {
-    if (!activePanel) return null;
-    if (activePanel === "chat")
+  const panelsToRender =
+    activePanel && !visitedPanels.includes(activePanel)
+      ? [...visitedPanels, activePanel]
+      : visitedPanels;
+
+  const renderPanelById = (panel: DockPanelId) => {
+    const isActive = activePanel === panel;
+    if (panel === "chat")
       return (
         <DefaultChat
           language={language}
@@ -1163,7 +1349,7 @@ export function RightDock({
           onOpenPanel={onPanelChange}
         />
       );
-    if (activePanel === "report")
+    if (panel === "report")
       return (
         reports && (
           <ReportPanel
@@ -1177,10 +1363,11 @@ export function RightDock({
             expanded={reportExpanded}
             onExpandedChange={onReportExpandedChange}
             onOpenSourceBlock={onOpenSourceBlock}
+            {...(onOpenRun ? { onOpenRun } : {})}
           />
         )
       );
-    if (activePanel === "literature")
+    if (panel === "literature")
       return (
         <LiteraturePanel
           projectId={projectId}
@@ -1190,11 +1377,12 @@ export function RightDock({
           focusBlockId={focusHint?.blockId}
           focusSeq={focusHint?.seq}
           onInsertPrompt={
-            onChatSend ? (text) => void onChatSend(text) : undefined
+            onInsertPrompt ??
+            (onChatSend ? (text) => void onChatSend(text) : undefined)
           }
         />
       );
-    if (activePanel === "compute")
+    if (panel === "compute")
       return (
         <ComputeAuditPanel
           projectId={projectId}
@@ -1203,10 +1391,13 @@ export function RightDock({
           subscribe={subscribe}
           focusRunId={focusHint?.runId}
           focusSeq={focusHint?.seq}
-          onChatSend={onChatSend}
+          onInsertPrompt={onInsertPrompt}
+          onChatSend={
+            onInsertPrompt || onChatSend ? insertOrSendForCompute : undefined
+          }
         />
       );
-    if (activePanel === "reviews")
+    if (panel === "reviews")
       return (
         <ReviewSignoffPanel
           projectId={projectId}
@@ -1218,7 +1409,7 @@ export function RightDock({
           onPendingCountChange={onPendingReviewsChange}
         />
       );
-    if (activePanel === "terminal") {
+    if (panel === "terminal") {
       return (
         <div className="dock-terminal-wrap">
           <TerminalPanel
@@ -1227,11 +1418,12 @@ export function RightDock({
             language={language}
             request={request as never}
             subscribe={subscribe}
+            active={isActive}
           />
         </div>
       );
     }
-    if (activePanel === "files") {
+    if (panel === "files") {
       return (
         <FileExplorer
           projectId={projectId}
@@ -1240,13 +1432,14 @@ export function RightDock({
         />
       );
     }
-    if (activePanel === "browser") {
+    if (panel === "browser") {
       return (
         <BrowserPanel
           onRequest={request as never}
           subscribe={subscribe}
           focusUrl={focusHint?.browserUrl}
           focusSeq={focusHint?.seq}
+          active={isActive}
           surface={
             typeof window !== "undefined"
               ? window.tsunami?.browserSurface
@@ -1257,7 +1450,7 @@ export function RightDock({
         />
       );
     }
-    if (activePanel === "pull-requests")
+    if (panel === "pull-requests")
       return (
         <PullRequestPanel
           projectId={projectId}
@@ -1269,7 +1462,7 @@ export function RightDock({
           }}
         />
       );
-    if (activePanel === "changes")
+    if (panel === "changes")
       return (
         <ChangesPanel
           projectId={projectId}
@@ -1279,20 +1472,29 @@ export function RightDock({
           request={request}
         />
       );
-    if (activePanel === "swarm")
+    if (panel === "swarm")
       return (
         <AitlSwarmPanel
           projectId={projectId}
           sessionId={sessionId}
           language={language}
           request={request}
-          subscribe={subscribe}
+          subscribe={subscribeSwarm}
           onOpenSession={onOpenSession}
           initialObjective={swarmDraft?.objective}
           initialDomain={swarmDraft?.domain}
+          {...(goalId ? { goalId } : {})}
+          {...(reportId ? { reportId } : {})}
+          {...((providers ?? snapshot?.providers)
+            ? { providers: providers ?? snapshot?.providers }
+            : {})}
+          {...(swarmDraft?.launchSeq !== undefined
+            ? { launchSeq: swarmDraft.launchSeq }
+            : {})}
+          {...(swarmDefaultDomain ? { defaultDomain: swarmDefaultDomain } : {})}
         />
       );
-    if (activePanel === "agents")
+    if (panel === "agents")
       return (
         <AgentsPanel
           sessionId={sessionId}
@@ -1303,7 +1505,7 @@ export function RightDock({
           onOpenPanel={onPanelChange}
         />
       );
-    if (activePanel === "runs")
+    if (panel === "runs")
       return (
         <RunsPanel
           snapshot={snapshot}
@@ -1323,6 +1525,15 @@ export function RightDock({
     );
   };
 
+  const showRailTooltip = (target: HTMLElement, text: string) => {
+    const rect = target.getBoundingClientRect();
+    setPortalTooltip({
+      text,
+      top: rect.top + rect.height / 2,
+      left: rect.left - 8,
+    });
+  };
+
   return (
     <>
       {isNarrow && activePanel && (
@@ -1330,7 +1541,10 @@ export function RightDock({
           type="button"
           className="right-dock-backdrop"
           aria-label={language === "zh-CN" ? "关闭面板" : "Close panel"}
-          onClick={onClose}
+          onClick={() => {
+            userGrowIntentRef.current = true;
+            onClose();
+          }}
         />
       )}
       <aside
@@ -1338,150 +1552,226 @@ export function RightDock({
         style={{ "--right-dock-width": `${width}px` } as CSSProperties}
         aria-label={language === "zh-CN" ? "工作区侧边栏" : "Workspace sidebar"}
       >
-        <nav
-          className="right-dock-rail"
-          aria-label={language === "zh-CN" ? "工作区面板" : "Workspace panels"}
+        <div
+          className={`right-dock-rail-wrap${railScrollState.top ? " has-scroll-top" : ""}${railScrollState.bottom ? " has-scroll-bottom" : ""}`}
         >
-          {DOCK_PANEL_ORDER.map((panel) => {
-            const label = dockPanelLabel(panel, language);
-            const activity = panelActivities?.[panel];
-            const count = panelCounts?.[panel] ?? 0;
-            const tooltip = activity?.label
-              ? `${label} · ${activity.label}`
-              : count > 0
-                ? `${label} (${count})`
-                : label;
-            return (
-              <Fragment key={panel}>
-                {DOCK_RAIL_DIVIDER_BEFORE.has(panel) && (
-                  <span className="right-dock-divider" aria-hidden="true" />
-                )}
-                <button
-                  type="button"
-                  className={`right-dock-button${activePanel === panel ? " active" : ""}${activity ? ` has-activity is-${activity.kind}` : ""}${panel === "report" || panel === "literature" || panel === "compute" || panel === "reviews" ? " is-sci-primary" : ""}`}
-                  aria-label={label}
-                  aria-pressed={activePanel === panel}
-                  title={tooltip}
-                  data-tooltip={tooltip}
-                  onClick={() =>
-                    onPanelChange(activePanel === panel ? undefined : panel)
-                  }
-                >
-                  <AppIcon name={ICONS[panel]} />
-                  {count > 0 ? (
-                    <span className="right-dock-count-badge" aria-hidden="true">
-                      {count > 99 ? "99+" : count}
-                    </span>
-                  ) : activity ? (
-                    <span
-                      className={`right-dock-activity-dot ${activity.kind}`}
-                      aria-hidden="true"
-                    />
-                  ) : null}
-                </button>
-              </Fragment>
-            );
-          })}
-        </nav>
-        {activePanel && (
-          <section className="right-dock-panel" aria-label={title}>
-            <button
-              type="button"
-              className="right-dock-resize"
-              aria-label={
-                language === "zh-CN" ? "调整侧边栏宽度" : "Resize sidebar"
-              }
-              onPointerDown={handleResizeStart}
-            />
-            <header className="right-dock-header">
-              <div className="right-dock-header-title">
-                <AppIcon name={ICONS[activePanel]} size={15} />
-                <strong>{title}</strong>
-                {panelActivities?.[activePanel]?.kind === "running" && (
-                  <span className="right-dock-live-pill">
-                    {language === "zh-CN" ? "实时" : "Live"}
-                  </span>
-                )}
-              </div>
-              <div className="right-dock-header-actions">
-                {onAutoFollowChange && (
+          <nav
+            ref={railRef}
+            className="right-dock-rail"
+            aria-label={
+              language === "zh-CN" ? "工作区面板" : "Workspace panels"
+            }
+          >
+            {DOCK_PANEL_ORDER.map((panel) => {
+              const label = dockPanelLabel(panel, language);
+              const activity = panelActivities?.[panel];
+              const count = panelCounts?.[panel] ?? 0;
+              const tooltip = activity?.label
+                ? `${label} · ${activity.label}`
+                : count > 0
+                  ? `${label} (${count})`
+                  : label;
+              return (
+                <Fragment key={panel}>
+                  {DOCK_RAIL_DIVIDER_BEFORE.has(panel) && (
+                    <span className="right-dock-divider" aria-hidden="true" />
+                  )}
                   <button
                     type="button"
-                    className={`right-dock-follow-toggle${autoFollowTools ? " active" : ""}`}
-                    aria-pressed={autoFollowTools}
-                    title={
-                      language === "zh-CN"
-                        ? "当代理调用浏览器、科学绘图、计算、文献或签核工具时自动展开对应工作台"
-                        : "Automatically open the matching workbench panel when the agent uses Browser, Plot/Compute, Literature, or Reviews"
+                    className={`right-dock-button${activePanel === panel ? " active" : ""}${activity ? ` has-activity is-${activity.kind}` : ""}${panel === "report" || panel === "literature" || panel === "compute" || panel === "reviews" ? " is-sci-primary" : ""}`}
+                    aria-label={label}
+                    aria-pressed={activePanel === panel}
+                    title={tooltip}
+                    onMouseEnter={(e) =>
+                      showRailTooltip(e.currentTarget, tooltip)
                     }
-                    onClick={() => onAutoFollowChange(!autoFollowTools)}
+                    onMouseLeave={() => setPortalTooltip(null)}
+                    onFocus={(e) => showRailTooltip(e.currentTarget, tooltip)}
+                    onBlur={() => setPortalTooltip(null)}
+                    onClick={() => {
+                      setPortalTooltip(null);
+                      userGrowIntentRef.current = true;
+                      onUserInteract?.();
+                      onPanelChange(activePanel === panel ? undefined : panel);
+                    }}
                   >
-                    <AppIcon name="sparkles" size={12} />
-                    <span>
-                      {language === "zh-CN"
-                        ? autoFollowTools
-                          ? "自动跟随"
-                          : "已锁定"
-                        : autoFollowTools
-                          ? "Auto"
-                          : "Locked"}
-                    </span>
+                    <AppIcon name={ICONS[panel]} />
+                    {count > 0 ? (
+                      <span
+                        className="right-dock-count-badge"
+                        aria-hidden="true"
+                      >
+                        {count > 99 ? "99+" : count}
+                      </span>
+                    ) : activity ? (
+                      <span
+                        className={`right-dock-activity-dot ${activity.kind}`}
+                        aria-hidden="true"
+                      />
+                    ) : null}
                   </button>
-                )}
-                {!isNarrow &&
-                  (activePanel === "compute" ||
-                    activePanel === "literature" ||
-                    activePanel === "swarm" ||
-                    activePanel === "files" ||
-                    activePanel === "browser") && (
+                </Fragment>
+              );
+            })}
+          </nav>
+        </div>
+        {portalTooltip &&
+          typeof document !== "undefined" &&
+          createPortal(
+            <div
+              className="right-dock-portal-tooltip"
+              role="tooltip"
+              style={{
+                top: `${portalTooltip.top}px`,
+                left: `${portalTooltip.left}px`,
+              }}
+            >
+              {portalTooltip.text}
+            </div>,
+            document.body,
+          )}
+        <section
+          className="right-dock-panel"
+          aria-label={title}
+          hidden={!activePanel}
+          onPointerDown={() => onUserInteract?.()}
+          onKeyDown={() => onUserInteract?.()}
+        >
+          {activePanel && (
+            <>
+              <button
+                type="button"
+                className="right-dock-resize"
+                aria-label={
+                  language === "zh-CN" ? "调整侧边栏宽度" : "Resize sidebar"
+                }
+                onPointerDown={handleResizeStart}
+              />
+              <header className="right-dock-header">
+                <div className="right-dock-header-title">
+                  {previousPanel && onBackPanel && (
                     <button
                       type="button"
-                      className="ui-icon-button ui-icon-button-sm ui-focus-ring"
+                      className="right-dock-back-btn"
+                      onClick={() => {
+                        onUserInteract?.();
+                        onBackPanel();
+                      }}
                       title={
-                        width >= 560
-                          ? language === "zh-CN"
-                            ? "恢复标准宽度"
-                            : "Compact width"
-                          : language === "zh-CN"
-                            ? "加宽面板"
-                            : "Wider panel"
-                      }
-                      aria-label={
-                        width >= 560
-                          ? language === "zh-CN"
-                            ? "恢复标准宽度"
-                            : "Compact width"
-                          : language === "zh-CN"
-                            ? "加宽面板"
-                            : "Wider panel"
-                      }
-                      onClick={() =>
-                        onWidthChange(
-                          width >= 560
-                            ? 420
-                            : Math.min(dockMaxWidth(activePanel), 640),
-                        )
+                        language === "zh-CN"
+                          ? `返回${dockPanelLabel(previousPanel, language)}`
+                          : `Back to ${dockPanelLabel(previousPanel, language)}`
                       }
                     >
-                      <AppIcon
-                        name={width >= 560 ? "chevronRight" : "chevronLeft"}
-                        size={14}
-                      />
+                      <AppIcon name="arrowLeft" size={12} />
+                      <span>{dockPanelLabel(previousPanel, language)}</span>
                     </button>
                   )}
-                <button
-                  type="button"
-                  className="ui-icon-button ui-icon-button-sm ui-focus-ring"
-                  onClick={onClose}
-                  aria-label={language === "zh-CN" ? "关闭面板" : "Close panel"}
-                >
-                  <AppIcon name="close" size={14} />
-                </button>
+                  <AppIcon name={ICONS[activePanel]} size={15} />
+                  <strong>{title}</strong>
+                  {panelActivities?.[activePanel]?.kind === "running" && (
+                    <span className="right-dock-live-pill">
+                      {language === "zh-CN" ? "实时" : "Live"}
+                    </span>
+                  )}
+                </div>
+                <div className="right-dock-header-actions">
+                  {onAutoFollowChange && (
+                    <button
+                      type="button"
+                      className={`right-dock-follow-toggle${autoFollowTools ? " active" : ""}`}
+                      aria-pressed={autoFollowTools}
+                      title={
+                        language === "zh-CN"
+                          ? "当代理调用浏览器、科学绘图、计算、文献或签核工具时自动展开对应工作台"
+                          : "Automatically open the matching workbench panel when the agent uses Browser, Plot/Compute, Literature, or Reviews"
+                      }
+                      onClick={() => onAutoFollowChange(!autoFollowTools)}
+                    >
+                      <AppIcon name="sparkles" size={12} />
+                      <span>
+                        {language === "zh-CN"
+                          ? autoFollowTools
+                            ? "自动跟随"
+                            : "已锁定"
+                          : autoFollowTools
+                            ? "Auto"
+                            : "Locked"}
+                      </span>
+                    </button>
+                  )}
+                  {!isNarrow &&
+                    (activePanel === "compute" ||
+                      activePanel === "literature" ||
+                      activePanel === "swarm" ||
+                      activePanel === "files" ||
+                      activePanel === "browser") && (
+                      <button
+                        type="button"
+                        className="ui-icon-button ui-icon-button-sm ui-focus-ring"
+                        title={
+                          width >= 560
+                            ? language === "zh-CN"
+                              ? "恢复标准宽度"
+                              : "Compact width"
+                            : language === "zh-CN"
+                              ? "加宽面板"
+                              : "Wider panel"
+                        }
+                        aria-label={
+                          width >= 560
+                            ? language === "zh-CN"
+                              ? "恢复标准宽度"
+                              : "Compact width"
+                            : language === "zh-CN"
+                              ? "加宽面板"
+                              : "Wider panel"
+                        }
+                        onClick={() => {
+                          userGrowIntentRef.current = true;
+                          onUserInteract?.();
+                          onWidthChange(
+                            width >= 560
+                              ? 420
+                              : Math.min(dockMaxWidth(activePanel), 640),
+                          );
+                        }}
+                      >
+                        <AppIcon
+                          name={width >= 560 ? "chevronRight" : "chevronLeft"}
+                          size={14}
+                        />
+                      </button>
+                    )}
+                  <button
+                    type="button"
+                    className="ui-icon-button ui-icon-button-sm ui-focus-ring"
+                    onClick={() => {
+                      userGrowIntentRef.current = true;
+                      onClose();
+                    }}
+                    aria-label={
+                      language === "zh-CN" ? "关闭面板" : "Close panel"
+                    }
+                  >
+                    <AppIcon name="close" size={14} />
+                  </button>
+                </div>
+              </header>
+            </>
+          )}
+          <div className="right-dock-content">
+            {panelsToRender.map((panel) => (
+              <div
+                key={panel}
+                className="right-dock-panel-slot"
+                hidden={activePanel !== panel}
+              >
+                {renderPanelById(panel)}
               </div>
-            </header>
-            <div className="right-dock-content">{renderPanel()}</div>
-          </section>
-        )}
+            ))}
+          </div>
+        </section>
       </aside>
     </>
   );

@@ -16,11 +16,31 @@ export const AITL_DEFAULTS = {
   /** Scale crossover M*: activate AITL for Goal mode when teams >= 2 or coupled subtasks >= 5. */
   scaleCrossoverMinTeams: 2,
   scaleCrossoverMinTasks: 5,
-  /** Asynchronous L1 trigger thresholds. */
+  /** Asynchronous L1 trigger thresholds (Paper Eq.7 errorStreakTrigger = 2). */
   l1TriggerMutations: 3,
   l1TriggerStepsWithMutation: 6,
-  l1TriggerConsecutiveErrors: 3,
+  l1TriggerConsecutiveErrors: 2,
+  /** Consecutive L0 denial streak threshold triggering Team Lead escalation. */
+  l0EscalationThreshold: 3,
+  /** Default concurrency slot caps (reserving supervisor capacity). */
+  defaultMaxConcurrentTeams: 3,
+  defaultMaxWorkersPerTeam: 2,
+  defaultMaxTotalWorkers: 4,
+  /** Chief prompt token budget above which digest-only session compaction resets Chief history. */
+  chiefMaxContextTokens: 8000,
 } as const;
+
+export interface AitlModelRoutes {
+  chief?: string;
+  teamLead?: string;
+  worker?: string;
+}
+
+export interface AitlConcurrencyConfig {
+  maxConcurrentTeams?: number;
+  maxWorkersPerTeam?: number;
+  maxTotalWorkers?: number;
+}
 
 export type AitlTier = 0 | 1 | 2;
 export type AitlRoleName = "chief" | "team_lead" | "worker";
@@ -209,6 +229,7 @@ export interface AitlTeam {
   isolation: AitlIsolationMode;
   territoryGlobs: string[];
   sharedManifests: string[];
+  forbiddenImportPatterns?: string[];
   worktreePath?: string;
   worktreeBranch?: string;
   status: AitlTeamStatus;
@@ -227,6 +248,7 @@ export interface AitlTask {
   state: AitlTaskState;
   allowPaths: string[];
   dependsOn: string[];
+  forbiddenImportPatterns?: string[];
   pinnedContracts: Record<string, number>;
   usesFields: Record<string, string[]>;
   verifyCmd?: string;
@@ -242,6 +264,7 @@ export interface AitlTask {
   bifurcationTimestamp?: string;
   poisoningScore: number;
   lastFailureReason?: string;
+  pendingGuidance?: string;
   lastVerifiedAt?: string;
   createdAt: string;
   updatedAt: string;
@@ -306,6 +329,7 @@ export interface AitlIntervention {
   layer: AitlInterventionLayer;
   action:
     | "L0_DENY"
+    | "L0_ESCALATION"
     | "L1_REJECTED_FALSE_ALARM"
     | "TIER1_STEER"
     | "TIER2_BIFURCATION_REWIND"
@@ -334,6 +358,7 @@ export interface AitlRun {
   runId: string;
   projectId: string;
   rootSessionId?: string;
+  chiefSessionId?: string;
   goalId?: string;
   reportId?: string;
   objective: string;
@@ -344,6 +369,13 @@ export interface AitlRun {
   maxRedecomposeDepthD: number;
   poisoningThresholdDStar: number;
   caseInsensitiveFs: boolean;
+  modelRoutes?: AitlModelRoutes;
+  concurrency?: AitlConcurrencyConfig;
+  chiefPeakPromptTokens?: number;
+  totalInputTokens?: number;
+  totalCachedTokens?: number;
+  retryRewindAttempts?: number;
+  retryBifurcationHits?: number;
   hitlReason?: string;
   createdAt: string;
   updatedAt: string;
@@ -366,6 +398,20 @@ export interface AitlRunMetrics {
   hitlEscalations: number;
   /** Estimated Chief context token footprint (O(|G| + |C|)). */
   chiefSummaryTokensEst: number;
+  /** Measured peak prompt tokens observed on Depth-0 Chief API turns. */
+  chiefPeakPromptTokens: number;
+  /** Cumulative measured input tokens across all AITL turns in this run. */
+  totalInputTokens: number;
+  /** Cumulative measured KV-cache read/cached input tokens across all AITL turns. */
+  totalCachedTokens: number;
+  /** Measured KV-cache hit rate (0..1 ratio: totalCachedTokens / totalInputTokens). */
+  kvCacheHitRate: number;
+  /** Measured retry-boundary prefix reuse rate (0..1 ratio: bifurcationHits / rewindAttempts). */
+  retryPrefixReuseRate: number;
+  /** Number of tasks currently waiting in QUEUED_SLOT for concurrency capacity. */
+  queuedSlotTasks: number;
+  /** Number of consecutive L0 denial escalations to Team Lead. */
+  l0Escalations: number;
 }
 
 export interface AitlBlackboardSnapshot {
@@ -388,6 +434,7 @@ export interface AitlSwarmTeamInput {
   isolation?: AitlIsolationMode;
   territoryGlobs: string[];
   sharedManifests?: string[];
+  forbiddenImportPatterns?: string[];
   tasks?: AitlSwarmTaskInput[];
 }
 
@@ -397,6 +444,7 @@ export interface AitlSwarmTaskInput {
   prompt: string;
   allowPaths: string[];
   dependsOn?: string[];
+  forbiddenImportPatterns?: string[];
   pinnedContracts?: Record<string, number>;
   usesFields?: Record<string, string[]>;
   verifyCmd?: string;
@@ -423,6 +471,8 @@ export interface AitlStartSwarmInput {
   maxRetriesN?: number;
   maxRedecomposeDepthD?: number;
   poisoningThresholdDStar?: number;
+  modelRoutes?: AitlModelRoutes;
+  concurrency?: AitlConcurrencyConfig;
   contracts?: AitlSwarmContractInput[];
   teams?: AitlSwarmTeamInput[];
   /** When true, dispatches Chief/Team-Lead/Worker execution immediately; false creates blackboard ready for interactive control or unit inspection. */

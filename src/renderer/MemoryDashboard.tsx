@@ -341,30 +341,32 @@ export function MemoryDashboard({
 
   const showScience = Boolean(projectId) && !expanded;
   const library = useLoaded(
-    useCallback(
-      async () =>
-        ((await request("sciKbStats", { projectId })) as SciFederatedKbStats)
-          .combined,
-      [projectId, request],
-    ),
+    useCallback(async () => {
+      const res = (await request("sciKbStats", { projectId })) as
+        | Partial<SciFederatedKbStats>
+        | undefined;
+      return res?.combined;
+    }, [projectId, request]),
     showScience,
   );
   const runs = useLoaded(
     useCallback(async () => {
-      const { runs: latest } = (await request("sciRuns", {
+      const res = (await request("sciRuns", {
         projectId,
         limit: RUNS_CAP,
-      })) as { runs: unknown[] };
-      return latest.length;
+      })) as { runs?: unknown[] } | undefined;
+      return Array.isArray(res?.runs) ? res.runs.length : 0;
     }, [projectId, request]),
     showScience,
   );
   const pendingReviews = useLoaded(
     useCallback(async () => {
-      const { proposals } = (await request("sciReviewList", {
+      const res = (await request("sciReviewList", {
         projectId,
-      })) as { proposals: SciReviewProposal[] };
-      return proposals.filter((item) => item.status === "pending").length;
+      })) as { proposals?: SciReviewProposal[] } | undefined;
+      return Array.isArray(res?.proposals)
+        ? res.proposals.filter((item) => item?.status === "pending").length
+        : 0;
     }, [projectId, request]),
     showScience,
   );
@@ -645,18 +647,27 @@ export function MemoryDashboard({
             {[
               {
                 label: language === "zh-CN" ? "L0 文献雷达" : "L0 Radar",
-                value: library.data?.radar_entries.toLocaleString(language),
+                value:
+                  typeof library.data?.radar_entries === "number"
+                    ? library.data.radar_entries.toLocaleString(language)
+                    : undefined,
                 note: language === "zh-CN" ? "只读候选" : "read-only pool",
               },
               {
                 label: language === "zh-CN" ? "L1 不可变文献" : "L1 Documents",
-                value: library.data?.documents.toLocaleString(language),
+                value:
+                  typeof library.data?.documents === "number"
+                    ? library.data.documents.toLocaleString(language)
+                    : undefined,
                 note:
                   language === "zh-CN" ? "可溯源快照" : "immutable snapshots",
               },
               {
                 label: language === "zh-CN" ? "方法论卡片" : "MethodCards",
-                value: library.data?.method_cards.toLocaleString(language),
+                value:
+                  typeof library.data?.method_cards === "number"
+                    ? library.data.method_cards.toLocaleString(language)
+                    : undefined,
                 note: language === "zh-CN" ? "四元结构索引" : "4-tuple indices",
               },
               {

@@ -79,6 +79,10 @@ interface RememberedTask {
   ended: boolean;
 }
 
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
 function readMemory(): RememberedTask[] {
   try {
     const stored: unknown = JSON.parse(
@@ -87,7 +91,12 @@ function readMemory(): RememberedTask[] {
     return Array.isArray(stored)
       ? stored.filter(
           (entry): entry is RememberedTask =>
-            typeof entry?.jobId === "string" && entry?.request?.method in KINDS,
+            isPlainObject(entry) &&
+            typeof entry.jobId === "string" &&
+            isPlainObject(entry.request) &&
+            typeof entry.request.method === "string" &&
+            entry.request.method in KINDS &&
+            isPlainObject(entry.request.params),
         )
       : [];
   } catch {
@@ -127,10 +136,10 @@ export function forgetTask(jobId: string): void {
 export function rememberedTasks(
   projectId: string | undefined,
 ): RememberedTask[] {
-  return readMemory().filter(
-    ({ request: { params } }) =>
-      params.scope !== "project" || params.projectId === projectId,
-  );
+  return readMemory().filter(({ request }) => {
+    const params = isPlainObject(request?.params) ? request.params : {};
+    return params.scope !== "project" || params.projectId === projectId;
+  });
 }
 
 /** A poll does not know of a cancellation that overtook it, nor does every phase count papers. */
@@ -232,11 +241,12 @@ export function useLibraryTasks(
     let stopped = false;
     let timer: number | undefined;
     const pickUp = async () => {
-      const { jobs } = (await request("sciJobStatus", {
+      const res = (await request("sciJobStatus", {
         ...(projectId ? { projectId } : {}),
         group: "library",
-      })) as { jobs: SciJobRecord[] };
+      })) as { jobs?: SciJobRecord[] } | undefined;
       if (stopped) return;
+      const jobs = Array.isArray(res?.jobs) ? res.jobs : [];
       const running = jobs
         .map((job) => ({
           id: job.job_id,

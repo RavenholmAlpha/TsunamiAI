@@ -368,6 +368,11 @@ export class SciRuntimeManager {
         entry.reject(new Error(kernel.endReason ?? message));
       isGone();
     };
+    // Attach stream error listeners before any early return (e.g. invalid python path
+    // where child.pid === undefined) so writes to a failed stdin never crash the Host.
+    child.stdin?.on("error", () => undefined);
+    child.stdout?.on("error", () => undefined);
+    child.stderr?.on("error", () => undefined);
     if (child.pid === undefined) {
       child.once("error", (error) =>
         onGone(
@@ -384,8 +389,6 @@ export class SciRuntimeManager {
         `Sci Python sidecar exited (code=${String(code)}, signal=${String(signal)})${stderrTail ? `: ${stderrTail.trim()}` : ""}`,
       );
     });
-    // Writing to a kernel that has just died fails here; its exit says why.
-    child.stdin.on("error", () => undefined);
 
     child.stderr.setEncoding("utf8");
     child.stderr.on("data", (chunk: string) => {
@@ -436,8 +439,21 @@ function killGroup(pid: number): void {
 }
 
 function send(kernel: Kernel, request: Record<string, unknown>): void {
-  // A process that could not be launched may have no stdin.
-  kernel.child.stdin?.write(`${JSON.stringify(request)}\n`);
+  // A process that could not be launched or has already exited has no writable stdin.
+  const stdin = kernel.child.stdin;
+  if (
+    kernel.child.pid === undefined ||
+    !stdin ||
+    stdin.destroyed ||
+    !stdin.writable
+  ) {
+    return;
+  }
+  try {
+    stdin.write(`${JSON.stringify(request)}\n`);
+  } catch {
+    // The process error/exit listener will reject pending requests.
+  }
 }
 
 function settleRequest(kernel: Kernel, frame: Record<string, unknown>): void {

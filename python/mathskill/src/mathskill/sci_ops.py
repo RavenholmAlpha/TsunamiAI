@@ -203,6 +203,128 @@ def execute_series_expand(task: dict, names: dict[str, sp.Expr], allow_complex: 
     }
 
 
+def execute_limit(task: dict, names: dict[str, sp.Expr], allow_complex: bool) -> dict:
+    """Compute a symbolic limit sp.limit(expr, var, point, dir=...) with optional expected comparison."""
+    from .compute import _simplify_special
+
+    var_name = task.get("variable")
+    if not isinstance(var_name, str) or var_name not in task.get("symbols", {}):
+        raise ValueError("limit requires a declared 'variable' symbol")
+    sym = names[var_name]
+
+    input_conditions: list = []
+    expr = parse_expression(task.get("expression"), names, input_conditions, allow_complex=allow_complex)
+
+    point_raw = task.get("point")
+    if point_raw is None:
+        raise ValueError("limit requires 'point' (e.g. '0', 'oo', '-oo', or a numeric/symbolic expression)")
+    if isinstance(point_raw, bool):
+        raise ValueError("limit point cannot be a boolean")
+
+    inferred_dir: str | None = None
+    if isinstance(point_raw, int):
+        point: sp.Expr = sp.Integer(point_raw)
+    elif isinstance(point_raw, float):
+        point = sp.Float(finite_number(point_raw, "point"))
+    elif isinstance(point_raw, str):
+        stripped_pt = point_raw.strip()
+        if stripped_pt in {"0+", "0-"}:
+            point = sp.Integer(0)
+            inferred_dir = stripped_pt[-1]
+        else:
+            point = parse_expression(stripped_pt, names, allow_complex=allow_complex, allow_infinity=True)
+    else:
+        raise ValueError("limit point must be a string or finite number")
+    if sym in point.free_symbols:
+        raise ValueError("limit point cannot depend on variable")
+
+    raw_dir = task.get("direction") if task.get("direction") is not None else task.get("dir")
+    if raw_dir is None:
+        if inferred_dir is not None:
+            direction = inferred_dir
+        elif point == sp.oo:
+            direction = "+"
+        elif point == -sp.oo:
+            direction = "-"
+        else:
+            direction = "+-"
+    else:
+        direction = str(raw_dir).strip()
+        if direction not in {"+", "-", "+-"}:
+            raise ValueError("limit direction must be '+', '-', or '+-'")
+
+    try:
+        lim = sp.limit(expr, sym, point, dir=direction)
+    except Exception as exc:
+        raise ValueError(f"limit evaluation failed: {exc}") from None
+
+    if isinstance(lim, sp.Limit) or lim == sp.nan:
+        raise ValueError(f"SymPy could not evaluate limit of {expr} as {var_name} -> {point}")
+    if not allow_complex and lim.has(sp.I):
+        raise ValueError("limit produced non-real value; set domain='complex'")
+    if lim not in (sp.oo, -sp.oo, sp.zoo) and not isinstance(lim, sp.AccumBounds):
+        lim = _simplify_special(lim)
+
+    lim_str = str(lim)
+    lim_latex = expr_to_latex(lim)
+    out: dict[str, Any] = {
+        "result": lim_str,
+        "expression": lim_str,
+        "latex": lim_latex,
+        "result_latex": lim_latex,
+        "variable": var_name,
+        "point": str(point),
+        "direction": direction,
+    }
+
+    if "expected" in task and task["expected"] is not None:
+        exp_raw = task["expected"]
+        if isinstance(exp_raw, bool):
+            raise ValueError("expected cannot be a boolean")
+        if isinstance(exp_raw, int):
+            expected_expr: sp.Expr = sp.Integer(exp_raw)
+        elif isinstance(exp_raw, float):
+            expected_expr = sp.Float(finite_number(exp_raw, "expected"))
+        elif isinstance(exp_raw, str):
+            stripped_exp = exp_raw.strip()
+            if stripped_exp == "zoo":
+                expected_expr = sp.zoo
+            else:
+                expected_expr = parse_expression(stripped_exp, names, allow_complex=allow_complex, allow_infinity=True)
+        else:
+            raise ValueError("expected must be a string or finite number")
+
+        tol_raw = task.get("tolerance")
+        tol: float | None = None
+        if tol_raw is not None:
+            tol = finite_number(tol_raw, "tolerance")
+            if tol < 0:
+                raise ValueError("tolerance must be nonnegative")
+
+        if lim in (sp.oo, -sp.oo, sp.zoo) or expected_expr in (sp.oo, -sp.oo, sp.zoo) or isinstance(lim, sp.AccumBounds):
+            matches = lim == expected_expr
+        else:
+            diff = _simplify_special(lim - expected_expr)
+            matches = bool(diff == 0 or diff.is_zero is True)
+            if not matches and diff.is_number and diff.is_finite:
+                try:
+                    num_diff = abs(complex(diff.evalf()))
+                    if tol is not None:
+                        matches = num_diff <= tol
+                    elif num_diff == 0.0:
+                        matches = True
+                except Exception:
+                    pass
+
+        out["expected"] = str(expected_expr)
+        out["expected_latex"] = expr_to_latex(expected_expr)
+        out["matches_expected"] = matches
+        out["consistent"] = matches
+        out["verdict"] = "matches_expected" if matches else "mismatch"
+
+    return out
+
+
 def execute_ode_solve(task: dict, names: dict[str, sp.Expr], allow_complex: bool) -> dict:
     """Solve ODE symbolically (sp.dsolve) or numerically as an IVP (scipy.integrate.solve_ivp) with plot_spec."""
     from .compute import SCIPY_SPECIAL_MODULES
@@ -444,11 +566,50 @@ def _dim_eq(a: tuple[float, ...], b: tuple[float, ...]) -> bool:
 
 # In a product, N and J are the dimensions of amount and luminous intensity, so units beside them would mislead.
 SI_UNITS = ("kg", "m", "s", "A", "K", "mol")
+SI_ONLY_DIM_TOKENS = frozenset(
+    {
+        *SI_BASES,
+        *SI_UNITS,
+        "velocity",
+        "acceleration",
+        "force",
+        "power",
+        "pressure",
+        "frequency",
+        "charge",
+        "voltage",
+        "electric_field",
+        "magnetic_field",
+    }
+)
+
+
+def _strip_dim_brackets(text: str) -> str:
+    cleaned = text.strip()
+    if cleaned.startswith("[") and cleaned.endswith("]"):
+        cleaned = cleaned[1:-1].strip()
+    return cleaned
+
+
+def _spec_implies_si(raw: Any) -> bool:
+    if isinstance(raw, str):
+        key = _strip_dim_brackets(raw)
+        if not key:
+            return False
+        try:
+            tree = ast.parse(key.replace("^", "**"), mode="eval")
+        except SyntaxError:
+            return False
+        tokens = {node.id for node in ast.walk(tree) if isinstance(node, ast.Name)}
+        return bool(tokens & SI_ONLY_DIM_TOKENS)
+    if isinstance(raw, dict):
+        return bool(set(raw.keys()) & SI_ONLY_DIM_TOKENS)
+    return False
 
 
 def _parse_dim_spec(raw: Any, bases: tuple[str, ...], aliases: dict[str, dict[str, float]]) -> tuple[float, ...]:
     if isinstance(raw, str):
-        key = raw.strip()
+        key = _strip_dim_brackets(raw)
         if key in aliases:
             mapping = aliases[key]
             return tuple(float(mapping.get(b, 0.0)) for b in bases)
@@ -557,17 +718,28 @@ def _format_dim_latex(vec: tuple[float, ...], bases: tuple[str, ...]) -> str:
 
 def execute_dimensional_check(task: dict) -> dict:
     """Verify dimensional homogeneity in SI or natural units (hbar=c=1)."""
-    system = str(task.get("unit_system", "natural")).strip().lower()
-    if system not in {"si", "natural"}:
-        raise ValueError("unit_system must be 'si' or 'natural'")
-    bases = SI_BASES if system == "si" else ("E",)
-    aliases = SI_ALIASES if system == "si" else NATURAL_ALIASES
-
     raw_dims = task.get("symbol_dimensions")
     if not isinstance(raw_dims, dict):
         raise ValueError(
             'dimensional_check requires symbol_dimensions, for example {"m": "energy", "r": "length", "n": "dimensionless"}'
         )
+    expected_raw = task.get("expected_dimension") if "expected_dimension" in task else task.get("expected")
+    if isinstance(expected_raw, str) and not expected_raw.strip():
+        expected_raw = None
+
+    raw_system = task.get("unit_system")
+    if raw_system is None or str(raw_system).strip().lower() == "auto":
+        candidates = list(raw_dims.values())
+        if expected_raw is not None:
+            candidates.append(expected_raw)
+        system = "si" if any(_spec_implies_si(v) for v in candidates) else "natural"
+    else:
+        system = str(raw_system).strip().lower()
+        if system not in {"si", "natural"}:
+            raise ValueError("unit_system must be 'si', 'natural', or 'auto'")
+    bases = SI_BASES if system == "si" else ("E",)
+    aliases = SI_ALIASES if system == "si" else NATURAL_ALIASES
+
     if system == "natural" and {raw for raw in raw_dims.values() if type(raw) in (int, float)} == {1}:
         raise ValueError('the number 1 could mean energy^1 or dimensionless here; write "energy" or "dimensionless"')
     sym_dims = {
@@ -580,25 +752,46 @@ def execute_dimensional_check(task: dict) -> dict:
         l_dim = _eval_dim_ast(ast.parse(str(task["left"]), mode="eval").body, sym_dims, bases)
         r_dim = _eval_dim_ast(ast.parse(str(task["right"]), mode="eval").body, sym_dims, bases)
         homogeneous = _dim_eq(l_dim, r_dim)
-        return {
+        out: dict[str, Any] = {
             "unit_system": system,
             "homogeneous": homogeneous,
+            "consistent": homogeneous,
             "left_dimension": _format_dim(l_dim, bases),
             "right_dimension": _format_dim(r_dim, bases),
             "verdict": "dimensionally_consistent" if homogeneous else "dimensional_mismatch",
             "result_latex": rf"[{_format_dim_latex(l_dim, bases)}] {'=' if homogeneous else r'\neq'} [{_format_dim_latex(r_dim, bases)}]",
         }
+        if expected_raw is not None:
+            expected_dim = _parse_dim_spec(expected_raw, bases, aliases)
+            matches = homogeneous and _dim_eq(l_dim, expected_dim)
+            out["expected_dimension"] = _format_dim(expected_dim, bases)
+            out["matches_expected"] = matches
+            out["consistent"] = matches
+            out["verdict"] = "dimensionally_consistent" if matches else "dimensional_mismatch"
+        return out
 
     expr_str = task.get("expression")
     if not isinstance(expr_str, str) or not expr_str.strip():
         raise ValueError("dimensional_check requires 'expression' or ('left' and 'right')")
     dim = _eval_dim_ast(ast.parse(expr_str, mode="eval").body, sym_dims, bases)
-    return {
+    out = {
         "unit_system": system,
         "dimension": _format_dim(dim, bases),
         "exponents": {b: e for b, e in zip(bases, dim) if abs(e) > 1e-9},
         "result_latex": rf"[{_format_dim_latex(dim, bases)}]",
     }
+    if expected_raw is not None:
+        expected_dim = _parse_dim_spec(expected_raw, bases, aliases)
+        matches = _dim_eq(dim, expected_dim)
+        out["expected_dimension"] = _format_dim(expected_dim, bases)
+        out["matches_expected"] = matches
+        out["homogeneous"] = matches
+        out["consistent"] = matches
+        out["verdict"] = "dimensionally_consistent" if matches else "dimensional_mismatch"
+        out["result_latex"] = (
+            rf"[{_format_dim_latex(dim, bases)}] {'=' if matches else r'\neq'} [{_format_dim_latex(expected_dim, bases)}]"
+        )
+    return out
 
 
 def execute_qmc_integrate(task: dict, names: dict[str, sp.Expr], allow_complex: bool) -> dict:

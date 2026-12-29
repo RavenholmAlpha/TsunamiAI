@@ -4,6 +4,7 @@ import {
   useCallback,
   useEffect,
   useMemo,
+  useRef,
   useState,
 } from "react";
 import { createPortal } from "react-dom";
@@ -13,6 +14,7 @@ import {
   renderInlineMath,
   renderLatexHtml,
 } from "../../shared/sci-inline-math.js";
+import { normalizeSciPlotSpec } from "../../shared/sci-plot-normalize.js";
 import type {
   SciReportFigure,
   SciSolveReport,
@@ -54,6 +56,63 @@ export interface ReportPanelProps {
   expanded?: boolean;
   onExpandedChange?: (expanded: boolean) => void;
   onOpenSourceBlock?: (blockId: string) => void;
+  onOpenRun?: (runId: string) => void;
+}
+
+const EXPANDED_FOCUSABLE =
+  'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+
+function EquationBlock({
+  latex,
+  label,
+  language,
+  style,
+}: {
+  latex: string;
+  label: React.ReactNode;
+  language: Language;
+  style?: React.CSSProperties;
+}) {
+  const zh = language === "zh-CN";
+  const [copied, setCopied] = useState(false);
+  const timerRef = useRef<number | undefined>(undefined);
+  useEffect(() => () => window.clearTimeout(timerRef.current), []);
+
+  const handleCopy = () => {
+    void navigator.clipboard?.writeText(latex);
+    setCopied(true);
+    window.clearTimeout(timerRef.current);
+    timerRef.current = window.setTimeout(() => setCopied(false), 1500);
+  };
+
+  return (
+    <div className="sci-eq-block" style={style}>
+      <div
+        className="sci-eq-math"
+        dangerouslySetInnerHTML={{
+          __html: renderLatexHtml(latex, true),
+        }}
+      />
+      <span className="sci-eq-num">{label}</span>
+      <button
+        type="button"
+        className={`sci-eq-copy-btn${copied ? " is-copied" : ""}`}
+        onClick={handleCopy}
+        title={
+          copied
+            ? zh
+              ? "已复制 LaTeX"
+              : "Copied LaTeX"
+            : zh
+              ? "复制 LaTeX 公式"
+              : "Copy LaTeX"
+        }
+        aria-label={zh ? "复制 LaTeX" : "Copy LaTeX"}
+      >
+        {copied ? "✓" : "TeX"}
+      </button>
+    </div>
+  );
 }
 
 /** A short text of the model: its formulas rendered, the rest as text. */
@@ -90,6 +149,7 @@ function FigureBlock({
   reportId,
   language,
   request,
+  onOpenRun,
 }: {
   figure: SciReportFigure;
   index: number;
@@ -97,6 +157,7 @@ function FigureBlock({
   reportId: string;
   language: Language;
   request: DockRequest;
+  onOpenRun?: (runId: string) => void;
 }) {
   const zh = language === "zh-CN";
   const { figureId, runId } = figure;
@@ -104,7 +165,8 @@ function FigureBlock({
     useCallback(async () => {
       const params = { projectId, reportId, figureId, runId };
       const res = await request("sciReportFigure", params);
-      return (res as { figure: SciReportFigure }).figure.plotSpec;
+      return (res as { figure?: SciReportFigure } | undefined)?.figure
+        ?.plotSpec;
     }, [projectId, reportId, figureId, runId, request]),
     Boolean(figure.plotOmitted && projectId),
   );
@@ -117,6 +179,14 @@ function FigureBlock({
   const [staticSrc, setStaticSrc] = useState<string>();
   const [staticLoading, setStaticLoading] = useState(false);
   const [staticError, setStaticError] = useState("");
+
+  // Reset cached static image and mode whenever the figure or its image changes
+  useEffect(() => {
+    setStaticSrc(undefined);
+    setStaticLoading(false);
+    setStaticError("");
+    setViewMode(hasInteractive ? "interactive" : "static");
+  }, [figureId, figure.staticImagePath, hasInteractive]);
 
   useEffect(() => {
     const path = figure.staticImagePath;
@@ -149,11 +219,14 @@ function FigureBlock({
   ]);
 
   const exportCsv = () => {
-    if (!plotSpec) return;
-    const heatmap = plotSpec.chartType === "heatmap";
+    const normalized = normalizeSciPlotSpec(plotSpec);
+    if (!normalized) return;
+    const heatmap = normalized.chartType === "heatmap";
     const rows = [heatmap ? "series,x,y,z" : "series,x,y"];
-    for (const s of plotSpec.series) {
+    for (const s of normalized.series) {
+      if (!Array.isArray(s.data)) continue;
       for (const pt of s.data) {
+        if (!Array.isArray(pt) || pt.length < 2) continue;
         const values = [pt[0], pt[1], ...(heatmap ? [pt[2]] : [])];
         rows.push([JSON.stringify(s.name), ...values].join(","));
       }
@@ -161,10 +234,12 @@ function FigureBlock({
     const blob = new Blob([rows.join("\n")], {
       type: "text/csv;charset=utf-8",
     });
+    const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
-    a.href = URL.createObjectURL(blob);
+    a.href = url;
     a.download = `${figure.figureId || `fig-${index}`}.csv`;
     a.click();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
   };
 
   return (
@@ -249,7 +324,23 @@ function FigureBlock({
       {(figure.caption || figure.runId) && (
         <figcaption className="sci-fig-cap">
           <Tex text={figure.caption ?? ""} />
-          {figure.runId && <code className="mono">{figure.runId}</code>}
+          {figure.runId &&
+            (onOpenRun ? (
+              <button
+                type="button"
+                className="sci-anchor-link mono"
+                onClick={() => onOpenRun(figure.runId!)}
+                title={
+                  zh
+                    ? "在计算与绘图面板中查看此留档"
+                    : "Inspect run in Compute & Plot"
+                }
+              >
+                {figure.runId} ↗
+              </button>
+            ) : (
+              <code className="mono">{figure.runId}</code>
+            ))}
         </figcaption>
       )}
     </figure>
@@ -257,6 +348,7 @@ function FigureBlock({
 }
 
 function formatConditionText(raw: string): string {
+  if (typeof raw !== "string") return "";
   if (raw.includes("$")) return raw;
   return raw
     .replace(/\bomega_L\b/g, "ω_L")
@@ -279,6 +371,7 @@ export function ReportPanel({
   expanded: controlledExpanded,
   onExpandedChange,
   onOpenSourceBlock,
+  onOpenRun,
 }: ReportPanelProps) {
   const zh = language === "zh-CN";
   const [internalExpanded, setInternalExpanded] = useState(false);
@@ -290,11 +383,16 @@ export function ReportPanel({
     },
     [onExpandedChange],
   );
+  const expandedPanelRef = useRef<HTMLDivElement>(null);
+  const expandedBodyRef = useRef<HTMLElement>(null);
+  const [copiedRunId, setCopiedRunId] = useState<string | null>(null);
+  const copyRunTimerRef = useRef<number | undefined>(undefined);
+  useEffect(() => () => window.clearTimeout(copyRunTimerRef.current), []);
 
   const content = useLoaded(
     useCallback(async () => {
       const res = await request("sciReportRead", { projectId, reportId });
-      return (res as { report?: SciSolveReport })?.report;
+      return (res as { report?: SciSolveReport } | undefined)?.report;
     }, [projectId, reportId, request]),
     Boolean(projectId && reportId),
   );
@@ -305,23 +403,127 @@ export function ReportPanel({
   );
   const [activeSectionId, setActiveSectionId] = useState("sec-goal");
 
-  // Allow pressing Escape to cleanly exit Wide Reading Monograph Mode
+  // Capture-phase Escape + focus trap/restore for Wide Reading Monograph Mode.
+  // Keeps #root non-inert so floating ApprovalCenter overlays (z-index: 1300) stay clickable.
   useEffect(() => {
     if (!expanded) return;
+    const panel = expandedPanelRef.current;
+    const opener =
+      document.activeElement instanceof HTMLElement
+        ? document.activeElement
+        : null;
+
+    const getFocusables = () =>
+      panel
+        ? [...panel.querySelectorAll<HTMLElement>(EXPANDED_FOCUSABLE)].filter(
+            (el) =>
+              el.tabIndex >= 0 &&
+              !el.closest("[inert]") &&
+              (el.offsetParent !== null || el === document.activeElement),
+          )
+        : [];
+
+    if (panel && !panel.contains(document.activeElement)) {
+      const first = getFocusables()[0] ?? panel;
+      first.focus();
+    }
+
     const onKey = (ev: KeyboardEvent) => {
-      if (ev.key === "Escape" && !ev.defaultPrevented) {
+      if (ev.defaultPrevented) return;
+      if (ev.key === "Escape") {
+        // Yield to any dialog/popover opened on top of Wide Reading Mode
+        const topDialog = document.querySelector(
+          '[role="dialog"], [role="alertdialog"]',
+        );
+        if (topDialog && (!panel || !panel.contains(topDialog))) return;
         ev.preventDefault();
+        ev.stopPropagation();
         setExpanded(false);
+        return;
+      }
+      if (ev.key === "Tab" && panel) {
+        const active = document.activeElement as HTMLElement | null;
+        if (
+          active?.closest(
+            '.approval-dock, .approval-center, [role="dialog"], [role="alertdialog"]',
+          )
+        ) {
+          return;
+        }
+        const items = getFocusables();
+        if (items.length === 0) return;
+        const head = items[0]!;
+        const tail = items[items.length - 1]!;
+        if (!active || !items.includes(active)) {
+          ev.preventDefault();
+          (ev.shiftKey ? tail : head).focus();
+        } else if (ev.shiftKey && active === head) {
+          ev.preventDefault();
+          tail.focus();
+        } else if (!ev.shiftKey && active === tail) {
+          ev.preventDefault();
+          head.focus();
+        }
       }
     };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
+    window.addEventListener("keydown", onKey, true);
+    return () => {
+      window.removeEventListener("keydown", onKey, true);
+      if (opener?.isConnected) opener.focus();
+    };
   }, [expanded, setExpanded]);
+
+  const knowledgeRoute = report?.knowledgeRoute;
+  const channelA = useMemo(
+    () =>
+      Array.isArray(knowledgeRoute?.channelA) ? knowledgeRoute.channelA : [],
+    [knowledgeRoute],
+  );
+  const channelM = useMemo(
+    () =>
+      Array.isArray(knowledgeRoute?.channelM) ? knowledgeRoute.channelM : [],
+    [knowledgeRoute],
+  );
+  const channelB = useMemo(
+    () =>
+      Array.isArray(knowledgeRoute?.channelB) ? knowledgeRoute.channelB : [],
+    [knowledgeRoute],
+  );
+  const goal = report?.goal;
+  const goalConventions = Array.isArray(goal?.conventions)
+    ? goal.conventions
+    : [];
+  const goalKnowns = Array.isArray(goal?.knownConditions)
+    ? goal.knownConditions
+    : [];
+  const goalAssumptions = Array.isArray(goal?.assumptionsAndScope)
+    ? goal.assumptionsAndScope
+    : [];
+  const reportSteps = useMemo(
+    () => (Array.isArray(report?.steps) ? report.steps : []),
+    [report],
+  );
+  const summary = report?.summary;
+  const independentChecks = Array.isArray(summary?.independentChecks)
+    ? summary.independentChecks
+    : [];
+  const failedRoutes = Array.isArray(summary?.failedRoutes)
+    ? summary.failedRoutes
+    : [];
+  const openQuestions = Array.isArray(summary?.openQuestions)
+    ? summary.openQuestions
+    : [];
+  const finalAnswerBullets = Array.isArray(summary?.finalAnswerBullets)
+    ? summary.finalAnswerBullets
+    : [];
+  const followUps = Array.isArray(report?.followUps) ? report.followUps : [];
+  const uncheckedBlockIds = Array.isArray(report?.uncheckedBlockIds)
+    ? report.uncheckedBlockIds
+    : [];
 
   // Expanded view right-side inspector state (verbatim block + PDF page viewer)
   const [pickedBlockId, setPickedBlockId] = useState<string>();
-  const inspectedBlockId =
-    pickedBlockId ?? report?.knowledgeRoute.channelA[0]?.blockId;
+  const inspectedBlockId = pickedBlockId ?? channelA[0]?.blockId;
   const [inspectedBlock, setInspectedBlock] = useState<SciBlockRecord>();
   const [inspectedPdf, setInspectedPdf] = useState<{
     base64: string;
@@ -329,6 +531,48 @@ export function ReportPanel({
     title: string;
   }>();
   const [inspectError, setInspectError] = useState("");
+
+  // IntersectionObserver scroll-spy for Wide Mode Outline
+  useEffect(() => {
+    if (!expanded || !report || typeof IntersectionObserver === "undefined") {
+      return;
+    }
+    const root = expandedBodyRef.current;
+    if (!root) return;
+    const ids = [
+      "sec-goal",
+      "sec-kb",
+      ...reportSteps.map((_, idx) => `sec-step-${idx + 1}`),
+      "sec-audit",
+    ];
+    const elements = ids
+      .map((id) => root.querySelector<HTMLElement>(`#${CSS.escape(id)}`))
+      .filter((el): el is HTMLElement => Boolean(el));
+    if (elements.length === 0) return;
+
+    const visible = new Set<string>();
+    const observer = new IntersectionObserver(
+      (entries) => {
+        for (const entry of entries) {
+          const id = (entry.target as HTMLElement).id;
+          if (!id) continue;
+          if (entry.isIntersecting) visible.add(id);
+          else visible.delete(id);
+        }
+        const firstVisible = ids.find((id) => visible.has(id));
+        if (firstVisible) {
+          setActiveSectionId(firstVisible);
+        }
+      },
+      {
+        root,
+        rootMargin: "-8% 0px -65% 0px",
+        threshold: 0,
+      },
+    );
+    for (const el of elements) observer.observe(el);
+    return () => observer.disconnect();
+  }, [expanded, report, reportSteps]);
 
   useEffect(
     () =>
@@ -365,7 +609,7 @@ export function ReportPanel({
         if (!block || !block.block_id) return;
         setInspectedBlock(block);
         if (
-          block.relative_path &&
+          typeof block.relative_path === "string" &&
           block.relative_path.toLowerCase().endsWith(".pdf")
         ) {
           try {
@@ -407,6 +651,15 @@ export function ReportPanel({
     }
   };
 
+  const handleOpenRun = useCallback(
+    (runId: string) => {
+      if (!onOpenRun) return;
+      if (expanded) setExpanded(false);
+      onOpenRun(runId);
+    },
+    [expanded, onOpenRun, setExpanded],
+  );
+
   const showFailure = (what: string, reason: unknown) =>
     setNotice({
       text: `${what}${zh ? "：" : ": "}${describeFailure(reason, language)}`,
@@ -428,6 +681,7 @@ export function ReportPanel({
           projectId,
           report.reportId,
           theme,
+          language,
         );
         if (res.ok && res.path) {
           setNotice({
@@ -441,6 +695,7 @@ export function ReportPanel({
           projectId,
           reportId: report.reportId,
           defaultTheme: theme,
+          language,
         })) as { relativePath?: string; absolutePath?: string };
         setNotice({
           text: zh
@@ -464,6 +719,7 @@ export function ReportPanel({
         const res = await window.tsunami.exportReportPdf(
           projectId,
           report.reportId,
+          language,
         );
         if (res.ok && res.path) {
           setNotice({
@@ -483,7 +739,7 @@ export function ReportPanel({
   };
 
   const handlePromoteCard = async () => {
-    if (!projectId || !report?.summary.candidateMethodCard) return;
+    if (!projectId || !report?.summary?.candidateMethodCard) return;
     setExporting("card");
     setNotice(undefined);
     try {
@@ -513,36 +769,30 @@ export function ReportPanel({
     el?.scrollIntoView({ behavior: "smooth", block: "start" });
   };
 
-  const kbHits = useMemo(() => {
-    if (!report) return 0;
-    return (
-      (report.knowledgeRoute?.channelA?.length ?? 0) +
-      (report.knowledgeRoute?.channelM?.length ?? 0) +
-      (report.knowledgeRoute?.channelB?.length ?? 0)
-    );
-  }, [report]);
+  const kbHits = channelA.length + channelM.length + channelB.length;
 
   /** A method card of the report that is not in the knowledge base yet. */
-  const cardToStore =
-    report?.summary.candidateMethodCard && !report.summary.promotedCardId;
+  const cardToStore = summary?.candidateMethodCard && !summary?.promotedCardId;
 
   // Global sequential counters for equations and figures across steps
   const numberedSteps = useMemo(() => {
     if (!report) return [];
     let eqSeq = 0;
     let figSeq = 0;
-    return (report.steps ?? []).map((step) => ({
+    return reportSteps.map((step) => ({
       step,
-      equations: (step.equations ?? []).map((eq) => {
-        eqSeq += 1;
-        return { ...eq, resolvedLabel: eq.label?.trim() || `(${eqSeq})` };
-      }),
-      figures: (step.figures ?? []).map((fig) => {
+      equations: (Array.isArray(step?.equations) ? step.equations : []).map(
+        (eq) => {
+          eqSeq += 1;
+          return { ...eq, resolvedLabel: eq?.label?.trim() || `(${eqSeq})` };
+        },
+      ),
+      figures: (Array.isArray(step?.figures) ? step.figures : []).map((fig) => {
         figSeq += 1;
         return { figure: fig, index: figSeq };
       }),
     }));
-  }, [report]);
+  }, [report, reportSteps]);
 
   const reportContent = !report ? (
     <div className="sci-report-empty">
@@ -625,11 +875,11 @@ export function ReportPanel({
           <span>
             TECHNICAL DERIVATION &amp; SOLUTION REPORT · {report.reportId}
           </span>
-          {report.goal.conventions.length > 0 && (
+          {goalConventions.length > 0 && (
             <span>
               {zh ? "约定：" : "Conventions: "}
               <Tex
-                text={report.goal.conventions
+                text={goalConventions
                   .map((c) => `${c.name}=${c.value}`)
                   .join(" · ")}
               />
@@ -637,14 +887,12 @@ export function ReportPanel({
           )}
         </div>
         <h1 className="sci-doc-title">
-          <Tex text={report.title} />
+          <Tex text={report.title ?? ""} />
         </h1>
         <div className="sci-meta-bar">
           <span className="sci-meta-tag accent">
-            {zh ? "知识库" : "Library"} A(
-            {report.knowledgeRoute.channelA.length}) · M(
-            {report.knowledgeRoute.channelM.length}) · B(
-            {report.knowledgeRoute.channelB.length})
+            {zh ? "知识库" : "Library"} A({channelA.length}) · M(
+            {channelM.length}) · B({channelB.length})
           </span>
           <span
             className={`sci-meta-tag ${report.status === "completed" ? "ok" : report.status === "unfinished" || report.status === "failed" ? "warn" : "accent"}`}
@@ -653,8 +901,8 @@ export function ReportPanel({
           </span>
           <span className="sci-meta-tag">
             {zh
-              ? `${report.steps.length} 个步骤`
-              : `Steps: ${report.steps.length}`}
+              ? `${reportSteps.length} 个步骤`
+              : `Steps: ${reportSteps.length}`}
           </span>
           {report.mode === "review" && (
             <span className="sci-meta-tag warn">{zh ? "审稿" : "Review"}</span>
@@ -670,41 +918,35 @@ export function ReportPanel({
             {zh ? "问题目标、已知条件与符号约定" : "Problem Goal & Conventions"}
           </h2>
         </div>
-        <MarkdownMessage content={report.goal.question} language={language} />
-        {report.goal.targetExpression && (
-          <div className="sci-eq-block">
-            <div
-              className="sci-eq-math"
-              dangerouslySetInnerHTML={{
-                __html: renderLatexHtml(report.goal.targetExpression, true),
-              }}
-            />
-            <span className="sci-eq-num">Target</span>
-          </div>
+        <MarkdownMessage content={goal?.question ?? ""} language={language} />
+        {goal?.targetExpression && (
+          <EquationBlock
+            latex={goal.targetExpression}
+            label="Target"
+            language={language}
+          />
         )}
-        {(report.goal.knownConditions.length > 0 ||
-          report.goal.conventions.length > 0 ||
-          report.goal.assumptionsAndScope.length > 0) && (
+        {(goalKnowns.length > 0 ||
+          goalConventions.length > 0 ||
+          goalAssumptions.length > 0) && (
           <table className="sci-field-table">
             <tbody>
-              {report.goal.knownConditions.length > 0 && (
+              {goalKnowns.length > 0 && (
                 <tr>
                   <td>{zh ? "已知条件" : "Knowns"}</td>
                   <td>
                     <MarkdownMessage
-                      content={report.goal.knownConditions
-                        .map(formatConditionText)
-                        .join("；")}
+                      content={goalKnowns.map(formatConditionText).join("；")}
                       language={language}
                     />
                   </td>
                 </tr>
               )}
-              {report.goal.conventions.length > 0 && (
+              {goalConventions.length > 0 && (
                 <tr>
                   <td>{zh ? "单位与符号约定" : "Conventions"}</td>
                   <td>
-                    {report.goal.conventions.map((c, idx) => (
+                    {goalConventions.map((c, idx) => (
                       <span
                         key={`${c.name}-${idx}`}
                         style={{ marginRight: 10 }}
@@ -718,12 +960,12 @@ export function ReportPanel({
                   </td>
                 </tr>
               )}
-              {report.goal.assumptionsAndScope.length > 0 && (
+              {goalAssumptions.length > 0 && (
                 <tr>
                   <td>{zh ? "适用范围与假设" : "Assumptions"}</td>
                   <td>
                     <MarkdownMessage
-                      content={report.goal.assumptionsAndScope
+                      content={goalAssumptions
                         .map(formatConditionText)
                         .join("；")}
                       language={language}
@@ -747,11 +989,11 @@ export function ReportPanel({
           </h2>
           <span
             className="mono"
-            style={{ fontSize: 10, color: "var(--muted)" }}
+            style={{ fontSize: 10.5, color: "var(--muted)" }}
           >
-            {routeStatusLabel(report.knowledgeRoute.status, zh)}
-            {typeof report.knowledgeRoute.durationMs === "number"
-              ? ` · ${report.knowledgeRoute.durationMs}ms`
+            {routeStatusLabel(knowledgeRoute?.status ?? "empty", zh)}
+            {typeof knowledgeRoute?.durationMs === "number"
+              ? ` · ${knowledgeRoute.durationMs}ms`
               : ""}
           </span>
         </div>
@@ -771,33 +1013,37 @@ export function ReportPanel({
                 </tr>
               </thead>
               <tbody>
-                {(report.knowledgeRoute?.channelA ?? []).map((a) => (
-                  <tr key={`a-${a.blockId}`}>
-                    <td className="sci-kb-ch">Channel A</td>
-                    <td className="mono sci-kb-src" title={a.documentId}>
-                      {a.documentId}
-                    </td>
-                    <td className="sci-cell-prose">
-                      <strong>
-                        <Tex text={a.title} />
-                      </strong>{" "}
-                      — {a.excerpt}
-                      {sourceConventions(a.conventions, zh)}
-                    </td>
-                    <td>
-                      <button
-                        type="button"
-                        className="sci-anchor-link"
-                        onClick={() => handleAnchorClick(a.blockId)}
-                      >
-                        {a.page
-                          ? `p.${a.page} ↗`
-                          : `${a.blockId.slice(0, 6)} ↗`}
-                      </button>
-                    </td>
-                  </tr>
-                ))}
-                {(report.knowledgeRoute?.channelM ?? []).map((m, idx) => (
+                {channelA.map((a, idx) => {
+                  const blockId = String(a?.blockId ?? "");
+                  return (
+                    <tr key={`a-${blockId || idx}`}>
+                      <td className="sci-kb-ch">Channel A</td>
+                      <td className="mono sci-kb-src" title={a.documentId}>
+                        {a.documentId}
+                      </td>
+                      <td className="sci-cell-prose">
+                        <strong>
+                          <Tex text={a.title} />
+                        </strong>{" "}
+                        — {a.excerpt}
+                        {sourceConventions(a.conventions, zh)}
+                      </td>
+                      <td>
+                        <button
+                          type="button"
+                          className="sci-anchor-link"
+                          disabled={!blockId}
+                          onClick={() => handleAnchorClick(blockId)}
+                        >
+                          {a.page
+                            ? `p.${a.page} ↗`
+                            : `${blockId.slice(0, 6)} ↗`}
+                        </button>
+                      </td>
+                    </tr>
+                  );
+                })}
+                {channelM.map((m, idx) => (
                   <tr key={`m-${m.cardId ?? m.blockId ?? idx}`}>
                     <td className="sci-kb-ch">Channel M</td>
                     <td
@@ -828,8 +1074,8 @@ export function ReportPanel({
                     </td>
                   </tr>
                 ))}
-                {(report.knowledgeRoute?.channelB ?? []).map((b) => (
-                  <tr key={`b-${b.cardId}`}>
+                {channelB.map((b, idx) => (
+                  <tr key={`b-${b.cardId || idx}`}>
                     <td className="sci-kb-ch">Channel B</td>
                     <td className="mono sci-kb-src" title={b.cardId}>
                       {b.cardId}
@@ -864,8 +1110,8 @@ export function ReportPanel({
             </table>
           </div>
         ) : (
-          <div style={{ fontSize: 11.8, color: "var(--muted)" }}>
-            {emptyRouteText(report.knowledgeRoute, zh)}
+          <div style={{ fontSize: 12, color: "var(--muted)" }}>
+            {emptyRouteText(knowledgeRoute ?? { status: "empty" }, zh)}
           </div>
         )}
       </section>
@@ -914,18 +1160,35 @@ export function ReportPanel({
                   >
                     {derivationStatusLabel(step.derivationStatus, zh)}
                   </span>
-                  {(step.runIds ?? []).map((rid) => {
-                    const status = citedRunStatus(step, rid);
-                    return (
-                      <span
-                        key={rid}
-                        className={`sci-meta-tag ${status === "success" ? "accent" : "warn"}`}
-                      >
-                        {zh ? "计算" : "Run"}{" "}
-                        {citedRunLabel(rid.slice(-12), status, zh)}
-                      </span>
-                    );
-                  })}
+                  {(Array.isArray(step.runIds) ? step.runIds : []).map(
+                    (rid) => {
+                      const safeRid = String(rid ?? "");
+                      const status = citedRunStatus(step, safeRid);
+                      const label = `${zh ? "计算" : "Run"} ${citedRunLabel(safeRid.slice(-12), status, zh)}`;
+                      return onOpenRun && safeRid ? (
+                        <button
+                          key={safeRid}
+                          type="button"
+                          className={`sci-meta-tag sci-run-link ${status === "success" ? "accent" : "warn"}`}
+                          onClick={() => handleOpenRun(safeRid)}
+                          title={
+                            zh
+                              ? "在计算与绘图面板中查看此留档"
+                              : "Open run in Compute & Plot"
+                          }
+                        >
+                          {label}
+                        </button>
+                      ) : (
+                        <span
+                          key={safeRid}
+                          className={`sci-meta-tag ${status === "success" ? "accent" : "warn"}`}
+                        >
+                          {label}
+                        </span>
+                      );
+                    },
+                  )}
                 </div>
               </div>
 
@@ -938,17 +1201,11 @@ export function ReportPanel({
 
               {equations.map((eq, eIdx) => (
                 <Fragment key={`${step.stepId}-eq-${eIdx}`}>
-                  <div className="sci-eq-block">
-                    <div
-                      className="sci-eq-math"
-                      dangerouslySetInnerHTML={{
-                        __html: renderLatexHtml(eq.latex, true),
-                      }}
-                    />
-                    <span className="sci-eq-num">
-                      <Tex text={eq.resolvedLabel} />
-                    </span>
-                  </div>
+                  <EquationBlock
+                    latex={eq.latex}
+                    label={<Tex text={eq.resolvedLabel} />}
+                    language={language}
+                  />
                   {eq.note?.trim() && (
                     <div className="sci-eq-note">
                       <Tex text={eq.note} />
@@ -1043,70 +1300,84 @@ export function ReportPanel({
                       </td>
                     </tr>
                   )}
-                  {step.sourceBlockIds && step.sourceBlockIds.length > 0 && (
-                    <tr>
-                      <td>{zh ? "原文锚点" : "Source Anchors"}</td>
-                      <td>
-                        {step.sourceBlockIds.map((bid) => (
-                          <button
-                            key={bid}
-                            type="button"
-                            className="sci-anchor-link"
-                            style={{ marginRight: 8 }}
-                            onClick={() => handleAnchorClick(bid)}
-                          >
-                            {bid.slice(0, 12)}
-                            {report.uncheckedBlockIds?.includes(bid) &&
-                              (zh ? "（未核对）" : " (unchecked)")}{" "}
-                            ↗
-                          </button>
-                        ))}
-                      </td>
-                    </tr>
-                  )}
+                  {Array.isArray(step.sourceBlockIds) &&
+                    step.sourceBlockIds.length > 0 && (
+                      <tr>
+                        <td>{zh ? "原文锚点" : "Source Anchors"}</td>
+                        <td>
+                          {step.sourceBlockIds.map((bid) => {
+                            const safeBid = String(bid ?? "");
+                            return (
+                              <button
+                                key={safeBid}
+                                type="button"
+                                className="sci-anchor-link"
+                                style={{ marginRight: 8 }}
+                                onClick={() => handleAnchorClick(safeBid)}
+                              >
+                                {safeBid.slice(0, 12)}
+                                {uncheckedBlockIds.includes(safeBid) &&
+                                  (zh ? "（未核对）" : " (unchecked)")}{" "}
+                                ↗
+                              </button>
+                            );
+                          })}
+                        </td>
+                      </tr>
+                    )}
                 </tbody>
               </table>
 
-              {(step.tables ?? []).map((tbl, tIdx) => (
-                <div
-                  key={`${step.stepId}-tbl-${tIdx}`}
-                  style={{ marginTop: 9 }}
-                >
-                  <div
-                    style={{
-                      fontSize: 11.5,
-                      fontWeight: 700,
-                      marginBottom: 4,
-                    }}
-                  >
-                    <Tex text={tbl.title} />
-                  </div>
-                  <div className="sci-table-scroll">
-                    <table className="sci-data-table">
-                      <thead>
-                        <tr>
-                          {tbl.headers.map((h, hi) => (
-                            <th key={hi}>
-                              <Tex text={h} />
-                            </th>
-                          ))}
-                        </tr>
-                      </thead>
-                      <tbody>
-                        {tbl.rows.map((row, ri) => (
-                          <tr key={ri}>
-                            {row.map((cell, ci) => (
-                              <td key={ci} className="mono">
-                                <Tex text={cell} />
-                              </td>
+              {(Array.isArray(step.tables) ? step.tables : []).map(
+                (tbl, tIdx) => {
+                  const headers = Array.isArray(tbl?.headers)
+                    ? tbl.headers
+                    : [];
+                  const rows = Array.isArray(tbl?.rows) ? tbl.rows : [];
+                  return (
+                    <div
+                      key={`${step.stepId}-tbl-${tIdx}`}
+                      style={{ marginTop: 9 }}
+                    >
+                      <div
+                        style={{
+                          fontSize: 12,
+                          fontWeight: 700,
+                          marginBottom: 4,
+                        }}
+                      >
+                        <Tex text={tbl?.title ?? ""} />
+                      </div>
+                      <div className="sci-table-scroll">
+                        <table className="sci-data-table">
+                          <thead>
+                            <tr>
+                              {headers.map((h, hi) => (
+                                <th key={hi}>
+                                  <Tex text={h} />
+                                </th>
+                              ))}
+                            </tr>
+                          </thead>
+                          <tbody>
+                            {rows.map((row, ri) => (
+                              <tr key={ri}>
+                                {(Array.isArray(row) ? row : []).map(
+                                  (cell, ci) => (
+                                    <td key={ci} className="mono">
+                                      <Tex text={cell} />
+                                    </td>
+                                  ),
+                                )}
+                              </tr>
                             ))}
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
-                  </div>
-                </div>
-              ))}
+                          </tbody>
+                        </table>
+                      </div>
+                    </div>
+                  );
+                },
+              )}
 
               {figures.map(({ figure, index }) => (
                 <FigureBlock
@@ -1117,18 +1388,33 @@ export function ReportPanel({
                   reportId={report.reportId}
                   language={language}
                   request={request}
+                  onOpenRun={onOpenRun ? handleOpenRun : undefined}
                 />
               ))}
 
-              {(step.hydratedRuns ?? [])
-                .filter((r) => r.code || r.stdout || r.error)
+              {(Array.isArray(step.hydratedRuns) ? step.hydratedRuns : [])
+                .filter((r) => r && (r.code || r.stdout || r.error))
                 .map((run) => (
                   <details key={run.runId} className="sci-run-details">
                     <summary>
                       <span>
                         {zh ? "计算记录" : "Run"} ·{" "}
-                        <code className="mono">{run.runId}</code> (
-                        {runStatusLabel(run.status, zh)})
+                        {onOpenRun ? (
+                          <button
+                            type="button"
+                            className="sci-anchor-link mono"
+                            onClick={(e) => {
+                              e.preventDefault();
+                              e.stopPropagation();
+                              handleOpenRun(run.runId);
+                            }}
+                          >
+                            {run.runId}
+                          </button>
+                        ) : (
+                          <code className="mono">{run.runId}</code>
+                        )}{" "}
+                        ({runStatusLabel(run.status, zh)})
                       </span>
                       {run.code && (
                         <button
@@ -1138,10 +1424,22 @@ export function ReportPanel({
                             e.preventDefault();
                             e.stopPropagation();
                             void navigator.clipboard?.writeText(run.code ?? "");
+                            setCopiedRunId(run.runId);
+                            window.clearTimeout(copyRunTimerRef.current);
+                            copyRunTimerRef.current = window.setTimeout(
+                              () => setCopiedRunId(null),
+                              1500,
+                            );
                           }}
                         >
                           <AppIcon name="copy" size={11} />
-                          {zh ? "复制" : "Copy"}
+                          {copiedRunId === run.runId
+                            ? zh
+                              ? "已复制 ✓"
+                              : "Copied ✓"
+                            : zh
+                              ? "复制"
+                              : "Copy"}
                         </button>
                       )}
                     </summary>
@@ -1178,7 +1476,7 @@ export function ReportPanel({
           </h2>
         </div>
 
-        {report.summary.independentChecks.length > 0 && (
+        {independentChecks.length > 0 && (
           <div className="sci-table-scroll" style={{ marginBottom: 10 }}>
             <table className="sci-data-table">
               <thead>
@@ -1189,7 +1487,7 @@ export function ReportPanel({
                 </tr>
               </thead>
               <tbody>
-                {report.summary.independentChecks.map((chk, idx) => (
+                {independentChecks.map((chk, idx) => (
                   <tr key={idx}>
                     <td className="sci-cell-name">
                       <strong>
@@ -1205,14 +1503,29 @@ export function ReportPanel({
                     </td>
                     <td className="sci-cell-prose">
                       <Tex text={chk.detail} />
-                      {chk.runId && (
-                        <code
-                          className="mono"
-                          style={{ marginLeft: 6, color: "var(--muted)" }}
-                        >
-                          [{citedRunLabel(chk.runId, chk.runStatus, zh)}]
-                        </code>
-                      )}
+                      {chk.runId &&
+                        (onOpenRun ? (
+                          <button
+                            type="button"
+                            className="sci-anchor-link mono"
+                            style={{ marginLeft: 6 }}
+                            onClick={() => handleOpenRun(chk.runId!)}
+                            title={
+                              zh
+                                ? "在计算与绘图面板中查看此留档"
+                                : "Open run in Compute & Plot"
+                            }
+                          >
+                            [{citedRunLabel(chk.runId, chk.runStatus, zh)}]
+                          </button>
+                        ) : (
+                          <code
+                            className="mono"
+                            style={{ marginLeft: 6, color: "var(--muted)" }}
+                          >
+                            [{citedRunLabel(chk.runId, chk.runStatus, zh)}]
+                          </code>
+                        ))}
                     </td>
                   </tr>
                 ))}
@@ -1226,16 +1539,15 @@ export function ReportPanel({
             <div className="sci-box-kicker" style={{ color: "var(--warning)" }}>
               {reportHeading("failedRoutes", zh)}
             </div>
-            {report.summary.failedRoutes.length > 0 ||
-            report.summary.openQuestions.length > 0 ? (
+            {failedRoutes.length > 0 || openQuestions.length > 0 ? (
               <ul style={{ paddingLeft: 16, margin: 0 }}>
-                {report.summary.failedRoutes.map((f, i) => (
+                {failedRoutes.map((f, i) => (
                   <li key={`f-${i}`}>
                     <strong>{zh ? "已排除路线：" : "Excluded: "}</strong>
                     <Tex text={f} />
                   </li>
                 ))}
-                {report.summary.openQuestions.map((q, i) => (
+                {openQuestions.map((q, i) => (
                   <li key={`q-${i}`}>
                     <strong>{zh ? "适用限制/疑点：" : "Limitation: "}</strong>
                     <Tex text={q} />
@@ -1258,23 +1570,17 @@ export function ReportPanel({
             >
               {reportHeading("answer", zh)}
             </div>
-            {report.summary.finalFormulaLatex && (
-              <div className="sci-eq-block" style={{ margin: "6px 0 8px" }}>
-                <div
-                  className="sci-eq-math"
-                  dangerouslySetInnerHTML={{
-                    __html: renderLatexHtml(
-                      report.summary.finalFormulaLatex,
-                      true,
-                    ),
-                  }}
-                />
-                <span className="sci-eq-num">Result</span>
-              </div>
+            {summary?.finalFormulaLatex && (
+              <EquationBlock
+                latex={summary.finalFormulaLatex}
+                label="Result"
+                language={language}
+                style={{ margin: "6px 0 8px" }}
+              />
             )}
-            {report.summary.finalAnswerBullets.length > 0 ? (
+            {finalAnswerBullets.length > 0 ? (
               <ul style={{ paddingLeft: 16, margin: 0 }}>
-                {report.summary.finalAnswerBullets.map((b, i) => (
+                {finalAnswerBullets.map((b, i) => (
                   <li key={i}>
                     <MarkdownMessage content={b} language={language} />
                   </li>
@@ -1282,7 +1588,7 @@ export function ReportPanel({
               </ul>
             ) : (
               <span style={{ color: "var(--muted)" }}>
-                {report.steps.length === 0
+                {reportSteps.length === 0
                   ? zh
                     ? "还没有解答。"
                     : "No answer yet."
@@ -1294,7 +1600,7 @@ export function ReportPanel({
           </div>
         </div>
 
-        {(report.followUps ?? []).map((followUp, index) => (
+        {followUps.map((followUp, index) => (
           <div key={`follow-up-${index}`} style={{ marginTop: 10 }}>
             <strong>{zh ? "追问" : "Follow-up"}</strong>
             <MarkdownMessage content={followUp.question} language={language} />
@@ -1310,7 +1616,7 @@ export function ReportPanel({
           </div>
         ))}
 
-        {report.summary.candidateMethodCard && (
+        {summary?.candidateMethodCard && (
           <div className="sci-mc-panel" id="sec-methodcard">
             <div className="sci-mc-head">
               <div
@@ -1322,10 +1628,9 @@ export function ReportPanel({
                   zh,
                 )}
               </div>
-              {report.summary.promotedCardId ? (
+              {summary.promotedCardId ? (
                 <span className="sci-meta-tag ok">
-                  {zh ? "已写入知识库" : "PROMOTED"} ·{" "}
-                  {report.summary.promotedCardId}
+                  {zh ? "已写入知识库" : "PROMOTED"} · {summary.promotedCardId}
                 </span>
               ) : (
                 <button
@@ -1347,21 +1652,19 @@ export function ReportPanel({
             </div>
             <div>
               <strong>{methodFieldLabel("mathematicalForm", zh)}</strong>{" "}
-              <Tex text={report.summary.candidateMethodCard.mathematicalForm} />
+              <Tex text={summary.candidateMethodCard.mathematicalForm} />
             </div>
             <div>
               <strong>{methodFieldLabel("coreObstacle", zh)}</strong>{" "}
-              <Tex text={report.summary.candidateMethodCard.coreObstacle} />
+              <Tex text={summary.candidateMethodCard.coreObstacle} />
             </div>
             <div>
               <strong>{methodFieldLabel("transformationEffect", zh)}</strong>{" "}
-              <Tex
-                text={report.summary.candidateMethodCard.transformationEffect}
-              />
+              <Tex text={summary.candidateMethodCard.transformationEffect} />
             </div>
             <div>
               <strong>{methodFieldLabel("validityRegime", zh)}</strong>{" "}
-              <Tex text={report.summary.candidateMethodCard.validityRegime} />
+              <Tex text={summary.candidateMethodCard.validityRegime} />
             </div>
           </div>
         )}
@@ -1369,9 +1672,11 @@ export function ReportPanel({
     </>
   );
 
-  const listed = reports.data ?? [];
+  const listed = Array.isArray(reports.data) ? reports.data : [];
   const panelElement = (
     <div
+      ref={expanded ? expandedPanelRef : undefined}
+      tabIndex={expanded ? -1 : undefined}
       className={`sci-report-panel${expanded ? " is-expanded" : ""}`}
       data-testid="sci-report-panel"
     >
@@ -1490,7 +1795,9 @@ export function ReportPanel({
       {expanded && report ? (
         <div className="sci-report-expanded-grid">
           <aside className="sci-report-toc">
-            <div className="sci-report-toc-head">Outline · 推导目录</div>
+            <div className="sci-report-toc-head">
+              {zh ? "推导目录" : "Outline"}
+            </div>
             <button
               type="button"
               className={`sci-report-toc-btn${activeSectionId === "sec-goal" ? " active" : ""}`}
@@ -1506,27 +1813,31 @@ export function ReportPanel({
               <span>§ 1 {zh ? "三通道检索路由" : "3-Channel Route"}</span>
               <span className="sci-report-toc-st">{kbHits}</span>
             </button>
-            {report.steps.map((s, idx) => (
-              <button
-                key={s.stepId}
-                type="button"
-                className={`sci-report-toc-btn${activeSectionId === `sec-step-${idx + 1}` ? " active" : ""}`}
-                onClick={() => scrollToSection(`sec-step-${idx + 1}`)}
-              >
-                <span
-                  style={{
-                    overflow: "hidden",
-                    textOverflow: "ellipsis",
-                    whiteSpace: "nowrap",
-                  }}
+            {reportSteps.map((s, idx) => {
+              const stepLabel = s.title?.trim() || s.stepId;
+              return (
+                <button
+                  key={s.stepId}
+                  type="button"
+                  className={`sci-report-toc-btn${activeSectionId === `sec-step-${idx + 1}` ? " active" : ""}`}
+                  onClick={() => scrollToSection(`sec-step-${idx + 1}`)}
+                  title={stepLabel}
                 >
-                  § 2.{idx + 1} {s.stepId}
-                </span>
-                <span className="sci-report-toc-st">
-                  {derivationStatusLabel(s.derivationStatus, zh)}
-                </span>
-              </button>
-            ))}
+                  <span
+                    style={{
+                      overflow: "hidden",
+                      textOverflow: "ellipsis",
+                      whiteSpace: "nowrap",
+                    }}
+                  >
+                    § 2.{idx + 1} <Tex text={stepLabel} />
+                  </span>
+                  <span className="sci-report-toc-st">
+                    {derivationStatusLabel(s.derivationStatus, zh)}
+                  </span>
+                </button>
+              );
+            })}
             <button
               type="button"
               className={`sci-report-toc-btn${activeSectionId === "sec-audit" ? " active" : ""}`}
@@ -1561,7 +1872,9 @@ export function ReportPanel({
             )}
           </aside>
 
-          <main className="sci-report-body">{reportContent}</main>
+          <main ref={expandedBodyRef} className="sci-report-body">
+            {reportContent}
+          </main>
 
           <aside className="sci-report-inspector">
             <div className="sci-insp-card">
@@ -1583,16 +1896,18 @@ export function ReportPanel({
                   base64={inspectedPdf.base64}
                   initialPage={inspectedPdf.page}
                   title={inspectedPdf.title}
-                  highlightSnippet={inspectedBlock?.text.slice(0, 90)}
+                  highlightSnippet={(inspectedBlock?.text ?? "").slice(0, 90)}
                   language={language}
                 />
               ) : inspectedBlock ? (
                 <>
-                  <div className="sci-insp-excerpt">{inspectedBlock.text}</div>
+                  <div className="sci-insp-excerpt">
+                    {inspectedBlock.text ?? ""}
+                  </div>
                   <div
                     className="mono"
                     style={{
-                      fontSize: 10,
+                      fontSize: 10.5,
                       color: "var(--muted)",
                       marginTop: 6,
                       display: "flex",
@@ -1600,11 +1915,11 @@ export function ReportPanel({
                     }}
                   >
                     <span>{inspectedBlock.document_id}</span>
-                    <span>{inspectedBlock.block_id.slice(0, 12)}</span>
+                    <span>{(inspectedBlock.block_id ?? "").slice(0, 12)}</span>
                   </div>
                 </>
               ) : inspectError ? null : (
-                <div style={{ fontSize: 11.5, color: "var(--muted)" }}>
+                <div style={{ fontSize: 12, color: "var(--muted)" }}>
                   {zh
                     ? "点击报告 § 1 或推导步骤中的任意文献锚点，在此同步查看原文与 PDF 页面。"
                     : "Select any source anchor in the report to inspect its verbatim text and PDF page."}
@@ -1612,24 +1927,22 @@ export function ReportPanel({
               )}
             </div>
 
-            {report.knowledgeRoute.channelB.length > 0 && (
+            {channelB.length > 0 && (
               <div className="sci-insp-card">
                 <div className="sci-insp-head">
                   <span>
                     {zh ? "四元方法卡 · Channel B" : "MethodCards · Ch. B"}
                   </span>
-                  <span className="sci-meta-tag">
-                    {report.knowledgeRoute.channelB.length}
-                  </span>
+                  <span className="sci-meta-tag">{channelB.length}</span>
                 </div>
-                {report.knowledgeRoute.channelB.map((card) => (
+                {channelB.map((card) => (
                   <div
                     key={card.cardId}
                     style={{
                       marginBottom: 8,
                       paddingBottom: 8,
                       borderBottom: "1px solid var(--line)",
-                      fontSize: 11.2,
+                      fontSize: 12,
                     }}
                   >
                     <div style={{ fontWeight: 700, marginBottom: 3 }}>

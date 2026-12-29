@@ -39,10 +39,25 @@ export function ContextMenu({
   label?: string;
 }) {
   const ref = useRef<HTMLDivElement>(null);
+  const previousFocusRef = useRef<HTMLElement | null>(null);
   const [pos, setPos] = useState({ left: x, top: y });
   const [flipSub, setFlipSub] = useState(false);
   const [active, setActive] = useState(-1);
   const [openSub, setOpenSub] = useState<number | null>(null);
+  const [subActive, setSubActive] = useState(-1);
+
+  useEffect(() => {
+    previousFocusRef.current =
+      document.activeElement instanceof HTMLElement
+        ? document.activeElement
+        : null;
+    return () => {
+      const prev = previousFocusRef.current;
+      if (prev?.isConnected) {
+        prev.focus();
+      }
+    };
+  }, []);
 
   useLayoutEffect(() => {
     const el = ref.current;
@@ -84,6 +99,23 @@ export function ContextMenu({
     item.onSelect();
   };
 
+  const openSubmenuAt = (index: number, selectFirst = false) => {
+    setOpenSub(index);
+    if (!selectFirst) {
+      setSubActive(-1);
+      return;
+    }
+    const entry = items[index];
+    if (entry && isAction(entry) && entry.submenu) {
+      const firstIndex = entry.submenu.findIndex(
+        (subItem) => isAction(subItem) && !subItem.disabled,
+      );
+      setSubActive(firstIndex);
+    } else {
+      setSubActive(-1);
+    }
+  };
+
   const onKeyDown = (e: React.KeyboardEvent) => {
     const actions = items
       .map((item, index) => ({ item, index }))
@@ -91,19 +123,55 @@ export function ContextMenu({
         (entry): entry is { item: ActionItem; index: number } =>
           isAction(entry.item) && !entry.item.disabled,
       );
+    const openSubOwner = openSub !== null ? items[openSub] : undefined;
+    const subItems =
+      openSubOwner && isAction(openSubOwner) ? openSubOwner.submenu : undefined;
+    const subActions = (subItems ?? [])
+      .map((item, index) => ({ item, index }))
+      .filter(
+        (entry): entry is { item: ActionItem; index: number } =>
+          isAction(entry.item) && !entry.item.disabled,
+      );
+
     if (e.key === "Escape") {
       e.preventDefault();
-      if (openSub !== null) setOpenSub(null);
-      else onClose();
+      e.stopPropagation();
+      if (openSub !== null) {
+        setOpenSub(null);
+        setSubActive(-1);
+      } else {
+        onClose();
+      }
       return;
     }
     if (e.key === "ArrowDown" || e.key === "ArrowUp") {
       e.preventDefault();
-      const at = actions.findIndex((entry) => entry.index === active);
       const step = e.key === "ArrowDown" ? 1 : -1;
-      const next = actions[(at + step + actions.length) % actions.length];
+      if (openSub !== null && subActions.length > 0) {
+        const at = subActions.findIndex((entry) => entry.index === subActive);
+        const nextIndex =
+          at < 0
+            ? step > 0
+              ? 0
+              : subActions.length - 1
+            : (at + step + subActions.length) % subActions.length;
+        const next = subActions[nextIndex];
+        if (next) setSubActive(next.index);
+        return;
+      }
+      if (actions.length === 0) return;
+      const at = actions.findIndex((entry) => entry.index === active);
+      const next =
+        actions[
+          at < 0
+            ? step > 0
+              ? 0
+              : actions.length - 1
+            : (at + step + actions.length) % actions.length
+        ];
       if (next) setActive(next.index);
       setOpenSub(null);
+      setSubActive(-1);
       return;
     }
     const current = items[active];
@@ -114,26 +182,34 @@ export function ContextMenu({
       current.submenu
     ) {
       e.preventDefault();
-      setOpenSub(active);
+      openSubmenuAt(active, true);
       return;
     }
-    if (e.key === "ArrowLeft") {
-      setOpenSub(null);
-      return;
-    }
-    if (e.key === "Enter" && current && isAction(current)) {
+    if (e.key === "ArrowLeft" && openSub !== null) {
       e.preventDefault();
-      if (current.submenu) setOpenSub(active);
-      else run(current);
+      setOpenSub(null);
+      setSubActive(-1);
       return;
+    }
+    if (e.key === "Enter") {
+      if (openSub !== null && subItems && subActive >= 0) {
+        const currentSub = subItems[subActive];
+        if (currentSub && isAction(currentSub)) {
+          e.preventDefault();
+          run(currentSub);
+          return;
+        }
+      }
+      if (current && isAction(current)) {
+        e.preventDefault();
+        if (current.submenu) openSubmenuAt(active, true);
+        else run(current);
+        return;
+      }
     }
     // Shortcuts: search the open submenu first, then the top level.
     const key = e.key.toUpperCase();
-    const sub = openSub !== null ? items[openSub] : undefined;
-    const pools: ContextMenuItem[][] = [
-      ...(sub && isAction(sub) && sub.submenu ? [sub.submenu] : []),
-      items,
-    ];
+    const pools: ContextMenuItem[][] = [...(subItems ? [subItems] : []), items];
     for (const pool of pools) {
       const hit = pool.find(
         (item): item is ActionItem =>
@@ -164,11 +240,14 @@ export function ContextMenu({
         items={items}
         active={active}
         openSub={openSub}
+        subActive={subActive}
         flipSub={flipSub}
         onHover={(index, hasSub) => {
           setActive(index);
           setOpenSub(hasSub ? index : null);
+          setSubActive(-1);
         }}
+        onHoverSub={setSubActive}
         onRun={run}
       />
     </div>
@@ -183,15 +262,19 @@ function MenuList({
   items,
   active,
   openSub,
+  subActive,
   flipSub,
   onHover,
+  onHoverSub,
   onRun,
 }: {
   items: ContextMenuItem[];
   active: number;
   openSub: number | null;
+  subActive: number;
   flipSub: boolean;
   onHover: (index: number, hasSub: boolean) => void;
+  onHoverSub: (index: number) => void;
   onRun: (item: ActionItem) => void;
 }) {
   return (
@@ -235,7 +318,8 @@ function MenuList({
                       type="button"
                       role="menuitem"
                       disabled={subItem.disabled}
-                      className={`ctx-item${subItem.danger ? " danger" : ""}`}
+                      className={`ctx-item${subItem.danger ? " danger" : ""}${subActive === subIndex ? " active" : ""}`}
+                      onMouseEnter={() => onHoverSub(subIndex)}
                       onClick={() => onRun(subItem)}
                     >
                       <span className="ctx-label">{subItem.label}</span>

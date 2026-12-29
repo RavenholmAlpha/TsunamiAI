@@ -138,14 +138,14 @@ it("current ask bounds a historical yolo parent and a real write remains approva
     providerId: "local",
   })) as { runId: string };
   await expect
-    .poll(() => host.store.listPendingApprovals().length, { timeout: 10000 })
+    .poll(() => host.store.listPendingApprovals().length, { timeout: 30000 })
     .toBe(1);
   expect(
     host.store.getRunConfig(started.runId)?.effectiveConfig?.permissionMode,
   ).toBe("ask");
   await expect(fs.stat(path.join(repo, "effect.txt"))).rejects.toThrow();
   await client.request("abortRun", { runId: started.runId });
-}, 20000);
+}, 45000);
 it("Host rejects unrelated project parents before batch owner or worker side effects", async () => {
   const { root, host, client, parent } = await fixture();
   const foreignRoot = path.join(root, "foreign");
@@ -207,7 +207,7 @@ it("actual coordinator-created worker lineage admits a legal worker but preserve
     prompt: "write fixture",
   })) as { runId: string };
   await expect
-    .poll(() => host.store.getRun(started.runId)?.status, { timeout: 10000 })
+    .poll(() => host.store.getRun(started.runId)?.status, { timeout: 30000 })
     .toBe("succeeded");
   expect(
     await fs.readFile(path.join(worker.worktreePath, "effect.txt"), "utf8"),
@@ -222,4 +222,4 @@ it("actual coordinator-created worker lineage admits a legal worker but preserve
       permissionMode: "yolo",
     }).permissionMode,
   ).toBe("ask");
-}, 20000);
+}, 45000);

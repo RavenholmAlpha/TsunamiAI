@@ -21,9 +21,62 @@ interface ShellRule {
   id: string;
   pattern: RegExp;
   reason: string;
+  /** When true, evaluate against raw command text (including inside quotes). */
+  raw?: boolean;
 }
 
+/**
+ * Strip single- and double-quoted string bodies into empty placeholders (`''` / `""`)
+ * so comparisons like `python -c "assert x > 0"` do not trigger unquoted shell
+ * redirection false positives, while keeping argument token positions intact
+ * (e.g. `git -C "my dir" reset --hard` -> `git -C "" reset --hard`).
+ */
+export function stripShellQuotedStrings(command: string): string {
+  let out = "";
+  let i = 0;
+  while (i < command.length) {
+    const ch = command[i]!;
+    if (ch === "'" || ch === '"') {
+      const quote = ch;
+      out += quote;
+      i += 1;
+      while (i < command.length) {
+        const cur = command[i]!;
+        if (
+          quote === '"' &&
+          (cur === "\\" || cur === "`") &&
+          i + 1 < command.length
+        ) {
+          i += 2;
+          continue;
+        }
+        if (cur === quote) {
+          i += 1;
+          break;
+        }
+        i += 1;
+      }
+      out += quote;
+      continue;
+    }
+    out += ch;
+    i += 1;
+  }
+  return out;
+}
+
+const NESTED_SHELL_RE =
+  /\b(?:sh|bash|zsh|dash|ksh|pwsh|powershell|cmd)(?:\.exe)?\s+(?:-[a-zA-Z]*c\b|-Command\b|-c\b|\/[cCkK]\b)/i;
+
 const SHARED_MUTATING_SHELL_RULES: readonly ShellRule[] = [
+  {
+    id: "encoded_powershell",
+    pattern:
+      /\b(?:pwsh|powershell)(?:\.exe)?\b[^\n]*\s-(?:e|ec|enc|encodedcommand)\b/i,
+    reason:
+      "Encoded PowerShell commands cannot be audited under AITL L0 isolation.",
+    raw: true,
+  },
   {
     id: "shell_redirection",
     // Matches `>`, `>>`, `1>`, `2>`, `&>`, `>|`, `*>` while allowing `2>&1`, `1>&2`, `>=`, `=>`, `->`, and `/dev/null` / `$null` / `NUL`
@@ -35,14 +88,21 @@ const SHARED_MUTATING_SHELL_RULES: readonly ShellRule[] = [
   {
     id: "destructive_git",
     pattern:
-      /\bgit\s+(?:checkout|reset|clean|restore|rebase|merge|cherry-pick|revert|commit|push|pull|stash|apply|am|mv|rm|branch\s+-[dDmM])\b/i,
+      /\bgit(?:\s+(?:-[Cc]\s+\S+|(?:--git-dir|--work-tree|--namespace|--super-prefix|--config-env)(?:=|\s+)\S+|--[a-z-]+|-[a-zA-Z]))*\s+(?:checkout|switch|reset|clean|restore|rebase|merge|cherry-pick|revert|commit|push|pull|stash|apply|am|mv|rm|add|branch\s+(?:-[dDmMcCf]|--delete|--move|--copy)|tag\s+-[df])\b/i,
     reason:
       "Mutating git commands are forbidden under AITL L0 isolation (prevents sibling corruption across leased tasks).",
   },
   {
+    id: "find_mutators",
+    pattern:
+      /\bfind\b[^;&|\n]*(?:\s-delete\b|\s-fprint[0f]?\b|\s-fls\b|\s-exec(?:dir)?\b[^;&|\n]*\b(?:rm|mv|cp|chmod|chown|truncate|unlink|shred|sed|perl|tee)\b)/i,
+    reason:
+      "Mutating find flags (-delete / -fprint / -exec mutator) are blocked under AITL L0 leased isolation.",
+  },
+  {
     id: "posix_fs_mutators",
     pattern:
-      /(?:^|[;&|\n({]|\$\()\s*(?:sudo\s+)?(?:tee|rm|mv|cp|touch|mkdir|rmdir|chmod|chown|ln|dd|truncate|install|patch|unlink|shred)(?:\.exe)?\b/i,
+      /(?:^|[;&|\n({]|\$\(|\bxargs(?:\s+-\S+)*\s+)\s*(?:sudo\s+)?(?:tee|rm|mv|cp|touch|mkdir|rmdir|chmod|chown|ln|dd|truncate|install|patch|unlink|shred)(?:\.exe)?\b/i,
     reason:
       "Direct filesystem-mutating shell commands are blocked under AITL L0 leased isolation; use leased file tools.",
   },
@@ -73,13 +133,15 @@ const SHARED_MUTATING_SHELL_RULES: readonly ShellRule[] = [
       /\[(?:System\.)?IO\.(?:File|Directory|FileStream)\]::(?:Write|Append|Delete|Move|Copy|Create|Replace)/i,
     reason:
       ".NET file-writing calls inside PowerShell are blocked under AITL L0 leased isolation.",
+    raw: true,
   },
   {
     id: "inline_script_file_write",
     pattern:
-      /\b(?:python3?|py|node)\b[^\n]*(?:\bopen\s*\([^)]*['"][wax+]|write_text\s*\(|write_bytes\s*\(|writeFileSync|writeFile\s*\(|appendFile|unlinkSync|rmSync|renameSync|mkdirSync|shutil\.(?:copy|move|rmtree)|os\.(?:remove|unlink|rename|replace))/i,
+      /\b(?:python3?|py|node)\b[\s\S]*(?:\bopen\s*\([^)]*['"][wax+]|openSync\s*\([^)]*['"][wax+]|write_text\s*\(|write_bytes\s*\(|writeFileSync|writeFile\s*\(|appendFile|createWriteStream|unlinkSync|unlink\s*\(|rmSync|rmdirSync|renameSync|mkdirSync|copyFileSync|cpSync|fs\.promises\.(?:writeFile|appendFile|rm|unlink|rename|mkdir|cp|copyFile)|shutil\.(?:copy|move|rmtree)|os\.(?:remove|unlink|rename|replace|makedirs|mkdir|rmdir|truncate|chmod))/i,
     reason:
       "Inline python/node file-mutating snippets are blocked under AITL L0 leased isolation; use leased file tools.",
+    raw: true,
   },
 ];
 
@@ -109,8 +171,14 @@ export function evaluateAitlShellCommand(
         "AITL L0 RBAC violation: Depth-0 Chief Orchestrator cannot execute shell commands.",
     };
   }
+  const unquoted = stripShellQuotedStrings(command);
+  const hasNestedShell = NESTED_SHELL_RE.test(unquoted);
   for (const rule of SHARED_MUTATING_SHELL_RULES) {
-    if (rule.pattern.test(command)) {
+    const matched = rule.raw
+      ? rule.pattern.test(command)
+      : rule.pattern.test(unquoted) ||
+        (hasNestedShell && rule.pattern.test(command));
+    if (matched) {
       return {
         allowed: false,
         matchedRule: rule.id,
@@ -127,22 +195,61 @@ export function evaluateAitlShellCommand(
  * inside Engine's `tool_call` hook with zero round-trip latency.
  */
 export const SHELL_GUARD_EXTENSION_SOURCE = String.raw`
+function aitlStripShellQuotes(command) {
+  let out = "";
+  let i = 0;
+  while (i < command.length) {
+    const ch = command[i];
+    if (ch === "'" || ch === '"') {
+      const quote = ch;
+      out += quote;
+      i += 1;
+      while (i < command.length) {
+        const cur = command[i];
+        if (quote === '"' && (cur === "\\" || cur === String.fromCharCode(96)) && i + 1 < command.length) {
+          i += 2;
+          continue;
+        }
+        if (cur === quote) {
+          i += 1;
+          break;
+        }
+        i += 1;
+      }
+      out += quote;
+      continue;
+    }
+    out += ch;
+    i += 1;
+  }
+  return out;
+}
+
+const AITL_NESTED_SHELL_RE = /\b(?:sh|bash|zsh|dash|ksh|pwsh|powershell|cmd)(?:\.exe)?\s+(?:-[a-zA-Z]*c\b|-Command\b|-c\b|\/[cCkK]\b)/i;
+
 const AITL_SHELL_MUTATORS = [
+  { id: "encoded_powershell", raw: true, re: /\b(?:pwsh|powershell)(?:\.exe)?\b[^\n]*\s-(?:e|ec|enc|encodedcommand)\b/i, msg: "Encoded PowerShell commands cannot be audited under AITL L0 isolation." },
   { id: "shell_redirection", re: /(?:^|[^-=!<>])(?:[0-9&*])?>>?(?!&[0-9]|=|\s*(?:\/dev\/null|\$null|NUL)(?=$|[\s;&|)]))/i, msg: "Shell output redirection is blocked under AITL L0 isolation; use leased file tools or aitl_reg_intent." },
-  { id: "destructive_git", re: /\bgit\s+(?:checkout|reset|clean|restore|rebase|merge|cherry-pick|revert|commit|push|pull|stash|apply|am|mv|rm|branch\s+-[dDmM])\b/i, msg: "Mutating git commands are forbidden under AITL L0 isolation." },
-  { id: "posix_fs_mutators", re: /(?:^|[;&|\n({]|\$\()\s*(?:sudo\s+)?(?:tee|rm|mv|cp|touch|mkdir|rmdir|chmod|chown|ln|dd|truncate|install|patch|unlink|shred)(?:\.exe)?\b/i, msg: "Direct filesystem-mutating shell commands are blocked under AITL L0 isolation." },
+  { id: "destructive_git", re: /\bgit(?:\s+(?:-[Cc]\s+\S+|(?:--git-dir|--work-tree|--namespace|--super-prefix|--config-env)(?:=|\s+)\S+|--[a-z-]+|-[a-zA-Z]))*\s+(?:checkout|switch|reset|clean|restore|rebase|merge|cherry-pick|revert|commit|push|pull|stash|apply|am|mv|rm|add|branch\s+(?:-[dDmMcCf]|--delete|--move|--copy)|tag\s+-[df])\b/i, msg: "Mutating git commands are forbidden under AITL L0 isolation." },
+  { id: "find_mutators", re: /\bfind\b[^;&|\n]*(?:\s-delete\b|\s-fprint[0f]?\b|\s-fls\b|\s-exec(?:dir)?\b[^;&|\n]*\b(?:rm|mv|cp|chmod|chown|truncate|unlink|shred|sed|perl|tee)\b)/i, msg: "Mutating find flags (-delete / -fprint / -exec mutator) are blocked under AITL L0 isolation." },
+  { id: "posix_fs_mutators", re: /(?:^|[;&|\n({]|\$\(|\bxargs(?:\s+-\S+)*\s+)\s*(?:sudo\s+)?(?:tee|rm|mv|cp|touch|mkdir|rmdir|chmod|chown|ln|dd|truncate|install|patch|unlink|shred)(?:\.exe)?\b/i, msg: "Direct filesystem-mutating shell commands are blocked under AITL L0 isolation." },
   { id: "posix_inplace_editors", re: /\b(?:sed\s+(?:-[a-zA-Z]*i|--in-place)|perl\s+-[a-zA-Z]*i|ruby\s+-[a-zA-Z]*i|awk\s+-i\s+inplace)\b/i, msg: "In-place text editors are blocked under AITL L0 isolation." },
   { id: "powershell_fs_mutators", re: /\b(?:Set-Content|Add-Content|Out-File|Clear-Content|Remove-Item|Move-Item|Copy-Item|New-Item|Rename-Item|Set-ItemProperty|Clear-Item)\b/i, msg: "PowerShell file-mutating cmdlets are blocked under AITL L0 isolation." },
   { id: "powershell_aliases", re: /(?:^|[;&|\n({])\s*(?:sc|ac|ri|mi|cpi|ni|rni|del|erase|rd|md|ren|move|copy)(?:\.exe)?(?=\s|$)/i, msg: "PowerShell/CMD file-mutating aliases are blocked under AITL L0 isolation." },
-  { id: "dotnet_file_write", re: /\[(?:System\.)?IO\.(?:File|Directory|FileStream)\]::(?:Write|Append|Delete|Move|Copy|Create|Replace)/i, msg: ".NET file-writing calls are blocked under AITL L0 isolation." },
-  { id: "inline_script_file_write", re: /\b(?:python3?|py|node)\b[^\n]*(?:\bopen\s*\([^)]*['"][wax+]|write_text\s*\(|write_bytes\s*\(|writeFileSync|writeFile\s*\(|appendFile|unlinkSync|rmSync|renameSync|mkdirSync|shutil\.(?:copy|move|rmtree)|os\.(?:remove|unlink|rename|replace))/i, msg: "Inline python/node file-mutating snippets are blocked under AITL L0 isolation." },
+  { id: "dotnet_file_write", raw: true, re: /\[(?:System\.)?IO\.(?:File|Directory|FileStream)\]::(?:Write|Append|Delete|Move|Copy|Create|Replace)/i, msg: ".NET file-writing calls are blocked under AITL L0 isolation." },
+  { id: "inline_script_file_write", raw: true, re: /\b(?:python3?|py|node)\b[\s\S]*(?:\bopen\s*\([^)]*['"][wax+]|openSync\s*\([^)]*['"][wax+]|write_text\s*\(|write_bytes\s*\(|writeFileSync|writeFile\s*\(|appendFile|createWriteStream|unlinkSync|unlink\s*\(|rmSync|rmdirSync|renameSync|mkdirSync|copyFileSync|cpSync|fs\.promises\.(?:writeFile|appendFile|rm|unlink|rename|mkdir|cp|copyFile)|shutil\.(?:copy|move|rmtree)|os\.(?:remove|unlink|rename|replace|makedirs|mkdir|rmdir|truncate|chmod))/i, msg: "Inline python/node file-mutating snippets are blocked under AITL L0 isolation." },
 ];
 
 function checkAitlShellCommand(command, tier) {
   if (tier === 0) return "AITL L0 RBAC violation: Chief Orchestrator cannot execute shell commands.";
   if (typeof command !== "string" || !command.trim()) return "A valid non-empty shell command is required.";
+  const unquoted = aitlStripShellQuotes(command);
+  const hasNestedShell = AITL_NESTED_SHELL_RE.test(unquoted);
   for (const rule of AITL_SHELL_MUTATORS) {
-    if (rule.re.test(command)) return rule.msg;
+    const matched = rule.raw
+      ? rule.re.test(command)
+      : rule.re.test(unquoted) || (hasNestedShell && rule.re.test(command));
+    if (matched) return rule.msg;
   }
   return undefined;
 }

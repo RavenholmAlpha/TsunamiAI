@@ -274,33 +274,45 @@ export function ApprovalCenter({
                   : "Scope: this operation; remembered rules apply only to the source session."}
               </div>
 
-              <div className="approval-source-line">
-                <span className="approval-meta-chip">
-                  {zh ? "来源" : "Source"}: {projectName} ·{" "}
-                  {item.projectId ?? "?"}
-                </span>
-                <span className="approval-meta-chip">
-                  {zh ? "会话" : "Session"}: {item.sessionId ?? "?"}
-                </span>
-                <span className="approval-meta-chip">
-                  {zh ? "代理" : "Agent"}:{" "}
-                  {item.agentId ?? String(item.payload.agentId ?? "?")}
-                </span>
-                <span className="approval-meta-chip">
-                  {zh ? "运行" : "Run"}: {item.runId ?? "?"}
-                </span>
-                {item.payload.parentSessionId ? (
-                  <span className="approval-meta-chip">
-                    parent: {String(item.payload.parentSessionId)}
+              <details className="approval-source-details">
+                <summary className="approval-source-summary">
+                  <span className="approval-source-compact">
+                    {zh ? "来源" : "Source"}: {projectName}
+                    {item.payload.cwd ? ` · ${String(item.payload.cwd)}` : ""} ·{" "}
+                    {item.agentId ?? String(item.payload.agentId ?? "?")} ·{" "}
+                    {item.runId ?? "?"}
                   </span>
-                ) : null}
-                <span
-                  className="approval-meta-chip approval-meta-dir"
-                  title={String(item.payload.cwd ?? "?")}
-                >
-                  {zh ? "目录" : "Dir"}: {String(item.payload.cwd ?? "?")}
-                </span>
-              </div>
+                  <span className="approval-source-toggle" aria-hidden="true">
+                    ▾
+                  </span>
+                </summary>
+                <div className="approval-source-line">
+                  <span className="approval-meta-chip">
+                    {zh ? "项目 ID" : "Project"}: {item.projectId ?? "?"}
+                  </span>
+                  <span className="approval-meta-chip">
+                    {zh ? "会话" : "Session"}: {item.sessionId ?? "?"}
+                  </span>
+                  <span className="approval-meta-chip">
+                    {zh ? "代理" : "Agent"}:{" "}
+                    {item.agentId ?? String(item.payload.agentId ?? "?")}
+                  </span>
+                  <span className="approval-meta-chip">
+                    {zh ? "运行" : "Run"}: {item.runId ?? "?"}
+                  </span>
+                  {item.payload.parentSessionId ? (
+                    <span className="approval-meta-chip">
+                      parent: {String(item.payload.parentSessionId)}
+                    </span>
+                  ) : null}
+                  <span
+                    className="approval-meta-chip approval-meta-dir"
+                    title={String(item.payload.cwd ?? "?")}
+                  >
+                    {zh ? "目录" : "Dir"}: {String(item.payload.cwd ?? "?")}
+                  </span>
+                </div>
+              </details>
 
               {!identity && (
                 <div className="approval-identity-warning" role="alert">
@@ -381,8 +393,8 @@ export function ApprovalCenter({
                         setStates((s) => ({
                           ...s,
                           [id]: {
-                            phase: s[id]?.phase ?? "unknown",
                             ...s[id],
+                            phase: s[id]?.phase ?? "pending",
                             stopError:
                               error instanceof Error
                                 ? error.message

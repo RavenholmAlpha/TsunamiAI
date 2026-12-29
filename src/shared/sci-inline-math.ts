@@ -31,6 +31,7 @@ export function renderInlineMath(
   text: string,
   renderTex: (tex: string) => string,
 ): string {
+  if (typeof text !== "string" || !text) return "";
   let html = "";
   let end = 0;
   for (const match of text.matchAll(FORMULA)) {
@@ -50,6 +51,7 @@ export function replaceFormulas(
   markdown: string,
   replace: (tex: string, displayMode: boolean) => string,
 ): string {
+  if (typeof markdown !== "string" || !markdown) return "";
   return markdown.replace(CODE_OR_FORMULA, (match, ...rest) => {
     const { tex, displayMode } = formulaOf(rest.at(-1));
     return tex ? replace(tex, displayMode) : match;
@@ -61,6 +63,7 @@ export function replaceFormulas(
  * that number their lines, which KaTeX counts through all formulas of the window.
  */
 export function bareFormula(latex: string): string {
+  if (typeof latex !== "string") return "";
   const source = latex.trim();
   const [match] = source.matchAll(FORMULA);
   const inner =
@@ -155,6 +158,7 @@ const knownEnvironments = (source: string) =>
 
 /** A formula of the model or of the kernel as KaTeX HTML. */
 export function renderLatexHtml(latex: string, displayMode = false): string {
+  if (typeof latex !== "string") return "";
   const source = bareFormula(latex);
   if (!source) return "";
   try {

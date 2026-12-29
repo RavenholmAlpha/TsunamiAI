@@ -87,25 +87,45 @@ export async function branchBodySha256(text: string): Promise<string> {
     .join("");
 }
 export function readPendingBranches(
-  storage: Pick<Storage, "length" | "key" | "getItem">,
+  storage: Pick<Storage, "length" | "key" | "getItem"> &
+    Partial<Pick<Storage, "removeItem">>,
 ): PendingBranch[] {
   const records: PendingBranch[] = [];
+  const keys: string[] = [];
   for (let index = 0; index < storage.length; index++) {
     const key = storage.key(index);
-    if (!key?.startsWith(PREFIX)) continue;
-    const parsed = JSON.parse(storage.getItem(key) ?? "null") as PendingBranch;
-    if (
-      parsed &&
-      parsed.version === VERSION &&
-      parsed.sourceSessionId &&
-      parsed.sourceMessageId
-    ) {
-      const record = readPendingBranch(
-        storage,
-        parsed.sourceSessionId,
-        parsed.sourceMessageId,
-      );
-      if (record) records.push(record);
+    if (key?.startsWith(PREFIX)) keys.push(key);
+  }
+  for (const key of keys) {
+    try {
+      const parsed = JSON.parse(
+        storage.getItem(key) ?? "null",
+      ) as PendingBranch | null;
+      if (
+        parsed &&
+        typeof parsed === "object" &&
+        !Array.isArray(parsed) &&
+        parsed.version === VERSION &&
+        typeof parsed.sourceSessionId === "string" &&
+        parsed.sourceSessionId &&
+        typeof parsed.sourceMessageId === "string" &&
+        parsed.sourceMessageId
+      ) {
+        const record = readPendingBranch(
+          storage,
+          parsed.sourceSessionId,
+          parsed.sourceMessageId,
+        );
+        if (record) records.push(record);
+      } else {
+        storage.removeItem?.(key);
+      }
+    } catch {
+      try {
+        storage.removeItem?.(key);
+      } catch {
+        // Ignore storage removal errors in restricted environments.
+      }
     }
   }
   return records;

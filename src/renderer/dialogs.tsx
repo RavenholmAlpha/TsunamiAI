@@ -52,7 +52,7 @@ export function GoalDialog({
           label: zh
             ? "Token上限（128k模型至少需128001，建议预留多次调用）"
             : "Token cap (128k model needs at least 128001; allow multiple calls)",
-          value: "100000",
+          value: "500000",
           type: "number",
         },
         {
@@ -108,9 +108,30 @@ export function SkillInstallDialog({
   onClose: () => void;
   onInstall: (data: { source: string; scope: string }) => Promise<void>;
 }) {
+  const zh = /[\u3400-\u9fff]/.test(t.installSkill);
+  const isWin =
+    typeof window !== "undefined" && window.tsunami?.platform === "win32";
   const [source, setSource] = useState("");
   const [scope, setScope] = useState<"global" | "project">("project");
+  const [submitting, setSubmitting] = useState(false);
   const dialogRef = useModalDialog<HTMLDivElement>(onClose);
+
+  const handleBrowse = async () => {
+    const picked = await window.tsunami?.pickProject?.();
+    if (picked) setSource(picked);
+  };
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!source.trim() || submitting) return;
+    setSubmitting(true);
+    try {
+      await onInstall({ source: source.trim(), scope });
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
   return (
     <div className="modal-backdrop">
       <div
@@ -137,54 +158,75 @@ export function SkillInstallDialog({
             <AppIcon name="close" size={14} />
           </IconButton>
         </div>
-        <label>
-          {t.skillPath}
-          <input
-            value={source}
-            onChange={(e) => setSource(e.target.value)}
-            placeholder="C:\\skills\\my-skill  or  https://github.com/…@commit"
-          />
-        </label>
-        <div
-          className="field"
-          role="group"
-          aria-labelledby="skill-scope-label"
-          style={{ margin: "12px 0" }}
-        >
-          <span className="field-label" id="skill-scope-label">
-            {t.skillScope}
-          </span>
-          <div className="choice-row">
-            <button
-              type="button"
-              aria-pressed={scope === "project"}
-              className={scope === "project" ? "selected" : ""}
-              onClick={() => setScope("project")}
-            >
-              {t.project}
-            </button>
-            <button
-              type="button"
-              aria-pressed={scope === "global"}
-              className={scope === "global" ? "selected" : ""}
-              onClick={() => setScope("global")}
-            >
-              {t.global}
-            </button>
-          </div>
-        </div>
-        <div className="modal-actions">
-          <Button variant="secondary" onClick={onClose}>
-            {t.cancel}
-          </Button>
-          <Button
-            variant="primary"
-            disabled={!source.trim()}
-            onClick={() => void onInstall({ source: source.trim(), scope })}
+        <form onSubmit={(e) => void handleSubmit(e)}>
+          <label>
+            {t.skillPath}
+            <div className="dialog-input-row">
+              <input
+                value={source}
+                onChange={(e) => setSource(e.target.value)}
+                placeholder={
+                  isWin
+                    ? "C:\\skills\\my-skill  or  https://github.com/…@commit"
+                    : "/path/to/my-skill  or  https://github.com/…@commit"
+                }
+              />
+              {typeof window !== "undefined" &&
+                typeof window.tsunami?.pickProject === "function" && (
+                  <Button
+                    type="button"
+                    variant="secondary"
+                    size="sm"
+                    onClick={() => void handleBrowse()}
+                    title={zh ? "选择本地文件夹" : "Browse local folder"}
+                  >
+                    <AppIcon name="folder" size={13} />
+                    {zh ? "浏览" : "Browse"}
+                  </Button>
+                )}
+            </div>
+          </label>
+          <div
+            className="field"
+            role="group"
+            aria-labelledby="skill-scope-label"
+            style={{ margin: "12px 0" }}
           >
-            {t.installSkill}
-          </Button>
-        </div>
+            <span className="field-label" id="skill-scope-label">
+              {t.skillScope}
+            </span>
+            <div className="choice-row">
+              <button
+                type="button"
+                aria-pressed={scope === "project"}
+                className={scope === "project" ? "selected" : ""}
+                onClick={() => setScope("project")}
+              >
+                {t.project}
+              </button>
+              <button
+                type="button"
+                aria-pressed={scope === "global"}
+                className={scope === "global" ? "selected" : ""}
+                onClick={() => setScope("global")}
+              >
+                {t.global}
+              </button>
+            </div>
+          </div>
+          <div className="modal-actions">
+            <Button type="button" variant="secondary" onClick={onClose}>
+              {t.cancel}
+            </Button>
+            <Button
+              type="submit"
+              variant="primary"
+              disabled={!source.trim() || submitting}
+            >
+              {t.installSkill}
+            </Button>
+          </div>
+        </form>
       </div>
     </div>
   );
@@ -209,7 +251,24 @@ export function McpAddDialog({
     "stdio" | "streamable-http" | "sse"
   >("stdio");
   const [command, setCommand] = useState("");
+  const [submitting, setSubmitting] = useState(false);
   const dialogRef = useModalDialog<HTMLDivElement>(onClose);
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!name.trim() || !command.trim() || submitting) return;
+    setSubmitting(true);
+    try {
+      await onAdd({
+        name: name.trim(),
+        transport,
+        command: command.trim(),
+      });
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
   return (
     <div className="modal-backdrop">
       <div
@@ -236,57 +295,53 @@ export function McpAddDialog({
             <AppIcon name="close" size={14} />
           </IconButton>
         </div>
-        <label>
-          {t.mcpName}
-          <input
-            value={name}
-            onChange={(e) => setName(e.target.value)}
-            placeholder="my-server"
-          />
-        </label>
-        <label>
-          {t.mcpTransport}
-          <Select
-            value={transport}
-            onChange={(next) =>
-              setTransport(next as "stdio" | "streamable-http" | "sse")
-            }
-          >
-            <option value="stdio">stdio</option>
-            <option value="streamable-http">Streamable HTTP</option>
-            <option value="sse">SSE</option>
-          </Select>
-        </label>
-        <label>
-          {t.mcpCommand}
-          <input
-            value={command}
-            onChange={(e) => setCommand(e.target.value)}
-            placeholder={
-              transport === "stdio"
-                ? "npx -y @modelcontextprotocol/server-filesystem …"
-                : "http://localhost:8080/mcp"
-            }
-          />
-        </label>
-        <div className="modal-actions">
-          <Button variant="secondary" onClick={onClose}>
-            {t.cancel}
-          </Button>
-          <Button
-            variant="primary"
-            disabled={!name.trim() || !command.trim()}
-            onClick={() =>
-              void onAdd({
-                name: name.trim(),
-                transport,
-                command: command.trim(),
-              })
-            }
-          >
-            {t.addMcp}
-          </Button>
-        </div>
+        <form onSubmit={(e) => void handleSubmit(e)}>
+          <label>
+            {t.mcpName}
+            <input
+              value={name}
+              onChange={(e) => setName(e.target.value)}
+              placeholder="my-server"
+            />
+          </label>
+          <label>
+            {t.mcpTransport}
+            <Select
+              value={transport}
+              onChange={(next) =>
+                setTransport(next as "stdio" | "streamable-http" | "sse")
+              }
+            >
+              <option value="stdio">stdio</option>
+              <option value="streamable-http">Streamable HTTP</option>
+              <option value="sse">SSE</option>
+            </Select>
+          </label>
+          <label>
+            {t.mcpCommand}
+            <input
+              value={command}
+              onChange={(e) => setCommand(e.target.value)}
+              placeholder={
+                transport === "stdio"
+                  ? "npx -y @modelcontextprotocol/server-filesystem …"
+                  : "http://localhost:8080/mcp"
+              }
+            />
+          </label>
+          <div className="modal-actions">
+            <Button type="button" variant="secondary" onClick={onClose}>
+              {t.cancel}
+            </Button>
+            <Button
+              type="submit"
+              variant="primary"
+              disabled={!name.trim() || !command.trim() || submitting}
+            >
+              {t.addMcp}
+            </Button>
+          </div>
+        </form>
       </div>
     </div>
   );

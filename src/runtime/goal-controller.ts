@@ -1,6 +1,126 @@
-import type { Goal, GoalRunSummary } from "../shared/contracts.js";
+import {
+  AITL_DEFAULTS,
+  type AitlDomain,
+  shouldUseAitlSwarm,
+} from "../shared/aitl-contracts.js";
+import type { AgentMode, Goal, GoalRunSummary } from "../shared/contracts.js";
 import { missingVerification, readGoalQuality } from "./goal-quality.js";
 import type { RuntimeStore } from "./store.js";
+
+export interface GoalSwarmEvaluationOptions {
+  mode?: AgentMode;
+  prompt?: string;
+  explicitSwarm?: boolean;
+  teamCount?: number;
+  coupledSubtaskCount?: number;
+  domain?: AitlDomain;
+  hasSciKb?: boolean;
+}
+
+export interface GoalSwarmEvaluation {
+  useSwarm: boolean;
+  teamCount: number;
+  coupledSubtaskCount: number;
+  explicitSwarm: boolean;
+  domain: AitlDomain;
+  reason: string;
+}
+
+const GENERIC_BRACKET_TAGS = new Set([
+  "x",
+  "todo",
+  "done",
+  "pass",
+  "fail",
+  "wip",
+  "p0",
+  "p1",
+  "p2",
+  "p3",
+  "note",
+  "ok",
+  "yes",
+  "no",
+]);
+
+const TEAM_TAG_RE =
+  /^\s*(?:[-*•]|\d+[.)])?\s*(?:\[\s*([^\]]{1,40})\s*\]|(?:team|workstream|track|squad|stream)\s+([a-z0-9_-]{1,32})\s*[:：-]|团队\s*([a-z0-9_\u4e00-\u9fa5-]{1,24})\s*[:：-])/i;
+
+function inferDistinctTeamCount(
+  goal: Pick<Goal, "objective" | "acceptanceCriteria">,
+  prompt?: string,
+): number {
+  const tags = new Set<string>();
+  const candidates: string[] = [
+    ...goal.acceptanceCriteria,
+    ...goal.objective.split(/\r?\n/),
+    ...(prompt ? prompt.split(/\r?\n/) : []),
+  ];
+  for (const line of candidates) {
+    const match = TEAM_TAG_RE.exec(line);
+    const raw = (match?.[1] ?? match?.[2] ?? match?.[3] ?? "")
+      .trim()
+      .toLowerCase();
+    if (!raw || GENERIC_BRACKET_TAGS.has(raw)) continue;
+    tags.add(raw);
+  }
+  return tags.size >= 2 ? tags.size : 1;
+}
+
+/**
+ * Evaluate the AITL M* scale-crossover decision rule for a Goal.
+ * Ordinary single-turn modes and simple Goals (1 team and < 5 coupled criteria)
+ * remain on the lightweight single-agent path.
+ */
+export function evaluateGoalSwarmCrossover(
+  goal: Pick<Goal, "objective" | "acceptanceCriteria" | "sciBudget">,
+  options: GoalSwarmEvaluationOptions = {},
+  qualityCriteriaCount = 0,
+): GoalSwarmEvaluation {
+  const mode = options.mode ?? "goal";
+  const explicitSwarm = options.explicitSwarm === true;
+  const criterionCount = Math.max(
+    goal.acceptanceCriteria.filter((item) => item.trim().length > 0).length,
+    qualityCriteriaCount,
+  );
+  const coupledSubtaskCount =
+    typeof options.coupledSubtaskCount === "number" &&
+    Number.isSafeInteger(options.coupledSubtaskCount) &&
+    options.coupledSubtaskCount >= 0
+      ? options.coupledSubtaskCount
+      : criterionCount;
+  const teamCount =
+    typeof options.teamCount === "number" &&
+    Number.isSafeInteger(options.teamCount) &&
+    options.teamCount >= 0
+      ? options.teamCount
+      : inferDistinctTeamCount(goal, options.prompt);
+  const domain: AitlDomain =
+    options.domain ?? (goal.sciBudget || options.hasSciKb ? "sci" : "code");
+  const useSwarm = shouldUseAitlSwarm({
+    explicitSwarm,
+    mode,
+    teamCount,
+    coupledSubtaskCount,
+  });
+  const reason = !useSwarm
+    ? mode !== "goal"
+      ? `non_goal_mode:${mode}`
+      : `below_crossover_M*(teams=${teamCount},subtasks=${coupledSubtaskCount})`
+    : explicitSwarm
+      ? "explicit_swarm"
+      : teamCount >= AITL_DEFAULTS.scaleCrossoverMinTeams
+        ? `team_count_crossover(${teamCount}>=${AITL_DEFAULTS.scaleCrossoverMinTeams})`
+        : `coupled_subtasks_crossover(${coupledSubtaskCount}>=${AITL_DEFAULTS.scaleCrossoverMinTasks})`;
+  return {
+    useSwarm,
+    teamCount,
+    coupledSubtaskCount,
+    explicitSwarm,
+    domain,
+    reason,
+  };
+}
 
 export interface GoalRunProgress {
   progress: string;
@@ -542,6 +662,15 @@ export class GoalController {
         }
       }
     }
+  }
+
+  evaluateSwarmCrossover(
+    goalId: string,
+    options: GoalSwarmEvaluationOptions = {},
+  ): GoalSwarmEvaluation {
+    const goal = this.require(goalId);
+    const quality = readGoalQuality(this.store, goal);
+    return evaluateGoalSwarmCrossover(goal, options, quality.criteria.length);
   }
 
   private require(goalId: string): Goal {

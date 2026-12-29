@@ -17,6 +17,8 @@ const CHINESE: Readonly<Record<string, string>> = {
     "把子代理的分支合并到当前工作区。",
   "Copies source files into an immutable project snapshot and updates the LanceDB index.":
     "把原文件复制到文献库，并更新索引。",
+  "Reads source files from the project or authorized external folders, copies them into the Global or Project Knowledge Base snapshot, and updates the LanceDB index.":
+    "从项目或已授权的外部目录读取文献，复制到全局或项目文献库并更新索引。",
   "Scans files in read-only mode to update L0 discovery radar.":
     "只读扫描文件，更新文献雷达。",
   "Updates derived MethodCards in the project catalog.":

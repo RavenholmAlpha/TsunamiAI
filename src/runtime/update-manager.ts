@@ -176,10 +176,6 @@ export class UpdateManager {
     });
     void downloading;
     try {
-      const content = await readUrl(manifest.url);
-      const digest = crypto.createHash("sha256").update(content).digest("hex");
-      if (digest.toLowerCase() !== manifest.sha256.toLowerCase())
-        throw new Error("Update SHA-256 does not match manifest");
       const directory = path.join(this.dataDir, "updates");
       await fs.mkdir(directory, { recursive: true });
       // macOS opens an installer according to its extension (.dmg or .zip).
@@ -194,11 +190,14 @@ export class UpdateManager {
       const temporary = `${artifactPath}.${crypto.randomUUID()}.tmp`;
       const handle = await fs.open(temporary, "wx", 0o600);
       try {
+        let digest: string;
         try {
-          await handle.writeFile(content);
+          digest = await streamUrlToFile(manifest.url, handle);
         } finally {
           await handle.close();
         }
+        if (digest.toLowerCase() !== manifest.sha256.toLowerCase())
+          throw new Error("Update SHA-256 does not match manifest");
         await fs.rename(temporary, artifactPath);
       } finally {
         await fs.rm(temporary, { force: true });
@@ -267,8 +266,7 @@ export class UpdateManager {
     const manifest = await this.readManifest(state.manifestUrl);
     if (manifest.version !== state.targetVersion)
       throw new Error("Update manifest changed before installation");
-    const artifact = await fs.readFile(state.artifactPath);
-    const digest = crypto.createHash("sha256").update(artifact).digest("hex");
+    const digest = await hashFileSha256(state.artifactPath);
     if (digest.toLowerCase() !== manifest.sha256.toLowerCase())
       throw new Error("Downloaded update hash changed before installation");
     await fs.writeFile(
@@ -585,6 +583,111 @@ export async function readUrl(
           chunks.push(Buffer.from(chunk));
         }
         return Buffer.concat(chunks, bytes);
+      } catch (error) {
+        await reader.cancel().catch(() => undefined);
+        throw error;
+      } finally {
+        reader.releaseLock();
+      }
+    }
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function hashFileSha256(filePath: string): Promise<string> {
+  const handle = await fs.open(filePath, "r");
+  const hash = crypto.createHash("sha256");
+  try {
+    const buffer = Buffer.alloc(64 * 1024);
+    while (true) {
+      const { bytesRead } = await handle.read(buffer, 0, buffer.length, null);
+      if (bytesRead === 0) break;
+      hash.update(buffer.subarray(0, bytesRead));
+    }
+    return hash.digest("hex");
+  } finally {
+    await handle.close();
+  }
+}
+
+async function streamUrlToFile(
+  value: string,
+  handle: fs.FileHandle,
+  maxBytes = 2 * 1024 * 1024 * 1024,
+  timeoutMs = 120_000,
+): Promise<string> {
+  if (
+    !Number.isSafeInteger(timeoutMs) ||
+    timeoutMs < 1 ||
+    timeoutMs > 2_147_483_647
+  )
+    throw new RangeError(
+      "Update timeout must be an integer between 1 and 2147483647 milliseconds",
+    );
+  if (!Number.isSafeInteger(maxBytes) || maxBytes < 1)
+    throw new RangeError("Update byte limit must be a positive safe integer");
+  let url = new URL(value);
+  const controller = new AbortController();
+  const timer = setTimeout(
+    () => controller.abort(new Error("Update request timed out")),
+    timeoutMs,
+  );
+  timer.unref();
+  const hash = crypto.createHash("sha256");
+  try {
+    for (let redirects = 0; ; redirects++) {
+      const local =
+        url.protocol === "http:" && LOOPBACK_HOSTS.has(url.hostname);
+      if (url.protocol !== "https:" && !local)
+        throw new Error("Update URL must use https");
+      controller.signal.throwIfAborted();
+      const response = await fetch(url, {
+        redirect: "manual",
+        signal: controller.signal,
+      });
+      if ([301, 302, 303, 307, 308].includes(response.status)) {
+        await response.body?.cancel();
+        if (redirects >= 5) throw new Error("Update redirect limit exceeded");
+        const location = response.headers.get("location");
+        if (!location) throw new Error("Update redirect is missing Location");
+        url = new URL(location, url);
+        continue;
+      }
+      if (!response.ok) {
+        await response.body?.cancel().catch(() => undefined);
+        throw new Error(`Update request failed with HTTP ${response.status}`);
+      }
+      const declared = response.headers.get("content-length");
+      if (declared && /^\d+$/.test(declared) && Number(declared) > maxBytes) {
+        await response.body?.cancel();
+        throw new Error("Update response exceeds the byte limit");
+      }
+      if (!response.body) return hash.digest("hex");
+      const reader = response.body.getReader();
+      let bytes = 0;
+      try {
+        while (true) {
+          const { done, value: chunk } = await reader.read();
+          if (done) break;
+          timer.refresh();
+          bytes += chunk.byteLength;
+          if (bytes > maxBytes)
+            throw new Error("Update response exceeds the byte limit");
+          hash.update(chunk);
+          let written = 0;
+          while (written < chunk.byteLength) {
+            const res = await handle.write(
+              chunk,
+              written,
+              chunk.byteLength - written,
+            );
+            if (res.bytesWritten <= 0)
+              throw new Error("Short write while saving update artifact");
+            written += res.bytesWritten;
+          }
+        }
+        return hash.digest("hex");
       } catch (error) {
         await reader.cancel().catch(() => undefined);
         throw error;

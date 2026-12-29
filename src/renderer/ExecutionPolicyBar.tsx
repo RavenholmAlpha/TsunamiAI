@@ -14,11 +14,25 @@ import {
 import type { HistoryRequest } from "./useSessionHistory";
 
 const permissionLabels: Record<PermissionMode, [string, string]> = {
-  ask: ["逐次审批", "Ask before each operation"],
-  auto: ["自动审批（应用策略内）", "Auto-approve within application policy"],
-  full: ["完整应用权限", "Full application permissions"],
-  yolo: ["无应用权限限制", "No application permission restriction"],
+  ask: ["人工审批", "Ask approval"],
+  auto: ["自动审批", "Auto approval"],
+  full: ["完全权限", "Full access"],
+  yolo: ["YOLO（免确认）", "YOLO (auto-approve)"],
 };
+
+const PERMISSION_RANK: Record<PermissionMode, number> = {
+  ask: 0,
+  auto: 1,
+  full: 2,
+  yolo: 3,
+};
+
+const YOLO_EXPLAINER = {
+  "zh-CN":
+    "YOLO 自动跳过应用内工具确认，但仍保留审计日志、预算上限、AITL 并发路径锁与人类科研签发门禁。",
+  "en-US":
+    "YOLO skips in-app tool confirmations while preserving audit logs, budget caps, AITL path leases, and human research sign-off gates.",
+} as const;
 function executionLabel(value: string, zh: boolean) {
   return value === "trusted_local"
     ? zh
@@ -120,6 +134,8 @@ export function ExecutionPolicyBar({
   language,
   cwd,
   permission,
+  projectPermission,
+  onPermission,
   provider,
   mode,
   onMode,
@@ -129,6 +145,8 @@ export function ExecutionPolicyBar({
   language: Language;
   cwd: string;
   permission: PermissionMode;
+  projectPermission?: PermissionMode;
+  onPermission?: (mode: PermissionMode) => void;
   provider?: ProviderConfig;
   mode: "trusted_local" | "isolated";
   onMode: (mode: "trusted_local" | "isolated") => void;
@@ -311,15 +329,72 @@ export function ExecutionPolicyBar({
             label={zh ? "模型" : "Model"}
             value={provider?.modelId ?? (zh ? "未配置" : "Not configured")}
           />
-          <Chip
-            label={zh ? "权限" : "Permission"}
-            value={permissionLabels[permission][zh ? 0 : 1]}
-            tone={
-              permission === "yolo" || permission === "full"
-                ? "warning"
-                : undefined
+          {(() => {
+            const isCapped =
+              Boolean(projectPermission) &&
+              PERMISSION_RANK[permission] > PERMISSION_RANK[projectPermission!];
+            const effectivePermission = isCapped
+              ? projectPermission!
+              : permission;
+            const permTooltip = isCapped
+              ? zh
+                ? `项目策略为「${permissionLabels[projectPermission!][0]}」，实际生效权限将被限制为此等级。`
+                : `Project policy is "${permissionLabels[projectPermission!][1]}"; effective runs are capped at that ceiling.`
+              : permission === "yolo"
+                ? YOLO_EXPLAINER[language]
+                : undefined;
+            if (onPermission) {
+              return (
+                <label
+                  className="policy-chip policy-chip-select"
+                  data-tone={
+                    isCapped || permission === "yolo" || permission === "full"
+                      ? "warning"
+                      : undefined
+                  }
+                  title={permTooltip}
+                >
+                  <span className="policy-chip-key">
+                    {zh ? "权限" : "Permission"}
+                  </span>
+                  <Select
+                    className="policy-meta-select"
+                    value={permission}
+                    aria-label={zh ? "权限" : "Permission"}
+                    onChange={(next) => onPermission(next as PermissionMode)}
+                  >
+                    {(["ask", "auto", "full", "yolo"] as const).map((item) => (
+                      <option key={item} value={item}>
+                        {permissionLabels[item][zh ? 0 : 1]}
+                      </option>
+                    ))}
+                  </Select>
+                  {isCapped && (
+                    <span className="policy-ceiling-warn" role="status">
+                      {zh
+                        ? `生效: ${permissionLabels[effectivePermission][0]}`
+                        : `Effective: ${permissionLabels[effectivePermission][1]}`}
+                    </span>
+                  )}
+                </label>
+              );
             }
-          />
+            return (
+              <Chip
+                label={zh ? "权限" : "Permission"}
+                value={
+                  isCapped
+                    ? `${permissionLabels[effectivePermission][zh ? 0 : 1]} (${zh ? "受项目策略限制" : "capped by project"})`
+                    : permissionLabels[permission][zh ? 0 : 1]
+                }
+                tone={
+                  isCapped || permission === "yolo" || permission === "full"
+                    ? "warning"
+                    : undefined
+                }
+              />
+            );
+          })()}
           <label className="policy-chip policy-chip-select">
             <span className="policy-chip-key">
               {zh ? "执行模式" : "Execution mode"}
