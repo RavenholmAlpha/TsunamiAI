@@ -794,7 +794,23 @@ export class EngineAdapter {
     if (this.options.approveProject) args.push("--approve");
     if (this.options.enableTools === false) args.push("--no-tools");
     else if (this.options.readOnlyTools) {
-      args.push("--tools", READ_ONLY_TOOL_NAMES.join(","));
+      const roTools: string[] = [...READ_ONLY_TOOL_NAMES];
+      if (
+        this.options.aitlGuard &&
+        this.hasMcpTools() &&
+        this.options.mcpTools
+      ) {
+        for (const tool of this.options.mcpTools.tools) {
+          if (
+            tool.name.startsWith("aitl_") ||
+            (this.options.aitlGuard.tier === 1 &&
+              (tool.name === "sci_compute" || tool.name === "sci_plot"))
+          ) {
+            roTools.push(tool.name);
+          }
+        }
+      }
+      args.push("--tools", [...new Set(roTools)].join(","));
     } else {
       // Engine treats --tools as a registry allowlist, including extension tools.
       const tools = executionToolNames();
@@ -1723,9 +1739,25 @@ export function buildPermissionExtension(
   const root = JSON.stringify(options.projectRoot);
   const mode = JSON.stringify(options.permissionMode);
   const vaultMutations = JSON.stringify(options.mutatingVaultTools);
-  const readOnlyTools = JSON.stringify(
-    options.readOnly ? READ_ONLY_TOOL_NAMES : null,
-  );
+  const readOnlyList = options.readOnly
+    ? [
+        ...READ_ONLY_TOOL_NAMES,
+        ...(options.aitlGuard
+          ? options.aitlGuard.tier === 0
+            ? ["aitl_contract", "aitl_team", "aitl_escalation"]
+            : options.aitlGuard.tier === 1
+              ? [
+                  "aitl_board",
+                  "aitl_worker",
+                  "aitl_rfc",
+                  "sci_compute",
+                  "sci_plot",
+                ]
+              : []
+          : []),
+      ]
+    : null;
+  const readOnlyTools = JSON.stringify(readOnlyList);
   const aliases = options.includeCompatibilityTools
     ? compatibilityToolsSource()
     : "";

@@ -929,6 +929,8 @@ export type HostMethod =
   | "aitlSnapshot"
   | "aitlTaskDiff"
   | "aitlStartSwarm"
+  | "aitlLaunchChief"
+  | "aitlLaunchTeamLead"
   | "aitlCancelRun"
   | "aitlHumanPreempt"
   | "aitlHumanTeamControl"

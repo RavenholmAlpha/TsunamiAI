@@ -481,11 +481,205 @@ export class AitlSupervisorService {
       contractCount: snapshot.contracts.length,
     });
 
-    if (input.autoExecute === true && snapshot.tasks.length > 0) {
-      this.scheduleWave(run.runId);
+    if (input.autoExecute === true) {
+      if (snapshot.tasks.length > 0) {
+        this.scheduleWave(run.runId);
+      } else {
+        this.launchChiefOrchestrator(run.runId);
+      }
     }
 
     return snapshot;
+  }
+
+  /**
+   * Launch Depth-0 Chief Orchestrator on the active LLM provider to inspect the
+   * project (read-only), publish Layer-1 Global Contracts, organize teams, and
+   * dispatch Depth-1 Team Leads.
+   */
+  launchChiefOrchestrator(
+    runId: string,
+    extraInstructions?: string,
+  ): { sessionId: string; workerRunId: string } {
+    const run = this.store.getRun(runId);
+    if (!run) throw new Error(`AITL run not found: ${runId}`);
+    const project = this.deps.runtimeStore
+      .listProjects()
+      .find((p) => p.id === run.projectId);
+    if (!project) throw new Error(`Project not found: ${run.projectId}`);
+
+    const chiefSession = this.deps.runtimeStore.createSession(
+      run.projectId,
+      `[AITL Chief] ${run.objective.slice(0, 48)}`,
+      "execute",
+      "native",
+      run.rootSessionId,
+    );
+    this.store.bindAgentSession({
+      sessionId: chiefSession.id,
+      runId: run.runId,
+      tier: 0,
+      role: "chief",
+    });
+
+    const teams = this.store.listTeams(run.runId);
+    const aitlGuard: EngineAitlGuardOptions = {
+      runId: run.runId,
+      tier: 0,
+      role: "chief",
+      isolation: run.isolation,
+      allowPaths: [],
+      sharedManifests: [],
+      caseInsensitive: run.caseInsensitiveFs,
+    };
+    const aitlTools = createAitlToolProvider(this, {
+      runId: run.runId,
+      tier: 0,
+      role: "chief",
+    });
+
+    const prompt = [
+      `## AITL Depth-0 Chief Orchestrator (Run ${run.runId})`,
+      `Objective: ${run.objective}`,
+      `Domain: ${run.domain} | Isolation: ${run.isolation}`,
+      `Initialized Teams:\n${teams.map((t) => `- ${t.teamId} (${t.name}): territory=[${t.territoryGlobs.join(", ")}], sharedManifests=[${t.sharedManifests.join(", ")}]`).join("\n")}`,
+      "## Protocol",
+      "1. Use read-only tools (ls, find, grep, read" +
+        (run.domain === "sci" ? ", sci_route, sci_show" : "") +
+        ") to inspect the workspace. You MUST NOT edit workspace files or run shell commands.",
+      "2. Publish Layer-1 Global Contracts between teams via `aitl_contract(action='publish', contract_id=..., producer_team=..., consumer_teams=..., spec=...)`.",
+      "   - For `sci` domain, include `sciSpec` (metricSignature, fourierConvention, symbols with dimensions/units, dimensionalEquations, asymptoticLimits).",
+      "3. Create or adjust teams via `aitl_team(action='create', ...)` if needed, then wake each Team Lead via `aitl_team(action='dispatch_lead', team_id=..., instructions=...)`.",
+      "4. Monitor compact O(1) progress via `aitl_team(action='summary')` and decide any pending RFCs or circuit-breaker escalations.",
+      extraInstructions
+        ? `## Additional Instructions\n${extraInstructions}`
+        : "",
+    ]
+      .filter(Boolean)
+      .join("\n\n");
+
+    const { runId: workerRunId } = this.deps.driver.start({
+      sessionId: chiefSession.id,
+      prompt,
+      permissionMode: project.permissionMode ?? "auto",
+      overrides: {
+        readOnly: true,
+        aitlGuard,
+        aitlTools,
+      },
+    });
+
+    this.emitAitl("aitl.chief.dispatched", run.projectId, chiefSession.id, {
+      runId: run.runId,
+      sessionId: chiefSession.id,
+      workerRunId,
+    });
+    return { sessionId: chiefSession.id, workerRunId };
+  }
+
+  /**
+   * Launch or cold-resume a Depth-1 Team Lead Supervisor to decompose team
+   * subtasks within team territory, dispatch Depth-2 Leaf Workers, verify L2
+   * submissions, and propose CAS-RFCs if needed.
+   */
+  launchTeamLead(
+    runId: string,
+    teamId: string,
+    instructions?: string,
+  ): { sessionId: string; workerRunId: string } {
+    const run = this.store.getRun(runId);
+    if (!run) throw new Error(`AITL run not found: ${runId}`);
+    const team = this.store.getTeam(runId, teamId);
+    if (!team) throw new Error(`AITL team not found: ${teamId}`);
+    const project = this.deps.runtimeStore
+      .listProjects()
+      .find((p) => p.id === run.projectId);
+    if (!project) throw new Error(`Project not found: ${run.projectId}`);
+
+    let leadSessionId = team.leadSessionId;
+    if (!leadSessionId) {
+      const leadSession = this.deps.runtimeStore.createSession(
+        run.projectId,
+        `[AITL Lead: ${team.name}]`,
+        "execute",
+        "native",
+        run.rootSessionId,
+      );
+      leadSessionId = leadSession.id;
+      this.store.setTeamLeadSession(run.runId, team.teamId, leadSessionId);
+    }
+
+    this.store.bindAgentSession({
+      sessionId: leadSessionId,
+      runId: run.runId,
+      teamId: team.teamId,
+      tier: 1,
+      role: "team_lead",
+    });
+
+    const contracts = this.store.listContracts(run.runId);
+    const existingTasks = this.store.listTasks(run.runId, team.teamId);
+    const aitlGuard: EngineAitlGuardOptions = {
+      runId: run.runId,
+      teamId: team.teamId,
+      tier: 1,
+      role: "team_lead",
+      isolation: team.isolation,
+      allowPaths: [],
+      sharedManifests: team.sharedManifests,
+      caseInsensitive: run.caseInsensitiveFs,
+    };
+    const aitlTools = createAitlToolProvider(this, {
+      runId: run.runId,
+      tier: 1,
+      role: "team_lead",
+      teamId: team.teamId,
+    });
+
+    const prompt = [
+      `## AITL Depth-1 Team Lead Supervisor — ${team.name} (${team.teamId})`,
+      `Run Objective: ${run.objective}`,
+      `Territory Globs (ALL task allow_paths MUST stay strictly inside these): ${team.territoryGlobs.join(", ")}`,
+      team.sharedManifests.length
+        ? `Shared Manifests (workers must register via aitl_reg_intent): ${team.sharedManifests.join(", ")}`
+        : "",
+      contracts.length
+        ? `## Active Layer-1 Contracts\n${contracts.map((c) => `- ${c.contractId}@v${c.version} (${c.domain}, producer=${c.producerTeam}): ${c.spec.schemaText.slice(0, 260)}`).join("\n")}`
+        : "",
+      existingTasks.length
+        ? `## Current Team Tasks\n${existingTasks.map((t) => `- ${t.taskId} [${t.state}]: ${t.title} (${t.allowPaths.join(", ")})`).join("\n")}`
+        : "",
+      "## Protocol",
+      "1. You MUST NOT directly edit business source files. Inspect code/literature read-only.",
+      "2. Decompose your team's work into disjoint-lease tasks via `aitl_board(action='create_task', title=..., prompt=..., allow_paths=[...], pinned_contracts=..., verify_cmd=...)`.",
+      "3. Dispatch Depth-2 Leaf Workers via `aitl_worker(action='dispatch', task_id=...)`.",
+      "4. If a Layer-1 contract needs changing, submit a versioned proposal via `aitl_rfc(action='propose', ...)` instead of silently breaking it.",
+      instructions ? `## Chief Instructions\n${instructions}` : "",
+    ]
+      .filter(Boolean)
+      .join("\n\n");
+
+    const { runId: workerRunId } = this.deps.driver.start({
+      sessionId: leadSessionId,
+      prompt,
+      permissionMode: project.permissionMode ?? "auto",
+      overrides: {
+        readOnly: true,
+        aitlGuard,
+        aitlTools,
+        ...(team.isolation === "team-worktree" && team.worktreePath
+          ? { cwdOverride: team.worktreePath }
+          : {}),
+      },
+    });
+
+    this.emitAitl("aitl.lead.dispatched", run.projectId, leadSessionId, {
+      runId: run.runId,
+      teamId: team.teamId,
+      sessionId: leadSessionId,
+      workerRunId,
+    });
+    return { sessionId: leadSessionId, workerRunId };
   }
 
   async createTeam(params: {

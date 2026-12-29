@@ -341,6 +341,8 @@ const HOST_METHODS = [
   "aitlSnapshot",
   "aitlTaskDiff",
   "aitlStartSwarm",
+  "aitlLaunchChief",
+  "aitlLaunchTeamLead",
   "aitlCancelRun",
   "aitlHumanPreempt",
   "aitlHumanTeamControl",
@@ -2265,6 +2267,17 @@ export class RuntimeHost {
         autoExecute: startInput.autoExecute === true,
       });
     }
+    if (method === "aitlLaunchChief")
+      return this.aitl.launchChiefOrchestrator(
+        stringParam(params, "runId"),
+        optionalString(params, "instructions"),
+      );
+    if (method === "aitlLaunchTeamLead")
+      return this.aitl.launchTeamLead(
+        stringParam(params, "runId"),
+        stringParam(params, "teamId"),
+        optionalString(params, "instructions"),
+      );
     if (method === "aitlCancelRun")
       return this.aitl.cancelRun(stringParam(params, "runId"));
     if (method === "aitlHumanPreempt")
@@ -6950,8 +6963,13 @@ function validateParams(
       if (params.projectId !== undefined) requireString("projectId");
       return;
     case "aitlSnapshot":
+    case "aitlLaunchChief":
     case "aitlCancelRun":
       requireString("runId");
+      return;
+    case "aitlLaunchTeamLead":
+      requireString("runId");
+      requireString("teamId");
       return;
     case "aitlTaskDiff":
       requireString("runId");

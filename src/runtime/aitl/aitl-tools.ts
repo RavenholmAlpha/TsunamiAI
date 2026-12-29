@@ -117,16 +117,24 @@ export function createAitlToolProvider(
           {
             name: "aitl_team",
             description:
-              "Depth-0 Chief tool: create teams, inspect O(1) progress digests p_g, or pause/resume teams.",
+              "Depth-0 Chief tool: create teams, wake Team Leads (dispatch_lead), inspect O(1) progress digests p_g, or pause/resume teams.",
             parameters: {
               type: "object",
               properties: {
                 action: {
                   type: "string",
-                  enum: ["create", "list", "summary", "pause", "resume"],
+                  enum: [
+                    "create",
+                    "list",
+                    "summary",
+                    "dispatch_lead",
+                    "pause",
+                    "resume",
+                  ],
                 },
                 team_id: { type: "string" },
                 name: { type: "string" },
+                instructions: { type: "string" },
                 territory_globs: { type: "array", items: { type: "string" } },
                 shared_manifests: { type: "array", items: { type: "string" } },
                 isolation: {
@@ -336,6 +344,15 @@ export function createAitlToolProvider(
               args.isolation === "team-worktree" ? "team-worktree" : "leased",
           });
           return reply(team);
+        }
+        if (action === "dispatch_lead") {
+          return reply(
+            supervisor.launchTeamLead(
+              binding.runId,
+              reqStr(args, "team_id"),
+              optStr(args, "instructions"),
+            ),
+          );
         }
         if (action === "pause" || action === "resume") {
           return reply(

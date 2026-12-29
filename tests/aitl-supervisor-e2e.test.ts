@@ -208,6 +208,41 @@ describe("3-Tier AITL Supervisor End-to-End, RBAC, M* Boundary, Circuit Breaker 
       await expect(
         workerTools.callTool("aitl_board", { action: "status" }),
       ).rejects.toThrow(/AITL_RBAC_DENIED/);
+
+      // autoExecute: true on an objective with 0 pre-baked tasks launches Depth-0 Chief,
+      // and Chief's aitl_team(dispatch_lead) launches Depth-1 Team Lead!
+      const autoSnap = await h.supervisor.startSwarm({
+        projectId: h.project.id,
+        rootSessionId: h.rootSession.id,
+        objective: "Auto-dispatch Chief then Team Lead",
+        autoExecute: true,
+      });
+      expect(
+        h.events.some(
+          (e) =>
+            e.type === "aitl.chief.dispatched" &&
+            (e.payload as Record<string, unknown>)?.runId ===
+              autoSnap.run.runId,
+        ),
+      ).toBe(true);
+      const autoChiefTools = createAitlToolProvider(h.supervisor, {
+        runId: autoSnap.run.runId,
+        tier: 0,
+        role: "chief",
+      });
+      await autoChiefTools.callTool("aitl_team", {
+        action: "dispatch_lead",
+        team_id: autoSnap.teams[0]!.teamId,
+        instructions: "Decompose tasks inside territory",
+      });
+      expect(
+        h.events.some(
+          (e) =>
+            e.type === "aitl.lead.dispatched" &&
+            (e.payload as Record<string, unknown>)?.teamId ===
+              autoSnap.teams[0]!.teamId,
+        ),
+      ).toBe(true);
     } finally {
       await h.supervisor.shutdown();
       h.runtimeStore.close();

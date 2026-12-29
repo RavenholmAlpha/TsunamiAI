@@ -104,7 +104,7 @@ export function AitlSwarmPanel({
     return unsub;
   }, [reload, subscribe]);
 
-  const handleLaunch = async () => {
+  const handleLaunch = async (autoExecute: boolean) => {
     if (!projectId || !objective.trim() || busy) return;
     setBusy(true);
     setError(undefined);
@@ -115,13 +115,48 @@ export function AitlSwarmPanel({
         objective: objective.trim(),
         domain,
         isolation,
-        autoExecute: false,
+        autoExecute,
       })) as AitlBlackboardSnapshot;
       setSelectedRunId(created.run.runId);
       setSnapshot(created);
       setShowLauncher(false);
       setObjective("");
       await reload();
+    } catch (caught) {
+      setError(describeFailure(caught, language));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleWakeChief = async () => {
+    if (!snapshot || busy) return;
+    setBusy(true);
+    setError(undefined);
+    try {
+      const launched = (await request("aitlLaunchChief", {
+        runId: snapshot.run.runId,
+      })) as { sessionId?: string };
+      await reload();
+      if (launched?.sessionId) onOpenSession?.(launched.sessionId);
+    } catch (caught) {
+      setError(describeFailure(caught, language));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleWakeLead = async (teamId: string) => {
+    if (!snapshot || busy) return;
+    setBusy(true);
+    setError(undefined);
+    try {
+      const launched = (await request("aitlLaunchTeamLead", {
+        runId: snapshot.run.runId,
+        teamId,
+      })) as { sessionId?: string };
+      await reload();
+      if (launched?.sessionId) onOpenSession?.(launched.sessionId);
     } catch (caught) {
       setError(describeFailure(caught, language));
     } finally {
@@ -359,9 +394,17 @@ export function AitlSwarmPanel({
               size="sm"
               variant="primary"
               disabled={!projectId || !objective.trim() || busy}
-              onClick={() => void handleLaunch()}
+              onClick={() => void handleLaunch(true)}
             >
-              {zh ? "初始化三层黑板" : "Initialize 3-Tier Blackboard"}
+              {zh ? "启动 3-Tier 蜂群执行" : "Start 3-Tier Swarm"}
+            </Button>
+            <Button
+              size="sm"
+              variant="secondary"
+              disabled={!projectId || !objective.trim() || busy}
+              onClick={() => void handleLaunch(false)}
+            >
+              {zh ? "仅初始化黑板" : "Init Blackboard Only"}
             </Button>
             {snapshot && (
               <Button
@@ -399,14 +442,24 @@ export function AitlSwarmPanel({
                 {snapshot.run.isolation}
               </span>
               {snapshot.run.status === "active" && (
-                <Button
-                  size="sm"
-                  variant="ghost"
-                  onClick={() => void handleCancelRun()}
-                  disabled={busy}
-                >
-                  {zh ? "中止运行" : "Cancel"}
-                </Button>
+                <>
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    onClick={() => void handleWakeChief()}
+                    disabled={busy}
+                  >
+                    {zh ? "唤醒 Chief 编排" : "Run Chief"}
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    onClick={() => void handleCancelRun()}
+                    disabled={busy}
+                  >
+                    {zh ? "中止运行" : "Cancel"}
+                  </Button>
+                </>
               )}
             </div>
             <p className="aitl-objective-text">{snapshot.run.objective}</p>
@@ -510,6 +563,14 @@ export function AitlSwarmPanel({
                         >
                           {team.status}
                         </span>
+                        <Button
+                          size="sm"
+                          variant="secondary"
+                          disabled={busy || team.status === "paused"}
+                          onClick={() => void handleWakeLead(team.teamId)}
+                        >
+                          {zh ? "唤醒 Lead" : "Run Lead"}
+                        </Button>
                         <Button
                           size="sm"
                           variant="ghost"
